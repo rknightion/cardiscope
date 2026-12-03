@@ -35,6 +35,8 @@ The task surface is `justfile`. Run `just` with stdin from `/dev/null`.
 - **Work tracking**: GitHub issues and managed labels only (`ready` is the queue). Do not add
   `specs/`, `decisions.md`, roadmap, ledger, or checklist files. `docs/design.md` is the single
   settled architectural design document.
+- **No organisation names**: never name a customer, prospect or other organisation that
+  prompted this work anywhere public. `just forbidden-words` enforces a private list.
 - **Public-safe history**: never commit personal data, real hostnames, real IP addresses, emails,
   account IDs, or credentials. Use `example.com`, RFC 5737 documentation addresses
   (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), and invented metric names in examples

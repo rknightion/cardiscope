@@ -77,13 +77,93 @@ tidy:
 audit: _tools
     {{ tools }}/govulncheck ./...
 
+# Refuse privately listed words in the tree, history and any extra files; prints locations only
+[group('check')]
+[no-exit-message]
+[positional-arguments]
+forbidden-words *files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd '{{ justfile_directory() }}'
+    # The term list is private and never committed: CI passes it from a repository secret,
+    # maintainers keep it in the gitignored scripts/forbidden-words.local of the main checkout.
+    pattern="${FORBIDDEN_WORDS_PATTERN:-}"
+    if [ -z "$pattern" ]; then
+        list="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/scripts/forbidden-words.local"
+        if [ -f "$list" ]; then
+            pattern="$(grep -vE '^[[:space:]]*(#|$)' "$list" | paste -sd'|' -)"
+        fi
+    fi
+    if [ -z "$pattern" ]; then
+        if [ "${FORBIDDEN_WORDS_REQUIRED:-}" = true ]; then
+            echo "forbidden-words: the term list is required and missing" >&2
+            exit 2
+        fi
+        echo "forbidden-words: skipped, no private term list here"
+        exit 0
+    fi
+    rc=0
+    grep -qiE -e "$pattern" </dev/null || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        echo "forbidden-words: invalid term list" >&2
+        exit 2
+    fi
+    found=0
+    report() {
+        # A path that matches the list is itself private.
+        local where="$1" rc=0
+        grep -qiE -e "$pattern" <<<"$where" || rc=$?
+        [ "$rc" -eq 1 ] || where="a path that matches"
+        echo "forbidden-words: match in $where" >&2
+        found=1
+    }
+    # Succeeds on a match, fails on none, and stops the recipe when the search itself fails.
+    matches() {
+        local rc=0
+        grep -aiE -e "$pattern" "$@" >/dev/null || rc=$?
+        if [ "$rc" -gt 1 ]; then
+            echo "forbidden-words: a search failed, nothing is proved clean" >&2
+            exit 2
+        fi
+        return "$rc"
+    }
+    # Never print matched text: CI logs are public.
+    rc=0
+    hits="$(git grep --untracked -I -n -i -E -e "$pattern")" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        echo "forbidden-words: the tree search failed" >&2
+        exit 2
+    fi
+    if [ -n "$hits" ]; then
+        while IFS= read -r hit; do report "$hit"; done <<<"$(cut -d: -f1,2 <<<"$hits")"
+    fi
+    names="$(git ls-files --cached --others --exclude-standard)"
+    if matches <<<"$names"; then report "a file name"; fi
+    commits="$(git rev-list HEAD 2>/dev/null || true)"
+    for commit in $commits; do
+        text="$(git show --format='%an%n%ae%n%B' --no-textconv "$commit")"
+        if matches <<<"$text"; then report "commit $commit"; fi
+    done
+    branch="$(git branch --show-current)"
+    meta="$(printf '%s\n' "$branch" "${GITHUB_HEAD_REF:-}" "${PR_TITLE:-}" "${PR_BODY:-}")"
+    if matches <<<"$meta"; then report "the branch name or pull request text"; fi
+    for extra in "$@"; do
+        if [ ! -f "$extra" ] || [ ! -r "$extra" ]; then
+            echo "forbidden-words: a file to check cannot be read" >&2
+            exit 2
+        fi
+        if matches -- "$extra"; then report "$extra"; fi
+    done
+    if [ "$found" -ne 0 ]; then exit 1; fi
+    echo "forbidden-words: clean"
+
 # Fast pre-push gate: format, vet, race tests, and build
 [group('check')]
-check-fast: fmt-check vet test build
+check-fast: forbidden-words fmt-check vet test build
 
 # Full local and CI gate
 [group('check')]
-check: fmt-check lint vet test tidy-check audit build
+check: forbidden-words fmt-check lint vet test tidy-check audit build
 
 # Compile every package and build bin/cardiscope
 [group('build')]

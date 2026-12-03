@@ -54,7 +54,34 @@ jobs:
         run: just setup </dev/null
 
       - name: Run full gate
+        env:
+          FORBIDDEN_WORDS_PATTERN: ${{ secrets.FORBIDDEN_WORDS_PATTERN }}
         run: just check </dev/null
+
+  # Runs on every pull request and push, whatever `changes` decides: the private term list
+  # must be checked against documentation-only and vendored changes too.
+  hygiene:
+    name: forbidden words
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: '1.59.0'
+
+      - name: Check the tree, history and pull request text
+        env:
+          FORBIDDEN_WORDS_PATTERN: ${{ secrets.FORBIDDEN_WORDS_PATTERN }}
+          # Fork pull requests get no secrets; everything else must have the list.
+          FORBIDDEN_WORDS_REQUIRED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: just forbidden-words </dev/null
 
   docker-build:
     name: docker image build
@@ -97,7 +124,7 @@ jobs:
     timeout-minutes: 5
     if: always()
     permissions: {}
-    needs: [changes, check, docker-build, zizmor]
+    needs: [changes, hygiene, check, docker-build, zizmor]
     steps:
       - name: Fail if any required job did not pass
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
