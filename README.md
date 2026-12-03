@@ -14,8 +14,8 @@ rules for Alloy `prometheus.relabel` and Grafana Cloud Adaptive Metrics.
 ## Status
 
 Currently in **design and initial scaffold**. The compiling skeleton serves liveness (`/healthz`),
-readiness (`/readyz`), and an embedded placeholder UI (`/`). See [`docs/design.md`](./docs/design.md)
-(once merged) and the repository issues for the delivery milestones.
+readiness (`/readyz`), and an embedded placeholder UI (`/`). See [`docs/design.md`](./docs/design.md) and the repository issues for the
+delivery milestones.
 
 ## Quick start
 
