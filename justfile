@@ -80,6 +80,7 @@ audit: _tools
 # Refuse privately listed words in the tree, history and any extra files; prints locations only
 [group('check')]
 [no-exit-message]
+[positional-arguments]
 forbidden-words *files:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -109,29 +110,49 @@ forbidden-words *files:
     fi
     found=0
     report() {
-        echo "forbidden-words: match in $1" >&2
+        # A path that matches the list is itself private.
+        local where="$1" rc=0
+        grep -qiE -e "$pattern" <<<"$where" || rc=$?
+        [ "$rc" -eq 1 ] || where="a path that matches"
+        echo "forbidden-words: match in $where" >&2
         found=1
     }
+    # Succeeds on a match, fails on none, and stops the recipe when the search itself fails.
+    matches() {
+        local rc=0
+        grep -aiE -e "$pattern" "$@" >/dev/null || rc=$?
+        if [ "$rc" -gt 1 ]; then
+            echo "forbidden-words: a search failed, nothing is proved clean" >&2
+            exit 2
+        fi
+        return "$rc"
+    }
     # Never print matched text: CI logs are public.
-    while IFS= read -r hit; do
-        # A path that matches the list is itself private.
-        if grep -qiE -e "$pattern" <<<"$hit"; then hit="a file whose name matches"; fi
-        report "$hit"
-    done < <(git grep --untracked -I -n -i -E -e "$pattern" | cut -d: -f1,2)
-    if git ls-files --cached --others --exclude-standard | grep -qiE -e "$pattern"; then report "a file name"; fi
-    while IFS= read -r commit; do
-        if git show --format='%an%n%ae%n%B' --no-textconv "$commit" | grep -aiE -e "$pattern" >/dev/null; then
-            report "commit $commit"
-        fi
-    done < <(git rev-list HEAD)
-    if printf '%s\n' "$(git branch --show-current)" "${GITHUB_HEAD_REF:-}" "${PR_TITLE:-}" "${PR_BODY:-}" | grep -iE -e "$pattern" >/dev/null; then
-        report "the branch name or pull request text"
+    rc=0
+    hits="$(git grep --untracked -I -n -i -E -e "$pattern")" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        echo "forbidden-words: the tree search failed" >&2
+        exit 2
     fi
-    for extra in {{ files }}; do
-        if grep -aiE -e "$pattern" -- "$extra" >/dev/null; then
-            if grep -qiE -e "$pattern" <<<"$extra"; then extra="a file whose name matches"; fi
-            report "$extra"
+    if [ -n "$hits" ]; then
+        while IFS= read -r hit; do report "$hit"; done <<<"$(cut -d: -f1,2 <<<"$hits")"
+    fi
+    names="$(git ls-files --cached --others --exclude-standard)"
+    if matches <<<"$names"; then report "a file name"; fi
+    commits="$(git rev-list HEAD 2>/dev/null || true)"
+    for commit in $commits; do
+        text="$(git show --format='%an%n%ae%n%B' --no-textconv "$commit")"
+        if matches <<<"$text"; then report "commit $commit"; fi
+    done
+    branch="$(git branch --show-current)"
+    meta="$(printf '%s\n' "$branch" "${GITHUB_HEAD_REF:-}" "${PR_TITLE:-}" "${PR_BODY:-}")"
+    if matches <<<"$meta"; then report "the branch name or pull request text"; fi
+    for extra in "$@"; do
+        if [ ! -f "$extra" ] || [ ! -r "$extra" ]; then
+            echo "forbidden-words: a file to check cannot be read" >&2
+            exit 2
         fi
+        if matches -- "$extra"; then report "$extra"; fi
     done
     if [ "$found" -ne 0 ]; then exit 1; fi
     echo "forbidden-words: clean"
