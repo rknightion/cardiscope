@@ -80,12 +80,13 @@ func NewRandomScrubber() (*Scrubber, error) {
 }
 
 var (
-	// Phase A URL userinfo credential pattern. Accepts all valid RFC 3986
-	// userinfo characters (unreserved, percent-encoded, sub-delims !$&'()*+,;=,
-	// and ':') while preserving authority boundaries ('/', '?', '#', '@',
-	// whitespace, quotes, and delimiters) so emails in URL paths, queries, or
-	// adjacent text are never mistaken for userinfo.
-	phaseAURLUserinfoRe = regexp.MustCompile(`(?i)([A-Za-z][A-Za-z0-9+.-]*://)([A-Za-z0-9._~%!$&'()*+,;=:-]+)@([A-Za-z0-9\[])`)
+	// Phase A URL userinfo credential pattern. Accepts all userinfo characters
+	// recognised by RFC 3986 and Go's net/url.Parse (unreserved, percent-encoded,
+	// sub-delims !$&'()*+,;=, ':', and '@') plus Unicode letters/digits (\p{L}\p{N})
+	// for non-ASCII credentials, without restricting the following host character
+	// so non-ASCII UTF-8 hosts, underscore-prefixed hosts, percent-encoded hosts,
+	// and empty-host URLs are all scrubbed while preserving authority boundaries.
+	phaseAURLUserinfoRe = regexp.MustCompile(`(?i)([A-Za-z][A-Za-z0-9+.-]*://)([A-Za-z0-9\p{L}\p{N}._~%!$&'()*+,;=:@-]+)@`)
 
 	// RFC 3986-safe placeholder emitted by Phase A for URL userinfo.
 	phaseAUserinfoExactRe   = regexp.MustCompile(`^redacted-secret-([0-9a-f]{12})$`)
@@ -112,8 +113,11 @@ var (
 	wholeRedactedTokenRe   = regexp.MustCompile(`^\[redacted:(?:secret|url|email|ip|host|id):[0-9a-f]{12}\]$`)
 	encodedRedactedTokenRe = regexp.MustCompile(`(?i)%5Bredacted:(secret|url|email|ip|host|id):([0-9a-f]{12})%5D`)
 
-	// Phase B Detector 2: supported URL schemes.
-	urlCandidateRe = regexp.MustCompile(`(?i)(?:https?|grpc|wss?|postgres)://[^\s"'<>` + "`" + `]+`)
+	// Phase B Detector 2: supported URL schemes. Single quotes are allowed inside
+	// candidates so literal apostrophes in paths, queries, or fragments (such as
+	// "?name=O'Connor&token=private") stay inside the URL; enclosing single
+	// quotes are trimmed in redactURLsSegment when the URL opens after '\''.
+	urlCandidateRe = regexp.MustCompile(`(?i)(?:https?|grpc|wss?|postgres)://[^\s"<>` + "`" + `]+`)
 
 	// Phase B Detector 3: RFC 5322-style email addresses.
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}`)
@@ -318,16 +322,30 @@ func (s *Scrubber) scrubURLUserinfo(raw string) (string, bool) {
 	changed := false
 
 	for _, m := range matches {
+		schemeStart := m[2]
 		userinfo := raw[m[4]:m[5]]
 		if phaseAUserinfoExactRe.MatchString(userinfo) {
 			continue
 		}
-		b.WriteString(raw[last:m[2]])
+		// Do not cross an enclosing single quote or parenthesis into a separate
+		// adjacent value containing '@' (e.g. "a='https://example.com',b='alice@...'").
+		if schemeStart > 0 {
+			switch raw[schemeStart-1] {
+			case '\'':
+				if hasClosingSingleQuote(userinfo) {
+					continue
+				}
+			case '(':
+				if hasUnbalancedClosingParen(userinfo) {
+					continue
+				}
+			}
+		}
+		b.WriteString(raw[last:schemeStart])
 		b.WriteString(raw[m[2]:m[3]])
 		b.WriteString("redacted-secret-")
 		b.WriteString(s.tagHex("secret", userinfo))
 		b.WriteByte('@')
-		b.WriteString(raw[m[6]:m[7]])
 		last = m[1]
 		changed = true
 	}
@@ -478,31 +496,50 @@ func (s *Scrubber) redactURLs(input string) (string, bool) {
 }
 
 func (s *Scrubber) redactURLsSegment(seg string) (string, bool) {
-	locs := urlCandidateRe.FindAllStringIndex(seg, -1)
-	if len(locs) == 0 {
-		return seg, false
-	}
-
 	var b strings.Builder
-	b.Grow(len(seg))
 	last := 0
+	pos := 0
 	changed := false
 
-	for _, loc := range locs {
-		start, end := loc[0], loc[1]
+	for pos < len(seg) {
+		rel := urlCandidateRe.FindStringIndex(seg[pos:])
+		if rel == nil {
+			break
+		}
+		start := pos + rel[0]
+		end := pos + rel[1]
 		if start > 0 && isURLSchemeChar(seg[start-1]) {
+			pos = start + 1
 			continue
 		}
-		cand := trimURLTrailingPunct(seg[start:end])
+
+		rawCand := seg[start:end]
+		if start > 0 {
+			switch seg[start-1] {
+			case '\'':
+				rawCand = trimAtClosingSingleQuote(rawCand)
+			case '(':
+				rawCand = trimAtUnbalancedClosingParen(rawCand)
+			}
+		}
+		cand := trimURLTrailingPunct(rawCand)
 		candEnd := start + len(cand)
+
 		out, c := s.redactSingleURL(cand)
-		if !c {
-			continue
+		if c {
+			if !changed {
+				b.Grow(len(seg))
+			}
+			b.WriteString(seg[last:start])
+			b.WriteString(out)
+			last = candEnd
+			changed = true
 		}
-		b.WriteString(seg[last:start])
-		b.WriteString(out)
-		last = candEnd
-		changed = true
+		if candEnd > pos {
+			pos = candEnd
+		} else {
+			pos = end
+		}
 	}
 
 	if !changed {
@@ -653,6 +690,59 @@ func trimURLTrailingPunct(cand string) string {
 		}
 	}
 	return cand
+}
+
+// trimAtClosingSingleQuote ends a URL opened after '\” at the first closing
+// single quote (end of candidate or immediately followed by a common delimiter)
+// while retaining embedded apostrophes such as "O'Connor" inside the URL.
+func trimAtClosingSingleQuote(cand string) string {
+	for i := 0; i < len(cand); i++ {
+		if cand[i] != '\'' {
+			continue
+		}
+		if i+1 == len(cand) || isClosingQuoteFollower(cand[i+1]) {
+			return cand[:i]
+		}
+	}
+	return cand
+}
+
+func hasClosingSingleQuote(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' && (i+1 == len(s) || isClosingQuoteFollower(s[i+1])) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnbalancedClosingParen(s string) bool {
+	return len(trimAtUnbalancedClosingParen(s)) < len(s)
+}
+
+func trimAtUnbalancedClosingParen(s string) string {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return s[:i]
+			}
+			depth--
+		}
+	}
+	return s
+}
+
+func isClosingQuoteFollower(b byte) bool {
+	switch b {
+	case ',', ';', ')', ']', '}', '>', '.':
+		return true
+	default:
+		return false
+	}
 }
 
 func isURLSchemeChar(b byte) bool {

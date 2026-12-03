@@ -1154,3 +1154,217 @@ func TestDetector4IPv6AfterHexEndingWordPrefix(t *testing.T) {
 		t.Fatalf("ScanRuleLiterals(src:v6) = %#v, want single ip warning", warnings)
 	}
 }
+
+func TestDetector2URLApostrophesAndQuotes(t *testing.T) {
+	key := []byte("url-apostrophe-key-0123456789abc")
+	s := NewScrubber(key)
+
+	ip := synthIPv4("10", "0", "1", "5")
+	ipTok := expectedToken(key, "ip", ip)
+
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		wantRed bool
+	}{
+		{
+			name:    "unquoted_query_apostrophe",
+			in:      "https://example.com/?name=O'Connor&token=private",
+			want:    "https://example.com/?name=[redacted]&token=[redacted]",
+			wantRed: true,
+		},
+		{
+			name:    "unquoted_path_apostrophe_and_fragment",
+			in:      "https://example.com/O'Brien/profile?token=private#frag",
+			want:    "https://example.com/O'Brien/profile?token=[redacted]",
+			wantRed: true,
+		},
+		{
+			name:    "single_quoted_with_query_apostrophe",
+			in:      "'https://example.com/?name=O'Connor&token=private'",
+			want:    "'https://example.com/?name=[redacted]&token=[redacted]'",
+			wantRed: true,
+		},
+		{
+			name:    "single_quoted_attribute_list",
+			in:      "href='https://example.com/?a=1',foo='bar'",
+			want:    "href='https://example.com/?a=[redacted]',foo='bar'",
+			wantRed: true,
+		},
+		{
+			name:    "single_quoted_attribute_with_apostrophe",
+			in:      "href='https://example.com/?name=O'Connor&token=private',foo='bar'",
+			want:    "href='https://example.com/?name=[redacted]&token=[redacted]',foo='bar'",
+			wantRed: true,
+		},
+		{
+			name:    "two_single_quoted_urls_no_space",
+			in:      "a='https://example.com/?a=1',b='https://" + ip + "/?b=2'",
+			want:    "a='https://example.com/?a=[redacted]',b='https://" + ipTok + "/?b=[redacted]'",
+			wantRed: true,
+		},
+		{
+			name:    "single_quoted_with_apostrophe_and_trailing_period",
+			in:      "See 'https://example.com/?name=O'Connor&token=private'.",
+			want:    "See 'https://example.com/?name=[redacted]&token=[redacted]'.",
+			wantRed: true,
+		},
+		{
+			name:    "single_quoted_inside_parens_with_apostrophe",
+			in:      "('https://example.com/?name=O'Connor&token=private')",
+			want:    "('https://example.com/?name=[redacted]&token=[redacted]')",
+			wantRed: true,
+		},
+		{
+			name:    "unquoted_inside_parens_with_apostrophe_and_period",
+			in:      "See (https://example.com/?name=O'Connor&token=private).",
+			want:    "See (https://example.com/?name=[redacted]&token=[redacted]).",
+			wantRed: true,
+		},
+		{
+			name:    "balanced_parens_in_url_path",
+			in:      "https://example.com/path(1)?token=abc",
+			want:    "https://example.com/path(1)?token=[redacted]",
+			wantRed: true,
+		},
+		{
+			name:    "two_parenthesised_urls_no_space",
+			in:      "(https://example.com/?a=1),(https://" + ip + "/?b=2)",
+			want:    "(https://example.com/?a=[redacted]),(https://" + ipTok + "/?b=[redacted])",
+			wantRed: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, red := s.RedactValue("note", tc.in, false, ModeStrict)
+			if red != tc.wantRed || got != tc.want {
+				t.Fatalf("RedactValue(%q) = (%q, %v), want (%q, %v)", tc.in, got, red, tc.want, tc.wantRed)
+			}
+			for _, leaked := range []string{"Connor", "private"} {
+				if strings.Contains(got, leaked) {
+					t.Fatalf("output leaked %q in %q", leaked, got)
+				}
+			}
+		})
+	}
+
+	// Verify RedactHelp and ScanRuleLiterals also cover apostrophes in URL queries.
+	rawApostrophe := "https://example.com/?name=O'Connor&token=private"
+	wantApostrophe := "https://example.com/?name=[redacted]&token=[redacted]"
+	if gotHelp := s.RedactHelp("target "+rawApostrophe, ModeStrict); gotHelp != "target "+wantApostrophe {
+		t.Fatalf("RedactHelp = %q, want %q", gotHelp, "target "+wantApostrophe)
+	}
+	warnings := ScanRuleLiterals([]RuleLiteralInput{{ID: "r-apos", Comment: rawApostrophe}})
+	if len(warnings) != 1 || warnings[0] != (RulePrivacyWarning{RuleID: "r-apos", Field: "comment", MatchedClass: "url"}) {
+		t.Fatalf("ScanRuleLiterals = %#v, want single url warning", warnings)
+	}
+}
+
+func TestPhaseAURLUserinfoNonASCIIAndSpecialHosts(t *testing.T) {
+	key := []byte("nonascii-host-key-0123456789abcd")
+	s := NewScrubber(key)
+
+	secTag := expectedTag(key, "secret", "admin:password")
+	atPassTag := expectedTag(key, "secret", "admin:p@ssword")
+
+	cases := []struct {
+		name       string
+		raw        string
+		wantPhaseA string
+		wantStrict string
+		wantOff    string
+	}{
+		{
+			name:       "non_ascii_host",
+			raw:        synthUserinfoURL("https", "admin", "password", "é.example.com", "/"),
+			wantPhaseA: "https://redacted-secret-" + secTag + "@é.example.com/",
+			wantStrict: "https://[redacted:secret:" + secTag + "]@" + expectedToken(key, "host", "é.example.com") + "/",
+			wantOff:    "https://[redacted:secret:" + secTag + "]@é.example.com/",
+		},
+		{
+			name:       "underscore_prefixed_host",
+			raw:        synthUserinfoURL("https", "admin", "password", "_service.internal", "/"),
+			wantPhaseA: "https://redacted-secret-" + secTag + "@_service.internal/",
+			wantStrict: "https://[redacted:secret:" + secTag + "]@" + expectedToken(key, "host", "_service.internal") + "/",
+			wantOff:    "https://[redacted:secret:" + secTag + "]@_service.internal/",
+		},
+		{
+			name:       "literal_at_in_password",
+			raw:        synthUserinfoURL("https", "admin", "p@ssword", "api.example.com", "/metrics"),
+			wantPhaseA: "https://redacted-secret-" + atPassTag + "@api.example.com/metrics",
+			wantStrict: "https://[redacted:secret:" + atPassTag + "]@api.example.com/metrics",
+			wantOff:    "https://[redacted:secret:" + atPassTag + "]@api.example.com/metrics",
+		},
+		{
+			name:       "empty_host_with_port",
+			raw:        synthUserinfoURL("https", "admin", "password", ":8080", "/metrics"),
+			wantPhaseA: "https://redacted-secret-" + secTag + "@:8080/metrics",
+			wantStrict: "https://[redacted:secret:" + secTag + "]@:8080/metrics",
+			wantOff:    "https://[redacted:secret:" + secTag + "]@:8080/metrics",
+		},
+		{
+			name:       "non_ascii_userinfo_and_host",
+			raw:        synthUserinfoURL("https", "admín", "päss", "é.example.com", "/"),
+			wantPhaseA: "https://redacted-secret-" + expectedTag(key, "secret", "admín:päss") + "@é.example.com/",
+			wantStrict: "https://[redacted:secret:" + expectedTag(key, "secret", "admín:päss") + "]@" + expectedToken(key, "host", "é.example.com") + "/",
+			wantOff:    "https://[redacted:secret:" + expectedTag(key, "secret", "admín:päss") + "]@é.example.com/",
+		},
+		{
+			name:       "empty_host_slash_path",
+			raw:        synthUserinfoURL("https", "admin", "password", "", "/path"),
+			wantPhaseA: "https://redacted-secret-" + secTag + "@/path",
+			wantStrict: "https://[redacted:secret:" + secTag + "]@/path",
+			wantOff:    "https://[redacted:secret:" + secTag + "]@/path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotA, changed := s.ScrubSecrets(tc.raw)
+			if !changed || gotA != tc.wantPhaseA {
+				t.Fatalf("ScrubSecrets(%s) = (%q, %v), want (%q, true)", tc.name, gotA, changed, tc.wantPhaseA)
+			}
+			if _, err := url.Parse(gotA); err != nil {
+				t.Fatalf("net/url.Parse failed on Phase A output %q: %v", gotA, err)
+			}
+			gotStrict, isRedStrict := s.RedactValue("endpoint", gotA, true, ModeStrict)
+			if !isRedStrict || gotStrict != tc.wantStrict {
+				t.Fatalf("Phase B strict = (%q, %v), want (%q, true)", gotStrict, isRedStrict, tc.wantStrict)
+			}
+			gotOff, isRedOff := s.RedactValue("endpoint", gotA, true, ModeOff)
+			if !isRedOff || gotOff != tc.wantOff {
+				t.Fatalf("Phase B off = (%q, %v), want (%q, true)", gotOff, isRedOff, tc.wantOff)
+			}
+		})
+	}
+
+	// Non-ASCII host without userinfo still redacts host and query parameters.
+	gotIDN, isRedIDN := s.RedactValue("endpoint", "https://é.example.com/?token=abc", false, ModeStrict)
+	wantIDN := "https://" + expectedToken(key, "host", "é.example.com") + "/?token=[redacted]"
+	if !isRedIDN || gotIDN != wantIDN {
+		t.Fatalf("non-ASCII host URL = (%q, %v), want (%q, true)", gotIDN, isRedIDN, wantIDN)
+	}
+
+	// Single-quoted or parenthesised URL without userinfo followed by an email
+	// must not cross the closing delimiter in Phase A.
+	email := synthEmail("alice", "corp-widgets", "io")
+	emailTok := expectedToken(key, "email", email)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"a='https://example.com',b='" + email + "'", "a='https://example.com',b='" + emailTok + "'"},
+		{"(https://example.com)," + email, "(https://example.com)," + emailTok},
+	} {
+		gotA, changedA := s.ScrubSecrets(tc.in)
+		if changedA || gotA != tc.in {
+			t.Fatalf("ScrubSecrets falsely crossed closing delimiter on %q: (%q, %v)", tc.in, gotA, changedA)
+		}
+		gotB, isRedB := s.RedactValue("note", gotA, false, ModeStrict)
+		if !isRedB || gotB != tc.want {
+			t.Fatalf("Phase B on %q = (%q, %v), want (%q, true)", tc.in, gotB, isRedB, tc.want)
+		}
+	}
+}
