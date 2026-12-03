@@ -154,6 +154,7 @@ type tieredPool struct {
 	mu           sync.Mutex
 	cap          int64
 	defaultFloor int64
+	maxBurst     int64
 	reserved     int64
 	burstUsed    int64
 	globalUsed   int64
@@ -172,9 +173,16 @@ func newTieredPool(globalCap, perSessionCap, maxFloor int64, maxSessions int) *t
 	if floor < 0 {
 		floor = 0
 	}
+	// Cap shared burst lending at globalCap - maxSessions*floor so earlier
+	// bursts can never starve guaranteed floors of later-opening sessions.
+	maxBurst := globalCap - int64(maxSessions)*floor
+	if maxBurst < 0 {
+		maxBurst = 0
+	}
 	return &tieredPool{
 		cap:          globalCap,
 		defaultFloor: floor,
+		maxBurst:     maxBurst,
 	}
 }
 
@@ -186,7 +194,7 @@ func (p *tieredPool) open(sessionCap int64) *sessionQuota {
 		sessionCap = p.cap
 	}
 	floor := min(p.defaultFloor, sessionCap)
-	availReserve := p.cap - p.reserved
+	availReserve := p.cap - p.reserved - p.burstUsed
 	if availReserve < 0 {
 		availReserve = 0
 	}
@@ -218,7 +226,7 @@ func (p *tieredPool) tryAcquire(q *sessionQuota, n int64) bool {
 	oldBurst := max(int64(0), oldUsed-q.floor)
 	newBurst := max(int64(0), newUsed-q.floor)
 	burstDelta := newBurst - oldBurst
-	if burstDelta > 0 && p.reserved+p.burstUsed+burstDelta > p.cap {
+	if burstDelta > 0 && (p.burstUsed+burstDelta > p.maxBurst || p.reserved+p.burstUsed+burstDelta > p.cap) {
 		return false
 	}
 	if p.globalUsed+n > p.cap {
@@ -586,13 +594,14 @@ type metricEntry struct {
 	dupSamples        atomic.Uint64
 	overflowSamples   atomic.Uint64
 
-	mu                 sync.Mutex // guards metadata, native histogram flag, DPM ring, overflow time
+	mu                 sync.Mutex // guards metadata, native histogram flag, DPM ring, overflow time, evicted
 	mtype              pipeline.MetricType
 	help               string
 	unit               string
 	hasNativeHistogram bool
 	dpm                dpmRing
 	lastOverflowAt     time.Time
+	evicted            bool
 }
 
 type labelEntry struct {
@@ -1127,16 +1136,16 @@ func (c *Catalogue) handleOverflow(
 	}
 
 	recordOverflowOnMetric := func(m *metricEntry) {
+		m.mu.Lock()
+		if now.After(m.lastOverflowAt) {
+			m.lastOverflowAt = now
+		}
+		if rec.HistogramCount > 0 {
+			m.hasNativeHistogram = true
+		}
+		m.mu.Unlock()
 		if countOverflowSamples && overflowDelta > 0 {
 			m.overflowSamples.Add(overflowDelta)
-			m.mu.Lock()
-			if now.After(m.lastOverflowAt) {
-				m.lastOverflowAt = now
-			}
-			if rec.HistogramCount > 0 {
-				m.hasNativeHistogram = true
-			}
-			m.mu.Unlock()
 		}
 	}
 
@@ -1345,27 +1354,34 @@ func (c *Catalogue) deleteMetricIfDrainedLocked(m *metricEntry, now time.Time) b
 	if m.activeSeriesCount.Load() != 0 {
 		return false
 	}
+	if existing, ok := c.metricsByID[m.id]; !ok || existing != m {
+		return false
+	}
 	m.mu.Lock()
+	if m.evicted {
+		m.mu.Unlock()
+		return false
+	}
 	m.dpm.prune(now)
 	if !m.dpm.allZero() {
 		m.mu.Unlock()
 		return false
 	}
-	if m.overflowSamples.Load() > 0 && now.Sub(m.lastOverflowAt) <= c.activeWindow {
+	if !m.lastOverflowAt.IsZero() && now.Sub(m.lastOverflowAt) <= c.activeWindow {
 		m.mu.Unlock()
 		return false
 	}
+	// Mark evicted before releasing m.mu so concurrent metadata updates cannot
+	// charge string bytes to a detached metricEntry after strBytes is computed.
+	m.evicted = true
 	strBytes := int64(len(m.name) + len(m.help) + len(m.unit))
 	m.mu.Unlock()
 
-	if existing, ok := c.metricsByID[m.id]; ok && existing == m {
-		delete(c.metricsByID, m.id)
-		delete(c.metricsByName, m.name)
-		c.budget.metrics.release(c.metricsQuota, 1)
-		c.budget.strings.release(c.stringQuota, strBytes)
-		return true
-	}
-	return false
+	delete(c.metricsByID, m.id)
+	delete(c.metricsByName, m.name)
+	c.budget.metrics.release(c.metricsQuota, 1)
+	c.budget.strings.release(c.stringQuota, strBytes)
+	return true
 }
 
 func (c *Catalogue) findInShardLocked(shard *seriesShard, hash uint64, labels []pipeline.LabelPair) *seriesEntry {
@@ -1484,6 +1500,10 @@ func truncateUTF8(s string, maxBytes int) string {
 // avoiding SecretScrubber invocations on steady-state unchanged clean metadata.
 func (c *Catalogue) maybeApplySeriesMetadata(m *metricEntry, meta *pipeline.MetricMetadata) {
 	m.mu.Lock()
+	if m.evicted {
+		m.mu.Unlock()
+		return
+	}
 	typeChanged := meta.Type != pipeline.MetricTypeUnknown && meta.Type != m.mtype
 	helpDiffers := meta.Help != "" && meta.Help != m.help
 	unitDiffers := meta.Unit != "" && meta.Unit != m.unit
@@ -1506,6 +1526,9 @@ func (c *Catalogue) maybeApplySeriesMetadata(m *metricEntry, meta *pipeline.Metr
 func (c *Catalogue) applyMetadataStringsToMetric(m *metricEntry, mtype pipeline.MetricType, help, unit string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.evicted {
+		return
+	}
 
 	if mtype != pipeline.MetricTypeUnknown {
 		m.mtype = mtype

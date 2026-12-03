@@ -1501,3 +1501,257 @@ func TestScrubberRunsBeforeTruncationOnBoundarySecretAndExactFamilyWins(t *testi
 		t.Fatalf("exact familyMetadata should take precedence over suffix match: got %+v", m2)
 	}
 }
+
+func TestLateOpeningSessionStillReceivesGuaranteedFloorsAfterEarlierBurst(t *testing.T) {
+	t.Run("series_floor_after_earlier_burst", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 2
+		cfg.MaxSeriesPerSession = 100
+		cfg.MaxSeriesGlobal = 100 // floor = 25, maxBurst = 50 -> session 1 max = 75, late session 2 guaranteed 25.
+		budget := catalogue.NewGlobalBudget(cfg)
+
+		first := catalogue.New(catalogue.Options{Budget: budget})
+		defer first.Close()
+
+		flood := make([]pipeline.SeriesRecord, 120)
+		for i := range flood {
+			flood[i] = makeSeries("early_burst", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
+		}
+		if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, flood), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+		if got := first.Summary(baseTime).CapturedSeries; got != 75 {
+			t.Fatalf("early session captured=%d, want 75 (25 floor + 50 shared burst)", got)
+		}
+
+		// Open second session AFTER first session already hit its burst limit.
+		late := catalogue.New(catalogue.Options{Budget: budget})
+		defer late.Close()
+
+		lateBatch := make([]pipeline.SeriesRecord, 30)
+		for i := range lateBatch {
+			lateBatch[i] = makeSeries("late_session", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
+		}
+		res, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, lateBatch), acceptedFwd())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := late.Summary(baseTime).CapturedSeries; got != 25 {
+			t.Fatalf("late session captured=%d, want 25 (full guaranteed floor)", got)
+		}
+		if res.SeriesOverflowed != 5 {
+			t.Fatalf("late session overflowed=%d, want 5", res.SeriesOverflowed)
+		}
+		if st := budget.Stats(); st.SeriesUsed != 100 {
+			t.Fatalf("global SeriesUsed=%d, want 100 (must not exceed cap)", st.SeriesUsed)
+		}
+	})
+
+	t.Run("strings_floor_after_earlier_burst", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 2
+		cfg.MaxSessionStringBytes = 2000
+		cfg.MaxStringBytesGlobal = 2000 // floor = 500, maxBurst = 1000 -> session 1 max <= 1500, late session 2 guaranteed 500.
+		budget := catalogue.NewGlobalBudget(cfg)
+
+		first := catalogue.New(catalogue.Options{Budget: budget})
+		defer first.Close()
+
+		for i := range 30 {
+			rec := makeSeries("s", 1000, pipeline.LabelPair{Name: "k", Value: fmt.Sprintf("%02d-%s", i, strings.Repeat("a", 97))})
+			if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if used := budget.Stats().StringBytesUsed; used > 1500 {
+			t.Fatalf("early session exceeded floor+maxBurst: StringBytesUsed=%d > 1500", used)
+		}
+
+		late := catalogue.New(catalogue.Options{Budget: budget})
+		defer late.Close()
+
+		rec := makeSeries("q", 1000, pipeline.LabelPair{Name: "k", Value: strings.Repeat("b", 400)})
+		res, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.SeriesOverflowed != 0 || late.Summary(baseTime).CapturedSeries != 1 {
+			t.Fatalf("late session starved of guaranteed string floor: res=%+v summary=%+v", res, late.Summary(baseTime))
+		}
+		if used := budget.Stats().StringBytesUsed; used > 2000 {
+			t.Fatalf("global StringBytesUsed=%d exceeded cap 2000", used)
+		}
+	})
+
+	t.Run("metrics_floor_after_earlier_burst", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 2
+		cfg.MaxMetricsPerSession = 20
+		cfg.MaxMetricsGlobal = 20 // floor = 5, maxBurst = 10 -> session 1 max = 15, late session 2 guaranteed 5.
+		budget := catalogue.NewGlobalBudget(cfg)
+
+		first := catalogue.New(catalogue.Options{Budget: budget})
+		defer first.Close()
+
+		batch := make([]pipeline.SeriesRecord, 20)
+		for i := range batch {
+			batch[i] = makeSeries(fmt.Sprintf("early_m_%02d", i), 1000)
+		}
+		if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, batch), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+		if got := first.Summary(baseTime).MetricCount; got != 15 {
+			t.Fatalf("early session MetricCount=%d, want 15", got)
+		}
+
+		late := catalogue.New(catalogue.Options{Budget: budget})
+		defer late.Close()
+
+		lateBatch := make([]pipeline.SeriesRecord, 6)
+		for i := range lateBatch {
+			lateBatch[i] = makeSeries(fmt.Sprintf("late_m_%02d", i), 1000)
+		}
+		if _, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, lateBatch), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+		if got := late.Summary(baseTime).MetricCount; got != 5 {
+			t.Fatalf("late session MetricCount=%d, want 5 (guaranteed floor)", got)
+		}
+		if st := budget.Stats(); st.MetricsUsed != 20 {
+			t.Fatalf("global MetricsUsed=%d, want 20", st.MetricsUsed)
+		}
+	})
+
+	t.Run("label_names_floor_after_earlier_burst", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 2
+		cfg.MaxLabelNamesPerSession = 20
+		cfg.MaxLabelNamesGlobal = 20 // floor = 5, maxBurst = 10 -> session 1 max = 15, late session 2 guaranteed 5.
+		budget := catalogue.NewGlobalBudget(cfg)
+
+		first := catalogue.New(catalogue.Options{Budget: budget})
+		defer first.Close()
+
+		for i := range 19 {
+			rec := makeSeries("m", 1000, pipeline.LabelPair{Name: fmt.Sprintf("el%02d", i), Value: "v"})
+			if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := budget.Stats().LabelNamesUsed; got != 15 {
+			t.Fatalf("early session LabelNamesUsed=%d, want 15", got)
+		}
+
+		late := catalogue.New(catalogue.Options{Budget: budget})
+		defer late.Close()
+
+		for i := range 6 {
+			rec := makeSeries("q", 1000, pipeline.LabelPair{Name: fmt.Sprintf("ll%02d", i), Value: "v"})
+			if _, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := budget.Stats().LabelNamesUsed; got != 20 {
+			t.Fatalf("global LabelNamesUsed=%d, want 20", got)
+		}
+		if got := len(late.LabelList()); got != 4 { // 4 non-__name__ + __name__ = 5 total
+			t.Fatalf("late session non-__name__ labels=%d, want 4", got)
+		}
+	})
+}
+
+func TestOverflowMetadataEvictionDoesNotLeakStringBytes(t *testing.T) {
+	runCase := func(t *testing.T, name string, precreateMetric bool, fwd pipeline.ForwardResult, sweepAt time.Time) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxSeriesPerSession = 1
+			cfg.MaxSeriesGlobal = 1
+			budget := catalogue.NewGlobalBudget(cfg)
+
+			pauseHelp := "help_trigger_pause_" + strings.Repeat("h", 200)
+			helpEntered := make(chan struct{})
+			helpRelease := make(chan struct{})
+			var pausedOnce sync.Once
+
+			scrubber := func(raw string) (string, bool) {
+				if raw == pauseHelp {
+					pausedOnce.Do(func() {
+						close(helpEntered)
+						<-helpRelease
+					})
+				}
+				return raw, false
+			}
+
+			cat := catalogue.New(catalogue.Options{
+				ActiveWindow: 5 * time.Minute,
+				Budget:       budget,
+				Scrubber:     scrubber,
+			})
+			defer cat.Close()
+
+			// Fill the single series slot so subsequent unseen series overflow.
+			if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+				makeSeries("cap_filler", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
+			}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+
+			if precreateMetric {
+				// Register overflow metric without help first so the second overflow takes the existing-metric lookup path.
+				if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+					makeSeries("overflow_meta_metric", 1000, pipeline.LabelPair{Name: "k", Value: "o1"}),
+				}), acceptedFwd()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Trigger overflow with PRW 2.0 metadata whose Help pauses inside SecretScrubber.
+			rec := makeSeries("overflow_meta_metric", 2000, pipeline.LabelPair{Name: "k", Value: "o2"})
+			rec.Metadata = &pipeline.MetricMetadata{
+				FamilyName: "overflow_meta_metric",
+				Type:       pipeline.MetricTypeCounter,
+				Help:       pauseHelp,
+				Unit:       "requests_" + strings.Repeat("u", 40),
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), fwd)
+				errCh <- err
+			}()
+
+			// Wait until Record has created/looked up the overflow metric and is inside SecretScrubber.
+			<-helpEntered
+
+			// Run concurrent Sweep while maybeApplySeriesMetadata is paused before charging help/unit bytes.
+			cat.Sweep(sweepAt)
+
+			// Resume SecretScrubber and let Record finish.
+			close(helpRelease)
+			if err := <-errCh; err != nil {
+				t.Fatalf("overflow Record failed: %v", err)
+			}
+
+			// Advance past activeWindow + DPM drain so every metric and series is evicted.
+			cat.Sweep(baseTime.Add(20 * time.Minute))
+			if st := budget.Stats(); st.StringBytesUsed != 0 || st.MetricsUsed != 0 || st.SeriesUsed != 0 || st.LabelNamesUsed != 0 || st.LabelPairsUsed != 0 {
+				t.Fatalf("string bytes or metrics leaked after overflow metadata eviction race: %+v", st)
+			}
+		})
+	}
+
+	// Case 1: Retryable rejected overflow registers metric with zero overflowSamples; immediate Sweep runs during scrubber.
+	runCase(t, "retryable_rejected_immediate_sweep", false, pipeline.ForwardResult{Accepted: false, Retryable: true}, baseTime)
+
+	// Case 2: Retryable rejected overflow expires via Sweep past activeWindow while scrubber is paused.
+	runCase(t, "retryable_rejected_expired_sweep", false, pipeline.ForwardResult{Accepted: false, Retryable: true}, baseTime.Add(6*time.Minute))
+
+	// Case 3: Newly created accepted overflow metric expires via Sweep while scrubber is paused.
+	runCase(t, "accepted_new_metric_expired_sweep", false, acceptedFwd(), baseTime.Add(6*time.Minute))
+
+	// Case 4: Existing overflow metric (fast lookup path) expires via Sweep while scrubber is paused.
+	runCase(t, "existing_metric_expired_sweep", true, acceptedFwd(), baseTime.Add(6*time.Minute))
+}
