@@ -52,10 +52,10 @@ A fixed architectural constraint governs v1: a later release (v2) will evaluate 
 
 ## Open Questions
 
-All v1 engineering decisions are settled in this document. Two post-v1 product questions remain for the repository owner and will be tracked as `needs-owner` GitHub issues:
+None. All v1 engineering decisions and post-v1 owner questions are settled:
 
-1. **OQ1 (v2 priority):** Should the first v2 milestone prioritise in-flight rule enforcement with Remote-Write forwarding, or a bounded in-memory raw sample and histogram viewer? (Recommendation: in-flight forwarding first, because it exercises the pipeline seam directly and enables staged onboarding cutovers.)
-2. **OQ2 (Kubernetes packaging priority):** After v1 ships as a single static binary and Distroless container image, should Kubernetes deployment manifests or a Helm chart be prioritised in v1.1? (Recommendation: defer Helm packaging to a post-v1 issue until container deployments identify concrete chart requirements.)
+1. **OQ1 (v2 priority - settled):** Prioritise the bounded opt-in raw sample and native histogram viewer first in v2 (live spot-checking of metric values and histogram buckets before forwarding), tracked in `#15` (Post-v1: Bounded opt-in raw sample and native histogram viewer, `p2`). In-flight rule enforcement and downstream Remote-Write forwarding remains in the post-v1 backlog as `#14` (Post-v1: In-flight rule enforcement and downstream Remote-Write forwarding, `p3`).
+2. **OQ2 (Kubernetes packaging priority - settled):** Defer Kubernetes deployment manifests and Helm chart packaging until real container deployments identify concrete requirements, tracked in `#22` (Post-v1: Native TLS listener support and Kubernetes/Helm packaging, `p3`).
 
 ---
 
@@ -1078,17 +1078,17 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 
 ## Future Improvements
 
-Deferred explicitly to post-v1 issues (`needs-triage` unless marked `needs-owner`):
+Deferred explicitly to post-v1 issues (`needs-triage`):
 
-1. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding (`OQ1`):** Implement `ModeEnforce` in `internal/rules` and a downstream PRW 2.0 and 1.0 `RemoteWriteForwarder` behind `internal/pipeline.Forwarder` (extending `SeriesRecord` with full sample, histogram, and exemplar fields for lossless re-encoding) so `cardiscope` can act as an inline filter proxy during onboarding cutovers.
-2. **Bounded Raw Sample and Native Histogram Viewer (`OQ1`):** Opt-in ring buffer storing the last N samples per series for live spot-checking of metric values and histogram buckets.
+1. **Bounded Raw Sample and Native Histogram Viewer (v2 priority per OQ1, `#15`):** Opt-in ring buffer storing the last N samples per series for live spot-checking of metric values and histogram buckets.
+2. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding (`#14`):** Implement `ModeEnforce` in `internal/rules` and a downstream PRW 2.0 and 1.0 `RemoteWriteForwarder` behind `internal/pipeline.Forwarder` (extending `SeriesRecord` with full sample, histogram, and exemplar fields for lossless re-encoding) so `cardiscope` can act as an inline filter proxy during onboarding cutovers.
 3. **Active `/metrics` URL Scraper (SSRF-Hardened):** Pull-mode scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
 4. **Dedicated Visual Design Pass and Self-Hosted `.woff2` Fonts:** Bundle Hanken Grotesk and JetBrains Mono `.woff2` assets via `go:embed` (adding `font-src 'self'` to CSP) and perform a dedicated console polish pass.
 5. **Cardinality-Preserving Redacted Offline Catalogue Snapshots:** Weighted, cardinality-preserving redacted catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
 6. **Per-Metric Stratified Overflow Sampling:** Add bounded per-metric overflow HLL sketches or soft per-metric caps if operators encounter single-metric floods starving discovery of smaller metrics inside a session.
 7. **Optional YAML Config File and OTLP/HTTP Self-Telemetry:** Add `-config` YAML loading or OTLP/HTTP metric push if operator feedback requests them beyond CLI flags, env vars, and `/metrics` scraping.
 8. **Additional Emitters:** OpenTelemetry Collector `filter`/`transform` processor emitter and Terraform `grafana_adaptive_metrics_rule` HCL emitter.
-9. **Kubernetes Deployment Manifests / Helm Chart (`OQ2`) and Native TLS (`-tls-cert`, `-tls-key`):** Support direct TLS termination and cluster packaging for shared deployments.
+9. **Kubernetes Deployment Manifests / Helm Chart (deferred per OQ2, `#22`) and Native TLS (`-tls-cert`, `-tls-key`):** Support direct TLS termination and cluster packaging once real container deployments identify concrete requirements.
 
 ---
 
