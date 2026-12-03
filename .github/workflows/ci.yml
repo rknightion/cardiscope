@@ -53,9 +53,28 @@ jobs:
       - name: Install pinned tools
         run: just setup </dev/null
 
+      - name: Install pinned Grafana Alloy
+        run: |
+          set -euo pipefail
+          zip_path="${RUNNER_TEMP}/alloy-linux-amd64.zip"
+          alloy_bin="${RUNNER_TEMP}/alloy-bin"
+          curl -fsSL -o "${zip_path}" \
+            "https://github.com/grafana/alloy/releases/download/v1.22.0/alloy-linux-amd64.zip"
+          printf '%s  %s\n' \
+            "62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9" \
+            "${zip_path}" | sha256sum -c -
+          mkdir -p "${alloy_bin}"
+          unzip -q -o "${zip_path}" alloy-linux-amd64 -d "${alloy_bin}"
+          mv "${alloy_bin}/alloy-linux-amd64" "${alloy_bin}/alloy"
+          chmod +x "${alloy_bin}/alloy"
+          rm -f "${zip_path}"
+          printf '%s\n' "${alloy_bin}" >> "${GITHUB_PATH}"
+          "${alloy_bin}/alloy" --version
+
       - name: Run full gate
         env:
           FORBIDDEN_WORDS_PATTERN: ${{ secrets.FORBIDDEN_WORDS_PATTERN }}
+          CARDISCOPE_REQUIRE_ALLOY: "1"
         run: just check </dev/null
 
   # Runs on every pull request and push, whatever `changes` decides: the private term list
