@@ -87,3 +87,4 @@ jobs:
       release-tag: ${{ needs.release-please.outputs.tag_name }}
       install-cosign: true
       goreleaser-args: "release --clean --skip=docker"
+      pre-cmd: "go install github.com/anchore/syft/cmd/syft@v1.42.3"

@@ -1,7 +1,7 @@
 # Loop: cardiscope
 tier: standard
 gate: just check
-ci-required: ci-success
+ci-required: ci-success, pr-metadata-success, privacy-sweep / Privacy sweep
 grafana-stack: none
 tracker: github
 landing: pr
@@ -33,6 +33,12 @@ addresses, emails, or account IDs anywhere in code, docs, issues, or pull reques
   issue or when editing `.github/workflows/`).
 
 ## Traps
+
+- Never name a customer, prospect or other organisation that prompted this work, in code,
+  fixtures, docs, commits, branches, issues or pull requests. `just forbidden-words` checks the
+  tree and history against a private list. Before posting an issue, comment or pull request
+  body, write it to a file and run `just forbidden-words <file>`. Never print, copy or guess
+  the list.
 
 - Relabel semantics must match Prometheus `model/relabel` exactly (RE2 anchored with `^(?s:...)$`,
   default separator `;`, default replacement `$1`). Never guess relabel behaviour; verify against

@@ -1,0 +1,64 @@
+# Release candidates. When CI passes on a push to main, cut vX.Y.Z-rc.N against the version
+# release-please is staging in its open release pull request, then publish the image and
+# binaries. A stable release still needs that release pull request to be merged.
+name: auto-rc
+
+# `workflows:` matches the CI workflow's `name:`, not its file name.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only push events from this repository pass the job gate below
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-rc
+  cancel-in-progress: false
+
+jobs:
+  rc:
+    # workflow_run also fires for failed runs, and a fork branch called main would match the
+    # branch filter, so check the conclusion, event and repository.
+    if: >-
+      github.event.repository.private == false &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+    uses: rknightion/.github/.github/workflows/auto-rc.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2
+    with:
+      sha: ${{ github.event.workflow_run.head_sha }}
+      image-ref: ghcr.io/rknightion/cardiscope
+
+  publish:
+    needs: rc
+    if: needs.rc.outputs.tag != ''
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      release_tag: ${{ needs.rc.outputs.tag }}
+
+  binaries:
+    needs: rc
+    if: needs.rc.outputs.tag != ''
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+      attestations: write
+    uses: rknightion/.github/.github/workflows/binaries.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2
+    with:
+      release-tag: ${{ needs.rc.outputs.tag }}
+      install-cosign: true
+      goreleaser-args: "release --clean --skip=docker"
+      pre-cmd: "go install github.com/anchore/syft/cmd/syft@v1.42.3"

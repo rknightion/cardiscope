@@ -77,13 +77,65 @@ tidy:
 audit: _tools
     {{ tools }}/govulncheck ./...
 
+# Refuse privately listed words in the tree, history and any extra files; prints locations only
+[group('check')]
+[no-exit-message]
+forbidden-words *files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd '{{ justfile_directory() }}'
+    # The term list is private and never committed: CI passes it from a repository secret,
+    # maintainers keep it in the gitignored scripts/forbidden-words.local of the main checkout.
+    pattern="${FORBIDDEN_WORDS_PATTERN:-}"
+    if [ -z "$pattern" ]; then
+        list="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/scripts/forbidden-words.local"
+        if [ -f "$list" ]; then
+            pattern="$(grep -vE '^[[:space:]]*(#|$)' "$list" | paste -sd'|' -)"
+        fi
+    fi
+    if [ -z "$pattern" ]; then
+        if [ "${FORBIDDEN_WORDS_REQUIRED:-}" = true ]; then
+            echo "forbidden-words: the term list is required and missing" >&2
+            exit 2
+        fi
+        echo "forbidden-words: skipped, no private term list here"
+        exit 0
+    fi
+    rc=0
+    grep -qiE -e "$pattern" </dev/null || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        echo "forbidden-words: invalid term list" >&2
+        exit 2
+    fi
+    found=0
+    report() {
+        echo "forbidden-words: match in $1" >&2
+        found=1
+    }
+    # Never print matched text: CI logs are public.
+    while IFS= read -r hit; do report "$hit"; done < <(git grep --untracked -I -n -i -E -e "$pattern" | cut -d: -f1,2)
+    if git ls-files --cached --others --exclude-standard | grep -qiE -e "$pattern"; then report "a file name"; fi
+    while IFS= read -r commit; do
+        if git show --format='%an%n%ae%n%B' --no-textconv "$commit" | grep -aiE -e "$pattern" >/dev/null; then
+            report "commit $commit"
+        fi
+    done < <(git rev-list HEAD)
+    if printf '%s\n' "$(git branch --show-current)" "${GITHUB_HEAD_REF:-}" "${PR_TITLE:-}" "${PR_BODY:-}" | grep -iE -e "$pattern" >/dev/null; then
+        report "the branch name or pull request text"
+    fi
+    for extra in {{ files }}; do
+        if grep -aiE -e "$pattern" -- "$extra" >/dev/null; then report "$extra"; fi
+    done
+    if [ "$found" -ne 0 ]; then exit 1; fi
+    echo "forbidden-words: clean"
+
 # Fast pre-push gate: format, vet, race tests, and build
 [group('check')]
-check-fast: fmt-check vet test build
+check-fast: forbidden-words fmt-check vet test build
 
 # Full local and CI gate
 [group('check')]
-check: fmt-check lint vet test tidy-check audit build
+check: forbidden-words fmt-check lint vet test tidy-check audit build
 
 # Compile every package and build bin/cardiscope
 [group('build')]
