@@ -80,10 +80,12 @@ func NewRandomScrubber() (*Scrubber, error) {
 }
 
 var (
-	// Phase A URL userinfo credential pattern. Matches scheme://userinfo@host
-	// without crossing '/', '?', '#', whitespace, or list delimiters so emails
-	// in URL paths, queries, or adjacent text are never mistaken for userinfo.
-	phaseAURLUserinfoRe = regexp.MustCompile(`(?i)([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#"'<>\\,;\[\]{}()]+)@([A-Za-z0-9\[])`)
+	// Phase A URL userinfo credential pattern. Accepts all valid RFC 3986
+	// userinfo characters (unreserved, percent-encoded, sub-delims !$&'()*+,;=,
+	// and ':') while preserving authority boundaries ('/', '?', '#', '@',
+	// whitespace, quotes, and delimiters) so emails in URL paths, queries, or
+	// adjacent text are never mistaken for userinfo.
+	phaseAURLUserinfoRe = regexp.MustCompile(`(?i)([A-Za-z][A-Za-z0-9+.-]*://)([A-Za-z0-9._~%!$&'()*+,;=:-]+)@([A-Za-z0-9\[])`)
 
 	// RFC 3986-safe placeholder emitted by Phase A for URL userinfo.
 	phaseAUserinfoExactRe   = regexp.MustCompile(`^redacted-secret-([0-9a-f]{12})$`)
@@ -395,6 +397,13 @@ func (s *Scrubber) redactPhaseBContent(input string) (string, bool) {
 	cur := input
 	changed := false
 
+	// Scrub any raw URL userinfo first (defence in depth if Phase A did not
+	// run) so RFC 3986 userinfo punctuation such as apostrophes or colons
+	// becomes an RFC 3986-safe placeholder before Detector 2 parses the URL.
+	if out, c := s.scrubURLUserinfo(cur); c {
+		cur = out
+		changed = true
+	}
 	if out, c := s.redactURLs(cur); c {
 		cur = out
 		changed = true
@@ -781,66 +790,95 @@ func (s *Scrubber) redactBracketedIPv6Segment(seg string) (string, bool) {
 }
 
 func (s *Scrubber) redactUnbracketedIPv6Segment(seg string) (string, bool) {
-	locs := ipv6CandidateRe.FindAllStringIndex(seg, -1)
-	if len(locs) == 0 {
-		return seg, false
-	}
-
 	var b strings.Builder
-	b.Grow(len(seg))
 	last := 0
+	pos := 0
 	changed := false
 
-	for _, loc := range locs {
-		start, end := loc[0], loc[1]
-		if start < last {
+	for pos < len(seg) {
+		rel := ipv6CandidateRe.FindStringIndex(seg[pos:])
+		if rel == nil {
+			break
+		}
+		start := pos + rel[0]
+		end := pos + rel[1]
+
+		if start > 0 && isASCIIAlphaNum(seg[start-1]) {
+			// Match started mid-word (e.g. "c:2001:db8::1" inside
+			// "src:2001:db8::1"). Retry after the next ':' inside the match so
+			// a real IPv6 following a colon-separated word prefix is not skipped.
+			if colon := strings.IndexByte(seg[start:end], ':'); colon >= 0 {
+				pos = start + colon + 1
+			} else {
+				pos = end
+			}
 			continue
 		}
-		if start > 0 {
-			prev := seg[start-1]
-			if isASCIIAlphaNum(prev) {
-				continue
-			}
-			// Reject a match embedded in a longer colon-hex sequence (such as a
-			// MAC address or timestamp) while allowing "peer:fe80::1".
-			if prev == ':' && start >= 2 && (isASCIIHex(seg[start-2]) || seg[start-2] == ':') {
-				continue
-			}
+
+		// Reject a match embedded in a longer colon-hex sequence (such as a
+		// MAC address, timestamp, or 9-group hex dump) while allowing word
+		// prefixes like "src:", "node:", "ipv6:", or "deadbeef:".
+		if start > 0 && seg[start-1] == ':' && isPrecededByHexGroup(seg, start-1) {
+			pos = end
+			continue
 		}
 
 		// Trim trailing sentence period (never part of a valid IPv6 literal).
-		for end > start && seg[end-1] == '.' {
-			end--
+		candEnd := end
+		for candEnd > start && seg[candEnd-1] == '.' {
+			candEnd--
 		}
-		if end < len(seg) && (isASCIIAlphaNum(seg[end]) || seg[end] == ':') {
+		if candEnd < len(seg) && (isASCIIAlphaNum(seg[candEnd]) || seg[candEnd] == ':') {
+			pos = end
 			continue
 		}
 
-		ipPart := seg[start:end]
+		ipPart := seg[start:candEnd]
 
 		// Check for a valid trailing /prefix CIDR suffix with clean boundary.
-		if bits, cidrEnd, ok := parseTrailingCIDRBits(seg, end, 3); ok {
+		if bits, cidrEnd, ok := parseTrailingCIDRBits(seg, candEnd, 3); ok {
 			if pfx, err := netip.ParsePrefix(ipPart + "/" + bits); err == nil && pfx.Addr().Is6() {
 				if isExemptPrefix(pfx) {
+					pos = cidrEnd
 					continue
+				}
+				if !changed {
+					b.Grow(len(seg))
 				}
 				b.WriteString(seg[last:start])
 				b.WriteString(s.token("ip", pfx.Addr().String()))
 				b.WriteByte('/')
 				b.WriteString(bits)
 				last = cidrEnd
+				pos = cidrEnd
 				changed = true
 				continue
 			}
 		}
 
 		addr, err := netip.ParseAddr(ipPart)
-		if err != nil || !addr.Is6() || isExemptAddr(addr) {
+		if err != nil {
+			// If the leading colon-delimited segment exceeds 4 hex digits
+			// (e.g. "deadbeef:2001:db8::1"), it is an identifier prefix rather
+			// than an IPv6 hextet; retry immediately after that colon.
+			if firstColon := strings.IndexByte(ipPart, ':'); firstColon > 4 {
+				pos = start + firstColon + 1
+			} else {
+				pos = end
+			}
 			continue
+		}
+		if !addr.Is6() || isExemptAddr(addr) {
+			pos = end
+			continue
+		}
+		if !changed {
+			b.Grow(len(seg))
 		}
 		b.WriteString(seg[last:start])
 		b.WriteString(s.token("ip", addr.String()))
-		last = end
+		last = candEnd
+		pos = candEnd
 		changed = true
 	}
 
@@ -849,6 +887,32 @@ func (s *Scrubber) redactUnbracketedIPv6Segment(seg string) (string, bool) {
 	}
 	b.WriteString(seg[last:])
 	return b.String(), true
+}
+
+// isPrecededByHexGroup reports whether the token immediately before
+// seg[colonIdx] looks like a 1..4 digit IPv6/MAC hex group (or another colon),
+// rather than an identifier prefix such as "src:", "node:", or "deadbeef:".
+func isPrecededByHexGroup(seg string, colonIdx int) bool {
+	if colonIdx <= 0 {
+		return false
+	}
+	if seg[colonIdx-1] == ':' {
+		return true
+	}
+	tokStart := colonIdx
+	for tokStart > 0 && isASCIIAlphaNum(seg[tokStart-1]) {
+		tokStart--
+	}
+	tokLen := colonIdx - tokStart
+	if tokLen == 0 || tokLen > 4 {
+		return false
+	}
+	for i := tokStart; i < colonIdx; i++ {
+		if !isASCIIHex(seg[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Scrubber) redactIPv4Segment(seg string) (string, bool) {
@@ -1188,7 +1252,7 @@ func isExemptPrefix(pfx netip.Prefix) bool {
 
 func isExemptHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
+	if !isValidHostname(h) {
 		return false
 	}
 	if h == "localhost" || h == "example.com" || strings.HasSuffix(h, ".example.com") {
@@ -1200,6 +1264,33 @@ func isExemptHost(host string) bool {
 		}
 	}
 	return false
+}
+
+// isValidHostname checks RFC 1123 whole-hostname syntax on a lowercased
+// hostname without a trailing root dot.
+func isValidHostname(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	labelStart := 0
+	for i := 0; i <= len(h); i++ {
+		if i < len(h) && h[i] != '.' {
+			b := h[i]
+			if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
+				return false
+			}
+			continue
+		}
+		labelLen := i - labelStart
+		if labelLen == 0 || labelLen > 63 {
+			return false
+		}
+		if h[labelStart] == '-' || h[i-1] == '-' {
+			return false
+		}
+		labelStart = i + 1
+	}
+	return true
 }
 
 // isExemptValue reports whether the entire value falls under the Detector 2-6

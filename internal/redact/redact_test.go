@@ -975,3 +975,182 @@ func TestScrubberConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPhaseAURLUserinfoRFC3986SubDelims(t *testing.T) {
+	key := []byte("rfc3986-userinfo-key-0123456789a")
+	s := NewScrubber(key)
+
+	ip := synthIPv4("10", "0", "1", "5")
+	ipTag := expectedTag(key, "ip", ip)
+	hostTag := expectedTag(key, "host", "db.corp.internal")
+
+	cases := []struct {
+		name       string
+		scheme     string
+		user       string
+		pass       string
+		hostPort   string
+		rest       string
+		wantStrict string
+		wantOff    string
+	}{
+		{
+			name:       "semicolon_in_password_exempt_host",
+			scheme:     "https",
+			user:       "admin",
+			pass:       "pass;word",
+			hostPort:   "api.example.com",
+			rest:       "/path",
+			wantStrict: "https://[redacted:secret:" + expectedTag(key, "secret", "admin:pass;word") + "]@api.example.com/path",
+			wantOff:    "https://[redacted:secret:" + expectedTag(key, "secret", "admin:pass;word") + "]@api.example.com/path",
+		},
+		{
+			name:       "all_subdelims_in_password_ip_query_frag",
+			scheme:     "https",
+			user:       "admin",
+			pass:       "p,a's(s)w!o$r&d*+~=%40",
+			hostPort:   ip + ":8080",
+			rest:       "/metrics?token=abc#frag",
+			wantStrict: "https://[redacted:secret:" + expectedTag(key, "secret", "admin:p,a's(s)w!o$r&d*+~=%40") + "]@[redacted:ip:" + ipTag + "]:8080/metrics?token=[redacted]",
+			wantOff:    "https://[redacted:secret:" + expectedTag(key, "secret", "admin:p,a's(s)w!o$r&d*+~=%40") + "]@" + ip + ":8080/metrics?token=abc#frag",
+		},
+		{
+			name:       "postgres_comma_semicolon_quote",
+			scheme:     "postgres",
+			user:       "dbuser",
+			pass:       "p;a,s's",
+			hostPort:   "db.corp.internal:5432",
+			rest:       "/app?sslmode=require",
+			wantStrict: "postgres://[redacted:secret:" + expectedTag(key, "secret", "dbuser:p;a,s's") + "]@[redacted:host:" + hostTag + "]:5432/app?sslmode=[redacted]",
+			wantOff:    "postgres://[redacted:secret:" + expectedTag(key, "secret", "dbuser:p;a,s's") + "]@db.corp.internal:5432/app?sslmode=require",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := synthUserinfoURL(tc.scheme, tc.user, tc.pass, tc.hostPort, tc.rest)
+			phaseA, changed := s.ScrubSecrets(raw)
+			if !changed {
+				t.Fatalf("ScrubSecrets(%s) changed = false, want true", tc.name)
+			}
+			if strings.Contains(phaseA, tc.pass) {
+				t.Fatalf("Phase A leaked password in %q", phaseA)
+			}
+			if _, err := url.Parse(phaseA); err != nil {
+				t.Fatalf("net/url.Parse failed on Phase A output %q: %v", phaseA, err)
+			}
+
+			gotStrict, isRedStrict := s.RedactValue("endpoint", phaseA, true, ModeStrict)
+			if !isRedStrict || gotStrict != tc.wantStrict {
+				t.Fatalf("Phase B strict = (%q, %v), want (%q, true)", gotStrict, isRedStrict, tc.wantStrict)
+			}
+
+			gotOff, isRedOff := s.RedactValue("endpoint", phaseA, true, ModeOff)
+			if !isRedOff || gotOff != tc.wantOff {
+				t.Fatalf("Phase B off = (%q, %v), want (%q, true)", gotOff, isRedOff, tc.wantOff)
+			}
+
+			// Direct Phase B (without Phase A) must produce identical redacted output.
+			gotDirect, isRedDirect := s.RedactValue("endpoint", raw, false, ModeStrict)
+			if !isRedDirect || gotDirect != tc.wantStrict {
+				t.Fatalf("Direct Phase B strict = (%q, %v), want (%q, true)", gotDirect, isRedDirect, tc.wantStrict)
+			}
+		})
+	}
+}
+
+func TestDetector6WholeHostSyntaxValidationForExemptions(t *testing.T) {
+	key := []byte("host-exemption-key-0123456789abc")
+	s := NewScrubber(key)
+
+	// Non-hostname values ending in an exempt domain must NOT bypass Detector 6.
+	mustRedact := []struct {
+		label string
+		val   string
+	}{
+		{"user", "customer alice.example.com"},
+		{"host", "prod alice.example.com"},
+		{"instance", "customer alice.example.com:8080"},
+		{"user", "alice/bob.test"},
+		{"user", "..example.com"},
+		{"host", "-bad.invalid"},
+		{"target", "bob_smith.example.com"},
+		{"user", "alice\nbox.example"},
+	}
+
+	for _, tc := range mustRedact {
+		got, red := s.RedactValue(tc.label, tc.val, false, ModeStrict)
+		want := expectedToken(key, "id", tc.val)
+		if !red || got != want {
+			t.Fatalf("RedactValue(%q, %q) = (%q, %v), want (%q, true)", tc.label, tc.val, got, red, want)
+		}
+	}
+
+	// Valid exempt whole hostnames remain exempt.
+	mustStayExempt := []struct {
+		label string
+		val   string
+	}{
+		{"host", "api.example.com"},
+		{"host", "localhost"},
+		{"instance", "node-1.test:9100"},
+		{"host", "sub.example."},
+	}
+	for _, tc := range mustStayExempt {
+		got, red := s.RedactValue(tc.label, tc.val, false, ModeStrict)
+		if red || got != tc.val {
+			t.Fatalf("valid exempt (%q, %q) = (%q, %v), want unchanged", tc.label, tc.val, got, red)
+		}
+	}
+}
+
+func TestDetector4IPv6AfterHexEndingWordPrefix(t *testing.T) {
+	key := []byte("ipv6-prefix-retry-key-0123456789")
+	s := NewScrubber(key)
+
+	ipA := synthIPv4("10", "0", "1", "5")
+	v6Tok := expectedToken(key, "ip", "2001:db8::1")
+	v6FullTok := expectedToken(key, "ip", "2001:db8:1:2:3:4:5:6")
+	fe80Tok := expectedToken(key, "ip", "fe80::1")
+	mappedTok := expectedToken(key, "ip", "::ffff:"+ipA)
+
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		wantRed bool
+	}{
+		{name: "src_prefix", in: "src:2001:db8::1", want: "src:" + v6Tok, wantRed: true},
+		{name: "node_prefix", in: "node:fe80::1", want: "node:" + fe80Tok, wantRed: true},
+		{name: "ipv6_prefix_cidr", in: "ipv6:2001:0db8::0001/64", want: "ipv6:" + v6Tok + "/64", wantRed: true},
+		{name: "src_prefix_ipv4_mapped", in: "src:::ffff:" + ipA, want: "src:" + mappedTok, wantRed: true},
+		{name: "long_hex_id_prefix", in: "deadbeef:2001:db8::1", want: "deadbeef:" + v6Tok, wantRed: true},
+		{name: "multiple_prefixed_v6", in: "src:2001:db8::1 dst:fe80::1", want: "src:" + v6Tok + " dst:" + fe80Tok, wantRed: true},
+		{name: "src_prefix_full_8_groups", in: "src:2001:db8:1:2:3:4:5:6", want: "src:" + v6FullTok, wantRed: true},
+		// Negative guards and exemptions
+		{name: "src_prefix_exempt_loopback", in: "src:::1", want: "src:::1", wantRed: false},
+		{name: "cpp_symbol_hex_suffix", in: "undead::beef", want: "undead::beef", wantRed: false},
+		{name: "nine_hex_groups_not_ipv6", in: "00:11:22:33:44:55:66:77:88", want: "00:11:22:33:44:55:66:77:88", wantRed: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, red := s.RedactValue("endpoint", tc.in, false, ModeStrict)
+			if red != tc.wantRed || got != tc.want {
+				t.Fatalf("RedactValue(%q) = (%q, %v), want (%q, %v)", tc.in, got, red, tc.want, tc.wantRed)
+			}
+		})
+	}
+
+	// Verify RedactHelp and ScanRuleLiterals also catch colon-prefixed IPv6.
+	gotHelp := s.RedactHelp("Traffic from src:2001:db8::1 to node:fe80::1", ModeStrict)
+	wantHelp := "Traffic from src:" + v6Tok + " to node:" + fe80Tok
+	if gotHelp != wantHelp {
+		t.Fatalf("RedactHelp = %q, want %q", gotHelp, wantHelp)
+	}
+
+	warnings := ScanRuleLiterals([]RuleLiteralInput{{ID: "r-v6", Comment: "src:2001:db8::1"}})
+	if len(warnings) != 1 || warnings[0] != (RulePrivacyWarning{RuleID: "r-v6", Field: "comment", MatchedClass: "ip"}) {
+		t.Fatalf("ScanRuleLiterals(src:v6) = %#v, want single ip warning", warnings)
+	}
+}
