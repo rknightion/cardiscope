@@ -1,0 +1,52 @@
+name: PR metadata
+
+run-name: PR ${{ github.event.pull_request.number }} metadata
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-meta-caller-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ac-evidence:
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    uses: rknightion/.github/.github/workflows/ac-evidence.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2
+
+  pr-metadata:
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    uses: rknightion/.github/.github/workflows/pr-metadata.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2
+    with:
+      runs-on: ubuntu-latest
+      skip-docs-only-lint: true
+      check-privacy: false
+      check-zizmor: false
+
+  pr-metadata-success:
+    name: pr-metadata-success
+    needs: [ac-evidence, pr-metadata]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job to succeed
+        env:
+          EVIDENCE: ${{ needs.ac-evidence.result }}
+          METADATA: ${{ needs.pr-metadata.result }}
+        run: |
+          if [ "$EVIDENCE" != "success" ] || [ "$METADATA" != "success" ]; then
+            echo "ac-evidence: $EVIDENCE, pr-metadata: $METADATA (both must succeed)"
+            exit 1
+          fi

@@ -1,0 +1,15 @@
+name: Dependency review
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  dependency-review:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: rknightion/.github/.github/workflows/dependency-review.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2

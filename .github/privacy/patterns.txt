@@ -1,0 +1,3 @@
+# Repository-specific privacy sweep patterns (owned by this repository; never overwritten by vend-sync).
+# One case-insensitive regex per line in the portable subset (see rknightion/.github docs/privacy-sweep/README.md).
+# Bracket one letter (e.g. examp[l]e) so a pattern does not match its own line.

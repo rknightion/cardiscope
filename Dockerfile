@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+
+# ---- build ----
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY go.mod go.su[m] ./
+RUN go mod download
+COPY . .
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X github.com/rknightion/cardiscope/internal/version.Version=${VERSION} -X github.com/rknightion/cardiscope/internal/version.Commit=${COMMIT} -X github.com/rknightion/cardiscope/internal/version.Date=${BUILD_DATE}" \
+    -o /out/cardiscope ./cmd/cardiscope
+
+# ---- runtime ----
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+COPY --from=build /out/cardiscope /usr/local/bin/cardiscope
+COPY --from=build /src/LICENSE /licenses/LICENSE
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/cardiscope"]
+CMD ["-listen", "0.0.0.0:8080"]

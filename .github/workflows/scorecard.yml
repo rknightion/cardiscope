@@ -1,0 +1,15 @@
+name: Scorecard
+
+on:
+  schedule:
+    - cron: '47 7 * * 3'
+
+permissions: {}
+
+jobs:
+  scorecard:
+    if: github.event.repository.private == false
+    permissions:
+      security-events: write
+      id-token: write
+    uses: rknightion/.github/.github/workflows/scorecard.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2

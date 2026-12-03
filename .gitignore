@@ -1,0 +1,87 @@
+# Allowlist .gitignore: ignore everything by default, then explicitly unignore
+# intended project paths. Keeps .env, credentials, secret-bearing local config,
+# codex/, raw agent logs, and local tool state out of git by construction.
+*
+
+# Root project files
+!.gitignore
+!.editorconfig
+!.dockerignore
+!.golangci.yml
+!.goreleaser.yaml
+!.release-please-manifest.json
+!.vended.json
+!AGENTS.md
+!CHANGELOG.md
+!CLAUDE.md
+!CONTRIBUTING.md
+!Dockerfile
+!LICENSE
+!LOOP.md
+!README.md
+!SECURITY.md
+!config.example.yaml
+!go.mod
+!go.sum
+!justfile
+!release-please-config.json
+!renovate.json
+
+# Go source, embedded assets, protobuf schemas, documentation, and safe examples
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!proto/
+!proto/**
+!docs/
+!docs/**
+!examples/
+!examples/**
+
+# GitHub workflows, templates, and privacy configuration (vended and repo-owned)
+!.github/
+!.github/**
+
+# Vended contributor skills and Grafana Assistant sandbox image
+!.agents/
+!.agents/skills/
+!.agents/skills/**
+!.claude/
+!.claude/skills/
+!.claude/skills/**
+!.grafana/
+!.grafana/Dockerfile
+
+# Explicit exclusions (defense in depth inside unignored trees and machine-local dirs)
+codex/
+.tools/
+bin/
+dist/
+.pi/
+.superpowers/
+docs/superpowers/
+docs/overrides/
+docs/stylesheets/brand.css
+docs/assets/project-icon.svg
+docs/assets/project-icon-solid.svg
+docs/assets/social-card.png
+docs/assets/social-card.svg
+docs/fonts/
+*.test
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+*.local.yaml
+*.local.yml
+*.local.json
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+__pycache__/
+*.pyc
+.DS_Store

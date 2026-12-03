@@ -1,0 +1,12 @@
+name: privacy-sweep
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  privacy-sweep:
+    permissions:
+      contents: read
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2

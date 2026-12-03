@@ -1,0 +1,22 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '19 3 * * 6'
+
+permissions: {}
+
+jobs:
+  codeql:
+    if: github.event.repository.private == false
+    permissions:
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+    uses: rknightion/.github/.github/workflows/codeql.yml@47daba3c58a92980a69a843ce966a3d3e6192ab5 # v1.42.2
+    with:
+      languages: '[{"language":"go","build-mode":"autobuild"},{"language":"actions","build-mode":"none"}]'
+      timeout-minutes: 30

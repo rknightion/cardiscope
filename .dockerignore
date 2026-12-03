@@ -1,0 +1,11 @@
+.git
+.github
+.agents
+.claude
+.tools
+bin/
+dist/
+codex/
+docs/
+*.md
+*_test.go

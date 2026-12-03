@@ -1,0 +1,2 @@
+# Repository-specific privacy sweep exemptions (owned by this repository; never overwritten by vend-sync).
+# Format: CLASS[,CLASS] PATH (classes: email, address, public-pem). Only for unchanged vendored upstream files.

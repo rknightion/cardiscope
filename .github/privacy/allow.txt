@@ -1,0 +1,2 @@
+# Repository-specific privacy sweep allowlist (owned by this repository; never overwritten by vend-sync).
+# One literal string per line; comments must start with # in column 1.
