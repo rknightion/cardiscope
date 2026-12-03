@@ -8,7 +8,7 @@ landing: pr
 guarded-paths:
   - .github/workflows/
   - .github/privacy/
-  - internal/auth/
+  - internal/session/
   - internal/redact/
   - internal/ingest/
 

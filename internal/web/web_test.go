@@ -3,52 +3,35 @@
 package web
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestHealthz(t *testing.T) {
-	h := NewHandler("127.0.0.1:8080")
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+func TestSecurityHeaders(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	h := SecurityHeaders(inner)
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /healthz status = %d, want %d", rec.Code, http.StatusOK)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
-	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	wantHeaders := map[string]string{
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
 	}
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode /healthz JSON: %v", err)
-	}
-	if body["status"] != "ok" {
-		t.Errorf("status = %q, want ok", body["status"])
-	}
-	if body["version"] == "" {
-		t.Error("version must not be empty")
-	}
-}
-
-func TestReadyz(t *testing.T) {
-	h := NewHandler("127.0.0.1:8080")
-	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /readyz status = %d, want %d", rec.Code, http.StatusOK)
-	}
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode /readyz JSON: %v", err)
-	}
-	if body["status"] != "ready" {
-		t.Errorf("status = %q, want ready", body["status"])
+	for k, want := range wantHeaders {
+		if got := rec.Header().Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
 	}
 }
 
@@ -68,10 +51,12 @@ func TestIndexAndUnknownPath(t *testing.T) {
 		t.Error("index page does not include configured listen address")
 	}
 
-	missing := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
-	missingRec := httptest.NewRecorder()
-	h.ServeHTTP(missingRec, missing)
-	if missingRec.Code != http.StatusNotFound {
-		t.Errorf("GET /does-not-exist status = %d, want %d", missingRec.Code, http.StatusNotFound)
+	for _, path := range []string{"/does-not-exist", "/healthz", "/readyz"} {
+		missing := httptest.NewRequest(http.MethodGet, path, nil)
+		missingRec := httptest.NewRecorder()
+		h.ServeHTTP(missingRec, missing)
+		if missingRec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want %d (probes live in internal/selfobs)", path, missingRec.Code, http.StatusNotFound)
+		}
 	}
 }

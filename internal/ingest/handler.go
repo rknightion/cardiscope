@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package ingest
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/klauspost/compress/snappy"
+
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/selfobs"
+)
+
+// Canonical Prometheus Remote-Write media types and response headers.
+const (
+	ContentTypePRW2         = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
+	ContentTypePRW1         = "application/x-protobuf;proto=prometheus.WriteRequest"
+	AcceptHeaderValue       = ContentTypePRW2 + ", " + ContentTypePRW1
+	HeaderSamplesWritten    = "X-Prometheus-Remote-Write-Samples-Written"
+	HeaderHistogramsWritten = "X-Prometheus-Remote-Write-Histograms-Written"
+	HeaderExemplarsWritten  = "X-Prometheus-Remote-Write-Exemplars-Written"
+)
+
+// Sentinel errors returned by SessionResolver implementations.
+var (
+	// ErrUnauthorized signals missing or invalid ingest credentials (HTTP 401).
+	ErrUnauthorized = errors.New("ingest: unauthenticated")
+	// ErrRateLimited signals a write-auth failure or per-session rate limit
+	// exceeded (HTTP 429 with Retry-After: 1).
+	ErrRateLimited = errors.New("ingest: rate limited")
+)
+
+// SessionTarget is the authenticated session destination resolved for a single
+// remote-write request.
+type SessionTarget struct {
+	SessionID string
+	Recorder  pipeline.Recorder
+}
+
+// SessionResolver authenticates a remote-write HTTP request (Step 3), enforces
+// any per-session rate limit (Step 4), and returns the target session ID and
+// Stage 5 Recorder. Returning an error wrapping ErrUnauthorized produces 401;
+// returning an error wrapping ErrRateLimited produces 429 with Retry-After: 1.
+type SessionResolver interface {
+	ResolveIngest(r *http.Request) (SessionTarget, error)
+}
+
+// StaticSessionResolver routes every ingest request to a fixed session ID and
+// Recorder. Used in M1 before M5/M7 introduce the session store and Basic Auth.
+type StaticSessionResolver struct {
+	SessionID string
+	Recorder  pipeline.Recorder
+}
+
+// NewStaticSessionResolver constructs a StaticSessionResolver for sessionID and recorder.
+func NewStaticSessionResolver(sessionID string, recorder pipeline.Recorder) StaticSessionResolver {
+	if sessionID == "" {
+		sessionID = config.DefaultSessionID
+	}
+	if recorder == nil {
+		recorder = pipeline.NopRecorder{}
+	}
+	return StaticSessionResolver{
+		SessionID: sessionID,
+		Recorder:  recorder,
+	}
+}
+
+// ResolveIngest returns the configured static SessionTarget.
+func (s StaticSessionResolver) ResolveIngest(_ *http.Request) (SessionTarget, error) {
+	return SessionTarget(s), nil
+}
+
+// Options configures a remote-write Handler.
+type Options struct {
+	Readiness      *selfobs.Readiness
+	Observer       selfobs.Observer
+	Pipeline       *pipeline.Pipeline
+	Resolver       SessionResolver
+	Limiter        *Limiter
+	SecretScrubber SecretScrubber
+	Logger         *slog.Logger
+	Now            func() time.Time
+}
+
+// Handler serves POST /api/v1/write for Prometheus Remote-Write 2.0 and 1.0.
+type Handler struct {
+	readiness *selfobs.Readiness
+	observer  selfobs.Observer
+	pipeline  *pipeline.Pipeline
+	resolver  SessionResolver
+	limiter   *Limiter
+	scrubber  SecretScrubber
+	logger    *slog.Logger
+	now       func() time.Time
+}
+
+// NewHandler constructs a remote-write Handler with safe defaults for any
+// omitted optional dependency.
+func NewHandler(opts Options) *Handler {
+	readiness := opts.Readiness
+	if readiness == nil {
+		readiness = selfobs.NewReadiness()
+	}
+	observer := opts.Observer
+	if observer == nil {
+		observer = selfobs.NopObserver{}
+	}
+	pipe := opts.Pipeline
+	if pipe == nil {
+		pipe = &pipeline.Pipeline{}
+	}
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = NewStaticSessionResolver(config.DefaultSessionID, pipe.Recorder)
+	}
+	limiter := opts.Limiter
+	if limiter == nil {
+		limiter = NewLimiter()
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Handler{
+		readiness: readiness,
+		observer:  observer,
+		pipeline:  pipe,
+		resolver:  resolver,
+		limiter:   limiter,
+		scrubber:  opts.SecretScrubber,
+		logger:    logger,
+		now:       nowFn,
+	}
+}
+
+// ServeHTTP executes Steps 1 through 10 of the remote-write ingest pipeline.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := h.now()
+	protoLabel := "unknown"
+
+	observe := func(status int) {
+		h.observer.ObserveIngestRequest(protoLabel, status, h.now().Sub(start))
+	}
+
+	// Step 1: Drain check.
+	if h.readiness.IsDraining() {
+		w.Header().Set("Retry-After", "5")
+		writePlain(w, http.StatusServiceUnavailable, "service unavailable: shutting down\n")
+		observe(http.StatusServiceUnavailable)
+		return
+	}
+
+	// Step 2: Method check.
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writePlain(w, http.StatusMethodNotAllowed, "method not allowed\n")
+		observe(http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Step 3 & Step 4a: Authentication, session resolution, and per-session rate limit.
+	target, err := h.resolver.ResolveIngest(r)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRateLimited):
+			w.Header().Set("Retry-After", "1")
+			writePlain(w, http.StatusTooManyRequests, "too many requests\n")
+			observe(http.StatusTooManyRequests)
+		case errors.Is(err, ErrUnauthorized):
+			w.Header().Set("WWW-Authenticate", `Basic realm="cardiscope"`)
+			writePlain(w, http.StatusUnauthorized, "unauthenticated\n")
+			observe(http.StatusUnauthorized)
+		default:
+			h.logger.Error("ingest session resolution failed")
+			writePlain(w, http.StatusInternalServerError, "internal server error\n")
+			observe(http.StatusInternalServerError)
+		}
+		return
+	}
+
+	// Step 4b: Global in-flight count concurrency admission.
+	if err := h.limiter.Inflight.Acquire(r.Context(), h.limiter.WaitTimeout); err != nil {
+		w.Header().Set("Retry-After", "1")
+		writePlain(w, http.StatusTooManyRequests, "too many requests\n")
+		observe(http.StatusTooManyRequests)
+		return
+	}
+	defer h.limiter.Inflight.Release()
+
+	// Step 5: Content-Type and protocol negotiation.
+	proto, prw2Mode, ok := negotiateContentType(r.Header.Get("Content-Type"))
+	if !ok {
+		setUnsupportedMediaHeaders(w)
+		writePlain(w, http.StatusUnsupportedMediaType, "unsupported media type\n")
+		observe(http.StatusUnsupportedMediaType)
+		return
+	}
+	isPRW2 := proto == pipeline.ProtocolPRW2
+	protoLabel = proto.String()
+
+	// Helper applying PRW 2.0 Written headers for all post-Step-5 2xx/4xx responses.
+	writePostNegotiationError := func(status int, body string, samples, histograms, exemplars uint64) {
+		if isPRW2 {
+			setWrittenHeaders(w, samples, histograms, exemplars)
+		}
+		writePlain(w, status, body)
+		observe(status)
+	}
+
+	// Step 6: Content-Encoding check (snappy required).
+	if !hasSnappyEncoding(r.Header) {
+		setUnsupportedMediaHeaders(w)
+		writePostNegotiationError(http.StatusUnsupportedMediaType, "unsupported content encoding: snappy required\n", 0, 0, 0)
+		return
+	}
+
+	// Step 7 & Step 8: Two-pool byte-weighted ingress admission, Snappy
+	// decompression, and incremental protowire decoding. Pool A is released
+	// immediately after Snappy decode; Pool B is released before Stage 3-5.
+	decodeRes, errStatus, errMsg := h.admitAndDecode(r, target.SessionID, isPRW2, prw2Mode)
+	if errStatus != 0 {
+		if errStatus == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		writePostNegotiationError(errStatus, errMsg, 0, 0, 0)
+		return
+	}
+
+	// Step 9 & 10: Pipeline processing and response.
+	decodeRes.Batch.SessionID = target.SessionID
+	decodeRes.Batch.Protocol = proto
+	decodeRes.Batch.ReceivedAt = h.now().UTC()
+
+	var recRes pipeline.RecordResult
+	if len(decodeRes.Batch.Series) > 0 || len(decodeRes.Batch.Metadata) > 0 {
+		recRes, err = h.pipeline.ProcessWithRecorder(r.Context(), decodeRes.Batch, target.Recorder)
+		if err != nil {
+			h.logger.Error("ingest pipeline processing failed", "protocol", protoLabel)
+			writePlain(w, http.StatusInternalServerError, "internal server error\n")
+			observe(http.StatusInternalServerError)
+			return
+		}
+		h.observer.ObserveIngestCounts(protoLabel, recRes.SamplesRecorded, recRes.HistogramsRecorded)
+	}
+
+	if decodeRes.InvalidSeries > 0 {
+		msg := fmt.Sprintf("invalid series: %d skipped (%s)\n", decodeRes.InvalidSeries, decodeRes.FirstInvalidReason)
+		writePostNegotiationError(http.StatusBadRequest, msg, recRes.SamplesRecorded, recRes.HistogramsRecorded, recRes.ExemplarsRecorded)
+		return
+	}
+
+	if isPRW2 {
+		setWrittenHeaders(w, recRes.SamplesRecorded, recRes.HistogramsRecorded, recRes.ExemplarsRecorded)
+	}
+	w.WriteHeader(http.StatusNoContent)
+	observe(http.StatusNoContent)
+}
+
+func (h *Handler) admitAndDecode(r *http.Request, sessionID string, isPRW2 bool, prw2Mode PRW2Mode) (DecodeResult, int, string) {
+	decoded, poolBHeld, status, msg := h.readAndDecompress(r, sessionID)
+	if status != 0 {
+		return DecodeResult{}, status, msg
+	}
+	defer func() {
+		if poolBHeld > 0 {
+			h.limiter.PoolB.Release(sessionID, poolBHeld)
+		}
+	}()
+
+	var (
+		res DecodeResult
+		err error
+	)
+	if isPRW2 {
+		res, err = DecodePRW2(decoded, prw2Mode, h.scrubber)
+	} else {
+		res, err = DecodePRW1(decoded, h.scrubber)
+	}
+	if err != nil {
+		return DecodeResult{}, http.StatusBadRequest, fmt.Sprintf("invalid request: %s\n", err.Error())
+	}
+	return res, 0, ""
+}
+
+func (h *Handler) readAndDecompress(r *http.Request, sessionID string) ([]byte, int64, int, string) {
+	if r.ContentLength > config.MaxRequestBytes {
+		return nil, 0, http.StatusRequestEntityTooLarge, "request body too large\n"
+	}
+
+	var poolAHeld int64
+	defer func() {
+		if poolAHeld > 0 {
+			h.limiter.PoolA.Release(sessionID, poolAHeld)
+		}
+	}()
+
+	compressed, readStatus, readMsg := h.readCompressedBody(r, sessionID, &poolAHeld)
+	if readStatus != 0 {
+		return nil, 0, readStatus, readMsg
+	}
+
+	decodedLen, err := snappy.DecodedLen(compressed)
+	if err != nil {
+		return nil, 0, http.StatusBadRequest, "invalid snappy payload\n"
+	}
+	if decodedLen < 0 || decodedLen > config.MaxDecodedBytes {
+		return nil, 0, http.StatusRequestEntityTooLarge, "decoded payload too large\n"
+	}
+
+	var poolBHeld int64
+	if decodedLen > 0 {
+		if acqErr := h.limiter.PoolB.Acquire(r.Context(), sessionID, int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
+			return nil, 0, http.StatusTooManyRequests, "too many requests\n"
+		}
+		poolBHeld = int64(decodedLen)
+	}
+
+	decodedBuf := make([]byte, decodedLen)
+	decoded, err := snappy.Decode(decodedBuf, compressed)
+	if err != nil {
+		if poolBHeld > 0 {
+			h.limiter.PoolB.Release(sessionID, poolBHeld)
+		}
+		return nil, 0, http.StatusBadRequest, "corrupt snappy payload\n"
+	}
+	return decoded, poolBHeld, 0, ""
+}
+
+func (h *Handler) readCompressedBody(r *http.Request, sessionID string, poolAHeld *int64) ([]byte, int, string) {
+	if r.Body == nil {
+		return nil, 0, ""
+	}
+
+	var compressed []byte
+	if r.ContentLength > 0 && r.ContentLength <= config.MaxRequestBytes {
+		compressed = make([]byte, 0, min(int(r.ContentLength), config.IngestReadChunkBytes))
+	}
+
+	chunk := make([]byte, config.IngestReadChunkBytes)
+	for {
+		remaining := config.MaxRequestBytes - len(compressed)
+		if remaining == 0 {
+			var probe [1]byte
+			n, err := r.Body.Read(probe[:])
+			if n > 0 {
+				return nil, http.StatusRequestEntityTooLarge, "request body too large\n"
+			}
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				return compressed, 0, ""
+			}
+			return nil, http.StatusBadRequest, "failed to read request body\n"
+		}
+
+		readBuf := chunk
+		if remaining < len(readBuf) {
+			readBuf = chunk[:remaining]
+		}
+		n, err := r.Body.Read(readBuf)
+		if n > 0 {
+			if acqErr := h.limiter.PoolA.Acquire(r.Context(), sessionID, int64(n), h.limiter.WaitTimeout); acqErr != nil {
+				return nil, http.StatusTooManyRequests, "too many requests\n"
+			}
+			*poolAHeld += int64(n)
+			compressed = append(compressed, readBuf[:n]...)
+		}
+		if errors.Is(err, io.EOF) {
+			return compressed, 0, ""
+		}
+		if err != nil {
+			return nil, http.StatusBadRequest, "failed to read request body\n"
+		}
+	}
+}
+
+func negotiateContentType(header string) (pipeline.Protocol, PRW2Mode, bool) {
+	if strings.TrimSpace(header) == "" {
+		return 0, 0, false
+	}
+	mediaType, params, err := mime.ParseMediaType(header)
+	if err != nil || mediaType != "application/x-protobuf" {
+		return 0, 0, false
+	}
+
+	switch params["proto"] {
+	case "io.prometheus.write.v2.Request":
+		switch params["mode"] {
+		case "", "none":
+			return pipeline.ProtocolPRW2, PRW2ModeNone, true
+		case "stateless":
+			return pipeline.ProtocolPRW2, PRW2ModeStateless, true
+		case "stateless-st":
+			return pipeline.ProtocolPRW2, PRW2ModeStatelessST, true
+		default:
+			return 0, 0, false
+		}
+	case "", "prometheus.WriteRequest":
+		return pipeline.ProtocolPRW1, PRW2ModeNone, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func hasSnappyEncoding(h http.Header) bool {
+	vals := h.Values("Content-Encoding")
+	if len(vals) != 1 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(vals[0]), "snappy")
+}
+
+func setUnsupportedMediaHeaders(w http.ResponseWriter) {
+	w.Header().Set("Accept", AcceptHeaderValue)
+	w.Header().Set("Accept-Encoding", "snappy")
+}
+
+func setWrittenHeaders(w http.ResponseWriter, samples, histograms, exemplars uint64) {
+	w.Header().Set(HeaderSamplesWritten, strconv.FormatUint(samples, 10))
+	w.Header().Set(HeaderHistogramsWritten, strconv.FormatUint(histograms, 10))
+	w.Header().Set(HeaderExemplarsWritten, strconv.FormatUint(exemplars, 10))
+}
+
+func writePlain(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, msg)
+}

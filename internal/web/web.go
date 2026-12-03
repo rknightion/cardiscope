@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package web serves the embedded cardiscope HTTP surface: liveness and
-// readiness probes plus the server-rendered web UI.
+// Package web serves the embedded server-rendered web UI and provides the
+// HTTP security headers middleware.
 package web
 
 import (
 	"bytes"
 	"embed"
-	"encoding/json"
 	"html/template"
 	"net/http"
 
@@ -24,16 +23,17 @@ type pageData struct {
 	ListenAddr string
 }
 
-// NewHandler returns the HTTP handler for the scaffold skeleton.
+// NewHandler returns the HTTP handler for the embedded web UI.
+// Probes (/healthz and /readyz) are served by internal/selfobs, and callers
+// wrap the top-level router with SecurityHeaders.
 func NewHandler(listenAddr string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealthz)
-	mux.HandleFunc("GET /readyz", handleReadyz)
 	mux.HandleFunc("GET /{$}", handleIndex(listenAddr))
-	return withSecurityHeaders(mux)
+	return mux
 }
 
-func withSecurityHeaders(next http.Handler) http.Handler {
+// SecurityHeaders applies the default security response headers around next.
+func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -41,19 +41,6 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
-	})
-}
-
-func handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"version": version.Version,
-	})
-}
-
-func handleReadyz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status": "ready",
 	})
 }
 
@@ -72,15 +59,4 @@ func handleIndex(listenAddr string) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(buf.Bytes())
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, "internal encode error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
 }
