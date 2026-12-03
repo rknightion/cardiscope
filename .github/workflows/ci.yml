@@ -77,6 +77,9 @@ jobs:
           CARDISCOPE_REQUIRE_ALLOY: "1"
         run: just check </dev/null
 
+      - name: Run differential tests
+        run: just tools-check </dev/null
+
   # Runs on every pull request and push, whatever `changes` decides: the private term list
   # must be checked against documentation-only and vendored changes too.
   hygiene:
