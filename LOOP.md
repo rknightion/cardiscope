@@ -43,5 +43,5 @@ addresses, emails, or account IDs anywhere in code, docs, issues, or pull reques
 - Relabel semantics must match Prometheus `model/relabel` exactly (RE2 anchored with `^(?s:...)$`,
   default separator `;`, default replacement `$1`). Never guess relabel behaviour; verify against
   the differential test suite.
-- Generated Alloy `prometheus.relabel` output must pass `alloy fmt -t` and `alloy validate`.
+- Generated Alloy `prometheus.relabel` output must pass an `alloy fmt` zero-diff check and `alloy validate`.
 - Never log or emit raw incoming label values in self-telemetry or error messages.

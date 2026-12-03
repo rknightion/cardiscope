@@ -1,0 +1,20 @@
+// Fleet Management pipeline: cardiscope-onboarding
+// Matchers: collector.os="linux", env="staging"
+
+prometheus.relabel "prod_ingest_filter" {
+	forward_to = [prometheus.remote_write.metrics_prod.receiver]
+
+	// Allowlist core metrics
+	rule {
+		source_labels = ["__name__"]
+		regex         = "http_requests_total|up"
+		action        = "keep"
+	}
+
+	// Drop debug suffix
+	rule {
+		source_labels = ["__name__"]
+		regex         = ".*_debug"
+		action        = "drop"
+	}
+}

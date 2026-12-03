@@ -1,0 +1,58 @@
+prometheus.relabel "cardiscope_drop" {
+	forward_to = [prometheus.remote_write.default.receiver]
+
+	// Drop noisy debug metrics
+	rule {
+		source_labels = ["__name__"]
+		regex         = "debug_.*"
+		action        = "drop"
+	}
+
+	// Drop pod label on request counter
+	rule {
+		source_labels = ["__name__"]
+		regex         = "app_http_requests_total"
+		target_label  = "pod"
+		replacement   = ""
+		action        = "replace"
+	}
+
+	rule {
+		regex  = "tmp_.*"
+		action = "labeldrop"
+	}
+
+	rule {
+		regex  = "__name__|job|instance|env"
+		action = "labelkeep"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "dev|sandbox"
+		action        = "drop"
+	}
+
+	rule {
+		source_labels = ["cluster"]
+		regex         = "eu-.*"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["service", "tier"]
+		separator     = "/"
+		regex         = "(.*)/(.*)"
+		target_label  = "service_tier"
+		replacement   = "$1-$2"
+		action        = "replace"
+	}
+
+	rule {
+		source_labels = ["a", "b"]
+		separator     = ""
+		regex         = "(.*)"
+		target_label  = "ab"
+		action        = "replace"
+	}
+}

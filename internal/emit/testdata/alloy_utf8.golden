@@ -1,0 +1,25 @@
+prometheus.relabel "cardiscope_drop" {
+	forward_to = [prometheus.remote_write.default.receiver]
+
+	rule {
+		source_labels = ["__name__"]
+		regex         = "http\\.server\\.duration\\.seconds|métrique\\.café\\+1"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__name__"]
+		regex         = "http\\.server\\.duration\\.seconds"
+		target_label  = "k8s.pod.$$name/日本語"
+		replacement   = ""
+		action        = "replace"
+	}
+
+	rule {
+		source_labels = ["service.name"]
+		regex         = "([^/]+)/(.*)"
+		target_label  = "service.$1"
+		replacement   = "$2"
+		action        = "replace"
+	}
+}
