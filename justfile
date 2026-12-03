@@ -60,6 +60,12 @@ lint: _tools
 test filter="":
     if [ -n '{{ filter }}' ]; then CGO_ENABLED=1 go test -race -run '{{ filter }}' ./...; else CGO_ENABLED=1 go test -race ./...; fi
 
+# Run differential relabel and wire-decode verification tests in tools/relabeldiff
+[group('check')]
+[no-exit-message]
+tools-check:
+    cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...
+
 # Fail if go.mod or go.sum need tidying
 [group('check')]
 [no-exit-message]

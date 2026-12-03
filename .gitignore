@@ -35,6 +35,8 @@
 !docs/**
 !examples/
 !examples/**
+!tools/
+!tools/**
 
 # GitHub workflows, templates, and privacy configuration (vended and repo-owned)
 !.github/
