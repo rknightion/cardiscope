@@ -113,7 +113,11 @@ forbidden-words *files:
         found=1
     }
     # Never print matched text: CI logs are public.
-    while IFS= read -r hit; do report "$hit"; done < <(git grep --untracked -I -n -i -E -e "$pattern" | cut -d: -f1,2)
+    while IFS= read -r hit; do
+        # A path that matches the list is itself private.
+        if grep -qiE -e "$pattern" <<<"$hit"; then hit="a file whose name matches"; fi
+        report "$hit"
+    done < <(git grep --untracked -I -n -i -E -e "$pattern" | cut -d: -f1,2)
     if git ls-files --cached --others --exclude-standard | grep -qiE -e "$pattern"; then report "a file name"; fi
     while IFS= read -r commit; do
         if git show --format='%an%n%ae%n%B' --no-textconv "$commit" | grep -aiE -e "$pattern" >/dev/null; then
@@ -124,7 +128,10 @@ forbidden-words *files:
         report "the branch name or pull request text"
     fi
     for extra in {{ files }}; do
-        if grep -aiE -e "$pattern" -- "$extra" >/dev/null; then report "$extra"; fi
+        if grep -aiE -e "$pattern" -- "$extra" >/dev/null; then
+            if grep -qiE -e "$pattern" <<<"$extra"; then extra="a file whose name matches"; fi
+            report "$extra"
+        fi
     done
     if [ "$found" -ne 0 ]; then exit 1; fi
     echo "forbidden-words: clean"
