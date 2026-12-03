@@ -16,7 +16,6 @@ const (
 type valueSlot struct {
 	val      string
 	refCount uint32
-	scrubbed bool
 }
 
 type valueShard struct {
@@ -33,7 +32,7 @@ type valueShard struct {
 //
 // Lock ordering: valueTable shard locks are strictly leaf locks (above only
 // tieredPool.mu). Callers holding a seriesShard RLock must copy immutable Go
-// string values and scrubbed flags before unlocking to prevent ABA slot reuse.
+// string values before unlocking to prevent ABA slot reuse.
 type valueTable struct {
 	seed        maphash.Seed
 	stringPool  *tieredPool
@@ -53,7 +52,7 @@ func newValueTable(seed maphash.Seed, pool *tieredPool, quota *sessionQuota) *va
 // UTF-8 byte length to the unified string budget when unseen). It returns
 // (0, false) without mutating the table if the string-byte cap would be
 // exceeded.
-func (vt *valueTable) intern(val string, scrubbed bool) (uint32, bool) {
+func (vt *valueTable) intern(val string) (uint32, bool) {
 	shardIdx := uint32(maphash.String(vt.seed, val) >> 60)
 	s := &vt.shards[shardIdx]
 
@@ -61,9 +60,6 @@ func (vt *valueTable) intern(val string, scrubbed bool) (uint32, bool) {
 	if id, ok := s.byVal[val]; ok {
 		slotIdx := (id & valueSlotMask) - 1
 		s.slots[slotIdx].refCount++
-		if scrubbed {
-			s.slots[slotIdx].scrubbed = true
-		}
 		s.mu.Unlock()
 		return id, true
 	}
@@ -80,7 +76,6 @@ func (vt *valueTable) intern(val string, scrubbed bool) (uint32, bool) {
 		s.slots[slotIdx] = valueSlot{
 			val:      val,
 			refCount: 1,
-			scrubbed: scrubbed,
 		}
 	} else {
 		if uint64(len(s.slots)) >= uint64(valueSlotMask) {
@@ -92,7 +87,6 @@ func (vt *valueTable) intern(val string, scrubbed bool) (uint32, bool) {
 		s.slots = append(s.slots, valueSlot{
 			val:      val,
 			refCount: 1,
-			scrubbed: scrubbed,
 		})
 	}
 
@@ -150,27 +144,22 @@ func (vt *valueTable) lookupEqual(id uint32, raw string) bool {
 	return ok
 }
 
-// get copies the immutable string value and scrubbed flag for id under the
-// shard read lock.
-func (vt *valueTable) get(id uint32) (string, bool) {
+// get copies the immutable string value for id under the shard read lock.
+func (vt *valueTable) get(id uint32) string {
 	if id == 0 {
-		return "", false
+		return ""
 	}
 	shardIdx := id >> valueShardShift
 	slotIdx := (id & valueSlotMask) - 1
 	s := &vt.shards[shardIdx]
 
 	s.mu.RLock()
-	var (
-		val      string
-		scrubbed bool
-	)
+	var val string
 	if int(slotIdx) < len(s.slots) && s.slots[slotIdx].refCount > 0 {
 		val = s.slots[slotIdx].val
-		scrubbed = s.slots[slotIdx].scrubbed
 	}
 	s.mu.RUnlock()
-	return val, scrubbed
+	return val
 }
 
 // clear drops all shards without touching stringPool counters; callers must

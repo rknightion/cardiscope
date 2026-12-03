@@ -57,10 +57,6 @@ var canonicalMetadataSuffixes = [...]string{
 	"_info",
 }
 
-// SecretScrubber scrubs recognised credential patterns from label values and
-// metric metadata strings at intern time.
-type SecretScrubber func(raw string) (scrubbed string, changed bool)
-
 // BudgetConfig defines process-wide and per-session hard caps shared across
 // Catalogue instances attached to the same GlobalBudget.
 type BudgetConfig struct {
@@ -386,7 +382,6 @@ type Options struct {
 	ActiveWindow time.Duration
 	MaxSeries    int
 	Budget       *GlobalBudget
-	Scrubber     SecretScrubber
 }
 
 // SummarySnapshot holds session-level ingest and cardinality summary fields.
@@ -418,12 +413,10 @@ type MetricSnapshot struct {
 	OverflowSamples           uint64
 }
 
-// ValueCount pairs an interned label value with its active series count and
-// whether Phase A secret scrubbing modified it at intern time.
+// ValueCount pairs an interned label value with its active series count.
 type ValueCount struct {
 	Value       string
 	SeriesCount int64
-	Scrubbed    bool
 }
 
 // LabelValueStat summarises per-label cardinality and top-K values within a
@@ -630,7 +623,6 @@ type Catalogue struct {
 	activeWindow time.Duration
 	maxSeries    int
 	budget       *GlobalBudget
-	scrubber     SecretScrubber
 	seed         maphash.Seed
 
 	seriesQuota     *sessionQuota
@@ -710,7 +702,6 @@ func New(opts Options) *Catalogue {
 		activeWindow:    activeWindow,
 		maxSeries:       maxSeries,
 		budget:          budget,
-		scrubber:        opts.Scrubber,
 		seed:            seed,
 		seriesQuota:     seriesQuota,
 		stringQuota:     stringQuota,
@@ -894,24 +885,22 @@ func hashLabels(seed maphash.Seed, labels []pipeline.LabelPair) uint64 {
 
 func (c *Catalogue) recordSeries(
 	rec *pipeline.SeriesRecord,
-	rawLabels []pipeline.LabelPair,
-	rawMetricName string,
+	labels []pipeline.LabelPair,
+	metricName string,
 	now time.Time,
 	commitDPM bool,
 	commitAnomalies bool,
 ) (overflowed bool, touched bool) {
-	rawHash := hashLabels(c.seed, rawLabels)
+	hash := hashLabels(c.seed, labels)
 	nowNano := now.UnixNano()
 	dpCount := uint64(rec.SampleCount) + uint64(rec.HistogramCount)
 
-	// Read-first fast path: probe seriesShard.RLock() -> valueTable.RLock().
-	// Because valueTable never stores unscrubbed Phase A secrets, an exact match
-	// proves incoming values are clean and active, skipping SecretScrubber and
-	// all write locks.
+	// Read-first fast path: probe seriesShard.RLock() -> valueTable.RLock() so
+	// steady-state updates avoid shard and valueTable write locks.
 	if !rec.LastIsStale {
-		shard := &c.shards[rawHash>>60]
+		shard := &c.shards[hash>>60]
 		shard.mu.RLock()
-		if entry := c.findInShardLocked(shard, rawHash, rawLabels); entry != nil {
+		if entry := c.findInShardLocked(shard, hash, labels); entry != nil {
 			c.updateExistingSeries(entry, rec, now, nowNano, dpCount, commitDPM, commitAnomalies)
 			shard.mu.RUnlock()
 			return false, true
@@ -919,36 +908,7 @@ func (c *Catalogue) recordSeries(
 		shard.mu.RUnlock()
 	}
 
-	// Slow path: apply Phase A SecretScrubber (if configured) before hashing
-	// and probing under the shard write lock.
-	labels := rawLabels
-	metricName := rawMetricName
-	var scrubbedFlags []bool
-	hash := rawHash
-
-	if c.scrubber != nil {
-		anyChanged := false
-		for i, lp := range rawLabels {
-			scrubbed, changed := c.scrubber(lp.Value)
-			if changed {
-				if !anyChanged {
-					anyChanged = true
-					labels = make([]pipeline.LabelPair, len(rawLabels))
-					copy(labels, rawLabels)
-					scrubbedFlags = make([]bool, len(rawLabels))
-				}
-				labels[i].Value = scrubbed
-				scrubbedFlags[i] = true
-				if lp.Name == "__name__" {
-					metricName = scrubbed
-				}
-			}
-		}
-		if anyChanged {
-			hash = hashLabels(c.seed, labels)
-		}
-	}
-
+	// Slow path: acquire the shard write lock for unseen series or StaleNaN.
 	shard := &c.shards[hash>>60]
 	shard.mu.Lock()
 
@@ -1000,8 +960,7 @@ func (c *Catalogue) recordSeries(
 	// Intern label values into the leaf-locked 16-shard valueTable.
 	pairs := make([]labelPairID, len(labels))
 	for i, lp := range labels {
-		isScrubbed := scrubbedFlags != nil && scrubbedFlags[i]
-		vid, ok := c.values.intern(lp.Value, isScrubbed)
+		vid, ok := c.values.intern(lp.Value)
 		if !ok {
 			for j := range i {
 				c.values.release(pairs[j].valueID)
@@ -1467,24 +1426,6 @@ func (c *Catalogue) removeFromShardLocked(shard *seriesShard, target *seriesEntr
 	return false
 }
 
-func (c *Catalogue) scrubHelp(raw string) string {
-	return scrubAndTruncate(raw, c.scrubber, config.MaxHelpBytes)
-}
-
-func (c *Catalogue) scrubUnit(raw string) string {
-	return scrubAndTruncate(raw, c.scrubber, config.MaxUnitBytes)
-}
-
-func scrubAndTruncate(raw string, scrubber SecretScrubber, maxBytes int) string {
-	if raw == "" {
-		return ""
-	}
-	if scrubber != nil {
-		raw, _ = scrubber(raw)
-	}
-	return truncateUTF8(raw, maxBytes)
-}
-
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -1496,30 +1437,12 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
-// maybeApplySeriesMetadata applies PRW 2.0 per-series metadata to m while
-// avoiding SecretScrubber invocations on steady-state unchanged clean metadata.
+// maybeApplySeriesMetadata applies PRW 2.0 per-series metadata to m under a
+// single m.mu lock acquisition, enforcing UTF-8-safe byte truncation and
+// ignoring metrics already marked evicted.
 func (c *Catalogue) maybeApplySeriesMetadata(m *metricEntry, meta *pipeline.MetricMetadata) {
-	m.mu.Lock()
-	if m.evicted {
-		m.mu.Unlock()
-		return
-	}
-	typeChanged := meta.Type != pipeline.MetricTypeUnknown && meta.Type != m.mtype
-	helpDiffers := meta.Help != "" && meta.Help != m.help
-	unitDiffers := meta.Unit != "" && meta.Unit != m.unit
-	m.mu.Unlock()
-
-	if !typeChanged && !helpDiffers && !unitDiffers {
-		return
-	}
-
-	var help, unit string
-	if helpDiffers {
-		help = c.scrubHelp(meta.Help)
-	}
-	if unitDiffers {
-		unit = c.scrubUnit(meta.Unit)
-	}
+	help := truncateUTF8(meta.Help, config.MaxHelpBytes)
+	unit := truncateUTF8(meta.Unit, config.MaxUnitBytes)
 	c.applyMetadataStringsToMetric(m, meta.Type, help, unit)
 }
 
@@ -1573,8 +1496,8 @@ func (c *Catalogue) recordBatchMetadata(items []pipeline.MetricMetadata, now tim
 		if item.FamilyName == "" {
 			continue
 		}
-		help := c.scrubHelp(item.Help)
-		unit := c.scrubUnit(item.Unit)
+		help := truncateUTF8(item.Help, config.MaxHelpBytes)
+		unit := truncateUTF8(item.Unit, config.MaxUnitBytes)
 
 		c.metaMu.Lock()
 		c.upsertFamilyMetaLocked(item.FamilyName, item.Type, help, unit, now)
@@ -1788,7 +1711,7 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 					c.metaMu.RUnlock()
 					labelNames[lp.labelID] = name
 				}
-				val, _ := c.values.get(lp.valueID)
+				val := c.values.get(lp.valueID)
 				pairs[j] = pipeline.LabelPair{Name: name, Value: val}
 				ids[j] = lp.labelID
 			}
@@ -1973,11 +1896,6 @@ func (c *Catalogue) Metrics(now time.Time) []MetricSnapshot {
 	return out
 }
 
-type valueAgg struct {
-	count    int64
-	scrubbed bool
-}
-
 // MetricDetail computes lazy exact per-label distinct counts and top-K values
 // for metricID, excluding __name__.
 func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (MetricDetailSnapshot, bool) {
@@ -1999,7 +1917,7 @@ func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (Metr
 	c.metaMu.RUnlock()
 
 	labelNames := make(map[uint32]string)
-	byLabel := make(map[uint32]map[string]*valueAgg)
+	byLabel := make(map[uint32]map[string]int64)
 
 	for i := range c.shards {
 		shard := &c.shards[i]
@@ -2021,20 +1939,13 @@ func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (Metr
 				if name == "" || name == "__name__" {
 					continue
 				}
-				val, scrubbed := c.values.get(lp.valueID)
+				val := c.values.get(lp.valueID)
 				vals := byLabel[lp.labelID]
 				if vals == nil {
-					vals = make(map[string]*valueAgg)
+					vals = make(map[string]int64)
 					byLabel[lp.labelID] = vals
 				}
-				if agg := vals[val]; agg != nil {
-					agg.count++
-					if scrubbed {
-						agg.scrubbed = true
-					}
-				} else {
-					vals[val] = &valueAgg{count: 1, scrubbed: scrubbed}
-				}
+				vals[val]++
 			}
 		}
 		for _, b := range shard.buckets {
@@ -2071,16 +1982,15 @@ func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (Metr
 	}, true
 }
 
-func rankTopValues(vals map[string]*valueAgg, topK int) []ValueCount {
+func rankTopValues(vals map[string]int64, topK int) []ValueCount {
 	if topK <= 0 || len(vals) == 0 {
 		return nil
 	}
 	all := make([]ValueCount, 0, len(vals))
-	for val, agg := range vals {
+	for val, count := range vals {
 		all = append(all, ValueCount{
 			Value:       val,
-			SeriesCount: agg.count,
-			Scrubbed:    agg.scrubbed,
+			SeriesCount: count,
 		})
 	}
 	slices.SortFunc(all, func(a, b ValueCount) int {
@@ -2139,7 +2049,7 @@ func (c *Catalogue) LabelList() []LabelSummary {
 				if name == "" || name == "__name__" {
 					continue
 				}
-				val, _ := c.values.get(lp.valueID)
+				val := c.values.get(lp.valueID)
 				acc := accByID[lp.labelID]
 				if acc == nil {
 					acc = &labelAcc{
@@ -2189,7 +2099,7 @@ func (c *Catalogue) LabelList() []LabelSummary {
 	return append([]LabelSummary(nil), out...)
 }
 
-// LabelDetail computes lazy exact top-K values (with Scrubbed flags) and up to
+// LabelDetail computes lazy exact top-K values and up to
 // MaxLabelDetailMetrics sorted affected metric names for labelID.
 func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, bool) {
 	c.purgeMu.RLock()
@@ -2207,7 +2117,7 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 	labelName := le.name
 	c.metaMu.RUnlock()
 
-	vals := make(map[string]*valueAgg)
+	vals := make(map[string]int64)
 	metricSet := make(map[string]struct{})
 
 	for i := range c.shards {
@@ -2218,15 +2128,8 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 				if lp.labelID != labelID {
 					continue
 				}
-				val, scrubbed := c.values.get(lp.valueID)
-				if agg := vals[val]; agg != nil {
-					agg.count++
-					if scrubbed {
-						agg.scrubbed = true
-					}
-				} else {
-					vals[val] = &valueAgg{count: 1, scrubbed: scrubbed}
-				}
+				val := c.values.get(lp.valueID)
+				vals[val]++
 				metricSet[entry.metric.name] = struct{}{}
 				break
 			}

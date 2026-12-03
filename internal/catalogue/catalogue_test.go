@@ -9,7 +9,6 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -51,39 +50,29 @@ func makeSeries(name string, tsMs int64, extra ...pipeline.LabelPair) pipeline.S
 	}
 }
 
-func TestRecordFastPathScrubberAndReadAPI(t *testing.T) {
-	var scrubCalls atomic.Int64
-	scrubber := func(raw string) (string, bool) {
-		scrubCalls.Add(1)
-		if strings.Contains(raw, "SECRET_TOKEN") {
-			return strings.ReplaceAll(raw, "SECRET_TOKEN", "[redacted:secret:001122334455]"), true
-		}
-		return raw, false
-	}
-
+func TestRecordFastPathAndReadAPI(t *testing.T) {
 	budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
 	cat := catalogue.New(catalogue.Options{
 		ActiveWindow: 20 * time.Minute,
 		Budget:       budget,
-		Scrubber:     scrubber,
 	})
 	defer cat.Close()
 
-	// First batch: one clean series, one secret-bearing series, one native histogram, one exemplar-only.
-	sClean := makeSeries("http_requests_total", 1000,
+	// First batch: two counter series (one with long UTF-8 help/unit), one native histogram, one exemplar-only.
+	sPrimary := makeSeries("http_requests_total", 1000,
 		pipeline.LabelPair{Name: "env", Value: "staging"},
 		pipeline.LabelPair{Name: "method", Value: "GET"},
 	)
-	sClean.Metadata = &pipeline.MetricMetadata{
+	sPrimary.Metadata = &pipeline.MetricMetadata{
 		FamilyName: "http_requests_total",
 		Type:       pipeline.MetricTypeCounter,
-		Help:       "Count with SECRET_TOKEN " + strings.Repeat("é", 600), // > 1024 bytes, multi-byte UTF-8
-		Unit:       "req_" + strings.Repeat("€", 50),                      // > 128 bytes, multi-byte UTF-8
+		Help:       "Count of requests " + strings.Repeat("é", 600), // > 1024 bytes, multi-byte UTF-8
+		Unit:       "req_" + strings.Repeat("€", 50),                // > 128 bytes, multi-byte UTF-8
 	}
 
-	sSecret := makeSeries("http_requests_total", 1000,
+	sRawVal := makeSeries("http_requests_total", 1000,
 		pipeline.LabelPair{Name: "env", Value: "staging"},
-		pipeline.LabelPair{Name: "token", Value: "bearer SECRET_TOKEN"},
+		pipeline.LabelPair{Name: "instance", Value: "192.0.2.10:8080"},
 	)
 
 	sHist := pipeline.SeriesRecord{
@@ -112,7 +101,7 @@ func TestRecordFastPathScrubberAndReadAPI(t *testing.T) {
 	}
 
 	res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
-		sClean, sSecret, sHist, sExemplarOnly,
+		sPrimary, sRawVal, sHist, sExemplarOnly,
 	}), acceptedFwd())
 	if err != nil {
 		t.Fatalf("first Record failed: %v", err)
@@ -126,7 +115,7 @@ func TestRecordFastPathScrubberAndReadAPI(t *testing.T) {
 		t.Fatal("expected Generation > 0 after inserts")
 	}
 
-	// Verify metadata scrubbing before UTF-8-safe truncation.
+	// Verify UTF-8-safe truncation on Help and Unit.
 	metrics := cat.Metrics(baseTime.Add(10 * time.Second))
 	if len(metrics) != 3 {
 		t.Fatalf("expected 3 metrics, got %d", len(metrics))
@@ -139,12 +128,6 @@ func TestRecordFastPathScrubberAndReadAPI(t *testing.T) {
 	httpM := byName["http_requests_total"]
 	if httpM.Type != pipeline.MetricTypeCounter {
 		t.Fatalf("expected counter type, got %v", httpM.Type)
-	}
-	if strings.Contains(httpM.Help, "SECRET_TOKEN") {
-		t.Fatalf("raw secret leaked into Help: %q", httpM.Help)
-	}
-	if !strings.Contains(httpM.Help, "[redacted:secret:001122334455]") {
-		t.Fatalf("expected scrubbed token in Help, got %q", httpM.Help)
 	}
 	if len(httpM.Help) > config.MaxHelpBytes || !utf8.ValidString(httpM.Help) {
 		t.Fatalf("Help invalid UTF-8 or exceeded MaxHelpBytes: len=%d valid=%v", len(httpM.Help), utf8.ValidString(httpM.Help))
@@ -162,62 +145,44 @@ func TestRecordFastPathScrubberAndReadAPI(t *testing.T) {
 		t.Fatalf("expected 0 DPM for exemplar-only metric, got %v", exM.EstimatedDPM)
 	}
 
-	// Steady-state clean repeat series MUST hit the read-first fast path without calling scrubber.
-	sCleanRepeat := makeSeries("http_requests_total", 2000,
+	// Steady-state repeat series hits the read-first fast path without bumping Generation or duplicating series.
+	sPrimaryRepeat := makeSeries("http_requests_total", 2000,
 		pipeline.LabelPair{Name: "env", Value: "staging"},
 		pipeline.LabelPair{Name: "method", Value: "GET"},
 	)
-	beforeScrubs := scrubCalls.Load()
-	_, err = cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(15*time.Second), []pipeline.SeriesRecord{sCleanRepeat}), acceptedFwd())
+	_, err = cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(15*time.Second), []pipeline.SeriesRecord{sPrimaryRepeat}), acceptedFwd())
 	if err != nil {
-		t.Fatalf("repeat clean Record failed: %v", err)
-	}
-	if got := scrubCalls.Load() - beforeScrubs; got != 0 {
-		t.Fatalf("fast path called SecretScrubber %d times on clean repeat series, want 0", got)
+		t.Fatalf("repeat Record failed: %v", err)
 	}
 	if cat.Generation() != gen1 {
 		t.Fatalf("repeat existing series must not bump Generation: got %d, want %d", cat.Generation(), gen1)
 	}
-
-	// Repeat series containing a raw secret misses fast path, scrubs deterministically, and deduplicates onto existing entry.
-	sSecretRepeat := makeSeries("http_requests_total", 2000,
-		pipeline.LabelPair{Name: "env", Value: "staging"},
-		pipeline.LabelPair{Name: "token", Value: "bearer SECRET_TOKEN"},
-	)
-	beforeScrubs = scrubCalls.Load()
-	_, err = cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(15*time.Second), []pipeline.SeriesRecord{sSecretRepeat}), acceptedFwd())
-	if err != nil {
-		t.Fatalf("repeat secret Record failed: %v", err)
-	}
-	if scrubCalls.Load() == beforeScrubs {
-		t.Fatal("expected repeat raw-secret series to take slow path and invoke SecretScrubber")
-	}
 	if cat.Summary(baseTime.Add(15*time.Second)).CapturedSeries != 4 {
-		t.Fatalf("secret repeat duplicated series: got %d, want 4", cat.Summary(baseTime.Add(15*time.Second)).CapturedSeries)
+		t.Fatalf("repeat duplicated series: got %d, want 4", cat.Summary(baseTime.Add(15*time.Second)).CapturedSeries)
 	}
 
-	// Verify MetricDetail reports scrubbed bit and excludes __name__.
+	// Verify MetricDetail stores received values verbatim and excludes __name__.
 	detail, ok := cat.MetricDetail(httpM.MetricID, 10, baseTime.Add(15*time.Second))
 	if !ok {
 		t.Fatal("MetricDetail returned ok=false for live metric")
 	}
-	var sawTokenLabel bool
+	var sawInstanceLabel bool
 	for _, lbl := range detail.Labels {
 		if lbl.Name == "__name__" {
 			t.Fatal("MetricDetail.Labels must exclude __name__")
 		}
-		if lbl.Name == "token" {
-			sawTokenLabel = true
+		if lbl.Name == "instance" {
+			sawInstanceLabel = true
 			if lbl.DistinctValues != 1 || len(lbl.TopValues) != 1 {
-				t.Fatalf("unexpected token label stats: %+v", lbl)
+				t.Fatalf("unexpected instance label stats: %+v", lbl)
 			}
-			if !lbl.TopValues[0].Scrubbed || lbl.TopValues[0].Value != "bearer [redacted:secret:001122334455]" {
-				t.Fatalf("unexpected scrubbed value: %+v", lbl.TopValues[0])
+			if lbl.TopValues[0].Value != "192.0.2.10:8080" || lbl.TopValues[0].SeriesCount != 1 {
+				t.Fatalf("unexpected label value: %+v", lbl.TopValues[0])
 			}
 		}
 	}
-	if !sawTokenLabel {
-		t.Fatal("missing token label in MetricDetail")
+	if !sawInstanceLabel {
+		t.Fatal("missing instance label in MetricDetail")
 	}
 
 	// Verify VisitSeries copies sorted labels including __name__ and allows early termination.
@@ -1451,23 +1416,15 @@ func TestDrainedMetricWaitForDPMOverflowLifetimeAndExemplarKeepalive(t *testing.
 	}
 }
 
-func TestScrubberRunsBeforeTruncationOnBoundarySecretAndExactFamilyWins(t *testing.T) {
-	scrubber := func(raw string) (string, bool) {
-		if strings.Contains(raw, "BOUNDARY_SECRET_1234") {
-			return strings.ReplaceAll(raw, "BOUNDARY_SECRET_1234", "[redacted:secret:aabbccddeeff]"), true
-		}
-		return raw, false
-	}
-
+func TestUTF8TruncationBoundariesAndExactFamilyWins(t *testing.T) {
 	cat := catalogue.New(catalogue.Options{
 		ActiveWindow: 10 * time.Minute,
-		Scrubber:     scrubber,
 	})
 	defer cat.Close()
 
-	// Secret straddles both 1024-byte Help limit and 128-byte Unit limit.
-	helpStraddle := strings.Repeat("h", config.MaxHelpBytes-6) + "BOUNDARY_SECRET_1234"
-	unitStraddle := strings.Repeat("u", config.MaxUnitBytes-6) + "BOUNDARY_SECRET_1234"
+	// Multi-byte UTF-8 runes straddle both the 1024-byte Help limit and 128-byte Unit limit.
+	helpStraddle := strings.Repeat("h", config.MaxHelpBytes-1) + "€€"
+	unitStraddle := strings.Repeat("u", config.MaxUnitBytes-1) + "€€"
 
 	rec := makeSeries("jobs_total", 1000)
 	rec.Metadata = &pipeline.MetricMetadata{
@@ -1481,11 +1438,11 @@ func TestScrubberRunsBeforeTruncationOnBoundarySecretAndExactFamilyWins(t *testi
 	}
 
 	m := cat.Metrics(baseTime)[0]
-	if strings.Contains(m.Help, "BOUNDARY") || len(m.Help) > config.MaxHelpBytes {
-		t.Fatalf("boundary secret leaked or over-limit in Help: len=%d suffix=%q", len(m.Help), m.Help[len(m.Help)-20:])
+	if len(m.Help) != config.MaxHelpBytes-1 || !utf8.ValidString(m.Help) {
+		t.Fatalf("expected UTF-8-safe truncated Help of %d bytes, got len=%d valid=%v", config.MaxHelpBytes-1, len(m.Help), utf8.ValidString(m.Help))
 	}
-	if strings.Contains(m.Unit, "BOUNDARY") || len(m.Unit) > config.MaxUnitBytes {
-		t.Fatalf("boundary secret leaked or over-limit in Unit: len=%d suffix=%q", len(m.Unit), m.Unit[len(m.Unit)-20:])
+	if len(m.Unit) != config.MaxUnitBytes-1 || !utf8.ValidString(m.Unit) {
+		t.Fatalf("expected UTF-8-safe truncated Unit of %d bytes, got len=%d valid=%v", config.MaxUnitBytes-1, len(m.Unit), utf8.ValidString(m.Unit))
 	}
 
 	// PRW 1.0 exact family match must win over canonical suffix match even when family metadata refreshes later.
@@ -1661,97 +1618,123 @@ func TestLateOpeningSessionStillReceivesGuaranteedFloorsAfterEarlierBurst(t *tes
 }
 
 func TestOverflowMetadataEvictionDoesNotLeakStringBytes(t *testing.T) {
-	runCase := func(t *testing.T, name string, precreateMetric bool, fwd pipeline.ForwardResult, sweepAt time.Time) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxSeriesPerSession = 1
-			cfg.MaxSeriesGlobal = 1
-			budget := catalogue.NewGlobalBudget(cfg)
+	t.Run("retryable_overflow_survives_immediate_sweep_and_reclaims_on_expiry", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 1
+		cfg.MaxSeriesPerSession = 1
+		cfg.MaxSeriesGlobal = 1
+		budget := catalogue.NewGlobalBudget(cfg)
 
-			pauseHelp := "help_trigger_pause_" + strings.Repeat("h", 200)
-			helpEntered := make(chan struct{})
-			helpRelease := make(chan struct{})
-			var pausedOnce sync.Once
-
-			scrubber := func(raw string) (string, bool) {
-				if raw == pauseHelp {
-					pausedOnce.Do(func() {
-						close(helpEntered)
-						<-helpRelease
-					})
-				}
-				return raw, false
-			}
-
-			cat := catalogue.New(catalogue.Options{
-				ActiveWindow: 5 * time.Minute,
-				Budget:       budget,
-				Scrubber:     scrubber,
-			})
-			defer cat.Close()
-
-			// Fill the single series slot so subsequent unseen series overflow.
-			if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
-				makeSeries("cap_filler", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
-			}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-
-			if precreateMetric {
-				// Register overflow metric without help first so the second overflow takes the existing-metric lookup path.
-				if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
-					makeSeries("overflow_meta_metric", 1000, pipeline.LabelPair{Name: "k", Value: "o1"}),
-				}), acceptedFwd()); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			// Trigger overflow with PRW 2.0 metadata whose Help pauses inside SecretScrubber.
-			rec := makeSeries("overflow_meta_metric", 2000, pipeline.LabelPair{Name: "k", Value: "o2"})
-			rec.Metadata = &pipeline.MetricMetadata{
-				FamilyName: "overflow_meta_metric",
-				Type:       pipeline.MetricTypeCounter,
-				Help:       pauseHelp,
-				Unit:       "requests_" + strings.Repeat("u", 40),
-			}
-
-			errCh := make(chan error, 1)
-			go func() {
-				_, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), fwd)
-				errCh <- err
-			}()
-
-			// Wait until Record has created/looked up the overflow metric and is inside SecretScrubber.
-			<-helpEntered
-
-			// Run concurrent Sweep while maybeApplySeriesMetadata is paused before charging help/unit bytes.
-			cat.Sweep(sweepAt)
-
-			// Resume SecretScrubber and let Record finish.
-			close(helpRelease)
-			if err := <-errCh; err != nil {
-				t.Fatalf("overflow Record failed: %v", err)
-			}
-
-			// Advance past activeWindow + DPM drain so every metric and series is evicted.
-			cat.Sweep(baseTime.Add(20 * time.Minute))
-			if st := budget.Stats(); st.StringBytesUsed != 0 || st.MetricsUsed != 0 || st.SeriesUsed != 0 || st.LabelNamesUsed != 0 || st.LabelPairsUsed != 0 {
-				t.Fatalf("string bytes or metrics leaked after overflow metadata eviction race: %+v", st)
-			}
+		cat := catalogue.New(catalogue.Options{
+			ActiveWindow: 5 * time.Minute,
+			Budget:       budget,
 		})
-	}
+		defer cat.Close()
 
-	// Case 1: Retryable rejected overflow registers metric with zero overflowSamples; immediate Sweep runs during scrubber.
-	runCase(t, "retryable_rejected_immediate_sweep", false, pipeline.ForwardResult{Accepted: false, Retryable: true}, baseTime)
+		// Fill the single series slot so subsequent unseen series overflow.
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("cap_filler", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
+		}), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
 
-	// Case 2: Retryable rejected overflow expires via Sweep past activeWindow while scrubber is paused.
-	runCase(t, "retryable_rejected_expired_sweep", false, pipeline.ForwardResult{Accepted: false, Retryable: true}, baseTime.Add(6*time.Minute))
+		rec := makeSeries("retry_overflow_metric", 2000, pipeline.LabelPair{Name: "k", Value: "o1"})
+		rec.Metadata = &pipeline.MetricMetadata{
+			FamilyName: "retry_overflow_metric",
+			Type:       pipeline.MetricTypeCounter,
+			Help:       "retry help " + strings.Repeat("h", 200),
+			Unit:       "requests_" + strings.Repeat("u", 40),
+		}
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), pipeline.ForwardResult{Accepted: false, Retryable: true}); err != nil {
+			t.Fatal(err)
+		}
 
-	// Case 3: Newly created accepted overflow metric expires via Sweep while scrubber is paused.
-	runCase(t, "accepted_new_metric_expired_sweep", false, acceptedFwd(), baseTime.Add(6*time.Minute))
+		// Immediate sweep within activeWindow must retain the overflow metric and its metadata.
+		cat.Sweep(baseTime)
+		var found bool
+		for _, m := range cat.Metrics(baseTime) {
+			if m.Name == "retry_overflow_metric" {
+				found = true
+				if m.Help != rec.Metadata.Help || m.Unit != rec.Metadata.Unit || m.OverflowSamples != 0 {
+					t.Fatalf("unexpected retry overflow metric snapshot: %+v", m)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("expected retry_overflow_metric to survive immediate Sweep within activeWindow")
+		}
 
-	// Case 4: Existing overflow metric (fast lookup path) expires via Sweep while scrubber is paused.
-	runCase(t, "existing_metric_expired_sweep", true, acceptedFwd(), baseTime.Add(6*time.Minute))
+		// Sweep past activeWindow + DPM drain must evict everything with exact zero budget usage.
+		cat.Sweep(baseTime.Add(20 * time.Minute))
+		if st := budget.Stats(); st.StringBytesUsed != 0 || st.MetricsUsed != 0 || st.SeriesUsed != 0 || st.LabelNamesUsed != 0 || st.LabelPairsUsed != 0 {
+			t.Fatalf("budget leaked after retryable overflow metric expiry: %+v", st)
+		}
+	})
+
+	t.Run("concurrent_overflow_metadata_and_sweep_zero_leak", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 1
+		cfg.MaxSeriesPerSession = 1
+		cfg.MaxSeriesGlobal = 1
+		budget := catalogue.NewGlobalBudget(cfg)
+
+		cat := catalogue.New(catalogue.Options{
+			ActiveWindow: 5 * time.Minute,
+			Budget:       budget,
+		})
+		defer cat.Close()
+
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("cap_filler", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
+		}), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		for w := range 4 {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := range 60 {
+					name := fmt.Sprintf("conc_overflow_%d_%d", workerID, i%10)
+					rec := makeSeries(name, int64(2000+i), pipeline.LabelPair{Name: "k", Value: fmt.Sprintf("v%d", i)})
+					rec.Metadata = &pipeline.MetricMetadata{
+						FamilyName: name,
+						Type:       pipeline.MetricTypeCounter,
+						Help:       fmt.Sprintf("help-%d-%d-%s", workerID, i, strings.Repeat("h", 120)),
+						Unit:       fmt.Sprintf("unit-%d-%s", i, strings.Repeat("u", 20)),
+					}
+					fwd := acceptedFwd()
+					if i%2 == 0 {
+						fwd = pipeline.ForwardResult{Accepted: false, Retryable: true}
+					}
+					if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), fwd); err != nil {
+						t.Errorf("overflow Record failed: %v", err)
+						return
+					}
+				}
+			}(w)
+		}
+
+		// Interleave immediate and expired sweeps concurrently with overflow metadata updates.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 80 {
+				if i%2 == 0 {
+					cat.Sweep(baseTime)
+				} else {
+					cat.Sweep(baseTime.Add(6 * time.Minute))
+				}
+			}
+		}()
+
+		wg.Wait()
+
+		// Final sweep past activeWindow + DPM drain must leave zero live strings, metrics, or series.
+		cat.Sweep(baseTime.Add(20 * time.Minute))
+		if st := budget.Stats(); st.StringBytesUsed != 0 || st.MetricsUsed != 0 || st.SeriesUsed != 0 || st.LabelNamesUsed != 0 || st.LabelPairsUsed != 0 {
+			t.Fatalf("leaked budget after concurrent overflow metadata and Sweep: %+v", st)
+		}
+	})
 }
