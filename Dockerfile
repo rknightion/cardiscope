@@ -23,5 +23,11 @@ COPY --from=build /src/LICENSE /licenses/LICENSE
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 USER 65532:65532
 EXPOSE 8080
+# For 512 MiB containers, set GOMEMLIMIT=400MiB so the Go runtime stays within
+# the container memory budget under sustained remote-write bursts.
+#
+# Binding 0.0.0.0:8080 fails closed unless authentication is configured or
+# -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true) is explicitly
+# enabled for trusted local or private-network testing.
 ENTRYPOINT ["/usr/local/bin/cardiscope"]
 CMD ["-listen", "0.0.0.0:8080"]

@@ -20,20 +20,17 @@
 !LOOP.md
 !README.md
 !SECURITY.md
-!config.example.yaml
 !go.mod
 !go.sum
 !justfile
 !release-please-config.json
 !renovate.json
 
-# Go source, embedded assets, protobuf schemas, documentation, and safe examples
+# Go source, embedded assets, documentation, and safe examples
 !cmd/
 !cmd/**
 !internal/
 !internal/**
-!proto/
-!proto/**
 !docs/
 !docs/**
 !examples/

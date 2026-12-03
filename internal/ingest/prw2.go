@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package ingest
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"unicode/utf8"
+
+	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/pipeline"
+)
+
+// StaleNaNBits is the exact IEEE 754 bit representation of Prometheus StaleNaN.
+const StaleNaNBits uint64 = 0x7ff0000000000002
+
+// PRW2Mode represents the optional Content-Type mode parameter negotiated for
+// Prometheus Remote-Write 2.0 requests.
+type PRW2Mode uint8
+
+const (
+	PRW2ModeNone PRW2Mode = iota
+	PRW2ModeStateless
+	PRW2ModeStatelessST
+)
+
+// SecretScrubber scrubs recognised credential patterns from metadata strings
+// (help and unit) before UTF-8-safe byte truncation.
+type SecretScrubber func(string) string
+
+// DecodeResult contains the valid portion of a decoded batch together with a
+// content-free summary of any skipped invalid individual series.
+type DecodeResult struct {
+	Batch              *pipeline.Batch
+	InvalidSeries      int
+	FirstInvalidReason string
+}
+
+// DecodePRW2 decodes an uncompressed io.prometheus.write.v2.Request protobuf
+// payload using a two-pass incremental protowire scan that enforces all
+// structural caps before allocating per-series slices.
+//
+// Whole-batch structural or wire errors return a non-nil error (zero items
+// written). Per-series validation failures are skipped and counted in
+// DecodeResult.InvalidSeries.
+func DecodePRW2(data []byte, mode PRW2Mode, scrubber SecretScrubber) (DecodeResult, error) {
+	// Pass 1: collect symbols (field 4) and count timeseries (field 5) while
+	// validating top-level wire framing and caps without allocating TimeSeries.
+	var (
+		symbols []string
+		tsCount int
+	)
+
+	b := data
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return DecodeResult{}, errors.New("malformed protobuf wire data")
+		}
+		b = b[n:]
+
+		switch num {
+		case 4: // repeated string symbols
+			if typ != protowire.BytesType {
+				return DecodeResult{}, errors.New("malformed symbols wire type")
+			}
+			raw, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return DecodeResult{}, errors.New("malformed symbols field")
+			}
+			b = b[m:]
+			if len(symbols) >= config.MaxSymbols {
+				return DecodeResult{}, errors.New("symbols limit exceeded")
+			}
+			if len(raw) > config.MaxSymbolBytes {
+				return DecodeResult{}, errors.New("symbol exceeds max byte length")
+			}
+			if len(symbols) == 0 && len(raw) != 0 {
+				return DecodeResult{}, errors.New("symbols[0] must be empty")
+			}
+			// Regular string(raw) copies bytes out of data so the decompressed
+			// Pool B buffer can be released immediately after Stage 2.
+			symbols = append(symbols, string(raw))
+
+		case 5: // repeated TimeSeries timeseries
+			if typ != protowire.BytesType {
+				return DecodeResult{}, errors.New("malformed timeseries wire type")
+			}
+			_, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return DecodeResult{}, errors.New("malformed timeseries field")
+			}
+			b = b[m:]
+			tsCount++
+			if tsCount > config.MaxTimeSeriesPerRequest {
+				return DecodeResult{}, errors.New("timeseries limit exceeded")
+			}
+
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return DecodeResult{}, errors.New("malformed protobuf field")
+			}
+			b = b[m:]
+		}
+	}
+
+	batch := &pipeline.Batch{
+		Protocol: pipeline.ProtocolPRW2,
+	}
+	if tsCount == 0 {
+		return DecodeResult{Batch: batch}, nil
+	}
+
+	// Pass 2: decode each TimeSeries (field 5) against the completed symbol table.
+	var (
+		totals  batchTotals
+		res     = DecodeResult{Batch: batch}
+		initCap = min(tsCount, 256)
+	)
+	batch.Series = make([]pipeline.SeriesRecord, 0, initCap)
+
+	b = data
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return DecodeResult{}, errors.New("malformed protobuf wire data")
+		}
+		b = b[n:]
+
+		if num != 5 {
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return DecodeResult{}, errors.New("malformed protobuf field")
+			}
+			b = b[m:]
+			continue
+		}
+
+		tsRaw, m := protowire.ConsumeBytes(b)
+		if m < 0 {
+			return DecodeResult{}, errors.New("malformed timeseries field")
+		}
+		b = b[m:]
+
+		rec, valid, reason, err := decodePRW2TimeSeries(tsRaw, symbols, mode, scrubber, &totals)
+		if err != nil {
+			return DecodeResult{}, err
+		}
+		if !valid {
+			res.InvalidSeries++
+			if res.FirstInvalidReason == "" {
+				res.FirstInvalidReason = reason
+			}
+			continue
+		}
+		batch.Series = append(batch.Series, rec)
+	}
+
+	return res, nil
+}
+
+type batchTotals struct {
+	labelPairs int
+	samples    int
+	histograms int
+	exemplars  int
+	metadata   int
+}
+
+func decodePRW2TimeSeries(
+	tsRaw []byte,
+	symbols []string,
+	mode PRW2Mode,
+	scrubber SecretScrubber,
+	totals *batchTotals,
+) (pipeline.SeriesRecord, bool, string, error) {
+	var (
+		rec                        pipeline.SeriesRecord
+		labels                     []pipeline.LabelPair
+		pendingRef                 int
+		hasPendingRef              bool
+		seriesPairs                int
+		prevName                   string
+		hasPrevName                bool
+		hasMetricName              bool
+		metricName                 string
+		invalidReason              string
+		hasNonStaleSampleWithoutST bool
+		hasNonStaleHistWithoutST   bool
+
+		metaSeen   bool
+		metaType   pipeline.MetricType
+		helpRef    int
+		helpRefSet bool
+		unitRef    int
+		unitRefSet bool
+	)
+
+	markInvalid := func(reason string) {
+		if invalidReason == "" {
+			invalidReason = reason
+		}
+		labels = nil
+	}
+
+	consumeRef := func(v uint64) error {
+		idx, ok := symbolIndex(v, len(symbols))
+		if !ok {
+			return errors.New("symbol index out of range")
+		}
+		if !hasPendingRef {
+			pendingRef = idx
+			hasPendingRef = true
+			return nil
+		}
+		hasPendingRef = false
+		totals.labelPairs++
+		if totals.labelPairs > config.MaxLabelPairsPerRequest {
+			return errors.New("label pairs limit exceeded")
+		}
+		seriesPairs++
+		if seriesPairs > config.MaxLabelsPerSeries {
+			markInvalid("label_limit_exceeded")
+			return nil
+		}
+		if invalidReason != "" {
+			return nil
+		}
+
+		name := symbols[pendingRef]
+		val := symbols[idx]
+		if reason := validateLabelPair(name, val, prevName, hasPrevName); reason != "" {
+			markInvalid(reason)
+			return nil
+		}
+		prevName = name
+		hasPrevName = true
+		if name == "__name__" {
+			hasMetricName = true
+			metricName = val
+		}
+		labels = append(labels, pipeline.LabelPair{Name: name, Value: val})
+		return nil
+	}
+
+	b := tsRaw
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return pipeline.SeriesRecord{}, false, "", errors.New("malformed timeseries wire data")
+		}
+		b = b[n:]
+
+		switch num {
+		case 1: // repeated uint32 labels_refs (packed or unpacked)
+			switch typ {
+			case protowire.BytesType:
+				packed, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return pipeline.SeriesRecord{}, false, "", errors.New("malformed packed labels_refs")
+				}
+				b = b[m:]
+				for len(packed) > 0 {
+					v, k := protowire.ConsumeVarint(packed)
+					if k < 0 {
+						return pipeline.SeriesRecord{}, false, "", errors.New("malformed varint in labels_refs")
+					}
+					packed = packed[k:]
+					if err := consumeRef(v); err != nil {
+						return pipeline.SeriesRecord{}, false, "", err
+					}
+				}
+			case protowire.VarintType:
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 {
+					return pipeline.SeriesRecord{}, false, "", errors.New("malformed unpacked labels_refs")
+				}
+				b = b[m:]
+				if err := consumeRef(v); err != nil {
+					return pipeline.SeriesRecord{}, false, "", err
+				}
+			default:
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed labels_refs wire type")
+			}
+
+		case 2: // repeated Sample samples
+			if typ != protowire.BytesType {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed sample wire type")
+			}
+			sb, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed sample field")
+			}
+			b = b[m:]
+			totals.samples++
+			if totals.samples > config.MaxSamplesPerRequest {
+				return pipeline.SeriesRecord{}, false, "", errors.New("samples limit exceeded")
+			}
+			valBits, ts, startTS, err := decodeSample(sb, true)
+			if err != nil {
+				return pipeline.SeriesRecord{}, false, "", err
+			}
+			rec.SampleCount++
+			stale := valBits == StaleNaNBits
+			recordObservation(&rec, ts, stale)
+			if !stale && startTS == 0 {
+				hasNonStaleSampleWithoutST = true
+			}
+
+		case 3: // repeated Histogram histograms
+			if typ != protowire.BytesType {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed histogram wire type")
+			}
+			hb, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed histogram field")
+			}
+			b = b[m:]
+			totals.histograms++
+			if totals.histograms > config.MaxHistogramsPerRequest {
+				return pipeline.SeriesRecord{}, false, "", errors.New("histograms limit exceeded")
+			}
+			sumBits, ts, startTS, err := decodeHistogram(hb, true)
+			if err != nil {
+				return pipeline.SeriesRecord{}, false, "", err
+			}
+			rec.HistogramCount++
+			stale := sumBits == StaleNaNBits
+			recordObservation(&rec, ts, stale)
+			if !stale && startTS == 0 {
+				hasNonStaleHistWithoutST = true
+			}
+
+		case 4: // repeated Exemplar exemplars
+			if typ != protowire.BytesType {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed exemplar wire type")
+			}
+			eb, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed exemplar field")
+			}
+			b = b[m:]
+			totals.exemplars++
+			if totals.exemplars > config.MaxExemplarsPerRequest {
+				return pipeline.SeriesRecord{}, false, "", errors.New("exemplars limit exceeded")
+			}
+			if err := skipSubmessage(eb); err != nil {
+				return pipeline.SeriesRecord{}, false, "", err
+			}
+			rec.ExemplarCount++
+
+		case 5: // Metadata metadata
+			if typ != protowire.BytesType {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed metadata wire type")
+			}
+			mb, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed metadata field")
+			}
+			b = b[m:]
+			totals.metadata++
+			if totals.metadata > config.MaxMetadataPerRequest {
+				return pipeline.SeriesRecord{}, false, "", errors.New("metadata limit exceeded")
+			}
+			metaSeen = true
+			if err := decodePRW2Metadata(mb, len(symbols), &metaType, &helpRef, &helpRefSet, &unitRef, &unitRefSet); err != nil {
+				return pipeline.SeriesRecord{}, false, "", err
+			}
+
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return pipeline.SeriesRecord{}, false, "", errors.New("malformed timeseries field")
+			}
+			b = b[m:]
+		}
+	}
+
+	// Whole-batch structural invariant: labels_refs length must be even.
+	if hasPendingRef {
+		return pipeline.SeriesRecord{}, false, "", errors.New("odd labels_refs length")
+	}
+
+	// Per-series validation (partial-write semantics).
+	if invalidReason == "" {
+		switch {
+		case !hasMetricName:
+			markInvalid("missing_metric_name")
+		case rec.SampleCount == 0 && rec.HistogramCount == 0 && rec.ExemplarCount == 0:
+			markInvalid("empty_series")
+		case rec.SampleCount > 0 && rec.HistogramCount > 0:
+			markInvalid("samples_and_histograms_mutually_exclusive")
+		case mode == PRW2ModeStateless || mode == PRW2ModeStatelessST:
+			switch {
+			case rec.SampleCount == 0 && rec.HistogramCount == 0:
+				markInvalid("exemplar_only_disallowed")
+			case metaType == pipeline.MetricTypeUnknown:
+				markInvalid("missing_metadata_type")
+			case (metaType == pipeline.MetricTypeHistogram || metaType == pipeline.MetricTypeGaugeHistogram) && rec.SampleCount > 0:
+				markInvalid("histogram_requires_native_samples")
+			case mode == PRW2ModeStatelessST && requiresStartTimestamp(metaType, metricName) && (hasNonStaleSampleWithoutST || hasNonStaleHistWithoutST):
+				markInvalid("missing_start_timestamp")
+			}
+		}
+	}
+
+	if invalidReason != "" {
+		return pipeline.SeriesRecord{}, false, invalidReason, nil
+	}
+
+	rec.Labels = labels
+	if metaSeen {
+		var help, unit string
+		if helpRefSet {
+			help = symbols[helpRef]
+		}
+		if unitRefSet {
+			unit = symbols[unitRef]
+		}
+		rec.Metadata = &pipeline.MetricMetadata{
+			FamilyName: metricName,
+			Type:       metaType,
+			Help:       scrubAndTruncate(help, scrubber, config.MaxHelpBytes),
+			Unit:       scrubAndTruncate(unit, scrubber, config.MaxUnitBytes),
+		}
+	}
+	return rec, true, "", nil
+}
+
+func decodePRW2Metadata(
+	mb []byte,
+	symbolCount int,
+	metaType *pipeline.MetricType,
+	helpRef *int,
+	helpRefSet *bool,
+	unitRef *int,
+	unitRefSet *bool,
+) error {
+	b := mb
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return errors.New("malformed metadata wire data")
+		}
+		b = b[n:]
+
+		switch num {
+		case 1: // MetricType type
+			if typ != protowire.VarintType {
+				return errors.New("malformed metadata type wire type")
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return errors.New("malformed metadata type")
+			}
+			b = b[m:]
+			*metaType = mapMetricType(v)
+
+		case 3: // uint32 help_ref
+			if typ != protowire.VarintType {
+				return errors.New("malformed metadata help_ref wire type")
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return errors.New("malformed metadata help_ref")
+			}
+			b = b[m:]
+			idx, ok := symbolIndex(v, symbolCount)
+			if !ok {
+				return errors.New("symbol index out of range")
+			}
+			*helpRef = idx
+			*helpRefSet = true
+
+		case 4: // uint32 unit_ref
+			if typ != protowire.VarintType {
+				return errors.New("malformed metadata unit_ref wire type")
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return errors.New("malformed metadata unit_ref")
+			}
+			b = b[m:]
+			idx, ok := symbolIndex(v, symbolCount)
+			if !ok {
+				return errors.New("symbol index out of range")
+			}
+			*unitRef = idx
+			*unitRefSet = true
+
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return errors.New("malformed metadata field")
+			}
+			b = b[m:]
+		}
+	}
+	return nil
+}
+
+// --- Shared PRW 2.0 / PRW 1.0 wire helpers ---
+
+func decodeSample(sb []byte, readStartTS bool) (valBits uint64, ts int64, startTS int64, err error) {
+	b := sb
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, 0, 0, errors.New("malformed sample wire data")
+		}
+		b = b[n:]
+
+		switch num {
+		case 1: // double value
+			if typ != protowire.Fixed64Type {
+				return 0, 0, 0, errors.New("malformed sample value wire type")
+			}
+			v, m := protowire.ConsumeFixed64(b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed sample value")
+			}
+			b = b[m:]
+			valBits = v
+
+		case 2: // int64 timestamp
+			if typ != protowire.VarintType {
+				return 0, 0, 0, errors.New("malformed sample timestamp wire type")
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed sample timestamp")
+			}
+			b = b[m:]
+			ts = varintToInt64(v)
+
+		case 3: // int64 start_timestamp (PRW 2.0 only)
+			if readStartTS {
+				if typ != protowire.VarintType {
+					return 0, 0, 0, errors.New("malformed sample start_timestamp wire type")
+				}
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 {
+					return 0, 0, 0, errors.New("malformed sample start_timestamp")
+				}
+				b = b[m:]
+				startTS = varintToInt64(v)
+			} else {
+				m := protowire.ConsumeFieldValue(num, typ, b)
+				if m < 0 {
+					return 0, 0, 0, errors.New("malformed sample field")
+				}
+				b = b[m:]
+			}
+
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed sample field")
+			}
+			b = b[m:]
+		}
+	}
+	return valBits, ts, startTS, nil
+}
+
+func decodeHistogram(hb []byte, readStartTS bool) (sumBits uint64, ts int64, startTS int64, err error) {
+	b := hb
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, 0, 0, errors.New("malformed histogram wire data")
+		}
+		b = b[n:]
+
+		switch num {
+		case 3: // double sum
+			if typ != protowire.Fixed64Type {
+				return 0, 0, 0, errors.New("malformed histogram sum wire type")
+			}
+			v, m := protowire.ConsumeFixed64(b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed histogram sum")
+			}
+			b = b[m:]
+			sumBits = v
+
+		case 15: // int64 timestamp
+			if typ != protowire.VarintType {
+				return 0, 0, 0, errors.New("malformed histogram timestamp wire type")
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed histogram timestamp")
+			}
+			b = b[m:]
+			ts = varintToInt64(v)
+
+		case 17: // int64 start_timestamp (PRW 2.0 only)
+			if readStartTS {
+				if typ != protowire.VarintType {
+					return 0, 0, 0, errors.New("malformed histogram start_timestamp wire type")
+				}
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 {
+					return 0, 0, 0, errors.New("malformed histogram start_timestamp")
+				}
+				b = b[m:]
+				startTS = varintToInt64(v)
+			} else {
+				m := protowire.ConsumeFieldValue(num, typ, b)
+				if m < 0 {
+					return 0, 0, 0, errors.New("malformed histogram field")
+				}
+				b = b[m:]
+			}
+
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return 0, 0, 0, errors.New("malformed histogram field")
+			}
+			b = b[m:]
+		}
+	}
+	return sumBits, ts, startTS, nil
+}
+
+func skipSubmessage(raw []byte) error {
+	b := raw
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return errors.New("malformed nested protobuf wire data")
+		}
+		b = b[n:]
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			return errors.New("malformed nested protobuf field")
+		}
+		b = b[m:]
+	}
+	return nil
+}
+
+func recordObservation(rec *pipeline.SeriesRecord, ts int64, stale bool) {
+	if !rec.HasTimestamp {
+		rec.HasTimestamp = true
+		rec.MinTimestampMs = ts
+		rec.MaxTimestampMs = ts
+	} else {
+		if ts < rec.MinTimestampMs {
+			rec.MinTimestampMs = ts
+		}
+		switch {
+		case ts < rec.MaxTimestampMs:
+			rec.OutOfOrderCount++
+		case ts == rec.MaxTimestampMs:
+			rec.DuplicateTimestampCount++
+		default:
+			rec.MaxTimestampMs = ts
+		}
+	}
+	if stale {
+		rec.LastIsStale = true
+	} else {
+		rec.HasNonStale = true
+		rec.LastIsStale = false
+	}
+}
+
+func validateLabelPair(name, val, prevName string, hasPrev bool) string {
+	if name == "" || val == "" {
+		return "empty_label"
+	}
+	if len(name) > config.MaxLabelNameBytes || len(val) > config.MaxLabelValueBytes {
+		return "label_size_exceeded"
+	}
+	if !utf8.ValidString(name) || !utf8.ValidString(val) {
+		return "invalid_utf8_label"
+	}
+	if hasPrev && name <= prevName {
+		return "unsorted_or_duplicate_labels"
+	}
+	return ""
+}
+
+func requiresStartTimestamp(mt pipeline.MetricType, metricName string) bool {
+	switch mt {
+	case pipeline.MetricTypeCounter, pipeline.MetricTypeHistogram:
+		return true
+	case pipeline.MetricTypeSummary:
+		return strings.HasSuffix(metricName, "_sum") || strings.HasSuffix(metricName, "_count")
+	default:
+		return false
+	}
+}
+
+func mapMetricType(v uint64) pipeline.MetricType {
+	switch v {
+	case 1:
+		return pipeline.MetricTypeCounter
+	case 2:
+		return pipeline.MetricTypeGauge
+	case 3:
+		return pipeline.MetricTypeHistogram
+	case 4:
+		return pipeline.MetricTypeGaugeHistogram
+	case 5:
+		return pipeline.MetricTypeSummary
+	case 6:
+		return pipeline.MetricTypeInfo
+	case 7:
+		return pipeline.MetricTypeStateset
+	default:
+		return pipeline.MetricTypeUnknown
+	}
+}
+
+// symbolIndex safely bounds-checks a protobuf uint32 symbol table reference
+// against symbolCount (which is itself bounded by config.MaxSymbols).
+func symbolIndex(v uint64, symbolCount int) (int, bool) {
+	if symbolCount <= 0 || v >= config.MaxSymbols {
+		return 0, false
+	}
+	idx := int(v)
+	if idx >= symbolCount {
+		return 0, false
+	}
+	return idx, true
+}
+
+// varintToInt64 reinterprets a 64-bit two's-complement protobuf varint as int64
+// with explicit range guards.
+func varintToInt64(v uint64) int64 {
+	if v <= math.MaxInt64 {
+		return int64(v)
+	}
+	inv := ^v
+	if inv <= math.MaxInt64 {
+		return -int64(inv) - 1
+	}
+	return 0
+}
+
+func scrubAndTruncate(s string, scrubber SecretScrubber, maxBytes int) string {
+	if s == "" {
+		return ""
+	}
+	if scrubber != nil {
+		s = scrubber(s)
+	}
+	return truncateUTF8(s, maxBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
