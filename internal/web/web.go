@@ -19,20 +19,50 @@ import (
 
 // ContentSecurityPolicy is the strict CSP applied across all UI, probe, and
 // API responses without 'unsafe-inline'.
-const ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+const ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 const immutableCacheControl = "public, max-age=31536000, immutable"
 
-//go:embed index.html.tmpl login.html.tmpl assets/app.css assets/app.js
+// Embed templates and routed static assets only. Licence texts
+// (vendor/uPlot.LICENSE, fonts/HankenGrotesk.OFL.txt, fonts/JetBrainsMono.OFL.txt)
+// remain on disk for container/release packaging and are intentionally never
+// embedded or routed over HTTP.
+//
+//go:embed index.html.tmpl login.html.tmpl assets/app.css assets/app.js assets/charts.js assets/vendor/uplot.min.css assets/vendor/uplot.iife.min.js assets/fonts/*.woff2
 var embeddedFiles embed.FS
 
+type staticAsset struct {
+	route       string
+	embedPath   string
+	contentType string
+	body        []byte
+}
+
 var (
-	indexTmpl  = template.Must(template.ParseFS(embeddedFiles, "index.html.tmpl"))
-	loginTmpl  = template.Must(template.ParseFS(embeddedFiles, "login.html.tmpl"))
-	appCSSBody = mustReadEmbedded("assets/app.css")
-	appJSBody  = mustReadEmbedded("assets/app.js")
-	assetHash  = computeAssetHash(appCSSBody, appJSBody)
+	indexTmpl    = template.Must(template.ParseFS(embeddedFiles, "index.html.tmpl"))
+	loginTmpl    = template.Must(template.ParseFS(embeddedFiles, "login.html.tmpl"))
+	appCSSBody   = mustReadEmbedded("assets/app.css")
+	appJSBody    = mustReadEmbedded("assets/app.js")
+	staticAssets = []staticAsset{
+		{route: "/assets/app.css", embedPath: "assets/app.css", contentType: "text/css; charset=utf-8", body: appCSSBody},
+		{route: "/assets/app.js", embedPath: "assets/app.js", contentType: "text/javascript; charset=utf-8", body: appJSBody},
+		{route: "/assets/vendor/uplot.min.css", embedPath: "assets/vendor/uplot.min.css", contentType: "text/css; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.min.css")},
+		{route: "/assets/vendor/uplot.iife.min.js", embedPath: "assets/vendor/uplot.iife.min.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.iife.min.js")},
+		{route: "/assets/charts.js", embedPath: "assets/charts.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/charts.js")},
+		{route: "/assets/fonts/HankenGrotesk-Variable.woff2", embedPath: "assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
+		{route: "/assets/fonts/JetBrainsMono-Regular.woff2", embedPath: "assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
+		{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", embedPath: "assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
+	}
+	assetHash = computeStaticAssetsHash(staticAssets)
 )
+
+func computeStaticAssetsHash(assets []staticAsset) string {
+	parts := make([][]byte, len(assets))
+	for i, a := range assets {
+		parts[i] = a.body
+	}
+	return computeAssetHash(parts...)
+}
 
 func mustReadEmbedded(name string) []byte {
 	b, err := embeddedFiles.ReadFile(name)
@@ -67,14 +97,16 @@ type Options struct {
 }
 
 // NewHandler returns the HTTP handler for the embedded web UI and its static
-// assets (/assets/app.css and /assets/app.js). Probes (/healthz and /readyz)
-// are served by internal/selfobs, and callers wrap the top-level router with
+// assets (/assets/app.css, /assets/app.js, /assets/charts.js, vendored uPlot
+// CSS/JS, and self-hosted .woff2 fonts). Probes (/healthz and /readyz) are
+// served by internal/selfobs, and callers wrap the top-level router with
 // SecurityHeaders.
 func NewHandler(opts Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", handleIndex(opts))
-	mux.HandleFunc("GET /assets/app.css", handleStaticAsset("text/css; charset=utf-8", appCSSBody))
-	mux.HandleFunc("GET /assets/app.js", handleStaticAsset("text/javascript; charset=utf-8", appJSBody))
+	for _, asset := range staticAssets {
+		mux.HandleFunc("GET "+asset.route, handleStaticAsset(asset.contentType, asset.body))
+	}
 	return mux
 }
 

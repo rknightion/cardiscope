@@ -22,7 +22,10 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c86
 COPY --from=build /out/cardiscope /usr/local/bin/cardiscope
 COPY --from=build --chown=65532:65532 /out/data /var/lib/cardiscope
 COPY --from=build /src/LICENSE /licenses/LICENSE
-LABEL org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=build /src/internal/web/assets/vendor/uPlot.LICENSE /licenses/uPlot.LICENSE
+COPY --from=build /src/internal/web/assets/fonts/HankenGrotesk.OFL.txt /licenses/HankenGrotesk.OFL.txt
+COPY --from=build /src/internal/web/assets/fonts/JetBrainsMono.OFL.txt /licenses/JetBrainsMono.OFL.txt
+LABEL org.opencontainers.image.licenses="Apache-2.0 AND MIT AND OFL-1.1"
 USER 65532:65532
 EXPOSE 8080
 # For 512 MiB containers, set GOMEMLIMIT=400MiB so the Go runtime stays within

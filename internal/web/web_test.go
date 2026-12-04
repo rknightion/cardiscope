@@ -4,7 +4,11 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +21,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/rules"
 )
 
-const wantStrictCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+const wantStrictCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func TestSecurityHeaders(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -43,8 +47,14 @@ func TestSecurityHeaders(t *testing.T) {
 			t.Errorf("%s = %q, want %q", k, got, want)
 		}
 	}
-	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "unsafe-inline") {
-		t.Error("CSP must not allow unsafe-inline")
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "font-src 'self'") {
+		t.Errorf("CSP %q must include font-src 'self'", csp)
+	}
+	for _, forbidden := range []string{"unsafe-inline", "unsafe-eval", "http:", "https:"} {
+		if strings.Contains(csp, forbidden) {
+			t.Errorf("CSP must not contain %q: %q", forbidden, csp)
+		}
 	}
 }
 
@@ -216,7 +226,7 @@ func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 			t.Errorf("login view missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{`metrics-tbody`, `rules-list`, `session: default`, `198.51.100.10:8080`, `<style`} {
+	for _, forbidden := range []string{`metrics-tbody`, `rules-list`, `session: default`, `198.51.100.10:8080`, `<style`, `uplot`, `charts.js`} {
 		if strings.Contains(strings.ToLower(loginBody), strings.ToLower(forbidden)) {
 			t.Errorf("login view must not contain %q", forbidden)
 		}
@@ -2866,4 +2876,319 @@ async function runScenario(hist) {
 	if res.RecoveredEmpty.StatHistory != "0s / 1h" || res.RecoveredEmpty.StatHistorySub != "0 B / 1.00 GiB" {
 		t.Errorf("recoveredEmpty: stat = (%q, %q), want (%q, %q)", res.RecoveredEmpty.StatHistory, res.RecoveredEmpty.StatHistorySub, "0s / 1h", "0 B / 1.00 GiB")
 	}
+}
+
+func TestVendoredAssetsAndFontsRouting(t *testing.T) {
+	// Serve unauthenticated (AuthChecker returns false) to confirm static vendor
+	// and font assets remain loadable alongside login.html.tmpl under strict CSP.
+	h := SecurityHeaders(NewHandler(Options{
+		ListenAddr:  "127.0.0.1:8080",
+		AuthChecker: func(*http.Request) bool { return false },
+	}))
+
+	routed := []struct {
+		path        string
+		contentType string
+		magic       []byte
+	}{
+		{"/assets/vendor/uplot.min.css", "text/css; charset=utf-8", nil},
+		{"/assets/vendor/uplot.iife.min.js", "text/javascript; charset=utf-8", nil},
+		{"/assets/charts.js", "text/javascript; charset=utf-8", nil},
+		{"/assets/fonts/HankenGrotesk-Variable.woff2", "font/woff2", []byte("wOF2")},
+		{"/assets/fonts/JetBrainsMono-Regular.woff2", "font/woff2", []byte("wOF2")},
+		{"/assets/fonts/JetBrainsMono-SemiBold.woff2", "font/woff2", []byte("wOF2")},
+	}
+
+	var routedBodies [][]byte
+	for _, tc := range routed {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != tc.contentType {
+			t.Errorf("GET %s Content-Type = %q, want %q", tc.path, got, tc.contentType)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != immutableCacheControl {
+			t.Errorf("GET %s Cache-Control = %q, want %q", tc.path, got, immutableCacheControl)
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantStrictCSP {
+			t.Errorf("GET %s CSP = %q, want %q", tc.path, got, wantStrictCSP)
+		}
+		body := rec.Body.Bytes()
+		if len(body) == 0 {
+			t.Errorf("GET %s returned empty body", tc.path)
+		}
+		if len(tc.magic) > 0 && !bytes.HasPrefix(body, tc.magic) {
+			t.Errorf("GET %s body does not start with expected magic %q", tc.path, tc.magic)
+		}
+		routedBodies = append(routedBodies, body)
+	}
+
+	// Verify assetHash covers all routed assets: app.css + app.js + every vendor/chart/font route.
+	allBodies := make([][]byte, 0, 2+len(routedBodies))
+	allBodies = append(allBodies, appCSSBody, appJSBody)
+	allBodies = append(allBodies, routedBodies...)
+	wantHash := computeAssetHash(allBodies...)
+	if assetHash != wantHash {
+		t.Errorf("assetHash = %q, want %q computed over all routed assets", assetHash, wantHash)
+	}
+
+	// Licence files, directory roots, and path traversal attempts must never be served.
+	unrouted := []string{
+		"/assets/vendor/uPlot.LICENSE",
+		"/assets/fonts/HankenGrotesk.OFL.txt",
+		"/assets/fonts/JetBrainsMono.OFL.txt",
+		"/assets/vendor/",
+		"/assets/fonts/",
+		"/assets/vendor/..%2FuPlot.LICENSE",
+		"/assets/fonts/..%2Fvendor%2FuPlot.LICENSE",
+		"/assets/fonts/%2e%2e/%2e%2e/web.go",
+		"/assets/vendor/..%2F..%2Fweb.go",
+		"/assets/fonts/../vendor/uPlot.LICENSE",
+	}
+	for _, path := range unrouted {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code == http.StatusMovedPermanently || rec.Code == http.StatusTemporaryRedirect {
+			// Follow ServeMux canonicalisation redirect once and confirm the target is 404.
+			loc := rec.Header().Get("Location")
+			rec2 := httptest.NewRecorder()
+			h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, loc, nil))
+			if rec2.Code != http.StatusNotFound {
+				t.Errorf("GET %s -> %s status = %d, want 404", path, loc, rec2.Code)
+			}
+			continue
+		}
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want 404", path, rec.Code)
+		}
+	}
+
+	// app.css must declare self-hosted @font-face rules with font-display: swap and zero external URLs.
+	cssRec := httptest.NewRecorder()
+	h.ServeHTTP(cssRec, httptest.NewRequest(http.MethodGet, "/assets/app.css", nil))
+	if cssRec.Code != http.StatusOK {
+		t.Fatalf("GET /assets/app.css status = %d, want 200", cssRec.Code)
+	}
+	css := cssRec.Body.String()
+	for _, want := range []string{
+		`@font-face`,
+		`font-family: "Hanken Grotesk"`,
+		`font-family: "JetBrains Mono"`,
+		`font-display: swap`,
+		`/assets/fonts/HankenGrotesk-Variable.woff2`,
+		`/assets/fonts/JetBrainsMono-Regular.woff2`,
+		`/assets/fonts/JetBrainsMono-SemiBold.woff2`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "http://", "https://"} {
+		if strings.Contains(strings.ToLower(css), forbidden) {
+			t.Errorf("app.css must not reference external URL %q", forbidden)
+		}
+	}
+}
+
+func TestVendoredAssetChecksums(t *testing.T) {
+	// Pinned upstream provenance and exact SHA-256 digests for all vendored charting,
+	// font, and licence files. Any upstream bump must update both the URL and digest here.
+	assets := []struct {
+		path      string
+		sourceURL string
+		wantBytes int
+		wantSHA   string
+		embedded  bool
+	}{
+		{
+			path:      "assets/vendor/uplot.iife.min.js",
+			sourceURL: "https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/dist/uPlot.iife.min.js",
+			wantBytes: 51081,
+			wantSHA:   "19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f",
+			embedded:  true,
+		},
+		{
+			path:      "assets/vendor/uplot.min.css",
+			sourceURL: "https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/dist/uPlot.min.css",
+			wantBytes: 1857,
+			wantSHA:   "df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04",
+			embedded:  true,
+		},
+		{
+			path:      "assets/vendor/uPlot.LICENSE",
+			sourceURL: "https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/LICENSE",
+			wantBytes: 1078,
+			wantSHA:   "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd",
+			embedded:  false,
+		},
+		{
+			path:      "assets/fonts/HankenGrotesk-Variable.woff2",
+			sourceURL: "https://raw.githubusercontent.com/marcologous/hanken-grotesk/eff37d18946b018ad239cf5fd3992db5d19b82a0/fonts/webfonts/HankenGrotesk%5Bwght%5D.woff2",
+			wantBytes: 62244,
+			wantSHA:   "170db667e22d3d138440de92431b2a4c7695ad06bef89354e59b25b4114dd7eb",
+			embedded:  true,
+		},
+		{
+			path:      "assets/fonts/HankenGrotesk.OFL.txt",
+			sourceURL: "https://raw.githubusercontent.com/marcologous/hanken-grotesk/eff37d18946b018ad239cf5fd3992db5d19b82a0/OFL.txt",
+			wantBytes: 4402,
+			wantSHA:   "e02ccb89a86839b22feff7872ff5cc355cc0f58318d29eee20e2cf83a612f16d",
+			embedded:  false,
+		},
+		{
+			path:      "assets/fonts/JetBrainsMono-Regular.woff2",
+			sourceURL: "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9/fonts/webfonts/JetBrainsMono-Regular.woff2",
+			wantBytes: 92164,
+			wantSHA:   "a9cb1cd82332b23a47e3a1239d25d13c86d16c4220695e34b243effa999f45f2",
+			embedded:  true,
+		},
+		{
+			path:      "assets/fonts/JetBrainsMono-SemiBold.woff2",
+			sourceURL: "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9/fonts/webfonts/JetBrainsMono-SemiBold.woff2",
+			wantBytes: 94472,
+			wantSHA:   "918edad542a1da608fd2ba8daebaff9ac802309103fe760eed465b8b4e47faf1",
+			embedded:  true,
+		},
+		{
+			path:      "assets/fonts/JetBrainsMono.OFL.txt",
+			sourceURL: "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9/OFL.txt",
+			wantBytes: 4399,
+			wantSHA:   "30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad",
+			embedded:  false,
+		},
+	}
+
+	for _, tc := range assets {
+		t.Run(tc.path, func(t *testing.T) {
+			var (
+				data []byte
+				err  error
+			)
+			if tc.embedded {
+				data, err = embeddedFiles.ReadFile(tc.path)
+				if err != nil {
+					t.Fatalf("embeddedFiles.ReadFile(%q) error = %v (source %s)", tc.path, err, tc.sourceURL)
+				}
+			} else {
+				if _, embedErr := embeddedFiles.ReadFile(tc.path); !errors.Is(embedErr, fs.ErrNotExist) {
+					t.Errorf("licence file %q must not be embedded in embeddedFiles, got err = %v", tc.path, embedErr)
+				}
+				data, err = os.ReadFile(tc.path)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) error = %v (source %s)", tc.path, err, tc.sourceURL)
+				}
+			}
+			if len(data) != tc.wantBytes {
+				t.Errorf("%s size = %d B, want %d B (source %s)", tc.path, len(data), tc.wantBytes, tc.sourceURL)
+			}
+			sum := sha256.Sum256(data)
+			gotSHA := hex.EncodeToString(sum[:])
+			if gotSHA != tc.wantSHA {
+				t.Errorf("%s sha256 = %s, want %s (source %s)", tc.path, gotSHA, tc.wantSHA, tc.sourceURL)
+			}
+		})
+	}
+}
+
+func scanJSForCSPViolations(src string) []string {
+	type pattern struct {
+		name string
+		re   *regexp.Regexp
+	}
+	banned := []pattern{
+		{name: `setAttribute("style"`, re: regexp.MustCompile(`setAttribute\(\s*["']style["']`)},
+		{name: `cssText`, re: regexp.MustCompile(`\bcssText\b`)},
+		{name: `<style`, re: regexp.MustCompile(`(?i)<style\b`)},
+		{name: `innerHTML`, re: regexp.MustCompile(`\binnerHTML\b`)},
+		{name: `outerHTML`, re: regexp.MustCompile(`\bouterHTML\b`)},
+		{name: `eval(`, re: regexp.MustCompile(`\beval\s*\(`)},
+		{name: `new Function`, re: regexp.MustCompile(`\bnew\s+Function\b`)},
+	}
+	var hits []string
+	for _, p := range banned {
+		if p.re.MatchString(src) {
+			hits = append(hits, p.name)
+		}
+	}
+	return hits
+}
+
+func TestVendoredJSStaticCSPAudit(t *testing.T) {
+	t.Run("scanner_catches_banned_patterns", func(t *testing.T) {
+		samples := []struct {
+			name string
+			src  string
+			want string
+		}{
+			{"setAttribute_double", `el.setAttribute("style", "display:none")`, `setAttribute("style"`},
+			{"setAttribute_single", `el.setAttribute('style', 'display:none')`, `setAttribute("style"`},
+			{"cssText", `el.style.cssText = "display:none"`, `cssText`},
+			{"style_tag", `const s = "<STYLE>.x{}</STYLE>"`, `<style`},
+			{"innerHTML", `el.innerHTML = "<p>x</p>"`, `innerHTML`},
+			{"outerHTML", `el.outerHTML = "<p>x</p>"`, `outerHTML`},
+			{"eval", `eval("1+1")`, `eval(`},
+			{"new_Function", `new Function("return 1")`, `new Function`},
+		}
+		for _, tc := range samples {
+			hits := scanJSForCSPViolations(tc.src)
+			if len(hits) == 0 || hits[0] != tc.want {
+				t.Errorf("%s: scanJSForCSPViolations(%q) = %v, want [%s]", tc.name, tc.src, hits, tc.want)
+			}
+		}
+	})
+
+	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:8080"}))
+	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js"} {
+		t.Run(route, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", route, rec.Code)
+			}
+			body := rec.Body.String()
+			if len(body) == 0 {
+				t.Fatalf("GET %s returned empty body", route)
+			}
+			if hits := scanJSForCSPViolations(body); len(hits) > 0 {
+				t.Errorf("%s failed static CSP audit with banned patterns: %v", route, hits)
+			}
+		})
+	}
+
+	t.Run("charts_js_strict_mode_executes_in_vm", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/charts.js", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /assets/charts.js status = %d, want 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"use strict"`) {
+			t.Error("charts.js must enable strict mode")
+		}
+		nodeBin, err := exec.LookPath("node")
+		if err != nil {
+			if os.Getenv("CI") == "true" {
+				t.Fatalf("node binary is required in CI for charts.js check: %v", err)
+			}
+			t.Skipf("node binary not found on PATH: %v", err)
+		}
+		const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(0, "utf8");
+const win = {};
+const ctx = vm.createContext({ window: win, Object });
+vm.runInContext(code, ctx);
+if (!win.CardiscopeCharts || typeof win.CardiscopeCharts !== "object") {
+  throw new Error("expected window.CardiscopeCharts object");
+}
+`
+		cmd := exec.Command(nodeBin, "-e", harness)
+		cmd.Stdin = strings.NewReader(body)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("charts.js vm execution failed: %v\n%s", err, string(out))
+		}
+	})
 }
