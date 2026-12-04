@@ -731,19 +731,49 @@ func New(opts Options) *Catalogue {
 // deletion, bounded caps with HLL overflow routing, and PRW 1.0 family
 // metadata backfill.
 func (c *Catalogue) Record(ctx context.Context, eval pipeline.EvaluatedBatch, fwd pipeline.ForwardResult) (pipeline.RecordResult, error) {
+	res, _, err := c.record(ctx, eval, fwd, false)
+	return res, err
+}
+
+// RecordWithAdmissions executes the exact Record path and returns an
+// additional admitted slice parallel to eval.Input.Series (nil when
+// eval.Input is nil, empty, or an error is returned). All Catalogue locks are
+// released before returning.
+//
+// admitted[i] is true when series i is captured (inserted or updated) in the
+// catalogue, when an existing captured series receives a StaleNaN deletion, or
+// when an unseen short-lived [sample, StaleNaN] series (HasNonStale &&
+// LastIsStale) is recorded while the catalogue is not at cap_reached.
+// admitted[i] is false when label normalisation fails, when the series routes
+// to HLL overflow, or when an unseen stale-only (!HasNonStale && LastIsStale)
+// series arrives.
+func (c *Catalogue) RecordWithAdmissions(
+	ctx context.Context,
+	eval pipeline.EvaluatedBatch,
+	fwd pipeline.ForwardResult,
+) (pipeline.RecordResult, []bool, error) {
+	return c.record(ctx, eval, fwd, true)
+}
+
+func (c *Catalogue) record(
+	ctx context.Context,
+	eval pipeline.EvaluatedBatch,
+	fwd pipeline.ForwardResult,
+	trackAdmissions bool,
+) (pipeline.RecordResult, []bool, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return pipeline.RecordResult{}, ctx.Err()
+		return pipeline.RecordResult{}, nil, ctx.Err()
 	}
 
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
-		return pipeline.RecordResult{}, ErrClosed
+		return pipeline.RecordResult{}, nil, ErrClosed
 	}
 
 	batch := eval.Input
 	if batch == nil {
-		return pipeline.RecordResult{}, nil
+		return pipeline.RecordResult{}, nil, nil
 	}
 
 	now := batch.ReceivedAt
@@ -764,10 +794,14 @@ func (c *Catalogue) Record(ctx context.Context, eval pipeline.EvaluatedBatch, fw
 
 	var (
 		res             pipeline.RecordResult
+		admitted        []bool
 		commitDPM       = fwd.Accepted
 		commitAnomalies = fwd.Accepted || !fwd.Retryable
 		recordedAnyData bool
 	)
+	if trackAdmissions && len(batch.Series) > 0 {
+		admitted = make([]bool, len(batch.Series))
+	}
 
 	for i := range batch.Series {
 		rec := &batch.Series[i]
@@ -780,12 +814,15 @@ func (c *Catalogue) Record(ctx context.Context, eval pipeline.EvaluatedBatch, fw
 			continue
 		}
 
-		overflowed, touched := c.recordSeries(rec, labels, metricName, now, commitDPM, commitAnomalies)
+		overflowed, touched, seriesAdmitted := c.recordSeries(rec, labels, metricName, now, commitDPM, commitAnomalies)
 		if overflowed {
 			res.SeriesOverflowed++
 		}
 		if touched {
 			recordedAnyData = true
+		}
+		if admitted != nil {
+			admitted[i] = seriesAdmitted
 		}
 	}
 
@@ -793,7 +830,34 @@ func (c *Catalogue) Record(ctx context.Context, eval pipeline.EvaluatedBatch, fw
 		c.noteIngestTime(now, batch.Protocol)
 	}
 
-	return res, nil
+	return res, admitted, nil
+}
+
+// HasSeries reports whether a series with the exact label set is currently
+// active in the catalogue. Input labels are normalised identically to Record
+// (sorted and deduplicated by label name, requiring a non-empty __name__).
+func (c *Catalogue) HasSeries(labels []pipeline.LabelPair) bool {
+	if c == nil {
+		return false
+	}
+	norm, _, ok := normaliseLabels(labels)
+	if !ok {
+		return false
+	}
+
+	c.purgeMu.RLock()
+	if c.closed {
+		c.purgeMu.RUnlock()
+		return false
+	}
+
+	hash := hashLabels(c.seed, norm)
+	shard := &c.shards[hash>>60]
+	shard.mu.RLock()
+	found := c.findInShardLocked(shard, hash, norm) != nil
+	shard.mu.RUnlock()
+	c.purgeMu.RUnlock()
+	return found
 }
 
 func (c *Catalogue) noteIngestTime(at time.Time, proto pipeline.Protocol) {
@@ -821,6 +885,13 @@ func (c *Catalogue) noteCapReached(reason string) {
 	c.capReached = true
 	c.capReason = reason
 	c.stateMu.Unlock()
+}
+
+func (c *Catalogue) isCapReached() bool {
+	c.stateMu.Lock()
+	reached := c.capReached
+	c.stateMu.Unlock()
+	return reached
 }
 
 func normaliseLabels(in []pipeline.LabelPair) ([]pipeline.LabelPair, string, bool) {
@@ -893,7 +964,7 @@ func (c *Catalogue) recordSeries(
 	now time.Time,
 	commitDPM bool,
 	commitAnomalies bool,
-) (overflowed bool, touched bool) {
+) (overflowed bool, touched bool, admitted bool) {
 	hash := hashLabels(c.seed, labels)
 	nowNano := now.UnixNano()
 	dpCount := uint64(rec.SampleCount) + uint64(rec.HistogramCount)
@@ -906,7 +977,7 @@ func (c *Catalogue) recordSeries(
 		if entry := c.findInShardLocked(shard, hash, labels); entry != nil {
 			c.updateExistingSeries(entry, rec, now, nowNano, dpCount, commitDPM, commitAnomalies)
 			shard.mu.RUnlock()
-			return false, true
+			return false, true, true
 		}
 		shard.mu.RUnlock()
 	}
@@ -922,11 +993,11 @@ func (c *Catalogue) recordSeries(
 			c.cleanupRemovedSeries(existing, now)
 			c.seriesSetGen.Add(1)
 			shard.mu.Unlock()
-			return false, true
+			return false, true, true
 		}
 		c.updateExistingSeries(existing, rec, now, nowNano, dpCount, commitDPM, commitAnomalies)
 		shard.mu.Unlock()
-		return false, true
+		return false, true, true
 	}
 
 	// Unseen series whose final observation is StaleNaN: never insert a series.
@@ -936,16 +1007,18 @@ func (c *Catalogue) recordSeries(
 	if rec.LastIsStale {
 		shard.mu.Unlock()
 		if !rec.HasNonStale {
-			return false, false
+			return false, false, false
 		}
-		return c.recordMixedUnseenStale(hash, metricName, rec, now, dpCount, commitDPM, commitAnomalies)
+		wasCapReached := c.isCapReached()
+		overflowed, touched = c.recordMixedUnseenStale(hash, metricName, rec, now, dpCount, commitDPM, commitAnomalies)
+		return overflowed, touched, !overflowed && !wasCapReached
 	}
 
 	// Check series cap BEFORE mutating valueTable or structural maps.
 	if !c.budget.series.tryAcquire(c.seriesQuota, 1) {
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonSeriesLimit, true, commitAnomalies)
-		return true, true
+		return true, true, false
 	}
 
 	pairCount := int64(len(labels))
@@ -953,7 +1026,7 @@ func (c *Catalogue) recordSeries(
 		c.budget.series.release(c.seriesQuota, 1)
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonLabelPairLimit, false, commitAnomalies)
-		return true, true
+		return true, true, false
 	}
 
 	// Reserve metric and label-name entries atomically before interning values.
@@ -963,7 +1036,7 @@ func (c *Catalogue) recordSeries(
 		c.budget.series.release(c.seriesQuota, 1)
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReason, false, commitAnomalies)
-		return true, true
+		return true, true, false
 	}
 
 	// Intern label values into the leaf-locked 16-shard valueTable.
@@ -979,7 +1052,7 @@ func (c *Catalogue) recordSeries(
 			c.budget.series.release(c.seriesQuota, 1)
 			shard.mu.Unlock()
 			c.handleOverflow(hash, metricName, rec, now, capReasonStringMemory, false, commitAnomalies)
-			return true, true
+			return true, true, false
 		}
 		pairs[i] = labelPairID{labelID: labelIDs[i], valueID: vid}
 	}
@@ -1029,7 +1102,7 @@ func (c *Catalogue) recordSeries(
 		}
 	}
 
-	return false, true
+	return false, true, true
 }
 
 func (c *Catalogue) updateExistingSeries(

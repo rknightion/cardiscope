@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2509,4 +2510,750 @@ func TestNewSeriesDPMAndHistogramBeforeShardUnlock(t *testing.T) {
 			t.Fatal("HasNativeHistogram = false, want true")
 		}
 	})
+}
+
+func TestRecordWithAdmissions(t *testing.T) {
+	t.Run("nil_empty_cancelled_and_closed", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute})
+		defer cat.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		res, admitted, err := cat.RecordWithAdmissions(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("cancelled_metric", 1000),
+		}), acceptedFwd())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got err=%v", err)
+		}
+		if res != (pipeline.RecordResult{}) || admitted != nil {
+			t.Fatalf("expected zero result and nil admitted on error, got res=%+v admitted=%v", res, admitted)
+		}
+
+		res, admitted, err = cat.RecordWithAdmissions(context.Background(), pipeline.EvaluatedBatch{}, acceptedFwd())
+		if err != nil || res != (pipeline.RecordResult{}) || admitted != nil {
+			t.Fatalf("expected zero/nil on nil Input, got res=%+v admitted=%v err=%v", res, admitted, err)
+		}
+
+		res, admitted, err = cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, nil, pipeline.MetricMetadata{
+			FamilyName: "meta_only_family",
+			Type:       pipeline.MetricTypeCounter,
+			Help:       "Metadata-only batch",
+		}), acceptedFwd())
+		if err != nil || res != (pipeline.RecordResult{}) || admitted != nil {
+			t.Fatalf("expected nil admitted on empty Series batch, got res=%+v admitted=%v err=%v", res, admitted, err)
+		}
+
+		cat.Close()
+		res, admitted, err = cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("after_close_metric", 1000),
+		}), acceptedFwd())
+		if !errors.Is(err, catalogue.ErrClosed) {
+			t.Fatalf("expected ErrClosed, got err=%v", err)
+		}
+		if res != (pipeline.RecordResult{}) || admitted != nil {
+			t.Fatalf("expected zero result and nil admitted after Close, got res=%+v admitted=%v", res, admitted)
+		}
+	})
+
+	t.Run("mixed_batch_normal_invalid_stale_and_short_lived", func(t *testing.T) {
+		budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+		cat := catalogue.New(catalogue.Options{
+			ActiveWindow: 20 * time.Minute,
+			Budget:       budget,
+		})
+		defer cat.Close()
+
+		existingLive := makeSeries("existing_live", 1000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		existingDel := makeSeries("existing_del", 1000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		_, seedAdmitted, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			existingLive, existingDel,
+		}), acceptedFwd())
+		if err != nil {
+			t.Fatalf("seed RecordWithAdmissions failed: %v", err)
+		}
+		if !slices.Equal(seedAdmitted, []bool{true, true}) {
+			t.Fatalf("seed admitted = %v, want [true true]", seedAdmitted)
+		}
+
+		sFresh := makeSeries("fresh_metric", 2000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		sUpdate := makeSeries("existing_live", 2000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		sMissingName := pipeline.SeriesRecord{
+			Labels:      []pipeline.LabelPair{{Name: "env", Value: "prod"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+		sEmptyLabels := pipeline.SeriesRecord{
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+		sEmptyName := pipeline.SeriesRecord{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: ""},
+				{Name: "env", Value: "prod"},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+		sUnseenStaleOnly := makeSeries("unseen_stale_only", 2000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		sUnseenStaleOnly.HasNonStale = false
+		sUnseenStaleOnly.LastIsStale = true
+
+		sDeleteExisting := makeSeries("existing_del", 2000, pipeline.LabelPair{Name: "env", Value: "prod"})
+		sDeleteExisting.HasNonStale = false
+		sDeleteExisting.LastIsStale = true
+
+		// Second StaleNaN for existing_del in the same batch arrives after deletion, so it is now unseen stale-only.
+		sDeleteExistingAgain := sDeleteExisting
+
+		sShortLived := makeSeries("short_lived_job", 2000, pipeline.LabelPair{Name: "job", Value: "cron"})
+		sShortLived.SampleCount = 2
+		sShortLived.HasNonStale = true
+		sShortLived.LastIsStale = true
+
+		sExemplarOnly := pipeline.SeriesRecord{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "exemplar_metric"},
+				{Name: "env", Value: "prod"},
+			},
+			ExemplarCount: 2,
+			HasNonStale:   true,
+		}
+
+		batch := makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+			sFresh,               // 0: new normal -> true
+			sUpdate,              // 1: existing update -> true
+			sMissingName,         // 2: missing __name__ -> false
+			sEmptyLabels,         // 3: empty labels -> false
+			sEmptyName,           // 4: empty __name__ -> false
+			sUnseenStaleOnly,     // 5: unseen stale-only -> false
+			sDeleteExisting,      // 6: existing StaleNaN delete -> true
+			sDeleteExistingAgain, // 7: repeated StaleNaN (now unseen stale-only) -> false
+			sShortLived,          // 8: short-lived unseen [sample, StaleNaN] when not at cap_reached -> true
+			sExemplarOnly,        // 9: exemplar-only normal -> true
+		})
+
+		res, admitted, err := cat.RecordWithAdmissions(context.Background(), batch, acceptedFwd())
+		if err != nil {
+			t.Fatalf("mixed RecordWithAdmissions failed: %v", err)
+		}
+		want := []bool{true, true, false, false, false, false, true, false, true, true}
+		if !slices.Equal(admitted, want) {
+			t.Fatalf("admitted = %v, want %v", admitted, want)
+		}
+		if res.SeriesOverflowed != 0 || res.SamplesRecorded != 10 || res.ExemplarsRecorded != 2 {
+			t.Fatalf("unexpected RecordResult: %+v", res)
+		}
+
+		// Verify Catalogue state matches admissions.
+		if !cat.HasSeries(sFresh.Labels) || !cat.HasSeries(sUpdate.Labels) || !cat.HasSeries(sExemplarOnly.Labels) {
+			t.Fatal("expected captured series to be present in HasSeries")
+		}
+		if cat.HasSeries(sDeleteExisting.Labels) {
+			t.Fatal("expected StaleNaN-deleted series to be absent from HasSeries")
+		}
+		if cat.HasSeries(sShortLived.Labels) {
+			t.Fatal("expected short-lived [sample, StaleNaN] series to be absent from active Catalogue")
+		}
+		if cat.HasSeries(sUnseenStaleOnly.Labels) {
+			t.Fatal("expected unseen stale-only series to be absent from Catalogue")
+		}
+		if sum := cat.Summary(baseTime.Add(10 * time.Second)); sum.CapturedSeries != 3 {
+			t.Fatalf("CapturedSeries = %d, want 3", sum.CapturedSeries)
+		}
+
+		// Verify all locks were released before RecordWithAdmissions returned by invoking Purge immediately.
+		cat.Purge()
+		if cat.HasSeries(sFresh.Labels) {
+			t.Fatal("expected Purge to clear series without deadlock")
+		}
+	})
+
+	t.Run("overflow_caps_and_short_lived_at_cap_reached", func(t *testing.T) {
+		t.Run("series_limit", func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxSeriesPerSession = 1
+			cfg.MaxSeriesGlobal = 1
+			budget := catalogue.NewGlobalBudget(cfg)
+			cat := catalogue.New(catalogue.Options{
+				ActiveWindow: 20 * time.Minute,
+				MaxSeries:    1,
+				Budget:       budget,
+			})
+			defer cat.Close()
+
+			s1 := makeSeries("cap_series_m", 1000, pipeline.LabelPair{Name: "id", Value: "1"})
+			s2 := makeSeries("cap_series_m", 1000, pipeline.LabelPair{Name: "id", Value: "2"})
+			sShort := makeSeries("cap_series_m", 1000, pipeline.LabelPair{Name: "id", Value: "3"})
+			sShort.SampleCount = 2
+			sShort.HasNonStale = true
+			sShort.LastIsStale = true
+
+			s1Del := makeSeries("cap_series_m", 2000, pipeline.LabelPair{Name: "id", Value: "1"})
+			s1Del.HasNonStale = false
+			s1Del.LastIsStale = true
+
+			_, adm0, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd())
+			if err != nil {
+				t.Fatalf("seed failed: %v", err)
+			}
+			if !slices.Equal(adm0, []bool{true}) {
+				t.Fatalf("seed admitted = %v, want [true]", adm0)
+			}
+
+			// In one batch: update existing s1 (true), overflow s2 (false, sets cap_reached),
+			// unseen short-lived [sample, StaleNaN] after cap_reached (false),
+			// delete existing s1 via StaleNaN even while cap_reached is true (true).
+			res, adm1, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+				s1, s2, sShort, s1Del,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatalf("mixed cap batch failed: %v", err)
+			}
+			want := []bool{true, false, false, true}
+			if !slices.Equal(adm1, want) {
+				t.Fatalf("series_limit admitted = %v, want %v", adm1, want)
+			}
+			if res.SeriesOverflowed != 1 {
+				t.Fatalf("SeriesOverflowed = %d, want 1", res.SeriesOverflowed)
+			}
+			sum := cat.Summary(baseTime.Add(10 * time.Second))
+			if !sum.CapReached || sum.CapReason != "series_limit" {
+				t.Fatalf("expected cap_reached series_limit, got %+v", sum)
+			}
+			if cat.HasSeries(s1.Labels) || cat.HasSeries(s2.Labels) {
+				t.Fatal("expected s1 deleted and s2 never stored")
+			}
+
+			// After Purge resets cap_reached, unseen short-lived [sample, StaleNaN] is admitted again.
+			cat.Purge()
+			_, admAfterPurge, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(20*time.Second), []pipeline.SeriesRecord{sShort}), acceptedFwd())
+			if err != nil {
+				t.Fatalf("post-purge RecordWithAdmissions failed: %v", err)
+			}
+			if !slices.Equal(admAfterPurge, []bool{true}) {
+				t.Fatalf("post-purge short-lived admitted = %v, want [true]", admAfterPurge)
+			}
+		})
+
+		t.Run("label_pair_limit", func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxLabelPairsGlobal = 2
+			budget := catalogue.NewGlobalBudget(cfg)
+			cat := catalogue.New(catalogue.Options{Budget: budget})
+			defer cat.Close()
+
+			s1 := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "1"}) // 2 pairs
+			s2 := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "2"}) // exceeds 2
+			sShort := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "3"})
+			sShort.HasNonStale = true
+			sShort.LastIsStale = true
+
+			if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			res, adm, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+				s1, s2, sShort,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(adm, []bool{true, false, false}) || res.SeriesOverflowed != 1 {
+				t.Fatalf("label_pair_limit: adm=%v res=%+v", adm, res)
+			}
+			if sum := cat.Summary(baseTime); !sum.CapReached || sum.CapReason != "label_pair_limit" {
+				t.Fatalf("expected label_pair_limit, got %+v", sum)
+			}
+		})
+
+		t.Run("metric_limit", func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxMetricsPerSession = 1
+			cfg.MaxMetricsGlobal = 1
+			budget := catalogue.NewGlobalBudget(cfg)
+			cat := catalogue.New(catalogue.Options{Budget: budget})
+			defer cat.Close()
+
+			s1 := makeSeries("m_one", 1000, pipeline.LabelPair{Name: "a", Value: "1"})
+			s2 := makeSeries("m_two", 1000, pipeline.LabelPair{Name: "a", Value: "1"})
+			sShortNewMetric := makeSeries("m_three", 1000, pipeline.LabelPair{Name: "a", Value: "1"})
+			sShortNewMetric.HasNonStale = true
+			sShortNewMetric.LastIsStale = true
+
+			if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			// First test direct metric_limit hit via short-lived unseen [sample, StaleNaN] before cap_reached is set.
+			res0, adm0, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(5*time.Second), []pipeline.SeriesRecord{
+				sShortNewMetric,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(adm0, []bool{false}) || res0.SeriesOverflowed != 1 {
+				t.Fatalf("direct metric_limit short-lived: adm=%v res=%+v", adm0, res0)
+			}
+			// Existing series update still admitted while unseen metric overflows.
+			res1, adm1, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+				s1, s2,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(adm1, []bool{true, false}) || res1.SeriesOverflowed != 1 {
+				t.Fatalf("metric_limit: adm=%v res=%+v", adm1, res1)
+			}
+			if sum := cat.Summary(baseTime); !sum.CapReached || sum.CapReason != "metric_limit" {
+				t.Fatalf("expected metric_limit, got %+v", sum)
+			}
+		})
+
+		t.Run("label_name_limit", func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxLabelNamesPerSession = 2
+			cfg.MaxLabelNamesGlobal = 2
+			budget := catalogue.NewGlobalBudget(cfg)
+			cat := catalogue.New(catalogue.Options{Budget: budget})
+			defer cat.Close()
+
+			s1 := makeSeries("ln_m", 1000, pipeline.LabelPair{Name: "a", Value: "1"}) // __name__, a = 2 label names
+			s2 := makeSeries("ln_m", 1000, pipeline.LabelPair{Name: "a", Value: "1"}, pipeline.LabelPair{Name: "b", Value: "2"})
+
+			if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			res, adm, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+				s1, s2,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(adm, []bool{true, false}) || res.SeriesOverflowed != 1 {
+				t.Fatalf("label_name_limit: adm=%v res=%+v", adm, res)
+			}
+			if sum := cat.Summary(baseTime); !sum.CapReached || sum.CapReason != "label_name_limit" {
+				t.Fatalf("expected label_name_limit, got %+v", sum)
+			}
+		})
+
+		t.Run("string_memory", func(t *testing.T) {
+			cfg := catalogue.DefaultBudgetConfig()
+			cfg.MaxSessions = 1
+			cfg.MaxSessionStringBytes = 64
+			cfg.MaxStringBytesGlobal = 64
+			budget := catalogue.NewGlobalBudget(cfg)
+			cat := catalogue.New(catalogue.Options{Budget: budget})
+			defer cat.Close()
+
+			s1 := makeSeries("str_m", 1000, pipeline.LabelPair{Name: "a", Value: "x"})
+			s2 := makeSeries("str_m", 1000, pipeline.LabelPair{Name: "a", Value: strings.Repeat("z", 128)})
+
+			if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			res, adm, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+				s1, s2,
+			}), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(adm, []bool{true, false}) || res.SeriesOverflowed != 1 {
+				t.Fatalf("string_memory: adm=%v res=%+v", adm, res)
+			}
+			if sum := cat.Summary(baseTime); !sum.CapReached || sum.CapReason != "string_memory" {
+				t.Fatalf("expected string_memory, got %+v", sum)
+			}
+		})
+	})
+
+	t.Run("forward_rejected_retryable_and_non_retryable", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 1
+		cfg.MaxSeriesPerSession = 1
+		cfg.MaxSeriesGlobal = 1
+		budget := catalogue.NewGlobalBudget(cfg)
+		cat := catalogue.New(catalogue.Options{MaxSeries: 1, Budget: budget})
+		defer cat.Close()
+
+		s1 := makeSeries("fwd_metric", 1000, pipeline.LabelPair{Name: "id", Value: "1"})
+		sOverflow := makeSeries("fwd_metric", 1000, pipeline.LabelPair{Name: "id", Value: "2"})
+		sUnseenStale := makeSeries("fwd_stale", 1000)
+		sUnseenStale.HasNonStale = false
+		sUnseenStale.LastIsStale = true
+		sInvalid := pipeline.SeriesRecord{
+			Labels:      []pipeline.LabelPair{{Name: "id", Value: "bad"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+
+		retryableFwd := pipeline.ForwardResult{Accepted: false, Retryable: true}
+		res, adm, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			s1, sOverflow, sUnseenStale, sInvalid,
+		}), retryableFwd)
+		if err != nil {
+			t.Fatalf("retryable rejected batch failed: %v", err)
+		}
+		if !slices.Equal(adm, []bool{true, false, false, false}) {
+			t.Fatalf("retryable rejected admitted = %v, want [true false false false]", adm)
+		}
+		if res.SeriesOverflowed != 1 {
+			t.Fatalf("SeriesOverflowed = %d, want 1", res.SeriesOverflowed)
+		}
+		if !cat.HasSeries(s1.Labels) {
+			t.Fatal("expected retryable rejected batch to still index s1 in Catalogue")
+		}
+		if sum := cat.Summary(baseTime); sum.DownstreamRejectedBatches != 1 {
+			t.Fatalf("DownstreamRejectedBatches = %d, want 1", sum.DownstreamRejectedBatches)
+		}
+
+		// Non-retryable downstream rejection (400) on existing series still admits true.
+		nonRetryableFwd := pipeline.ForwardResult{Accepted: false, Retryable: false}
+		_, adm2, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(5*time.Second), []pipeline.SeriesRecord{
+			s1,
+		}), nonRetryableFwd)
+		if err != nil {
+			t.Fatalf("non-retryable rejected batch failed: %v", err)
+		}
+		if !slices.Equal(adm2, []bool{true}) {
+			t.Fatalf("non-retryable rejected admitted = %v, want [true]", adm2)
+		}
+	})
+}
+
+func TestHasSeries(t *testing.T) {
+	var nilCat *catalogue.Catalogue
+	if nilCat.HasSeries([]pipeline.LabelPair{{Name: "__name__", Value: "m"}}) {
+		t.Fatal("nil *Catalogue.HasSeries must return false")
+	}
+
+	budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+	cat := catalogue.New(catalogue.Options{
+		ActiveWindow: 5 * time.Minute,
+		Budget:       budget,
+	})
+	defer cat.Close()
+
+	// Invalid inputs on empty catalogue.
+	if cat.HasSeries(nil) || cat.HasSeries([]pipeline.LabelPair{}) {
+		t.Fatal("empty labels must return false")
+	}
+	if cat.HasSeries([]pipeline.LabelPair{{Name: "env", Value: "prod"}}) {
+		t.Fatal("missing __name__ must return false")
+	}
+	if cat.HasSeries([]pipeline.LabelPair{{Name: "__name__", Value: ""}, {Name: "env", Value: "prod"}}) {
+		t.Fatal("empty __name__ must return false")
+	}
+
+	// Record series with label sorting before '_' (Zone, 0_rank), UTF-8 names/values, and empty value.
+	sZone := makeSeries("http_requests_total", 1000,
+		pipeline.LabelPair{Name: "Zone", Value: "eu-west-1"},
+		pipeline.LabelPair{Name: "0_rank", Value: "primary"},
+		pipeline.LabelPair{Name: "env", Value: "prod"},
+	)
+	sUTF8 := makeSeries("http.requests/sec", 1000,
+		pipeline.LabelPair{Name: "région", Value: "eu-ouest-1"},
+		pipeline.LabelPair{Name: "日本語", Value: "値"},
+	)
+	sEmptyVal := makeSeries("empty_val_metric", 1000,
+		pipeline.LabelPair{Name: "optional", Value: ""},
+	)
+	sShortLived := makeSeries("transient_only", 1000, pipeline.LabelPair{Name: "k", Value: "v"})
+	sShortLived.HasNonStale = true
+	sShortLived.LastIsStale = true
+
+	if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+		sZone, sUTF8, sEmptyVal, sShortLived,
+	}), acceptedFwd()); err != nil {
+		t.Fatalf("RecordWithAdmissions failed: %v", err)
+	}
+
+	// Sorted input.
+	if !cat.HasSeries([]pipeline.LabelPair{
+		{Name: "0_rank", Value: "primary"},
+		{Name: "Zone", Value: "eu-west-1"},
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "env", Value: "prod"},
+	}) {
+		t.Fatal("expected sorted labels to match")
+	}
+
+	// Unsorted input must match and must not mutate the caller's slice.
+	unsorted := []pipeline.LabelPair{
+		{Name: "env", Value: "prod"},
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "Zone", Value: "eu-west-1"},
+		{Name: "0_rank", Value: "primary"},
+	}
+	unsortedOrig := slices.Clone(unsorted)
+	if !cat.HasSeries(unsorted) {
+		t.Fatal("expected unsorted labels to match")
+	}
+	if !slices.Equal(unsorted, unsortedOrig) {
+		t.Fatalf("HasSeries mutated caller slice: got %+v, want %+v", unsorted, unsortedOrig)
+	}
+
+	// Duplicate label names follow normaliseLabels (last wins).
+	if !cat.HasSeries([]pipeline.LabelPair{
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "0_rank", Value: "stale-first"},
+		{Name: "0_rank", Value: "primary"},
+		{Name: "Zone", Value: "eu-west-1"},
+		{Name: "env", Value: "prod"},
+	}) {
+		t.Fatal("expected duplicate label (last wins) to match")
+	}
+
+	// UTF-8 labels and values.
+	if !cat.HasSeries([]pipeline.LabelPair{
+		{Name: "日本語", Value: "値"},
+		{Name: "__name__", Value: "http.requests/sec"},
+		{Name: "région", Value: "eu-ouest-1"},
+	}) {
+		t.Fatal("expected UTF-8 series to match")
+	}
+
+	// Empty non-__name__ label value handled consistently with Record.
+	if !cat.HasSeries([]pipeline.LabelPair{
+		{Name: "__name__", Value: "empty_val_metric"},
+		{Name: "optional", Value: ""},
+	}) {
+		t.Fatal("expected empty label value series to match")
+	}
+	if cat.HasSeries([]pipeline.LabelPair{
+		{Name: "__name__", Value: "empty_val_metric"},
+	}) {
+		t.Fatal("missing empty-valued label must not match series that has optional=\"\"")
+	}
+
+	// Absent variations: different value, different label name, extra label, missing label, short-lived unseen.
+	absentCases := []struct {
+		name   string
+		labels []pipeline.LabelPair
+	}{
+		{
+			name: "different_value",
+			labels: []pipeline.LabelPair{
+				{Name: "0_rank", Value: "primary"},
+				{Name: "Zone", Value: "us-east-1"},
+				{Name: "__name__", Value: "http_requests_total"},
+				{Name: "env", Value: "prod"},
+			},
+		},
+		{
+			name: "different_label_name",
+			labels: []pipeline.LabelPair{
+				{Name: "0_rank", Value: "primary"},
+				{Name: "region", Value: "eu-west-1"},
+				{Name: "__name__", Value: "http_requests_total"},
+				{Name: "env", Value: "prod"},
+			},
+		},
+		{
+			name: "extra_label",
+			labels: []pipeline.LabelPair{
+				{Name: "0_rank", Value: "primary"},
+				{Name: "Zone", Value: "eu-west-1"},
+				{Name: "__name__", Value: "http_requests_total"},
+				{Name: "env", Value: "prod"},
+				{Name: "extra", Value: "1"},
+			},
+		},
+		{
+			name: "missing_label",
+			labels: []pipeline.LabelPair{
+				{Name: "Zone", Value: "eu-west-1"},
+				{Name: "__name__", Value: "http_requests_total"},
+				{Name: "env", Value: "prod"},
+			},
+		},
+		{
+			name:   "short_lived_unseen_stale",
+			labels: sShortLived.Labels,
+		},
+	}
+	for _, tc := range absentCases {
+		if cat.HasSeries(tc.labels) {
+			t.Fatalf("absent case %s unexpectedly returned true", tc.name)
+		}
+	}
+
+	// StaleNaN deletion removes series from HasSeries.
+	sZoneStale := sZone
+	sZoneStale.HasNonStale = false
+	sZoneStale.LastIsStale = true
+	if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(10*time.Second), []pipeline.SeriesRecord{
+		sZoneStale,
+	}), acceptedFwd()); err != nil {
+		t.Fatalf("StaleNaN RecordWithAdmissions failed: %v", err)
+	}
+	if cat.HasSeries(sZone.Labels) {
+		t.Fatal("expected HasSeries == false after StaleNaN deletion")
+	}
+
+	// Sweep before active window keeps sUTF8; Sweep after active window removes it.
+	cat.Sweep(baseTime.Add(4 * time.Minute))
+	if !cat.HasSeries(sUTF8.Labels) {
+		t.Fatal("expected HasSeries == true before activeWindow expiry")
+	}
+	cat.Sweep(baseTime.Add(6 * time.Minute))
+	if cat.HasSeries(sUTF8.Labels) {
+		t.Fatal("expected HasSeries == false after Sweep expiry")
+	}
+
+	// Re-insert, then Purge removes it.
+	if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(7*time.Minute), []pipeline.SeriesRecord{
+		sZone,
+	}), acceptedFwd()); err != nil {
+		t.Fatal(err)
+	}
+	if !cat.HasSeries(sZone.Labels) {
+		t.Fatal("expected re-inserted series to match")
+	}
+	cat.Purge()
+	if cat.HasSeries(sZone.Labels) {
+		t.Fatal("expected HasSeries == false after Purge")
+	}
+
+	// Re-insert, then Close removes it.
+	if _, _, err := cat.RecordWithAdmissions(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(8*time.Minute), []pipeline.SeriesRecord{
+		sZone,
+	}), acceptedFwd()); err != nil {
+		t.Fatal(err)
+	}
+	if !cat.HasSeries(sZone.Labels) {
+		t.Fatal("expected post-purge series to match")
+	}
+	cat.Close()
+	if cat.HasSeries(sZone.Labels) {
+		t.Fatal("expected HasSeries == false after Close")
+	}
+}
+
+func TestRecordWithAdmissionsAndHasSeriesConcurrentRace(t *testing.T) {
+	cfg := catalogue.DefaultBudgetConfig()
+	cfg.MaxSessions = 1
+	cfg.MaxSeriesPerSession = 64
+	cfg.MaxSeriesGlobal = 64
+	budget := catalogue.NewGlobalBudget(cfg)
+	cat := catalogue.New(catalogue.Options{
+		ActiveWindow: 20 * time.Second,
+		MaxSeries:    64,
+		Budget:       budget,
+	})
+	defer cat.Close()
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+
+	// 4 writers calling RecordWithAdmissions with mixed batches (inserts, updates, StaleNaN,
+	// unseen stale-only, short-lived [sample, StaleNaN], invalid labels, and overflowing series).
+	for w := range 4 {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for step := range 150 {
+				at := baseTime.Add(time.Duration(step) * time.Second)
+				sMain := makeSeries(
+					"race_adm_metric",
+					at.UnixMilli(),
+					pipeline.LabelPair{Name: "Zone", Value: fmt.Sprintf("z%d", workerID)},
+					pipeline.LabelPair{Name: "slot", Value: fmt.Sprintf("s%d", step%25)},
+				)
+				sStale := sMain
+				sStale.HasNonStale = false
+				sStale.LastIsStale = true
+
+				sUnseenStale := makeSeries(
+					"race_never_inserted",
+					at.UnixMilli(),
+					pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("w%d-%d", workerID, step)},
+				)
+				sUnseenStale.HasNonStale = false
+				sUnseenStale.LastIsStale = true
+
+				sShort := makeSeries(
+					"race_short_lived",
+					at.UnixMilli(),
+					pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("w%d-%d", workerID, step)},
+				)
+				sShort.HasNonStale = true
+				sShort.LastIsStale = true
+
+				sInvalid := pipeline.SeriesRecord{
+					Labels:      []pipeline.LabelPair{{Name: "Zone", Value: "invalid"}},
+					SampleCount: 1,
+					HasNonStale: true,
+				}
+
+				series := []pipeline.SeriesRecord{sMain, sUnseenStale, sShort, sInvalid}
+				if step%5 == 4 {
+					series = append(series, sStale)
+				}
+
+				_, adm, err := cat.RecordWithAdmissions(ctx, makeBatch(pipeline.ProtocolPRW2, at, series), acceptedFwd())
+				if err != nil {
+					t.Errorf("worker %d step %d: RecordWithAdmissions error: %v", workerID, step, err)
+					return
+				}
+				if len(adm) != len(series) {
+					t.Errorf("worker %d step %d: len(admitted)=%d, want %d", workerID, step, len(adm), len(series))
+					return
+				}
+				if adm[1] {
+					t.Errorf("worker %d step %d: unseen stale-only unexpectedly admitted", workerID, step)
+					return
+				}
+				if adm[3] {
+					t.Errorf("worker %d step %d: invalid labels unexpectedly admitted", workerID, step)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// 4 readers calling HasSeries with sorted, unsorted, and absent label sets.
+	for r := range 4 {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			for step := range 300 {
+				_ = cat.HasSeries([]pipeline.LabelPair{
+					{Name: "slot", Value: fmt.Sprintf("s%d", step%25)},
+					{Name: "__name__", Value: "race_adm_metric"},
+					{Name: "Zone", Value: fmt.Sprintf("z%d", readerID%4)},
+				})
+				if cat.HasSeries([]pipeline.LabelPair{
+					{Name: "__name__", Value: "race_never_inserted"},
+					{Name: "id", Value: fmt.Sprintf("w%d-%d", readerID, step)},
+				}) {
+					t.Errorf("reader %d step %d: unseen stale-only appeared in HasSeries", readerID, step)
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Sweeper goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for step := range 100 {
+			cat.Sweep(baseTime.Add(time.Duration(step*2) * time.Second))
+		}
+	}()
+
+	// Purger goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 15 {
+			runtime.Gosched()
+			cat.Purge()
+		}
+	}()
+
+	wg.Wait()
 }
