@@ -215,6 +215,9 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.DurationVar(&cfg.DefaultSessionTTL, "default-session-ttl", DefaultSessionTTL, "Default TTL for created sessions (15m-24h)")
 	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (>= 32 bytes)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
+	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
+	fs.DurationVar(&cfg.HistoryRetention, "history-retention", 0, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
+	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
 	return fs
 }
 
@@ -249,6 +252,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	fs.Visit(func(f *flag.Flag) {
 		setFlags[f.Name] = true
 	})
+	if setFlags["history-max-disk-bytes"] {
+		cfg.HistoryMaxDiskSet = true
+	}
 
 	if getenv != nil {
 		if err := applyEnv(&cfg, &allowedHostsRaw, setFlags, getenv); err != nil {
@@ -329,6 +335,25 @@ func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, ge
 			return err
 		}
 	}
+	if !setFlags["data-dir"] {
+		if v := getenv("CARDISCOPE_DATA_DIR"); v != "" {
+			cfg.DataDir = v
+		}
+	}
+	if !setFlags["history-retention"] {
+		if err := envDuration(getenv, "CARDISCOPE_HISTORY_RETENTION", &cfg.HistoryRetention); err != nil {
+			return err
+		}
+	}
+	if !setFlags["history-max-disk-bytes"] {
+		set, err := envInt64(getenv, "CARDISCOPE_HISTORY_MAX_DISK_BYTES", &cfg.HistoryMaxDiskBytes)
+		if err != nil {
+			return err
+		}
+		if set {
+			cfg.HistoryMaxDiskSet = true
+		}
+	}
 	return nil
 }
 
@@ -356,6 +381,19 @@ func envInt(getenv func(string) string, key string, dst *int) error {
 	}
 	*dst = v
 	return nil
+}
+
+func envInt64(getenv func(string) string, key string, dst *int64) (bool, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return false, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s: must be a 64-bit integer", key)
+	}
+	*dst = v
+	return true, nil
 }
 
 func envDuration(getenv func(string) string, key string, dst *time.Duration) error {

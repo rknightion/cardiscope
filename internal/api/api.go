@@ -21,7 +21,9 @@ import (
 	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -130,6 +132,7 @@ type SummaryResponse struct {
 	Session    SessionSummary    `json:"session"`
 	Ingest     IngestSummary     `json:"ingest"`
 	Prediction PredictionSummary `json:"prediction"`
+	History    history.Status    `json:"history"`
 }
 
 // MetricRow represents one metric in the paginated catalogue table.
@@ -253,8 +256,9 @@ type AlloyEmitResponse struct {
 
 // ExpositionIngestResponse is returned by POST /api/v1/sessions/{id}/ingest/exposition.
 type ExpositionIngestResponse struct {
-	SeriesIngested int `json:"series_ingested"`
-	MetricsUpdated int `json:"metrics_updated"`
+	SeriesIngested                   int    `json:"series_ingested"`
+	MetricsUpdated                   int    `json:"metrics_updated"`
+	HistorySamplesDroppedOutOfWindow uint64 `json:"history_samples_dropped_out_of_window"`
 }
 
 // AdaptiveMetricsEmitResponse is returned by GET /api/v1/sessions/{id}/emit/adaptive-metrics.
@@ -270,25 +274,30 @@ type SummaryEmitResponse struct {
 
 // Options configures the management JSON API Handler.
 type Options struct {
-	Store     *session.Store
-	Limiter   *ingest.Limiter
-	Pipeline  *pipeline.Pipeline
-	Readiness *selfobs.Readiness
-	Observer  selfobs.Observer
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Store         *session.Store
+	History       *history.Manager
+	Limiter       *ingest.Limiter
+	Pipeline      *pipeline.Pipeline
+	Readiness     *selfobs.Readiness
+	Observer      selfobs.Observer
+	Logger        *slog.Logger
+	Now           func() time.Time
+	RetainSamples bool
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
 type Handler struct {
-	store     *session.Store
-	limiter   *ingest.Limiter
-	pipeline  *pipeline.Pipeline
-	readiness *selfobs.Readiness
-	observer  selfobs.Observer
-	logger    *slog.Logger
-	now       func() time.Time
-	mux       *http.ServeMux
+	store         *session.Store
+	history       *history.Manager
+	limiter       *ingest.Limiter
+	pipeline      *pipeline.Pipeline
+	readiness     *selfobs.Readiness
+	observer      selfobs.Observer
+	logger        *slog.Logger
+	now           func() time.Time
+	retainSamples bool
+	maxBatchBytes int64
+	mux           *http.ServeMux
 }
 
 // NewHandler constructs a Handler for the /api/v1/ management API.
@@ -323,14 +332,17 @@ func NewHandler(opts Options) *Handler {
 	}
 
 	h := &Handler{
-		store:     opts.Store,
-		limiter:   limiter,
-		pipeline:  pipe,
-		readiness: readiness,
-		observer:  observer,
-		logger:    logger,
-		now:       nowFn,
-		mux:       http.NewServeMux(),
+		store:         opts.Store,
+		history:       opts.History,
+		limiter:       limiter,
+		pipeline:      pipe,
+		readiness:     readiness,
+		observer:      observer,
+		logger:        logger,
+		now:           nowFn,
+		retainSamples: opts.RetainSamples,
+		maxBatchBytes: config.MaxBatchBytes,
+		mux:           http.NewServeMux(),
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
@@ -646,6 +658,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			DuplicateTimestampSamples: catSnap.DuplicateTimestampSamples,
 		},
 		Prediction: toPredictionSummary(pred, &amProj),
+		History:    h.history.SessionStatus(sess.History, now),
 	})
 }
 
@@ -1099,8 +1112,15 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	}
 	defer h.limiter.Inflight.Release()
 
+	var poolBHeld int64
+	defer func() {
+		if poolBHeld > 0 {
+			h.limiter.PoolB.Release(sess.ID, poolBHeld)
+		}
+	}()
+
 	now := h.now()
-	batch, status, errCode, errMsg := h.parseExpositionRequest(r, sess.ID, ct, now)
+	batch, status, errCode, errMsg := h.parseExpositionRequest(r, sess.ID, ct, now, &poolBHeld)
 	if status != 0 {
 		if status == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1")
@@ -1113,7 +1133,7 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	batch.SessionID = sess.ID
 	batch.ReceivedAt = now.UTC()
 
-	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, sess.Catalogue)
+	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, sess.Recorder())
 	if procErr != nil {
 		h.logger.Error("exposition pipeline processing failed", "session_id", sess.ID)
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to record exposition batch")
@@ -1124,8 +1144,9 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	observe(http.StatusOK)
 
 	writeJSON(w, http.StatusOK, ExpositionIngestResponse{
-		SeriesIngested: len(batch.Series),
-		MetricsUpdated: countDistinctBatchMetrics(batch),
+		SeriesIngested:                   len(batch.Series),
+		MetricsUpdated:                   countDistinctBatchMetrics(batch),
+		HistorySamplesDroppedOutOfWindow: recRes.HistorySamplesDroppedOutOfWindow,
 	})
 }
 
@@ -1134,6 +1155,7 @@ func (h *Handler) parseExpositionRequest(
 	sessionID string,
 	contentType string,
 	now time.Time,
+	poolBHeld *int64,
 ) (*pipeline.Batch, int, string, string) {
 	rawBody, poolAHeld, status, errCode, errMsg := h.readExpositionBody(r, sessionID)
 	if status != 0 {
@@ -1142,12 +1164,44 @@ func (h *Handler) parseExpositionRequest(
 	if poolAHeld > 0 {
 		defer h.limiter.PoolA.Release(sessionID, poolAHeld)
 	}
-	batch, parseErr := ingest.ParseExposition(rawBody, contentType, now)
-	if parseErr != nil {
-		if errors.Is(parseErr, ingest.ErrUnsupportedMediaType) {
-			return nil, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text"
+	if len(rawBody) > 0 {
+		if acqErr := h.limiter.PoolB.Acquire(r.Context(), sessionID, int64(len(rawBody)), h.limiter.WaitTimeout); acqErr != nil {
+			return nil, http.StatusTooManyRequests, "rate_limited", "too many requests"
 		}
-		return nil, http.StatusBadRequest, "invalid_request", parseErr.Error()
+		*poolBHeld = int64(len(rawBody))
+	}
+
+	decodeOpts := ingest.DecodeOptions{
+		RetainSamples: h.retainSamples,
+		MaxBatchBytes: h.maxBatchBytes,
+		ReserveExtra: func(delta int64) error {
+			if err := h.limiter.PoolB.TryAcquire(sessionID, delta); err != nil {
+				return err
+			}
+			*poolBHeld += delta
+			return nil
+		},
+	}
+	batch, estBatchBytes, parseErr := ingest.ParseExpositionWithOptions(rawBody, contentType, now, decodeOpts)
+	if parseErr != nil {
+		switch {
+		case errors.Is(parseErr, ingest.ErrUnsupportedMediaType):
+			return nil, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text"
+		case errors.Is(parseErr, ingest.ErrBatchTooLarge):
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "decoded batch exceeds size limit"
+		case errors.Is(parseErr, limit.ErrPoolExhausted), errors.Is(parseErr, limit.ErrPoolLimitExceeded):
+			return nil, http.StatusTooManyRequests, "rate_limited", "too many requests"
+		default:
+			return nil, http.StatusBadRequest, "invalid_request", parseErr.Error()
+		}
+	}
+
+	// rawBody is no longer referenced once parsing completes; shrink Pool B
+	// down to the estimated Go-heap footprint retained on Batch during Stage 3-5.
+	targetHeld := max(estBatchBytes, 0)
+	if targetHeld < *poolBHeld {
+		h.limiter.PoolB.ReleasePartial(sessionID, *poolBHeld-targetHeld)
+		*poolBHeld = targetHeld
 	}
 	return batch, 0, "", ""
 }

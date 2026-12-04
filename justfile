@@ -190,6 +190,7 @@ check: forbidden-words fmt-check lint vet test tidy-check audit build
 build:
     go build ./...
     CGO_ENABLED=0 go build -trimpath -ldflags '{{ ldflags }}' -o 'bin/{{ binary }}' ./cmd/{{ binary }}
+    size=$(wc -c < 'bin/{{ binary }}'); [ "$size" -le 26214400 ] || { echo "bin/{{ binary }} exceeds 25 MiB ($size bytes)" >&2; exit 1; }
 
 # Build and run the local development server
 [group('dev')]

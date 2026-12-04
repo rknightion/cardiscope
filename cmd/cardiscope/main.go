@@ -20,6 +20,7 @@ import (
 
 	"github.com/rknightion/cardiscope/internal/api"
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -66,15 +67,11 @@ func runServer(
 		Level: cfg.SlogLevel(),
 	}))
 
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", cfg.Listen, err)
-	}
-
-	boundAddr := ln.Addr().String()
 	readiness := selfobs.NewReadiness()
-	var store *session.Store
+	var (
+		store   *session.Store
+		histMgr *history.Manager
+	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
 			if store == nil {
@@ -88,19 +85,64 @@ func runServer(
 			}
 			return store.ActiveSessions()
 		},
+		HistoryDiskUsedBytes: func() int64 {
+			if histMgr == nil {
+				return 0
+			}
+			return histMgr.Stats().DiskUsedBytes
+		},
+		HistoryDiskCapBytes: func() int64 {
+			if histMgr == nil {
+				return 0
+			}
+			return histMgr.Stats().DiskCapBytes
+		},
+		HistoryActiveBufferBytes: func() int64 {
+			if histMgr == nil {
+				return 0
+			}
+			return histMgr.Stats().ActiveBufferBytes
+		},
 	})
+
+	// Initialise history scratch storage BEFORE binding sockets so invalid,
+	// unwritable, locked, or foreign explicit -data-dir values fail closed
+	// before any port is opened. Register histMgr.Close() before store.Close()
+	// so LIFO closes sessions first and wipes scratch data on exit or bind failure.
+	histMgr, err = history.NewManager(history.ManagerOptions{
+		Config:   cfg,
+		Observer: metrics,
+		Logger:   logger,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = histMgr.Close() }()
+
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.Listen, err)
+	}
+
+	boundAddr := ln.Addr().String()
 	store = session.NewStore(session.StoreOptions{
 		Config:   cfg,
+		History:  histMgr,
 		Observer: metrics,
 		Logger:   logger,
 	})
 	store.Start(ctx)
 	defer store.Close()
 
-	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, logger)
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, logger)
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 
 	srv := &http.Server{
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -112,7 +154,12 @@ func runServer(
 			printLoopbackBanner(stdout, boundAddr)
 		}
 	}
-	logger.Info("cardiscope listening", "addr", boundAddr, "version", version.Version, "auth_enabled", cfg.AuthEnabled())
+	logger.Info("cardiscope listening",
+		"addr", boundAddr,
+		"version", version.Version,
+		"auth_enabled", cfg.AuthEnabled(),
+		"history_enabled", histMgr.Enabled(),
+	)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -140,6 +187,7 @@ func runServer(
 			}
 			drainTimer.Stop()
 		}
+		cancelBase()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
@@ -158,6 +206,7 @@ func buildRouter(
 	readiness *selfobs.Readiness,
 	metrics *selfobs.Metrics,
 	store *session.Store,
+	histMgr *history.Manager,
 	logger *slog.Logger,
 ) http.Handler {
 	mux := http.NewServeMux()
@@ -175,24 +224,28 @@ func buildRouter(
 	if metrics == nil {
 		obs = selfobs.NopObserver{}
 	}
+	retainSamples := histMgr.Enabled()
 
 	ingestHandler := ingest.NewHandler(ingest.Options{
-		Readiness: readiness,
-		Observer:  obs,
-		Pipeline:  pipe,
-		Resolver:  store,
-		Limiter:   limiter,
-		Logger:    logger,
+		Readiness:     readiness,
+		Observer:      obs,
+		Pipeline:      pipe,
+		Resolver:      store,
+		Limiter:       limiter,
+		Logger:        logger,
+		RetainSamples: retainSamples,
 	})
 	mux.Handle("/api/v1/write", ingestHandler)
 
 	apiHandler := api.NewHandler(api.Options{
-		Store:     store,
-		Limiter:   limiter,
-		Pipeline:  pipe,
-		Readiness: readiness,
-		Observer:  obs,
-		Logger:    logger,
+		Store:         store,
+		History:       histMgr,
+		Limiter:       limiter,
+		Pipeline:      pipe,
+		Readiness:     readiness,
+		Observer:      obs,
+		Logger:        logger,
+		RetainSamples: retainSamples,
 	})
 	mux.Handle("/api/v1/", session.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

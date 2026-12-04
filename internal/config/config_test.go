@@ -416,3 +416,114 @@ func TestValidateHistoryConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestParseHistoryFlagsAndEnvPrecedence(t *testing.T) {
+	envDir := filepath.Join(t.TempDir(), "env-scratch")
+	cliDir := filepath.Join(t.TempDir(), "cli-scratch")
+
+	// 1. Unset defaults keep HistoryRetention == 0s and HistoryMaxDiskSet == false.
+	defCfg, err := Parse(nil, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(nil) error = %v", err)
+	}
+	if defCfg.DataDir != "" || defCfg.HistoryRetention != 0 || defCfg.HistoryMaxDiskBytes != DefaultHistoryMaxDiskBytes || defCfg.HistoryMaxDiskSet {
+		t.Fatalf("unexpected history defaults: %+v", defCfg)
+	}
+
+	// 2. Environment variables populate all 3 fields and set HistoryMaxDiskSet = true.
+	env := envMap(map[string]string{
+		"CARDISCOPE_DATA_DIR":               envDir,
+		"CARDISCOPE_HISTORY_RETENTION":      "2h",
+		"CARDISCOPE_HISTORY_MAX_DISK_BYTES": "268435456", // 256 MiB
+	})
+	fromEnv, err := Parse(nil, env)
+	if err != nil {
+		t.Fatalf("Parse(env) error = %v", err)
+	}
+	if fromEnv.DataDir != envDir {
+		t.Errorf("env DataDir = %q, want %q", fromEnv.DataDir, envDir)
+	}
+	if fromEnv.HistoryRetention != 2*time.Hour {
+		t.Errorf("env HistoryRetention = %v, want 2h", fromEnv.HistoryRetention)
+	}
+	if fromEnv.HistoryMaxDiskBytes != 256<<20 {
+		t.Errorf("env HistoryMaxDiskBytes = %d, want %d", fromEnv.HistoryMaxDiskBytes, int64(256<<20))
+	}
+	if !fromEnv.HistoryMaxDiskSet {
+		t.Error("env HistoryMaxDiskSet = false, want true")
+	}
+
+	// 3. Explicit CLI flags override env, including resetting -history-retention=0s and -data-dir="".
+	fromCLI, err := Parse([]string{
+		"-data-dir", cliDir,
+		"-history-retention", "0s",
+		"-history-max-disk-bytes", "536870912", // 512 MiB
+	}, env)
+	if err != nil {
+		t.Fatalf("Parse(cli over env) error = %v", err)
+	}
+	if fromCLI.DataDir != cliDir {
+		t.Errorf("cli DataDir = %q, want %q", fromCLI.DataDir, cliDir)
+	}
+	if fromCLI.HistoryRetention != 0 {
+		t.Errorf("cli HistoryRetention = %v, want 0s", fromCLI.HistoryRetention)
+	}
+	if fromCLI.HistoryMaxDiskBytes != 512<<20 || !fromCLI.HistoryMaxDiskSet {
+		t.Errorf("cli HistoryMaxDiskBytes=%d set=%v, want %d/true", fromCLI.HistoryMaxDiskBytes, fromCLI.HistoryMaxDiskSet, int64(512<<20))
+	}
+
+	// 4. Setting -history-max-disk-bytes explicitly to the default value still marks HistoryMaxDiskSet = true.
+	explicitDefault, err := Parse([]string{"-history-max-disk-bytes", "10737418240"}, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(explicit default disk cap) error = %v", err)
+	}
+	if !explicitDefault.HistoryMaxDiskSet || explicitDefault.HistoryMaxDiskBytes != DefaultHistoryMaxDiskBytes {
+		t.Errorf("explicit default disk cap: bytes=%d set=%v, want %d/true", explicitDefault.HistoryMaxDiskBytes, explicitDefault.HistoryMaxDiskSet, DefaultHistoryMaxDiskBytes)
+	}
+
+	// 5. Explicit -data-dir="" overrides CARDISCOPE_DATA_DIR.
+	clearedDir, err := Parse([]string{"-data-dir", ""}, env)
+	if err != nil {
+		t.Fatalf("Parse(-data-dir '') error = %v", err)
+	}
+	if clearedDir.DataDir != "" {
+		t.Errorf("cleared DataDir = %q, want empty", clearedDir.DataDir)
+	}
+
+	// 6. Blank/whitespace CARDISCOPE_HISTORY_MAX_DISK_BYTES leaves HistoryMaxDiskSet = false.
+	blankEnv, err := Parse(nil, envMap(map[string]string{
+		"CARDISCOPE_HISTORY_MAX_DISK_BYTES": "   ",
+	}))
+	if err != nil {
+		t.Fatalf("Parse(blank env disk cap) error = %v", err)
+	}
+	if blankEnv.HistoryMaxDiskSet || blankEnv.HistoryMaxDiskBytes != DefaultHistoryMaxDiskBytes {
+		t.Errorf("blank env disk cap: bytes=%d set=%v, want default/false", blankEnv.HistoryMaxDiskBytes, blankEnv.HistoryMaxDiskSet)
+	}
+
+	// 7. Invalid CLI and env values are rejected.
+	invalidCases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"negative retention CLI", []string{"-history-retention", "-5m"}, nil},
+		{"too short retention CLI", []string{"-history-retention", "1m"}, nil},
+		{"too long retention CLI", []string{"-history-retention", "25h"}, nil},
+		{"too small max disk CLI (32 MiB)", []string{"-history-max-disk-bytes", "33554432"}, nil},
+		{"too large max disk CLI (200 GiB)", []string{"-history-max-disk-bytes", "214748364800"}, nil},
+		{"bad retention env", nil, map[string]string{"CARDISCOPE_HISTORY_RETENTION": "forever"}},
+		{"too short retention env", nil, map[string]string{"CARDISCOPE_HISTORY_RETENTION": "1m"}},
+		{"too long retention env", nil, map[string]string{"CARDISCOPE_HISTORY_RETENTION": "25h"}},
+		{"bad max disk env", nil, map[string]string{"CARDISCOPE_HISTORY_MAX_DISK_BYTES": "10GiB"}},
+		{"too small max disk env", nil, map[string]string{"CARDISCOPE_HISTORY_MAX_DISK_BYTES": "33554432"}},
+		{"too large max disk env", nil, map[string]string{"CARDISCOPE_HISTORY_MAX_DISK_BYTES": "214748364800"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse(tc.args, envMap(tc.env)); err == nil {
+				t.Errorf("Parse(%v, %v) succeeded, want error", tc.args, tc.env)
+			}
+		})
+	}
+}

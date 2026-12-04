@@ -15,7 +15,9 @@ import (
 
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -1744,4 +1746,213 @@ func TestResolveSessionRejectsStaleSessionUIDOnSlugReuse(t *testing.T) {
 		t.Errorf("UID 2 mutated: included_dpm=%v captured_series=%d, want 42 and 1",
 			sum2.Session.IncludedDPM, sum2.Ingest.CapturedSeries)
 	}
+}
+
+func TestSummaryHistoryStatusAndExpositionRetainSamples(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("history disabled reports disabled status and zero dropped OOW", func(t *testing.T) {
+		_, h := newTestAPI(t, now)
+
+		// Summary reports history disabled.
+		recSum := httptest.NewRecorder()
+		h.ServeHTTP(recSum, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+		if recSum.Code != http.StatusOK {
+			t.Fatalf("GET /summary status = %d, want 200", recSum.Code)
+		}
+		var sum SummaryResponse
+		if err := json.Unmarshal(recSum.Body.Bytes(), &sum); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		if sum.History.Enabled || sum.History.StorageMode != "disabled" || sum.History.EffectiveRetentionStartMs != nil || sum.History.DiskUsedBytes != 0 {
+			t.Errorf("disabled summary history = %+v, want disabled/nil/0", sum.History)
+		}
+
+		// Old timestamp in exposition still reports history_samples_dropped_out_of_window == 0 when disabled.
+		oldMs := now.Add(-3 * time.Hour).UnixMilli()
+		payload := fmt.Sprintf("exp_old_total 1 %d\n", oldMs)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "text/plain; version=0.0.4")
+		req.Header.Set(session.HeaderCSRF, "1")
+		recExp := httptest.NewRecorder()
+		h.ServeHTTP(recExp, req)
+		if recExp.Code != http.StatusOK {
+			t.Fatalf("POST /ingest/exposition status = %d, want 200 (%s)", recExp.Code, recExp.Body.String())
+		}
+		var expResp ExpositionIngestResponse
+		if err := json.Unmarshal(recExp.Body.Bytes(), &expResp); err != nil {
+			t.Fatalf("decode exposition response: %v", err)
+		}
+		if expResp.SeriesIngested != 1 || expResp.MetricsUpdated != 1 || expResp.HistorySamplesDroppedOutOfWindow != 0 {
+			t.Errorf("disabled exposition response = %+v, want {1 1 0}", expResp)
+		}
+	})
+
+	t.Run("history enabled retains exposition samples, counts OOW drops, and populates summary", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.DataDir = t.TempDir()
+		cfg.HistoryRetention = time.Hour
+
+		metrics := selfobs.NewMetrics(selfobs.MetricsOptions{})
+		mgr, err := history.NewManager(history.ManagerOptions{
+			Config:   cfg,
+			Observer: metrics,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("history.NewManager error = %v", err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		store := session.NewStore(session.StoreOptions{
+			Config:   cfg,
+			History:  mgr,
+			Observer: metrics,
+			Now:      func() time.Time { return now },
+		})
+		t.Cleanup(store.Close)
+
+		limiter := ingest.NewLimiter()
+		h := session.CSRF(NewHandler(Options{
+			Store:         store,
+			Limiter:       limiter,
+			History:       mgr,
+			RetainSamples: mgr.Enabled(),
+			Observer:      metrics,
+			Now:           func() time.Time { return now },
+		}))
+
+		inWinMs := now.UnixMilli()
+		oowMs := now.Add(-2 * time.Hour).UnixMilli()
+		payload := fmt.Sprintf("# TYPE api_hist_total counter\napi_hist_total{pod=\"a\"} 42 %d\napi_hist_total{pod=\"b\"} 7 %d\n", inWinMs, oowMs)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "text/plain; version=0.0.4")
+		req.Header.Set(session.HeaderCSRF, "1")
+		recExp := httptest.NewRecorder()
+		h.ServeHTTP(recExp, req)
+		if recExp.Code != http.StatusOK {
+			t.Fatalf("POST /ingest/exposition status = %d, want 200 (%s)", recExp.Code, recExp.Body.String())
+		}
+		var expResp ExpositionIngestResponse
+		if err := json.Unmarshal(recExp.Body.Bytes(), &expResp); err != nil {
+			t.Fatalf("decode exposition response: %v", err)
+		}
+		if expResp.SeriesIngested != 2 || expResp.MetricsUpdated != 1 || expResp.HistorySamplesDroppedOutOfWindow != 1 {
+			t.Fatalf("enabled exposition response = %+v, want {2 1 1}", expResp)
+		}
+		if got := limiter.PoolB.GlobalUsed(); got != 0 {
+			t.Errorf("PoolB leaked %d bytes after exposition ingest", got)
+		}
+
+		recSum := httptest.NewRecorder()
+		h.ServeHTTP(recSum, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+		if recSum.Code != http.StatusOK {
+			t.Fatalf("GET /summary status = %d, want 200", recSum.Code)
+		}
+		var sum SummaryResponse
+		if err := json.Unmarshal(recSum.Body.Bytes(), &sum); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		if !sum.History.Enabled || sum.History.StorageMode != "disk" || sum.History.ConfiguredRetentionSeconds != 3600 {
+			t.Errorf("unexpected summary history config: %+v", sum.History)
+		}
+		if sum.History.DiskUsedBytes <= 0 || sum.History.EffectiveRetentionStartMs == nil {
+			t.Errorf("expected disk_used_bytes > 0 and effective_retention_start_ms != nil, got %+v", sum.History)
+		}
+
+		// Purge clears history and resets summary.
+		reqPurge := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/purge", nil)
+		reqPurge.Header.Set(session.HeaderCSRF, "1")
+		recPurge := httptest.NewRecorder()
+		h.ServeHTTP(recPurge, reqPurge)
+		if recPurge.Code != http.StatusOK {
+			t.Fatalf("POST /purge status = %d, want 200", recPurge.Code)
+		}
+		recSumAfter := httptest.NewRecorder()
+		h.ServeHTTP(recSumAfter, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+		var sumAfter SummaryResponse
+		if err := json.Unmarshal(recSumAfter.Body.Bytes(), &sumAfter); err != nil {
+			t.Fatalf("decode summary after purge: %v", err)
+		}
+		if sumAfter.History.DiskUsedBytes != 0 || sumAfter.History.EffectiveRetentionStartMs != nil {
+			t.Errorf("summary history after purge = %+v, want 0 bytes and nil start", sumAfter.History)
+		}
+	})
+}
+
+func TestExpositionIngestBatchTooLarge413AndPoolBExhaustion429(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("ErrBatchTooLarge maps to 413 payload_too_large and releases PoolB", func(t *testing.T) {
+		store := session.NewStore(session.StoreOptions{
+			Config: config.Defaults(),
+			Now:    func() time.Time { return now },
+		})
+		t.Cleanup(store.Close)
+
+		limiter := ingest.NewLimiter()
+		handler := NewHandler(Options{
+			Store:         store,
+			Limiter:       limiter,
+			RetainSamples: true,
+			Now:           func() time.Time { return now },
+		})
+		handler.maxBatchBytes = 64
+		h := session.CSRF(handler)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader("batch_limit_metric{a=\"1\",b=\"2\"} 10\n"))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "payload_too_large" {
+			t.Errorf("413 error body = %q, want code=payload_too_large", rec.Body.String())
+		}
+		if got := limiter.PoolB.GlobalUsed(); got != 0 {
+			t.Errorf("PoolB leaked %d bytes on 413", got)
+		}
+	})
+
+	t.Run("PoolB exhaustion during ReserveExtra maps to 429 with Retry-After 1 and releases PoolB", func(t *testing.T) {
+		store := session.NewStore(session.StoreOptions{
+			Config: config.Defaults(),
+			Now:    func() time.Time { return now },
+		})
+		t.Cleanup(store.Close)
+
+		// Payload is ~36 bytes; PoolB cap of 128 bytes admits the raw payload
+		// initially, then ReserveExtra fails when Go-heap estBytes exceeds 128.
+		payload := "pool_b_metric{a=\"1\",b=\"2\",c=\"3\"} 10\n"
+		limiter := &ingest.Limiter{
+			Inflight:    limit.NewCountSemaphore(4),
+			PoolA:       limit.NewBytePool(1<<20, 1<<20),
+			PoolB:       limit.NewBytePool(128, 128),
+			WaitTimeout: 5 * time.Millisecond,
+		}
+		h := session.CSRF(NewHandler(Options{
+			Store:         store,
+			Limiter:       limiter,
+			RetainSamples: true,
+			Now:           func() time.Time { return now },
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Retry-After"); got != "1" {
+			t.Errorf("Retry-After = %q, want 1", got)
+		}
+		if got := limiter.PoolB.GlobalUsed(); got != 0 {
+			t.Errorf("PoolB leaked %d bytes on 429", got)
+		}
+	})
 }
