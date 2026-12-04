@@ -65,6 +65,14 @@ func labelPairsBytes(ls []pipeline.LabelPair) int64 {
 	return total
 }
 
+func estPromLabelsStringBytes(ls []pipeline.LabelPair) int64 {
+	total := int64(2) // "{}"
+	for _, lp := range ls {
+		total += int64(len(lp.Name)+len(lp.Value)) + 5 // k="v",
+	}
+	return total
+}
+
 func pairsToPromLabels(ls []pipeline.LabelPair) labels.Labels {
 	var sb labels.ScratchBuilder
 	for _, lp := range ls {
@@ -447,11 +455,11 @@ func (q *ruleOverlayQuerier) Select(
 		}
 
 		if !applyRules {
-			promLbls := pairsToPromLabels(hdr.Labels)
 			charge := labelPairsBytes(hdr.Labels) + seriesEntryOverhead + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
+			promLbls := pairsToPromLabels(hdr.Labels)
 			series = append(series, matchedSeries{
 				labels: promLbls,
 				contribs: []seriesContributor{
@@ -476,11 +484,11 @@ func (q *ruleOverlayQuerier) Select(
 		preSurviving++
 
 		if !mayMutate {
-			promLbls := pairsToPromLabels(postPairs)
 			charge := labelPairsBytes(postPairs) + seriesEntryOverhead + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
+			promLbls := pairsToPromLabels(postPairs)
 			series = append(series, matchedSeries{
 				labels: promLbls,
 				contribs: []seriesContributor{
@@ -491,16 +499,17 @@ func (q *ruleOverlayQuerier) Select(
 		}
 
 		postKey := canonicalLabelPairsKey(postPairs)
-		preKey := pairsToPromLabels(hdr.Labels).String()
+		preKeyEst := estPromLabelsStringBytes(hdr.Labels)
 
 		if idx, exists := byPostKey[postKey]; exists {
 			if p.maxCollapseFanIn > 0 && len(series[idx].contribs) >= p.maxCollapseFanIn {
 				return newError(ErrLimitExceeded, "post-rule series collapse fan-in limit exceeded")
 			}
-			charge := int64(len(preKey)) + contribEntryOverhead
+			charge := preKeyEst + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
+			preKey := pairsToPromLabels(hdr.Labels).String()
 			series[idx].contribs = append(series[idx].contribs, seriesContributor{
 				preKey: preKey,
 				ref:    ref,
@@ -508,10 +517,11 @@ func (q *ruleOverlayQuerier) Select(
 			return nil
 		}
 
-		charge := int64(len(postKey)) + int64(len(preKey)) + labelPairsBytes(postPairs) + seriesEntryOverhead + contribEntryOverhead
+		charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + seriesEntryOverhead + contribEntryOverhead
 		if err := localLease.acquire(charge); err != nil {
 			return err
 		}
+		preKey := pairsToPromLabels(hdr.Labels).String()
 		promLbls := pairsToPromLabels(postPairs)
 		byPostKey[postKey] = len(series)
 		series = append(series, matchedSeries{
@@ -576,21 +586,22 @@ func (q *ruleOverlayQuerier) Select(
 	}
 }
 
-func (q *ruleOverlayQuerier) LabelNames(
+func (q *ruleOverlayQuerier) collectLabelNamesInto(
 	ctx context.Context,
-	hints *storage.LabelHints,
-	matchers ...*labels.Matcher,
-) ([]string, annotations.Annotations, error) {
+	matchers []*labels.Matcher,
+	nameSet map[string]struct{},
+	lease *poolLease,
+) error {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return err
 	}
 	p := q.parent
 	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, matchers, p.mem, p.sessionID)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if impossible {
-		return nil, nil, nil
+		return nil
 	}
 
 	applyRules := p.ruleMode == RuleModeAfter && p.compiled != nil && p.compiled.StepCount() > 0
@@ -599,11 +610,7 @@ func (q *ruleOverlayQuerier) LabelNames(
 		ws = p.compiled.NewEvalWorkspace()
 	}
 
-	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
-	defer lease.release()
-
-	nameSet := make(map[string]struct{})
-	scanErr := q.snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, _ history.ChunkRef) error {
+	return q.snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, _ history.ChunkRef) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -629,8 +636,20 @@ func (q *ruleOverlayQuerier) LabelNames(
 		}
 		return nil
 	})
-	if scanErr != nil {
-		return nil, nil, scanErr
+}
+
+func (q *ruleOverlayQuerier) LabelNames(
+	ctx context.Context,
+	hints *storage.LabelHints,
+	matchers ...*labels.Matcher,
+) ([]string, annotations.Annotations, error) {
+	p := q.parent
+	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
+	defer lease.release()
+
+	nameSet := make(map[string]struct{})
+	if err := q.collectLabelNamesInto(ctx, matchers, nameSet, &lease); err != nil {
+		return nil, nil, err
 	}
 
 	names := make([]string, 0, len(nameSet))
@@ -649,36 +668,40 @@ func (q *ruleOverlayQuerier) LabelNames(
 	return names, warns, nil
 }
 
-func (q *ruleOverlayQuerier) LabelValues(
+func (q *ruleOverlayQuerier) collectLabelValuesInto(
 	ctx context.Context,
 	name string,
-	hints *storage.LabelHints,
-	matchers ...*labels.Matcher,
-) ([]string, annotations.Annotations, error) {
+	matchers []*labels.Matcher,
+	valSet map[string]struct{},
+	lease *poolLease,
+) error {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return err
 	}
 	p := q.parent
 	applyRules := p.ruleMode == RuleModeAfter && p.compiled != nil && p.compiled.StepCount() > 0
 
-	// Fast path for __name__ when no rules are active: use ReadSnapshot.MetricNames.
+	// Fast path for __name__ when no rules are active: use ReadSnapshot.MetricNames
+	// and charge each newly retained metric name into the caller's shared lease.
 	if name == rules.MetricNameLabel && !applyRules {
 		hms, err := labelsMatchersToHistory(matchers)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		vals, err := q.snap.MetricNames(ctx, hms, p.mem, p.sessionID)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		if hints != nil && hints.Limit > 0 && len(vals) > hints.Limit {
-			vals = vals[:hints.Limit]
+		for _, v := range vals {
+			if _, exists := valSet[v]; exists {
+				continue
+			}
+			if err := lease.acquire(int64(len(v)) + 32); err != nil {
+				return err
+			}
+			valSet[v] = struct{}{}
 		}
-		var warns annotations.Annotations
-		for _, w := range q.snap.Warnings() {
-			warns.Add(errors.New(w))
-		}
-		return vals, warns, nil
+		return nil
 	}
 
 	// Build scan matchers; when label `name` is unmutated, add `name != ""` so
@@ -693,10 +716,10 @@ func (q *ruleOverlayQuerier) LabelValues(
 
 	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, effMatchers, p.mem, p.sessionID)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if impossible {
-		return nil, nil, nil
+		return nil
 	}
 	// If we are in rule_mode=after and `name` is unmutated (not __name__),
 	// buildPushdownScanRequest skips negative matchers, so explicitly push
@@ -712,11 +735,7 @@ func (q *ruleOverlayQuerier) LabelValues(
 		ws = p.compiled.NewEvalWorkspace()
 	}
 
-	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
-	defer lease.release()
-
-	valSet := make(map[string]struct{})
-	scanErr := q.snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, _ history.ChunkRef) error {
+	return q.snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, _ history.ChunkRef) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -744,8 +763,21 @@ func (q *ruleOverlayQuerier) LabelValues(
 		valSet[strings.Clone(val)] = struct{}{}
 		return nil
 	})
-	if scanErr != nil {
-		return nil, nil, scanErr
+}
+
+func (q *ruleOverlayQuerier) LabelValues(
+	ctx context.Context,
+	name string,
+	hints *storage.LabelHints,
+	matchers ...*labels.Matcher,
+) ([]string, annotations.Annotations, error) {
+	p := q.parent
+	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
+	defer lease.release()
+
+	valSet := make(map[string]struct{})
+	if err := q.collectLabelValuesInto(ctx, name, matchers, valSet, &lease); err != nil {
+		return nil, nil, err
 	}
 
 	vals := make([]string, 0, len(valSet))

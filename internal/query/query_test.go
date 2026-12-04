@@ -196,6 +196,7 @@ func TestParseDurationTimestampAndExemplarSelectors(t *testing.T) {
 		{"2d", 48 * time.Hour},
 		{"15", 15 * time.Second},
 		{"0.5", 500 * time.Millisecond},
+		{"1.001", 1001 * time.Millisecond},
 		{"250us", 250 * time.Microsecond},
 	}
 	for _, tc := range durCases {
@@ -1147,5 +1148,206 @@ func TestPrometheusDataJSONFormats(t *testing.T) {
 	}
 	if hPayload.Count == "" || hPayload.Sum == "" || len(hPayload.Buckets) != 4 {
 		t.Errorf("unexpected hist payload: %+v", hPayload)
+	}
+}
+
+func TestMultiMatchDiscoveryRespectsQueryMemPool(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, bigStore := newTestHistoryStore(t, now)
+	baseMs := now.Add(-2 * time.Minute).UnixMilli()
+
+	// Create 8 disjoint metrics (each sealed into its own .csg segment so single-metric
+	// TOC/sub-index stays tiny), each contributing ~8 KiB of distinct label names and
+	// values so any single selector fits in a 48 KiB BytePool while the 8-selector union
+	// (~64 KiB retained) MUST exceed the pool!
+	for m := range 8 {
+		for k := range 32 {
+			recordFloatSeries(bigStore, now, []pipeline.LabelPair{
+				{Name: "__name__", Value: fmt.Sprintf("um_%d", m)},
+				{Name: fmt.Sprintf("k_%d_%02d_%s", m, k, strings.Repeat("a", 220)), Value: "1"},
+				{Name: "shared_tag", Value: fmt.Sprintf("v_%d_%02d_%s", m, k, strings.Repeat("b", 220))},
+			}, []pipeline.FloatSample{{TimestampMs: baseMs, Value: 1}})
+		}
+		if err := bigStore.ForceSeal(context.Background()); err != nil {
+			t.Fatalf("ForceSeal bigStore m=%d: %v", m, err)
+		}
+	}
+
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+	eng.mem = limit.NewBytePool(48<<10, 48<<10)
+
+	allMatches := []string{"um_0", "um_1", "um_2", "um_3", "um_4", "um_5", "um_6", "um_7"}
+
+	if _, err := eng.LabelNames(context.Background(), LabelNamesRequest{
+		SessionID: "sess-1", Store: bigStore, Match: []string{"um_0"},
+	}); err != nil {
+		t.Fatalf("single-match LabelNames unexpectedly failed: %v", err)
+	}
+	if _, err := eng.LabelNames(context.Background(), LabelNamesRequest{
+		SessionID: "sess-1", Store: bigStore, Match: allMatches,
+	}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("multi-match LabelNames err = %v, want ErrLimitExceeded", err)
+	}
+	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
+		t.Errorf("LabelNames BytePool leaked: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	}
+
+	if _, err := eng.LabelValues(context.Background(), LabelValuesRequest{
+		SessionID: "sess-1", Store: bigStore, Name: "shared_tag", Match: []string{"um_0"},
+	}); err != nil {
+		t.Fatalf("single-match LabelValues unexpectedly failed: %v", err)
+	}
+	if _, err := eng.LabelValues(context.Background(), LabelValuesRequest{
+		SessionID: "sess-1", Store: bigStore, Name: "shared_tag", Match: allMatches,
+	}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("multi-match LabelValues err = %v, want ErrLimitExceeded", err)
+	}
+	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
+		t.Errorf("LabelValues BytePool leaked: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	}
+}
+
+func TestComputeRangeStepsOverflowAndSubMillisecondBoundaries(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	// 1. Extreme wide timestamps (±5e15s) where signed int64 (endMs - startMs) overflows!
+	wideStart := time.Unix(-5e15, 0).UTC()
+	wideEnd := time.Unix(5e15, 0).UTC()
+	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
+		SessionID: "sess-1", Store: store, Query: "up",
+		Start: wideStart, End: wideEnd, Step: time.Second,
+	}); !errors.Is(err, ErrBadData) {
+		t.Fatalf("extreme wide range (±5e15s) err = %v, want ErrBadData", err)
+	}
+
+	// 2. Sub-millisecond boundary truncation: start=...0009s (0ms), end=1200.0001s (1200000ms)
+	// has nanosecond diff 1199.9992s (1200 steps in ns) but Prometheus truncates to ms -> 1201 steps > 1200!
+	subStart := time.Unix(1700000000, 900_000).UTC() // 1700000000000 ms
+	subEnd := time.Unix(1700001200, 100_000).UTC()   // 1700001200000 ms -> 1201 steps at 1s
+	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
+		SessionID: "sess-1", Store: store, Query: "up",
+		Start: subStart, End: subEnd, Step: time.Second,
+	}); !errors.Is(err, ErrBadData) {
+		t.Fatalf("sub-ms 1201-step boundary err = %v, want ErrBadData", err)
+	}
+
+	// Exactly 1200 steps on ms grid (1199s span) must NOT fail step validation.
+	okEnd := time.Unix(1700001199, 100_000).UTC()
+	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
+		SessionID: "sess-1", Store: store, Query: "up",
+		Start: subStart, End: okEnd, Step: time.Second,
+	}); err != nil {
+		t.Fatalf("1200-step ms grid unexpectedly failed: %v", err)
+	}
+
+	// 3. Sub-millisecond step (500µs) must be rejected with ErrBadData.
+	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
+		SessionID: "sess-1", Store: store, Query: "up",
+		Start: now.Add(-time.Second), End: now, Step: 500 * time.Microsecond,
+	}); !errors.Is(err, ErrBadData) {
+		t.Fatalf("500us step err = %v, want ErrBadData", err)
+	}
+}
+
+func TestHistorySeriesAfterCollapseExemplarOnlyWinnerPreservesSample(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	t1 := now.Add(-3 * time.Minute).UnixMilli()
+	t2 := now.Add(-2 * time.Minute).UnixMilli()
+
+	// Series A has a real float sample at t1 (value 42.5), no exemplar.
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "ex_collapse_metric"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "a"},
+	}, []pipeline.FloatSample{{TimestampMs: t1, Value: 42.5}})
+
+	// Series B is exemplar-only at t2 (> t1) with NO float/histogram samples.
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "ex_collapse_metric"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "b"},
+	}, nil, struct {
+		ts     int64
+		val    float64
+		labels []pipeline.LabelPair
+	}{ts: t2, val: 9.9, labels: []pipeline.LabelPair{{Name: "trace_id", Value: "tr-newer"}}})
+
+	compiled := mustCompileRules(t, rules.RuleSet{
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "ex_collapse_metric", MatchType: rules.MatchExact, Label: "pod"},
+		},
+	})
+
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
+		SessionID: "sess-1", Store: store, CompiledRules: compiled, RuleMode: RuleModeAfter,
+	})
+	if err != nil {
+		t.Fatalf("HistorySeries after: %v", err)
+	}
+	if res.Total != 1 || len(res.Items) != 1 || res.CollapsedSeriesCount != 1 {
+		t.Fatalf("unexpected collapse summary: total=%d len=%d collapsed=%d", res.Total, len(res.Items), res.CollapsedSeriesCount)
+	}
+	item := res.Items[0]
+	if item.LatestValue == nil || float64(*item.LatestValue) != 42.5 {
+		t.Errorf("LatestValue = %v, want 42.5 preserved from sample contributor", item.LatestValue)
+	}
+	if item.LatestExemplar == nil || item.LatestExemplar.Labels["trace_id"] != "tr-newer" || item.LatestExemplar.TimestampMs != t2 {
+		t.Errorf("LatestExemplar = %+v, want tr-newer at %d", item.LatestExemplar, t2)
+	}
+	if item.LastTimestampMs != t2 {
+		t.Errorf("LastTimestampMs = %d, want %d", item.LastTimestampMs, t2)
+	}
+
+	// Subcase B: sample contributor ALSO has an exemplar at the exact same timestamp t1
+	// (making guaranteedSample=false), while a second contributor is exemplar-only at t2 > t1.
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "ex_collapse_ambig"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "a"},
+	}, []pipeline.FloatSample{{TimestampMs: t1, Value: 77.5}}, struct {
+		ts     int64
+		val    float64
+		labels []pipeline.LabelPair
+	}{ts: t1, val: 1.1, labels: []pipeline.LabelPair{{Name: "trace_id", Value: "tr-older"}}})
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "ex_collapse_ambig"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "b"},
+	}, nil, struct {
+		ts     int64
+		val    float64
+		labels []pipeline.LabelPair
+	}{ts: t2, val: 2.2, labels: []pipeline.LabelPair{{Name: "trace_id", Value: "tr-newest"}}})
+
+	compiledB := mustCompileRules(t, rules.RuleSet{
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "ex_collapse_ambig", MatchType: rules.MatchExact, Label: "pod"},
+		},
+	})
+	resB, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
+		SessionID: "sess-1", Store: store, Metric: "ex_collapse_ambig", CompiledRules: compiledB, RuleMode: RuleModeAfter,
+	})
+	if err != nil {
+		t.Fatalf("HistorySeries after (ambiguous): %v", err)
+	}
+	if len(resB.Items) != 1 || resB.Items[0].LatestValue == nil || float64(*resB.Items[0].LatestValue) != 77.5 {
+		t.Fatalf("ambiguous collapse LatestValue = %+v, want 77.5", resB.Items)
+	}
+	if resB.Items[0].LatestExemplar == nil || resB.Items[0].LatestExemplar.Labels["trace_id"] != "tr-newest" {
+		t.Errorf("ambiguous collapse LatestExemplar = %+v, want tr-newest", resB.Items[0].LatestExemplar)
 	}
 }

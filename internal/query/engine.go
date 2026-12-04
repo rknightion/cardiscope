@@ -493,15 +493,15 @@ func (e *Engine) RangeQuery(ctx context.Context, req RangeQueryRequest) (out *Ra
 	if strings.TrimSpace(req.Query) == "" {
 		return nil, newError(ErrBadData, "query parameter is required")
 	}
-	if req.Step <= 0 {
-		return nil, newError(ErrBadData, "step must be positive")
+	if req.Step < time.Millisecond {
+		return nil, newError(ErrBadData, "step must be at least 1ms")
 	}
 	if req.End.Before(req.Start) {
 		return nil, newError(ErrBadData, "end timestamp must not be before start timestamp")
 	}
-	steps, err := computeRangeSteps(req.Start, req.End, req.Step)
-	if err != nil || steps > int64(e.maxSteps) {
-		return nil, newError(ErrBadData, "range query exceeds maximum step count")
+	steps, err := computeRangeSteps(req.Start, req.End, req.Step, e.maxSteps)
+	if err != nil {
+		return nil, err
 	}
 	effLimit, err := resolvePromLimit(req.Limit, e.defaultSeriesLimit, e.maxSeriesLimit)
 	if err != nil {
@@ -752,45 +752,29 @@ func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (out *La
 		compiled:  req.CompiledRules,
 		mem:       e.mem,
 	}
-	qr, err := qable.Querier(mint, maxt)
+	qrRaw, err := qable.Querier(mint, maxt)
 	if err != nil {
 		return nil, mapError(qctx, err)
 	}
-	defer func() { _ = qr.Close() }()
+	defer func() { _ = qrRaw.Close() }()
+	qr := qrRaw.(*ruleOverlayQuerier)
 
-	if len(matcherSets) <= 1 {
-		var ms []*labels.Matcher
-		if len(matcherSets) == 1 {
-			ms = matcherSets[0]
-		}
-		names, warns, lErr := qr.LabelNames(qctx, nil, ms...)
-		if lErr != nil {
-			return nil, mapError(qctx, lErr)
-		}
-		if len(names) > effLimit {
-			names = names[:effLimit]
-		}
-		if names == nil {
-			names = []string{}
-		}
-		return &LabelNamesResult{
-			Names:    names,
-			Warnings: dedupStrings(collectAnnotationWarnings(warns)),
-		}, nil
-	}
+	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	defer lease.release()
 
 	nameSet := make(map[string]struct{})
-	var allWarns annotations.Annotations
-	for _, ms := range matcherSets {
-		names, warns, lErr := qr.LabelNames(qctx, nil, ms...)
-		if lErr != nil {
+	if len(matcherSets) == 0 {
+		if lErr := qr.collectLabelNamesInto(qctx, nil, nameSet, &lease); lErr != nil {
 			return nil, mapError(qctx, lErr)
 		}
-		allWarns.Merge(warns)
-		for _, n := range names {
-			nameSet[n] = struct{}{}
+	} else {
+		for _, ms := range matcherSets {
+			if lErr := qr.collectLabelNamesInto(qctx, ms, nameSet, &lease); lErr != nil {
+				return nil, mapError(qctx, lErr)
+			}
 		}
 	}
+
 	names := make([]string, 0, len(nameSet))
 	for n := range nameSet {
 		names = append(names, n)
@@ -801,7 +785,7 @@ func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (out *La
 	}
 	return &LabelNamesResult{
 		Names:    names,
-		Warnings: dedupStrings(collectAnnotationWarnings(allWarns)),
+		Warnings: dedupStrings(qr.snap.Warnings()),
 	}, nil
 }
 
@@ -852,45 +836,29 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 		compiled:  req.CompiledRules,
 		mem:       e.mem,
 	}
-	qr, err := qable.Querier(mint, maxt)
+	qrRaw, err := qable.Querier(mint, maxt)
 	if err != nil {
 		return nil, mapError(qctx, err)
 	}
-	defer func() { _ = qr.Close() }()
+	defer func() { _ = qrRaw.Close() }()
+	qr := qrRaw.(*ruleOverlayQuerier)
 
-	if len(matcherSets) <= 1 {
-		var ms []*labels.Matcher
-		if len(matcherSets) == 1 {
-			ms = matcherSets[0]
-		}
-		vals, warns, lErr := qr.LabelValues(qctx, name, nil, ms...)
-		if lErr != nil {
-			return nil, mapError(qctx, lErr)
-		}
-		if len(vals) > effLimit {
-			vals = vals[:effLimit]
-		}
-		if vals == nil {
-			vals = []string{}
-		}
-		return &LabelValuesResult{
-			Values:   vals,
-			Warnings: dedupStrings(collectAnnotationWarnings(warns)),
-		}, nil
-	}
+	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	defer lease.release()
 
 	valSet := make(map[string]struct{})
-	var allWarns annotations.Annotations
-	for _, ms := range matcherSets {
-		vals, warns, lErr := qr.LabelValues(qctx, name, nil, ms...)
-		if lErr != nil {
+	if len(matcherSets) == 0 {
+		if lErr := qr.collectLabelValuesInto(qctx, name, nil, valSet, &lease); lErr != nil {
 			return nil, mapError(qctx, lErr)
 		}
-		allWarns.Merge(warns)
-		for _, v := range vals {
-			valSet[v] = struct{}{}
+	} else {
+		for _, ms := range matcherSets {
+			if lErr := qr.collectLabelValuesInto(qctx, name, ms, valSet, &lease); lErr != nil {
+				return nil, mapError(qctx, lErr)
+			}
 		}
 	}
+
 	vals := make([]string, 0, len(valSet))
 	for v := range valSet {
 		vals = append(vals, v)
@@ -901,7 +869,7 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 	}
 	return &LabelValuesResult{
 		Values:   vals,
-		Warnings: dedupStrings(collectAnnotationWarnings(allWarns)),
+		Warnings: dedupStrings(qr.snap.Warnings()),
 	}, nil
 }
 
@@ -1013,13 +981,20 @@ func (e *Engine) Exemplars(ctx context.Context, req ExemplarsRequest) (out *Exem
 			if idx, exists := byKey[key]; exists {
 				cur := &accs[idx]
 				if ex.TimestampMs > cur.ex.TimestampMs || (ex.TimestampMs == cur.ex.TimestampMs && preKey < cur.preKey) {
+					oldBytes := int64(len(cur.preKey)) + labelPairsBytes(cur.ex.Labels)
+					newBytes := int64(len(preKey)) + labelPairsBytes(ex.Labels)
+					if newBytes > oldBytes {
+						if err := lease.acquire(newBytes - oldBytes); err != nil {
+							return err
+						}
+					}
 					cur.ex = ex
 					cur.preKey = preKey
 				}
 				return nil
 			}
 
-			charge := int64(len(key)) + labelPairsBytes(lbls) + labelPairsBytes(ex.Labels) + 128
+			charge := int64(len(key)) + int64(len(preKey)) + labelPairsBytes(lbls) + labelPairsBytes(ex.Labels) + 128
 			if err := lease.acquire(charge); err != nil {
 				return err
 			}
@@ -1163,13 +1138,20 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	}
 
 	type pageCandidate struct {
-		labels            []pipeline.LabelPair
-		ref               history.ChunkRef
-		lastTS            int64
-		bestEx            *history.Exemplar
-		ruleOutcome       string
-		activeInCatalogue bool
-		preKey            string
+		labels             []pipeline.LabelPair
+		postKey            string
+		ref                history.ChunkRef
+		lastTS             int64
+		sampleRef          history.ChunkRef
+		sampleLastTS       int64
+		samplePreKey       string
+		hasSampleRef       bool
+		hasAmbiguousHigher bool
+		collapsed          bool
+		bestEx             *history.Exemplar
+		ruleOutcome        string
+		activeInCatalogue  bool
+		preKey             string
 	}
 
 	applyAfter := ruleMode == RuleModeAfter && req.CompiledRules != nil && req.CompiledRules.StepCount() > 0
@@ -1178,6 +1160,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		total        int
 		collapsedCnt int
 		pageSlice    []pageCandidate
+		afterScanReq history.ScanRequest
 	)
 
 	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
@@ -1250,6 +1233,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
 		}
+		afterScanReq = scanReq
 		if !impossible {
 			ws := req.CompiledRules.NewEvalWorkspace()
 			byPostKey := make(map[string]int)
@@ -1274,47 +1258,94 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 
 				active := req.HasSeries != nil && req.HasSeries(hdr.Labels)
 				postKey := canonicalLabelPairsKey(postPairs)
-				preKey := pairsToPromLabels(hdr.Labels).String()
+				guaranteedSample := hdr.LatestExemplar == nil || hdr.LastTimestampMs > hdr.LatestExemplar.TimestampMs
 
 				if idx, exists := byPostKey[postKey]; exists {
 					cur := &allPost[idx]
+					cur.collapsed = true
 					if mutated {
 						cur.ruleOutcome = "mutated"
 					}
 					if active {
 						cur.activeInCatalogue = true
 					}
+					preKey := pairsToPromLabels(hdr.Labels).String()
 					if hdr.LastTimestampMs > cur.lastTS || (hdr.LastTimestampMs == cur.lastTS && preKey < cur.preKey) {
+						if len(preKey) > len(cur.preKey) {
+							if err := lease.acquire(int64(len(preKey) - len(cur.preKey))); err != nil {
+								return err
+							}
+						}
 						cur.lastTS = hdr.LastTimestampMs
 						cur.ref = ref
 						cur.preKey = preKey
 					}
+					if guaranteedSample {
+						if !cur.hasSampleRef || hdr.LastTimestampMs > cur.sampleLastTS ||
+							(hdr.LastTimestampMs == cur.sampleLastTS && preKey < cur.samplePreKey) {
+							if len(preKey) > len(cur.samplePreKey) {
+								if err := lease.acquire(int64(len(preKey) - len(cur.samplePreKey))); err != nil {
+									return err
+								}
+							}
+							cur.hasSampleRef = true
+							cur.sampleLastTS = hdr.LastTimestampMs
+							cur.sampleRef = ref
+							cur.samplePreKey = preKey
+						}
+					} else if !cur.hasSampleRef || hdr.LastTimestampMs >= cur.sampleLastTS {
+						cur.hasAmbiguousHigher = true
+					}
 					if hdr.LatestExemplar != nil {
 						if cur.bestEx == nil || hdr.LatestExemplar.TimestampMs > cur.bestEx.TimestampMs {
+							var oldExBytes int64
+							if cur.bestEx != nil {
+								oldExBytes = labelPairsBytes(cur.bestEx.Labels)
+							}
+							newExBytes := labelPairsBytes(hdr.LatestExemplar.Labels)
+							if newExBytes > oldExBytes {
+								if err := lease.acquire(newExBytes - oldExBytes); err != nil {
+									return err
+								}
+							}
 							cur.bestEx = hdr.LatestExemplar
 						}
 					}
 					return nil
 				}
 
-				charge := int64(len(postKey)) + labelPairsBytes(postPairs) + 192
+				preKeyEst := estPromLabelsStringBytes(hdr.Labels)
+				var exBytes int64
+				if hdr.LatestExemplar != nil {
+					exBytes = labelPairsBytes(hdr.LatestExemplar.Labels)
+				}
+				charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + exBytes + 192
 				if err := lease.acquire(charge); err != nil {
 					return err
 				}
+				preKey := pairsToPromLabels(hdr.Labels).String()
 				outcome := "kept"
 				if mutated {
 					outcome = "mutated"
 				}
-				byPostKey[postKey] = len(allPost)
-				allPost = append(allPost, pageCandidate{
+				cand := pageCandidate{
 					labels:            cloneLabelPairs(postPairs),
+					postKey:           postKey,
 					ref:               ref,
 					lastTS:            hdr.LastTimestampMs,
 					bestEx:            hdr.LatestExemplar,
 					ruleOutcome:       outcome,
 					activeInCatalogue: active,
 					preKey:            preKey,
-				})
+				}
+				if guaranteedSample {
+					cand.hasSampleRef = true
+					cand.sampleLastTS = hdr.LastTimestampMs
+					cand.sampleRef = ref
+					cand.samplePreKey = preKey
+				}
+				byPostKey[postKey] = len(allPost)
+				allPost = append(allPost, cand)
 				return nil
 			})
 			if scanErr != nil {
@@ -1347,6 +1378,27 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		payload, pErr := snap.ReadLatestPayload(qctx, cand.ref, effMint, endMs)
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
+		}
+		if !payload.HasValue && cand.collapsed {
+			// Primary contributor was exemplar-only; fall back to the newest
+			// guaranteed-sample contributor, and if an ambiguous higher-TS
+			// contributor exists, resolve the newest real sample lazily.
+			if cand.hasSampleRef {
+				alt, altErr := snap.ReadLatestPayload(qctx, cand.sampleRef, effMint, endMs)
+				if altErr != nil {
+					return nil, mapError(qctx, altErr)
+				}
+				if alt.HasValue {
+					payload = alt
+				}
+			}
+			if !payload.HasValue || (cand.hasAmbiguousHigher && (!payload.HasValue || payload.TimestampMs < cand.lastTS)) {
+				alt, altErr := resolveCollapsedLatestSample(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, cand.postKey, effMint, endMs, payload)
+				if altErr != nil {
+					return nil, mapError(qctx, altErr)
+				}
+				payload = alt
+			}
 		}
 
 		item := HistorySeriesItem{
@@ -1417,22 +1469,83 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	}, nil
 }
 
-func computeRangeSteps(start, end time.Time, step time.Duration) (int64, error) {
-	if step <= 0 || end.Before(start) {
+func resolveCollapsedLatestSample(
+	ctx context.Context,
+	snap *history.ReadSnapshot,
+	scanReq history.ScanRequest,
+	compiled *rules.CompiledRuleSet,
+	parsedMatchers []*labels.Matcher,
+	targetPostKey string,
+	effMint, endMs int64,
+	best history.LatestPayload,
+) (history.LatestPayload, error) {
+	ws := compiled.NewEvalWorkspace()
+	var bestPreKey string
+	err := snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if best.HasValue && hdr.LastTimestampMs < best.TimestampMs {
+			return nil
+		}
+		if compiled.DropsMetricByNameOnly(hdr.Metric) {
+			return nil
+		}
+		postPairs, keep, _ := ws.EvalLabels(hdr.Labels)
+		if !keep || !matchesAllPromMatchers(postPairs, parsedMatchers) {
+			return nil
+		}
+		if canonicalLabelPairsKey(postPairs) != targetPostKey {
+			return nil
+		}
+		p, pErr := snap.ReadLatestPayload(ctx, ref, effMint, endMs)
+		if pErr != nil {
+			return pErr
+		}
+		if !p.HasValue {
+			return nil
+		}
+		preKey := pairsToPromLabels(hdr.Labels).String()
+		if !best.HasValue || p.TimestampMs > best.TimestampMs || (p.TimestampMs == best.TimestampMs && (bestPreKey == "" || preKey < bestPreKey)) {
+			best = p
+			bestPreKey = preKey
+		}
+		return nil
+	})
+	return best, err
+}
+
+func computeRangeSteps(start, end time.Time, step time.Duration, maxSteps int) (int64, error) {
+	const (
+		minSafeUnixSec = math.MinInt64 / 1000
+		maxSafeUnixSec = math.MaxInt64 / 1000
+	)
+	if step < time.Millisecond || end.Before(start) {
 		return 0, newError(ErrBadData, "invalid range parameters")
 	}
-	diff := end.Sub(start)
-	// Handle very large ranges where time.Duration (int64 ns) saturates at math.MaxInt64.
-	if diff == math.MaxInt64 {
-		startMs := start.UnixMilli()
-		endMs := end.UnixMilli()
-		stepMs := step.Milliseconds()
-		if stepMs <= 0 {
-			return math.MaxInt64, nil
-		}
-		return (endMs-startMs)/stepMs + 1, nil
+	if start.Unix() < minSafeUnixSec || start.Unix() > maxSafeUnixSec ||
+		end.Unix() < minSafeUnixSec || end.Unix() > maxSafeUnixSec {
+		return 0, newError(ErrBadData, "range timestamp out of bounds")
 	}
-	return int64(diff/step) + 1, nil
+
+	startMs := start.UnixMilli()
+	endMs := end.UnixMilli()
+	stepMs := step.Milliseconds()
+	if stepMs <= 0 || endMs < startMs {
+		return 0, newError(ErrBadData, "invalid range parameters")
+	}
+
+	// Unsigned subtraction avoids signed int64 overflow for extreme ranges such as ±5e15s.
+	diffU64 := uint64(endMs) - uint64(startMs) //nolint:gosec // endMs >= startMs guarantees exact non-negative two's-complement distance
+	stepU64 := uint64(stepMs)
+	q := diffU64 / stepU64
+	if maxSteps > 0 && q >= uint64(maxSteps) {
+		return 0, newError(ErrBadData, "range query exceeds maximum step count")
+	}
+	if q >= math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(q + 1), nil //nolint:gosec // bounded by q < math.MaxInt64
 }
 
 func preservesResultOrder(stmt parser.Statement) bool {

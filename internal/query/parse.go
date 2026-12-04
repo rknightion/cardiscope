@@ -36,7 +36,7 @@ func ParseDuration(s string) (time.Duration, error) {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, newError(ErrBadData, "invalid duration")
 		}
-		ns := f * float64(time.Second)
+		ns := math.Round(f * float64(time.Second))
 		if math.IsNaN(ns) || ns >= float64(math.MaxInt64) || ns < float64(math.MinInt64) {
 			return 0, newError(ErrBadData, "duration out of range")
 		}
