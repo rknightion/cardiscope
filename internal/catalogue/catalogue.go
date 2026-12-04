@@ -997,6 +997,20 @@ func (c *Catalogue) recordSeries(
 	}
 
 	insertIntoShardLocked(shard, entry)
+	// Update DPM and native histogram flag while holding shard.mu (above
+	// metricEntry.mu in the lock hierarchy) so concurrent StaleNaN/Sweep or
+	// post-generation readers cannot observe the new series before its DPM
+	// protects the metric from eviction.
+	if (commitDPM && dpCount > 0) || rec.HistogramCount > 0 {
+		metric.mu.Lock()
+		if commitDPM && dpCount > 0 {
+			metric.dpm.add(now, dpCount)
+		}
+		if rec.HistogramCount > 0 {
+			metric.hasNativeHistogram = true
+		}
+		metric.mu.Unlock()
+	}
 	c.capturedSeries.Add(1)
 	c.sessionLabelPairs.Add(pairCount)
 	c.seriesSetGen.Add(1)
@@ -1013,16 +1027,6 @@ func (c *Catalogue) recordSeries(
 			metric.dupSamples.Add(dup)
 			c.totalDupSamples.Add(dup)
 		}
-	}
-	if commitDPM && dpCount > 0 {
-		metric.mu.Lock()
-		metric.dpm.add(now, dpCount)
-		metric.mu.Unlock()
-	}
-	if rec.HistogramCount > 0 {
-		metric.mu.Lock()
-		metric.hasNativeHistogram = true
-		metric.mu.Unlock()
 	}
 
 	return false, true

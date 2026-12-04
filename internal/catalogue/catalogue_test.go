@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -2146,4 +2148,365 @@ func TestVisitSeriesAllocationsBounded(t *testing.T) {
 	if allocs >= 100 {
 		t.Fatalf("VisitSeries(%d series) allocs/run = %.1f, want < 100", seriesCount, allocs)
 	}
+}
+
+func TestNewSeriesDPMAndHistogramBeforeShardUnlock(t *testing.T) {
+	t.Run("generation_visible_implies_dpm_and_histogram_committed", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 5 * time.Minute})
+		defer cat.Close()
+
+		ctx := context.Background()
+		const iterations = 1000
+		for i := range iterations {
+			cat.Purge()
+			seed := makeSeries("race_seed", baseTime.UnixMilli())
+			if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{seed}), acceptedFwd()); err != nil {
+				t.Fatalf("seed Record failed: %v", err)
+			}
+
+			rec := makeSeries("race_obs", baseTime.UnixMilli(), pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%d", i)})
+			rec.HistogramCount = 1 // dpCount = 2
+
+			genBefore := cat.Generation()
+			start := make(chan struct{})
+			var insertDone atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			var snap *catalogue.MetricSnapshot
+			go func() {
+				defer wg.Done()
+				defer insertDone.Store(true)
+				<-start
+				if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+					t.Errorf("insert Record failed: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for cat.Generation() == genBefore && !insertDone.Load() {
+				}
+				for _, m := range cat.Metrics(baseTime) {
+					if m.Name == "race_obs" {
+						mCopy := m
+						snap = &mCopy
+						break
+					}
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+
+			if snap == nil {
+				t.Fatalf("iteration %d: race_obs missing after Generation() incremented", i)
+			}
+			if snap.EstimatedDPM == nil || math.Abs(*snap.EstimatedDPM-12.0) > 1e-9 {
+				t.Fatalf("iteration %d: EstimatedDPM = %v after Generation() incremented, want 12.0", i, snap.EstimatedDPM)
+			}
+			if !snap.HasNativeHistogram {
+				t.Fatalf("iteration %d: HasNativeHistogram = false after Generation() incremented, want true", i)
+			}
+		}
+	})
+
+	t.Run("accepted_insert_vs_immediate_stalenaN", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 5 * time.Minute})
+		defer cat.Close()
+
+		ctx := context.Background()
+		seed := makeSeries("race_seed_stale", baseTime.UnixMilli())
+		if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{seed}), acceptedFwd()); err != nil {
+			t.Fatalf("seed Record failed: %v", err)
+		}
+
+		const iterations = 250
+		for i := range iterations {
+			metricName := fmt.Sprintf("race_stale_%d", i)
+			rec := makeSeries(metricName, baseTime.UnixMilli(), pipeline.LabelPair{Name: "id", Value: "1"})
+			rec.HistogramCount = 1 // dpCount = 2
+
+			staleRec := rec
+			staleRec.SampleCount = 0
+			staleRec.HistogramCount = 0
+			staleRec.HasNonStale = false
+			staleRec.LastIsStale = true
+
+			genBefore := cat.Generation()
+			start := make(chan struct{})
+			var insertDone atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+				defer insertDone.Store(true)
+				<-start
+				if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+					t.Errorf("insert Record failed: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for cat.Generation() == genBefore && !insertDone.Load() {
+					runtime.Gosched()
+				}
+				if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{staleRec}), acceptedFwd()); err != nil {
+					t.Errorf("stale Record failed: %v", err)
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+
+			var found *catalogue.MetricSnapshot
+			for _, m := range cat.Metrics(baseTime) {
+				if m.Name == metricName {
+					mCopy := m
+					found = &mCopy
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("iteration %d: metric %q was prematurely evicted before DPM was committed", i, metricName)
+			}
+			if found.ActiveSeries != 0 {
+				t.Fatalf("iteration %d: ActiveSeries = %d, want 0", i, found.ActiveSeries)
+			}
+			if found.EstimatedDPM == nil || math.Abs(*found.EstimatedDPM-12.0) > 1e-9 {
+				t.Fatalf("iteration %d: EstimatedDPM = %v, want 12.0", i, found.EstimatedDPM)
+			}
+			if !found.HasNativeHistogram {
+				t.Fatalf("iteration %d: HasNativeHistogram = false, want true", i)
+			}
+		}
+	})
+
+	t.Run("accepted_insert_vs_immediate_sweep", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 10 * time.Millisecond})
+		defer cat.Close()
+
+		ctx := context.Background()
+		t0 := baseTime
+		sweepAt := t0.Add(50 * time.Millisecond)
+
+		seed := makeSeries("race_seed_sweep", t0.UnixMilli())
+		if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{seed}), acceptedFwd()); err != nil {
+			t.Fatalf("seed Record failed: %v", err)
+		}
+
+		const iterations = 250
+		for i := range iterations {
+			metricName := fmt.Sprintf("race_sweep_%d", i)
+			rec := makeSeries(metricName, t0.UnixMilli(), pipeline.LabelPair{Name: "id", Value: "1"})
+			rec.HistogramCount = 1 // dpCount = 2
+
+			genBefore := cat.Generation()
+			start := make(chan struct{})
+			var insertDone atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+				defer insertDone.Store(true)
+				<-start
+				if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+					t.Errorf("insert Record failed: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for cat.Generation() == genBefore && !insertDone.Load() {
+					runtime.Gosched()
+				}
+				cat.Sweep(sweepAt)
+			}()
+
+			close(start)
+			wg.Wait()
+
+			var found *catalogue.MetricSnapshot
+			for _, m := range cat.Metrics(sweepAt) {
+				if m.Name == metricName {
+					mCopy := m
+					found = &mCopy
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("iteration %d: metric %q was evicted by Sweep before DPM was committed", i, metricName)
+			}
+			if found.ActiveSeries != 0 {
+				t.Fatalf("iteration %d: ActiveSeries = %d, want 0", i, found.ActiveSeries)
+			}
+			if found.EstimatedDPM == nil || math.Abs(*found.EstimatedDPM-12.0) > 1e-9 {
+				t.Fatalf("iteration %d: EstimatedDPM = %v, want 12.0", i, found.EstimatedDPM)
+			}
+			if !found.HasNativeHistogram {
+				t.Fatalf("iteration %d: HasNativeHistogram = false, want true", i)
+			}
+		}
+	})
+
+	t.Run("rejected_insert_vs_immediate_stalenaN_and_sweep", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 10 * time.Millisecond})
+		defer cat.Close()
+
+		ctx := context.Background()
+		t0 := baseTime
+		if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{
+			makeSeries("race_seed_rejected", t0.UnixMilli()),
+		}), acceptedFwd()); err != nil {
+			t.Fatalf("seed Record failed: %v", err)
+		}
+
+		rejectedFwd := pipeline.ForwardResult{Accepted: false, Retryable: true}
+
+		// A rejected insert without deletion preserves the metric with 0 DPM and HasNativeHistogram=true.
+		rejKeep := makeSeries("race_rejected_keep", t0.UnixMilli(), pipeline.LabelPair{Name: "id", Value: "keep"})
+		rejKeep.HistogramCount = 1
+		if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{rejKeep}), rejectedFwd); err != nil {
+			t.Fatalf("rejected keep Record failed: %v", err)
+		}
+		var keepSnap *catalogue.MetricSnapshot
+		for _, m := range cat.Metrics(t0) {
+			if m.Name == "race_rejected_keep" {
+				mCopy := m
+				keepSnap = &mCopy
+				break
+			}
+		}
+		if keepSnap == nil {
+			t.Fatal("expected race_rejected_keep to be present")
+		}
+		if keepSnap.EstimatedDPM == nil || *keepSnap.EstimatedDPM != 0 {
+			t.Fatalf("race_rejected_keep EstimatedDPM = %v, want 0", keepSnap.EstimatedDPM)
+		}
+		if !keepSnap.HasNativeHistogram {
+			t.Fatal("race_rejected_keep HasNativeHistogram = false, want true")
+		}
+
+		// Rejected inserts followed immediately by StaleNaN or Sweep drain cleanly with zero races.
+		for i := range 100 {
+			metricName := fmt.Sprintf("race_rejected_%d", i)
+			rec := makeSeries(metricName, t0.UnixMilli(), pipeline.LabelPair{Name: "id", Value: "1"})
+			rec.HistogramCount = 1
+
+			staleRec := rec
+			staleRec.SampleCount = 0
+			staleRec.HistogramCount = 0
+			staleRec.HasNonStale = false
+			staleRec.LastIsStale = true
+
+			genBefore := cat.Generation()
+			start := make(chan struct{})
+			var insertDone atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+				defer insertDone.Store(true)
+				<-start
+				if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{rec}), rejectedFwd); err != nil {
+					t.Errorf("rejected insert failed: %v", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for cat.Generation() == genBefore && !insertDone.Load() {
+					runtime.Gosched()
+				}
+				if i%2 == 0 {
+					if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, []pipeline.SeriesRecord{staleRec}), rejectedFwd); err != nil {
+						t.Errorf("stale Record failed: %v", err)
+					}
+				} else {
+					cat.Sweep(t0.Add(50 * time.Millisecond))
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+
+			for _, m := range cat.Metrics(t0.Add(50 * time.Millisecond)) {
+				if m.Name == metricName {
+					t.Fatalf("iteration %d: rejected metric %q should be drained after removal (0 DPM)", i, metricName)
+				}
+			}
+		}
+	})
+
+	t.Run("concurrent_shared_metric_inserts_and_stalenaN", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 5 * time.Minute})
+		defer cat.Close()
+
+		ctx := context.Background()
+		const workers = 6
+		const perWorker = 40
+		var wg sync.WaitGroup
+
+		for w := range workers {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := range perWorker {
+					rec := makeSeries(
+						"race_shared_hist",
+						baseTime.UnixMilli(),
+						pipeline.LabelPair{Name: "worker", Value: fmt.Sprintf("w%d", workerID)},
+						pipeline.LabelPair{Name: "seq", Value: fmt.Sprintf("s%d", i)},
+					)
+					if i%2 == 0 {
+						rec.HistogramCount = 1 // dpCount = 2
+					}
+					if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+						t.Errorf("insert Record failed: %v", err)
+						return
+					}
+					if i%4 == 0 {
+						stale := rec
+						stale.SampleCount = 0
+						stale.HistogramCount = 0
+						stale.HasNonStale = false
+						stale.LastIsStale = true
+						if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{stale}), acceptedFwd()); err != nil {
+							t.Errorf("stale Record failed: %v", err)
+							return
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		// Each worker inserts 40 series: 20 with dpCount=2, 20 with dpCount=1 -> 60 DPs per worker = 360 DPs total.
+		// Over dpmMinWindow (10s = 1/6 min), expected DPM = 360 * 6 = 2160.
+		var found *catalogue.MetricSnapshot
+		for _, m := range cat.Metrics(baseTime) {
+			if m.Name == "race_shared_hist" {
+				mCopy := m
+				found = &mCopy
+				break
+			}
+		}
+		if found == nil {
+			t.Fatal("expected race_shared_hist to be present")
+		}
+		wantSeries := int64(workers * (perWorker - perWorker/4))
+		if found.ActiveSeries != wantSeries {
+			t.Fatalf("ActiveSeries = %d, want %d", found.ActiveSeries, wantSeries)
+		}
+		if found.EstimatedDPM == nil || math.Abs(*found.EstimatedDPM-2160.0) > 1e-9 {
+			t.Fatalf("EstimatedDPM = %v, want 2160.0", found.EstimatedDPM)
+		}
+		if !found.HasNativeHistogram {
+			t.Fatal("HasNativeHistogram = false, want true")
+		}
+	})
 }
