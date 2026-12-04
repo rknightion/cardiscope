@@ -937,3 +937,267 @@ func TestRunEndToEndAuthMultiSessionCookieReloadAndMetrics(t *testing.T) {
 		t.Error("stdout or stderr echoed admin token")
 	}
 }
+
+func makePRW2SnappyAt(metricName string, tsMs int64, val float64) []byte {
+	var raw []byte
+	for _, sym := range []string{"", "__name__", metricName} {
+		raw = protowire.AppendTag(raw, 4, protowire.BytesType)
+		raw = protowire.AppendString(raw, sym)
+	}
+	var packed []byte
+	packed = protowire.AppendVarint(packed, 1)
+	packed = protowire.AppendVarint(packed, 2)
+
+	var sb []byte
+	sb = protowire.AppendTag(sb, 1, protowire.Fixed64Type)
+	sb = protowire.AppendFixed64(sb, math.Float64bits(val))
+	sb = protowire.AppendTag(sb, 2, protowire.VarintType)
+	sb = protowire.AppendVarint(sb, uint64(tsMs))
+
+	var tsb []byte
+	tsb = protowire.AppendTag(tsb, 1, protowire.BytesType)
+	tsb = protowire.AppendBytes(tsb, packed)
+	tsb = protowire.AppendTag(tsb, 2, protowire.BytesType)
+	tsb = protowire.AppendBytes(tsb, sb)
+
+	raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+	raw = protowire.AppendBytes(raw, tsb)
+	return snappy.Encode(nil, raw)
+}
+
+func TestRunHistoryDefaultDisabledCreatesNoScratch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scratchPath := filepath.Join(t.TempDir(), "should-not-exist")
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{"-listen", "127.0.0.1:0", "-data-dir", scratchPath},
+			envMap(nil),
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("server exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to bind")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	baseURL := "http://" + boundAddr
+
+	nowMs := time.Now().UTC().UnixMilli()
+	reqWrite, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makePRW2SnappyAt("disabled_hist_total", nowMs, 1)))
+	reqWrite.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	reqWrite.Header.Set("Content-Encoding", "snappy")
+	respWrite, err := client.Do(reqWrite)
+	if err != nil {
+		t.Fatalf("POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respWrite.Body)
+	respWrite.Body.Close()
+	if respWrite.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/write status = %d, want 204", respWrite.StatusCode)
+	}
+
+	sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+	if err != nil {
+		t.Fatalf("GET /summary error = %v", err)
+	}
+	var sum api.SummaryResponse
+	if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	sumResp.Body.Close()
+	if sum.History.Enabled || sum.History.StorageMode != "disabled" || sum.History.DiskUsedBytes != 0 || sum.History.EffectiveRetentionStartMs != nil {
+		t.Errorf("default disabled history status = %+v, want disabled/0/nil", sum.History)
+	}
+
+	if _, statErr := os.Stat(scratchPath); !os.IsNotExist(statErr) {
+		t.Errorf("default disabled history created scratch path %q: err=%v", scratchPath, statErr)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("server shutdown error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server shutdown")
+	}
+}
+
+func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dataDir := t.TempDir()
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{"-listen", "127.0.0.1:0", "-history-retention", "1h", "-data-dir", dataDir},
+			envMap(nil),
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("server exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to bind")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	baseURL := "http://" + boundAddr
+
+	// 1. Ingest a real PRW 2.0 sample with current timestamp.
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	reqWrite, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makePRW2SnappyAt("enabled_prw2_total", nowMs, 99)))
+	reqWrite.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	reqWrite.Header.Set("Content-Encoding", "snappy")
+	respWrite, err := client.Do(reqWrite)
+	if err != nil {
+		t.Fatalf("POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respWrite.Body)
+	respWrite.Body.Close()
+	if respWrite.StatusCode != http.StatusNoContent || respWrite.Header.Get(ingest.HeaderSamplesWritten) != "1" {
+		t.Fatalf("POST /api/v1/write status=%d written=%q", respWrite.StatusCode, respWrite.Header.Get(ingest.HeaderSamplesWritten))
+	}
+
+	// 2. Ingest exposition payload with one fresh sample and one out-of-window sample (2h old).
+	oowMs := now.Add(-2 * time.Hour).UnixMilli()
+	expPayload := fmt.Sprintf("# TYPE enabled_exp_total counter\nenabled_exp_total{pod=\"fresh\"} 12 %d\nenabled_exp_total{pod=\"stale\"} 3 %d\n", nowMs, oowMs)
+	reqExp, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/ingest/exposition", strings.NewReader(expPayload))
+	reqExp.Header.Set("Content-Type", "text/plain; version=0.0.4")
+	reqExp.Header.Set(session.HeaderCSRF, "1")
+	respExp, err := client.Do(reqExp)
+	if err != nil {
+		t.Fatalf("POST /ingest/exposition error = %v", err)
+	}
+	var expOut api.ExpositionIngestResponse
+	if err := json.NewDecoder(respExp.Body).Decode(&expOut); err != nil {
+		t.Fatalf("decode exposition response: %v", err)
+	}
+	respExp.Body.Close()
+	if respExp.StatusCode != http.StatusOK || expOut.SeriesIngested != 2 || expOut.HistorySamplesDroppedOutOfWindow != 1 {
+		t.Fatalf("POST /ingest/exposition status=%d out=%+v, want 200/{2 1 1}", respExp.StatusCode, expOut)
+	}
+
+	// 3. Summary reports active scratch history with non-zero disk usage and effective retention start.
+	sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+	if err != nil {
+		t.Fatalf("GET /summary error = %v", err)
+	}
+	var sum api.SummaryResponse
+	if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	sumResp.Body.Close()
+	if !sum.History.Enabled || sum.History.StorageMode != "disk" || sum.History.ConfiguredRetentionSeconds != 3600 {
+		t.Fatalf("unexpected summary history status: %+v", sum.History)
+	}
+	if sum.History.DiskUsedBytes <= 0 || sum.History.DiskCapBytes <= 0 || sum.History.EffectiveRetentionStartMs == nil {
+		t.Fatalf("expected disk_used_bytes > 0, disk_cap_bytes > 0, and effective_retention_start_ms != nil, got %+v", sum.History)
+	}
+
+	// 4. /metrics exposes cardiscope_history_* gauges and counters and parses as Prometheus 0.0.4.
+	metricsResp, err := client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error = %v", err)
+	}
+	metricsBytes, _ := io.ReadAll(metricsResp.Body)
+	metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", metricsResp.StatusCode)
+	}
+	if _, err := ingest.ParseExposition(metricsBytes, metricsResp.Header.Get("Content-Type"), time.Now()); err != nil {
+		t.Fatalf("/metrics failed Prometheus 0.0.4 parse: %v\n%s", err, string(metricsBytes))
+	}
+	metricsText := string(metricsBytes)
+	for _, want := range []string{
+		fmt.Sprintf("cardiscope_history_disk_used_bytes %d\n", sum.History.DiskUsedBytes),
+		fmt.Sprintf("cardiscope_history_disk_cap_bytes %d\n", sum.History.DiskCapBytes),
+		"cardiscope_history_active_buffer_bytes ",
+		`cardiscope_history_samples_dropped_total{reason="out_of_window"} 1` + "\n",
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Errorf("/metrics missing %q:\n%s", want, metricsText)
+		}
+	}
+
+	// 5. Graceful shutdown wipes <dataDir>/sessions/ completely.
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("server shutdown error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server shutdown")
+	}
+
+	sessionsPath := filepath.Join(dataDir, "sessions")
+	if entries, readErr := os.ReadDir(sessionsPath); readErr == nil && len(entries) > 0 {
+		t.Errorf("expected %s to be wiped on graceful shutdown, found %d entries", sessionsPath, len(entries))
+	} else if readErr != nil && !os.IsNotExist(readErr) {
+		t.Errorf("unexpected error inspecting %s after shutdown: %v", sessionsPath, readErr)
+	}
+}
+
+func TestRunForeignDataDirFailsClosedBeforeBindingSocket(t *testing.T) {
+	foreignDir := t.TempDir()
+	decoyPath := filepath.Join(foreignDir, "decoy.txt")
+	if err := os.WriteFile(decoyPath, []byte("keep-me"), 0o600); err != nil {
+		t.Fatalf("write decoy file: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	listened := false
+	err := runServer(
+		ctx,
+		[]string{"-listen", "127.0.0.1:0", "-history-retention", "1h", "-data-dir", foreignDir},
+		envMap(nil),
+		&stdout,
+		&stderr,
+		func(string) {
+			listened = true
+			cancel()
+		},
+	)
+	if err == nil {
+		t.Fatal("runServer with foreign non-empty -data-dir succeeded, want fail-closed error")
+	}
+	if listened {
+		t.Error("onListening was called despite invalid foreign -data-dir; must fail closed before binding sockets")
+	}
+	gotDecoy, readErr := os.ReadFile(decoyPath)
+	if readErr != nil || string(gotDecoy) != "keep-me" {
+		t.Errorf("decoy file damaged or removed: content=%q err=%v", string(gotDecoy), readErr)
+	}
+}

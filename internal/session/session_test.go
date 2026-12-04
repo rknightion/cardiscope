@@ -10,6 +10,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -17,9 +19,11 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/web"
 )
 
@@ -1404,5 +1408,321 @@ func TestCreateReplacementAfterExpiryGetsFullDynamicFloor(t *testing.T) {
 	if snap.CapReached || snap.CapturedSeries != 50 {
 		t.Fatalf("replacement session starved of dynamic floor: captured=%d cap_reached=%v reason=%q, want 50/false",
 			snap.CapturedSeries, snap.CapReached, snap.CapReason)
+	}
+}
+
+func makeRetainedBatch(sessionID string, now time.Time, tsMs int64, metricName, pod string, val float64) *pipeline.Batch {
+	return &pipeline.Batch{
+		SessionID:  sessionID,
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series: []pipeline.SeriesRecord{
+			{
+				Labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: metricName},
+					{Name: "pod", Value: pod},
+				},
+				SampleCount:    1,
+				MinTimestampMs: tsMs,
+				MaxTimestampMs: tsMs,
+				HasTimestamp:   true,
+				HasNonStale:    true,
+				SamplesOff:     0,
+				SamplesLen:     1,
+			},
+		},
+		FloatSamples: []pipeline.FloatSample{
+			{TimestampMs: tsMs, Value: val},
+		},
+	}
+}
+
+func TestSessionHistoryRecorderPurgeDeleteExpiryAndClose(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	var nowMu sync.RWMutex
+	nowFn := func() time.Time {
+		nowMu.RLock()
+		defer nowMu.RUnlock()
+		return now
+	}
+
+	dataDir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dataDir
+	cfg.HistoryRetention = time.Hour
+
+	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{})
+	mgr, err := history.NewManager(history.ManagerOptions{
+		Config:   cfg,
+		Observer: metrics,
+		Now:      nowFn,
+	})
+	if err != nil {
+		t.Fatalf("history.NewManager error = %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	store := NewStore(StoreOptions{
+		Config:   cfg,
+		History:  mgr,
+		Observer: metrics,
+		Now:      nowFn,
+	})
+	defer store.Close()
+
+	defSess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+	if defSess.History == nil {
+		t.Fatal("default session History = nil, want non-nil when manager is enabled")
+	}
+
+	// ResolveIngest routes through Session.Recorder() so both Catalogue and History receive samples.
+	target, err := store.ResolveIngest(httptest.NewRequest(http.MethodPost, "/api/v1/write", nil))
+	if err != nil {
+		t.Fatalf("ResolveIngest(default) error = %v", err)
+	}
+	pipe := &pipeline.Pipeline{}
+
+	// Record one in-window sample and one out-of-window sample (2h old -> dropped by history OOW window).
+	inWinMs := now.UnixMilli()
+	oowMs := now.Add(-2 * time.Hour).UnixMilli()
+	batch := &pipeline.Batch{
+		SessionID:  defSess.ID,
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series: []pipeline.SeriesRecord{
+			{
+				Labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: "session_hist_total"},
+					{Name: "pod", Value: "p1"},
+				},
+				SampleCount:    2,
+				MinTimestampMs: oowMs,
+				MaxTimestampMs: inWinMs,
+				HasTimestamp:   true,
+				HasNonStale:    true,
+				SamplesOff:     0,
+				SamplesLen:     2,
+			},
+		},
+		FloatSamples: []pipeline.FloatSample{
+			{TimestampMs: inWinMs, Value: 10},
+			{TimestampMs: oowMs, Value: 5},
+		},
+	}
+	recRes, err := pipe.ProcessWithRecorder(context.Background(), batch, target.Recorder)
+	if err != nil {
+		t.Fatalf("ProcessWithRecorder error = %v", err)
+	}
+	if recRes.SamplesRecorded != 2 {
+		t.Errorf("SamplesRecorded = %d, want 2", recRes.SamplesRecorded)
+	}
+	if recRes.HistorySamplesDroppedOutOfWindow != 1 {
+		t.Errorf("HistorySamplesDroppedOutOfWindow = %d, want 1", recRes.HistorySamplesDroppedOutOfWindow)
+	}
+
+	st := mgr.SessionStatus(defSess.History, now)
+	if !st.Enabled || st.StorageMode != "disk" || st.DiskUsedBytes <= 0 || st.EffectiveRetentionStartMs == nil {
+		t.Fatalf("unexpected default history status after ingest: %+v", st)
+	}
+
+	// Purge clears both Catalogue and History cleanly.
+	defSess.Purge()
+	if got := defSess.Catalogue.Summary(now).CapturedSeries; got != 0 {
+		t.Errorf("Catalogue CapturedSeries after Purge = %d, want 0", got)
+	}
+	stAfterPurge := mgr.SessionStatus(defSess.History, now)
+	if stAfterPurge.DiskUsedBytes != 0 || stAfterPurge.EffectiveRetentionStartMs != nil {
+		t.Errorf("history status after Purge = %+v, want 0 bytes and nil effective_retention_start_ms", stAfterPurge)
+	}
+
+	// Named session delete closes history and removes its scratch directory.
+	createdDel, err := store.Create(CreateSessionParams{ID: "team-del"})
+	if err != nil {
+		t.Fatalf("Create(team-del) error = %v", err)
+	}
+	if createdDel.Session.History == nil {
+		t.Fatal("team-del History = nil, want non-nil")
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), makeRetainedBatch("team-del", now, inWinMs, "m_del", "a", 1), createdDel.Session.Recorder()); err != nil {
+		t.Fatalf("record team-del: %v", err)
+	}
+	if err := store.Delete("team-del"); err != nil {
+		t.Fatalf("Delete(team-del) error = %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "sessions", createdDel.Session.UID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("deleted session scratch dir still exists: err=%v", statErr)
+	}
+
+	// Named session TTL expiry closes history via cleanupRemoved and removes its scratch directory.
+	shortTTL := 15 * time.Minute
+	createdExp, err := store.Create(CreateSessionParams{ID: "team-exp", TTL: &shortTTL})
+	if err != nil {
+		t.Fatalf("Create(team-exp) error = %v", err)
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), makeRetainedBatch("team-exp", now, inWinMs, "m_exp", "a", 2), createdExp.Session.Recorder()); err != nil {
+		t.Fatalf("record team-exp: %v", err)
+	}
+	nowMu.Lock()
+	now = now.Add(shortTTL + time.Second)
+	nowMu.Unlock()
+	store.Sweep(nowFn())
+	if _, statErr := os.Stat(filepath.Join(dataDir, "sessions", createdExp.Session.UID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("expired session scratch dir still exists: err=%v", statErr)
+	}
+
+	// Store.Close closes default session history and leaves zero disk usage/files.
+	store.Close()
+	// Calling Session.Close() again is idempotent.
+	defSess.Close()
+
+	stats := mgr.Stats()
+	if stats.DiskUsedBytes != 0 || stats.ActiveBufferBytes != 0 {
+		t.Errorf("mgr.Stats() after Store.Close = %+v, want 0 used and 0 buffer bytes", stats)
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "sessions"))
+	if err != nil {
+		t.Fatalf("ReadDir(sessions): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("sessions/ still contains %d entries after Store.Close", len(entries))
+	}
+}
+
+func TestSessionOpenHistoryDegradesGracefullyOnError(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+
+	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{})
+	mgr, err := history.NewManager(history.ManagerOptions{
+		Config:   cfg,
+		Observer: metrics,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("history.NewManager error = %v", err)
+	}
+	// Close manager before opening sessions so OpenSession fails with errManagerClosed,
+	// while mgr.Enabled() remains true.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close error = %v", err)
+	}
+
+	store := NewStore(StoreOptions{
+		Config:   cfg,
+		History:  mgr,
+		Observer: metrics,
+		Now:      func() time.Time { return now },
+	})
+	defer store.Close()
+
+	defSess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing after OpenSession failure")
+	}
+	if defSess.History != nil {
+		t.Error("default session History != nil, want graceful degradation to nil")
+	}
+
+	created, err := store.Create(CreateSessionParams{ID: "degraded-team"})
+	if err != nil {
+		t.Fatalf("Create(degraded-team) error = %v, want graceful degradation", err)
+	}
+	if created.Session.History != nil {
+		t.Error("created session History != nil, want graceful degradation to nil")
+	}
+
+	var promBuf strings.Builder
+	metrics.WritePrometheus(&promBuf)
+	if !strings.Contains(promBuf.String(), `cardiscope_history_disk_errors_total{op="init"} 2`+"\n") {
+		t.Errorf("expected 2 init disk errors recorded, got:\n%s", promBuf.String())
+	}
+}
+
+func TestSessionHistoryConcurrentRecordPurgeDeleteCloseRace(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dataDir
+	cfg.HistoryRetention = time.Hour
+
+	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{})
+	mgr, err := history.NewManager(history.ManagerOptions{
+		Config:   cfg,
+		Observer: metrics,
+	})
+	if err != nil {
+		t.Fatalf("history.NewManager error = %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	store := NewStore(StoreOptions{
+		Config:   cfg,
+		History:  mgr,
+		Observer: metrics,
+	})
+
+	defSess, ok := store.Get(config.DefaultSessionID)
+	if !ok || defSess.History == nil {
+		t.Fatal("expected default session with history enabled")
+	}
+	created, err := store.Create(CreateSessionParams{ID: "race-team"})
+	if err != nil {
+		t.Fatalf("Create(race-team) error = %v", err)
+	}
+	pipe := &pipeline.Pipeline{}
+
+	var wg sync.WaitGroup
+	// Writers hitting both default and race-team concurrently.
+	for worker := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 30 {
+				now := time.Now().UTC()
+				bDef := makeRetainedBatch(defSess.ID, now, now.UnixMilli(), "race_metric_total", fmt.Sprintf("w%d-%d", id, i), float64(i))
+				_, _ = pipe.ProcessWithRecorder(context.Background(), bDef, defSess.Recorder())
+				bTeam := makeRetainedBatch(created.Session.ID, now, now.UnixMilli(), "race_team_total", fmt.Sprintf("w%d-%d", id, i), float64(i))
+				_, _ = pipe.ProcessWithRecorder(context.Background(), bTeam, created.Session.Recorder())
+			}
+		}(worker)
+	}
+
+	// Concurrent Purge + SessionStatus readers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 15 {
+			defSess.Purge()
+			_ = mgr.SessionStatus(defSess.History, time.Now().UTC())
+			_ = mgr.SessionStatus(created.Session.History, time.Now().UTC())
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	// Concurrent Delete on race-team while writers and status readers run.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond)
+		_ = store.Delete("race-team")
+	}()
+
+	wg.Wait()
+	store.Close()
+
+	stats := mgr.Stats()
+	if stats.DiskUsedBytes != 0 || stats.ActiveBufferBytes != 0 {
+		t.Errorf("leaked history bytes after concurrent close: %+v", stats)
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "sessions"))
+	if err != nil {
+		t.Fatalf("ReadDir(sessions): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("leaked %d entries in sessions/ after concurrent close", len(entries))
 	}
 }

@@ -22,12 +22,18 @@ var (
 	durationBucketLabels = [...]string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
 )
 
-var _ Observer = (*Metrics)(nil)
+var (
+	_ Observer        = (*Metrics)(nil)
+	_ HistoryObserver = (*Metrics)(nil)
+)
 
 // MetricsOptions configures live gauge callbacks for Metrics.
 type MetricsOptions struct {
-	ActiveSeries   func() int64
-	ActiveSessions func() int
+	ActiveSeries             func() int64
+	ActiveSessions           func() int
+	HistoryDiskUsedBytes     func() int64
+	HistoryDiskCapBytes      func() int64
+	HistoryActiveBufferBytes func() int64
 }
 
 type requestKey struct {
@@ -64,23 +70,33 @@ func (h *durationHistogram) observe(seconds float64) {
 // and live gauges, and renders standard Prometheus 0.0.4 text exposition on
 // GET /metrics. It never records incoming label values or tenant identifiers.
 type Metrics struct {
-	activeSeriesFn   func() int64
-	activeSessionsFn func() int
+	activeSeriesFn             func() int64
+	activeSessionsFn           func() int
+	historyDiskUsedBytesFn     func() int64
+	historyDiskCapBytesFn      func() int64
+	historyActiveBufferBytesFn func() int64
 
-	mu               sync.Mutex
-	ingestRequests   map[requestKey]uint64
-	ingestSamples    map[string]uint64
-	ingestHistograms map[string]uint64
-	ingestDuration   durationHistogram
-	predictDuration  durationHistogram
+	mu                    sync.Mutex
+	ingestRequests        map[requestKey]uint64
+	ingestSamples         map[string]uint64
+	ingestHistograms      map[string]uint64
+	ingestDuration        durationHistogram
+	predictDuration       durationHistogram
+	historySegmentsSealed map[string]uint64
+	historyEvictions      map[string]uint64
+	historyDiskErrors     map[string]uint64
+	historySamplesDropped map[string]uint64
 }
 
-// NewMetrics constructs a Metrics collector implementing Observer.
+// NewMetrics constructs a Metrics collector implementing Observer and HistoryObserver.
 func NewMetrics(opts MetricsOptions) *Metrics {
 	return &Metrics{
-		activeSeriesFn:   opts.ActiveSeries,
-		activeSessionsFn: opts.ActiveSessions,
-		ingestRequests:   make(map[requestKey]uint64),
+		activeSeriesFn:             opts.ActiveSeries,
+		activeSessionsFn:           opts.ActiveSessions,
+		historyDiskUsedBytesFn:     opts.HistoryDiskUsedBytes,
+		historyDiskCapBytesFn:      opts.HistoryDiskCapBytes,
+		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
+		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
 			"prw1":       0,
@@ -90,6 +106,29 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 			"exposition": 0,
 			"prw1":       0,
 			"prw2":       0,
+		},
+		historySegmentsSealed: map[string]uint64{
+			"age":        0,
+			"coalesce":   0,
+			"spool_size": 0,
+		},
+		historyEvictions: map[string]uint64{
+			"disk_cap":  0,
+			"retention": 0,
+		},
+		historyDiskErrors: map[string]uint64{
+			"evict": 0,
+			"init":  0,
+			"read":  0,
+			"seal":  0,
+		},
+		historySamplesDropped: map[string]uint64{
+			"disk_degraded":     0,
+			"future_skew":       0,
+			"out_of_window":     0,
+			"overflow":          0,
+			"seal_backpressure": 0,
+			"series_cap":        0,
 		},
 	}
 }
@@ -131,6 +170,50 @@ func (m *Metrics) ObservePredict(dur time.Duration) {
 	m.mu.Unlock()
 }
 
+// ObserveSegmentSealed records one sealed or coalesced history segment by reason.
+func (m *Metrics) ObserveSegmentSealed(reason string) {
+	if m == nil {
+		return
+	}
+	r := normaliseSealReason(reason)
+	m.mu.Lock()
+	m.historySegmentsSealed[r]++
+	m.mu.Unlock()
+}
+
+// ObserveEviction records n evicted history segments by reason.
+func (m *Metrics) ObserveEviction(reason string, n uint64) {
+	if m == nil || n == 0 {
+		return
+	}
+	r := normaliseEvictionReason(reason)
+	m.mu.Lock()
+	m.historyEvictions[r] += n
+	m.mu.Unlock()
+}
+
+// ObserveDiskError records one scratch-disk operation error by op.
+func (m *Metrics) ObserveDiskError(op string) {
+	if m == nil {
+		return
+	}
+	o := normaliseDiskErrorOp(op)
+	m.mu.Lock()
+	m.historyDiskErrors[o]++
+	m.mu.Unlock()
+}
+
+// ObserveSamplesDropped records n dropped history samples/histograms/exemplars by reason.
+func (m *Metrics) ObserveSamplesDropped(reason string, n uint64) {
+	if m == nil || n == 0 {
+		return
+	}
+	r := normaliseDropReason(reason)
+	m.mu.Lock()
+	m.historySamplesDropped[r] += n
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -148,9 +231,23 @@ type requestSample struct {
 	count uint64
 }
 
-type protoSample struct {
-	protocol string
-	count    uint64
+type labelSample struct {
+	label string
+	count uint64
+}
+
+func snapshotCounterMap(src map[string]uint64) []labelSample {
+	out := make([]labelSample, 0, len(src))
+	for k, v := range src {
+		out = append(out, labelSample{label: k, count: v})
+	}
+	return out
+}
+
+func sortLabelSamples(samples []labelSample) {
+	slices.SortFunc(samples, func(a, b labelSample) int {
+		return cmp.Compare(a.label, b.label)
+	})
 }
 
 // WritePrometheus writes all runtime gauges and cardiscope_* metrics in
@@ -168,13 +265,29 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.activeSessionsFn != nil {
 		activeSessions = m.activeSessionsFn()
 	}
+	var historyDiskUsed int64
+	if m != nil && m.historyDiskUsedBytesFn != nil {
+		historyDiskUsed = m.historyDiskUsedBytesFn()
+	}
+	var historyDiskCap int64
+	if m != nil && m.historyDiskCapBytesFn != nil {
+		historyDiskCap = m.historyDiskCapBytesFn()
+	}
+	var historyActiveBuf int64
+	if m != nil && m.historyActiveBufferBytesFn != nil {
+		historyActiveBuf = m.historyActiveBufferBytesFn()
+	}
 
 	var (
-		reqs     []requestSample
-		samples  []protoSample
-		hists    []protoSample
-		ingestH  durationHistogram
-		predictH durationHistogram
+		reqs      []requestSample
+		samples   []labelSample
+		hists     []labelSample
+		sealed    []labelSample
+		evictions []labelSample
+		diskErrs  []labelSample
+		dropped   []labelSample
+		ingestH   durationHistogram
+		predictH  durationHistogram
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -182,14 +295,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		for k, v := range m.ingestRequests {
 			reqs = append(reqs, requestSample{key: k, count: v})
 		}
-		samples = make([]protoSample, 0, len(m.ingestSamples))
-		for p, v := range m.ingestSamples {
-			samples = append(samples, protoSample{protocol: p, count: v})
-		}
-		hists = make([]protoSample, 0, len(m.ingestHistograms))
-		for p, v := range m.ingestHistograms {
-			hists = append(hists, protoSample{protocol: p, count: v})
-		}
+		samples = snapshotCounterMap(m.ingestSamples)
+		hists = snapshotCounterMap(m.ingestHistograms)
+		sealed = snapshotCounterMap(m.historySegmentsSealed)
+		evictions = snapshotCounterMap(m.historyEvictions)
+		diskErrs = snapshotCounterMap(m.historyDiskErrors)
+		dropped = snapshotCounterMap(m.historySamplesDropped)
 		ingestH = m.ingestDuration
 		predictH = m.predictDuration
 		m.mu.Unlock()
@@ -201,12 +312,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		}
 		return cmp.Compare(a.key.status, b.key.status)
 	})
-	slices.SortFunc(samples, func(a, b protoSample) int {
-		return cmp.Compare(a.protocol, b.protocol)
-	})
-	slices.SortFunc(hists, func(a, b protoSample) int {
-		return cmp.Compare(a.protocol, b.protocol)
-	})
+	sortLabelSamples(samples)
+	sortLabelSamples(hists)
+	sortLabelSamples(sealed)
+	sortLabelSamples(evictions)
+	sortLabelSamples(diskErrs)
+	sortLabelSamples(dropped)
 
 	_, _ = fmt.Fprintf(w, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE go_memstats_heap_inuse_bytes gauge\n")
@@ -230,13 +341,13 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_ingest_samples_total Total number of ingested samples by protocol.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_ingest_samples_total counter\n")
 	for _, s := range samples {
-		_, _ = fmt.Fprintf(w, "cardiscope_ingest_samples_total{protocol=%q} %d\n", s.protocol, s.count)
+		_, _ = fmt.Fprintf(w, "cardiscope_ingest_samples_total{protocol=%q} %d\n", s.label, s.count)
 	}
 
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_ingest_histograms_total Total number of ingested native histograms by protocol.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_ingest_histograms_total counter\n")
 	for _, h := range hists {
-		_, _ = fmt.Fprintf(w, "cardiscope_ingest_histograms_total{protocol=%q} %d\n", h.protocol, h.count)
+		_, _ = fmt.Fprintf(w, "cardiscope_ingest_histograms_total{protocol=%q} %d\n", h.label, h.count)
 	}
 
 	writeHistogram(w, "cardiscope_ingest_duration_seconds", "Ingest request handling duration in seconds.", ingestH)
@@ -250,6 +361,42 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "cardiscope_active_sessions %d\n", activeSessions)
 
 	writeHistogram(w, "cardiscope_predict_duration_seconds", "Rule prediction evaluation duration in seconds.", predictH)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_disk_used_bytes Current scratch disk bytes used by rolling sample history.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_disk_used_bytes gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_history_disk_used_bytes %d\n", historyDiskUsed)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_disk_cap_bytes Effective global scratch disk byte cap for rolling sample history.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_disk_cap_bytes gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_history_disk_cap_bytes %d\n", historyDiskCap)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_active_buffer_bytes Estimated RAM bytes across all active history spools.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_active_buffer_bytes gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_history_active_buffer_bytes %d\n", historyActiveBuf)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_segments_sealed_total Total number of history segments sealed or coalesced by reason.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_segments_sealed_total counter\n")
+	for _, s := range sealed {
+		_, _ = fmt.Fprintf(w, "cardiscope_history_segments_sealed_total{reason=%q} %d\n", s.label, s.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_evictions_total Total number of history segments evicted by reason.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_evictions_total counter\n")
+	for _, e := range evictions {
+		_, _ = fmt.Fprintf(w, "cardiscope_history_evictions_total{reason=%q} %d\n", e.label, e.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_disk_errors_total Total number of history scratch-disk errors by operation.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_disk_errors_total counter\n")
+	for _, d := range diskErrs {
+		_, _ = fmt.Fprintf(w, "cardiscope_history_disk_errors_total{op=%q} %d\n", d.label, d.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_samples_dropped_total Total number of history samples, histograms, and exemplars dropped by reason.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_samples_dropped_total counter\n")
+	for _, d := range dropped {
+		_, _ = fmt.Fprintf(w, "cardiscope_history_samples_dropped_total{reason=%q} %d\n", d.label, d.count)
+	}
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {
@@ -270,6 +417,42 @@ func normaliseProtocol(p string) string {
 	switch p {
 	case "prw2", "prw1", "exposition", "unknown":
 		return p
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseSealReason(r string) string {
+	switch r {
+	case "age", "spool_size", "coalesce":
+		return r
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseEvictionReason(r string) string {
+	switch r {
+	case "disk_cap", "retention":
+		return r
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseDiskErrorOp(op string) string {
+	switch op {
+	case "init", "seal", "read", "evict":
+		return op
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseDropReason(r string) string {
+	switch r {
+	case "out_of_window", "future_skew", "disk_degraded", "seal_backpressure", "overflow", "series_cap":
+		return r
 	default:
 		return "unknown"
 	}

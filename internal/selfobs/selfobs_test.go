@@ -108,6 +108,9 @@ func TestNopQueryObserverSatisfiesQueryObserver(t *testing.T) {
 func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	activeSeries := int64(42)
 	activeSessions := 3
+	historyDiskUsed := int64(123456)
+	historyDiskCap := int64(67108864)
+	historyActiveBuf := int64(4096)
 	var gaugeMu sync.RWMutex
 
 	m := NewMetrics(MetricsOptions{
@@ -121,11 +124,27 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			defer gaugeMu.RUnlock()
 			return activeSessions
 		},
+		HistoryDiskUsedBytes: func() int64 {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return historyDiskUsed
+		},
+		HistoryDiskCapBytes: func() int64 {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return historyDiskCap
+		},
+		HistoryActiveBufferBytes: func() int64 {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return historyActiveBuf
+		},
 	})
 	var obs Observer = m
+	var histObs HistoryObserver = m
 	h := m.HandleMetrics()
 
-	// 1. Fresh scrape with zero observations still emits all 3 Go runtime gauges and all 7 cardiscope_* families.
+	// 1. Fresh scrape with zero observations still emits all 3 Go runtime gauges and all 14 cardiscope_* families.
 	rec0 := httptest.NewRecorder()
 	h.ServeHTTP(rec0, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec0.Code != http.StatusOK {
@@ -146,6 +165,13 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_active_series",
 		"cardiscope_active_sessions",
 		"cardiscope_predict_duration_seconds",
+		"cardiscope_history_disk_used_bytes",
+		"cardiscope_history_disk_cap_bytes",
+		"cardiscope_history_active_buffer_bytes",
+		"cardiscope_history_segments_sealed_total",
+		"cardiscope_history_evictions_total",
+		"cardiscope_history_disk_errors_total",
+		"cardiscope_history_samples_dropped_total",
 	}
 	for _, name := range wantFamilies {
 		if !strings.Contains(body0, "# HELP "+name+" ") {
@@ -155,15 +181,20 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			t.Errorf("missing # TYPE for %s", name)
 		}
 	}
-	if !strings.Contains(body0, "cardiscope_active_series 42\n") {
-		t.Errorf("expected cardiscope_active_series 42, got:\n%s", body0)
-	}
-	if !strings.Contains(body0, "cardiscope_active_sessions 3\n") {
-		t.Errorf("expected cardiscope_active_sessions 3, got:\n%s", body0)
+	for _, gaugeLine := range []string{
+		"cardiscope_active_series 42\n",
+		"cardiscope_active_sessions 3\n",
+		"cardiscope_history_disk_used_bytes 123456\n",
+		"cardiscope_history_disk_cap_bytes 67108864\n",
+		"cardiscope_history_active_buffer_bytes 4096\n",
+	} {
+		if !strings.Contains(body0, gaugeLine) {
+			t.Errorf("expected %q, got:\n%s", gaugeLine, body0)
+		}
 	}
 
-	// 2. Record ingest and predict observations, including an unrecognised protocol string
-	// that must be collapsed to "unknown" rather than echoed.
+	// 2. Record ingest, predict, and history observations, including unrecognised
+	// label strings that must be collapsed to "unknown" rather than echoed.
 	obs.ObserveIngestRequest("prw2", http.StatusNoContent, 3*time.Millisecond)
 	obs.ObserveIngestRequest("prw2", http.StatusNoContent, 6*time.Second)
 	obs.ObserveIngestRequest("prw1", http.StatusBadRequest, -5*time.Millisecond)
@@ -172,12 +203,41 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	obs.ObserveIngestCounts("exposition", 7, 0)
 	obs.ObservePredict(12 * time.Millisecond)
 
+	histObs.ObserveSegmentSealed("age")
+	histObs.ObserveSegmentSealed("spool_size")
+	histObs.ObserveSegmentSealed("coalesce")
+	histObs.ObserveSegmentSealed("untrusted-seal-reason")
+	histObs.ObserveEviction("disk_cap", 2)
+	histObs.ObserveEviction("retention", 5)
+	histObs.ObserveEviction("untrusted-evict-reason", 0)
+	histObs.ObserveEviction("untrusted-evict-reason", 3)
+	histObs.ObserveDiskError("init")
+	histObs.ObserveDiskError("seal")
+	histObs.ObserveDiskError("read")
+	histObs.ObserveDiskError("evict")
+	histObs.ObserveDiskError("untrusted-disk-op")
+	histObs.ObserveSamplesDropped("out_of_window", 4)
+	histObs.ObserveSamplesDropped("future_skew", 2)
+	histObs.ObserveSamplesDropped("disk_degraded", 6)
+	histObs.ObserveSamplesDropped("seal_backpressure", 1)
+	histObs.ObserveSamplesDropped("overflow", 9)
+	histObs.ObserveSamplesDropped("series_cap", 7)
+	histObs.ObserveSamplesDropped("untrusted-drop-reason", 3)
+
 	rec1 := httptest.NewRecorder()
 	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body1 := rec1.Body.String()
 
-	if strings.Contains(body1, "untrusted-tenant-slug") {
-		t.Errorf("metrics output leaked arbitrary protocol string:\n%s", body1)
+	for _, leaked := range []string{
+		"untrusted-tenant-slug",
+		"untrusted-seal-reason",
+		"untrusted-evict-reason",
+		"untrusted-disk-op",
+		"untrusted-drop-reason",
+	} {
+		if strings.Contains(body1, leaked) {
+			t.Errorf("metrics output leaked arbitrary label string %q:\n%s", leaked, body1)
+		}
 	}
 	wantLines := []string{
 		`cardiscope_ingest_requests_total{protocol="prw2",status="204"} 2`,
@@ -197,6 +257,25 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		`cardiscope_predict_duration_seconds_bucket{le="0.025"} 1`,
 		`cardiscope_predict_duration_seconds_bucket{le="+Inf"} 1`,
 		`cardiscope_predict_duration_seconds_count 1`,
+		`cardiscope_history_segments_sealed_total{reason="age"} 1`,
+		`cardiscope_history_segments_sealed_total{reason="spool_size"} 1`,
+		`cardiscope_history_segments_sealed_total{reason="coalesce"} 1`,
+		`cardiscope_history_segments_sealed_total{reason="unknown"} 1`,
+		`cardiscope_history_evictions_total{reason="disk_cap"} 2`,
+		`cardiscope_history_evictions_total{reason="retention"} 5`,
+		`cardiscope_history_evictions_total{reason="unknown"} 3`,
+		`cardiscope_history_disk_errors_total{op="init"} 1`,
+		`cardiscope_history_disk_errors_total{op="seal"} 1`,
+		`cardiscope_history_disk_errors_total{op="read"} 1`,
+		`cardiscope_history_disk_errors_total{op="evict"} 1`,
+		`cardiscope_history_disk_errors_total{op="unknown"} 1`,
+		`cardiscope_history_samples_dropped_total{reason="out_of_window"} 4`,
+		`cardiscope_history_samples_dropped_total{reason="future_skew"} 2`,
+		`cardiscope_history_samples_dropped_total{reason="disk_degraded"} 6`,
+		`cardiscope_history_samples_dropped_total{reason="seal_backpressure"} 1`,
+		`cardiscope_history_samples_dropped_total{reason="overflow"} 9`,
+		`cardiscope_history_samples_dropped_total{reason="series_cap"} 7`,
+		`cardiscope_history_samples_dropped_total{reason="unknown"} 3`,
 	}
 	for _, line := range wantLines {
 		if !strings.Contains(body1, line+"\n") {
@@ -206,7 +285,7 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 
 	// 3. Concurrent observations and scrapes are race-free.
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		for range 100 {
@@ -218,6 +297,15 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		defer wg.Done()
 		for range 100 {
 			obs.ObservePredict(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			histObs.ObserveSegmentSealed("age")
+			histObs.ObserveEviction("retention", 1)
+			histObs.ObserveDiskError("read")
+			histObs.ObserveSamplesDropped("out_of_window", 2)
 		}
 	}()
 	go func() {

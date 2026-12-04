@@ -52,12 +52,17 @@ deployed in front of `cardiscope`.
 values as-is so operators can inspect cardinality and author exact drop rules. Treat access to a
 running workbench and any files you explicitly export accordingly.
 
-- **Ephemeral in memory by default**: received samples and cardinality state stay in memory and
-  expire automatically with their session. No raw samples are written to disk by default.
-- **Bounded memory**: per-session and global memory/series caps bound resource usage on untrusted
-  or runaway senders.
+- **Ephemeral memory and scratch-only history**: active cardinality state stays in memory and
+  expires automatically with its session. Rolling metric sample history (`-history-retention`,
+  default `0s` for zero-disk mode, opt-in `5m` to `24h`) uses local scratch disk only and is wiped
+  on startup, graceful shutdown, session purge, and session delete so history never survives a
+  restart. Explicit `-data-dir` paths fail closed on symlinks, lock contention, or non-empty
+  foreign directories without deleting foreign files.
+- **Bounded memory and scratch disk**: per-session and global memory, series, and scratch-disk caps
+  bound resource usage on untrusted or runaway senders.
 - **Content-free self-logs and errors**: `cardiscope`'s own structured logs, self-telemetry, and
-  error responses never include raw incoming label values or credentials.
+  error responses never include raw incoming label values, sample values, filesystem session UID
+  paths, or credentials.
 - **Safe network defaults**: binds to loopback (`127.0.0.1:8080`) with `Host` header validation
   when authentication is disabled, and refuses non-loopback listeners unless authentication or an
   explicit opt-in is configured.

@@ -47,6 +47,13 @@ docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
 [Multi-team staging mode](#multi-team-staging-mode) before exposing `cardiscope` to a shared
 network.
 
+To opt into rolling scratch-disk sample history in a container, mount a disk-backed writable volume
+instead of a RAM-backed `tmpfs` (for example `-v cardiscope-scratch:/var/lib/cardiscope` with
+`-data-dir /var/lib/cardiscope -history-retention=1h`). On Kubernetes, set `-history-max-disk-bytes`
+explicitly below the pod's `ephemeral-storage` limit because the startup `80%` free-space clamp
+inspects the node filesystem rather than the pod limit. Keep `-history-retention=0s` for diskless
+`--read-only` containers.
+
 ## Sending metrics
 
 ### From Grafana Alloy
@@ -146,15 +153,21 @@ for the full parser and validation rules.
 | `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `20m` | Rolling active series window (`1m` to `2h`) |
 | `-max-sessions` | `CARDISCOPE_MAX_SESSIONS` | `32` | Maximum concurrent sessions (`1` to `128`) |
 | `-default-session-ttl` | `CARDISCOPE_DEFAULT_SESSION_TTL` | `4h` | Default TTL for created sessions (`15m` to `24h`) |
+| `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Ephemeral scratch directory for rolling sample history (empty uses a per-run directory under the OS temp dir) |
+| `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `0s` | Rolling sample history retention: `0s` (disabled, default until query endpoints land) or `5m` to `24h` (opt in with `-history-retention=1h`) |
+| `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (`10 GiB`) | Global scratch disk budget in bytes (`64 MiB` to `100 GiB`), auto-clamped to `80%` free space (and `min(64 MiB, 50% free)` on Linux `tmpfs` when unset) |
 | `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | Duration to return `503` during graceful shutdown (`0s` to `60s`) |
 | `-log-level` | `CARDISCOPE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
 | `-version` | none | `false` | Print version information and exit |
 
 ## Security, data handling, and limits
 
-- **Ephemeral by default:** received metric data and cardinality state live only in memory and
-  expire with their session. Nothing is written to disk unless you explicitly export rules or
-  summaries.
+- **Ephemeral scratch-only storage:** active cardinality state lives only in memory and expires
+  with its session. Rolling sample history (`-history-retention`, currently defaulting to `0s`
+  diskless mode until M10 query endpoints land, and opt-in with `-history-retention=1h` up to
+  `24h`) uses local scratch files only - wiped on startup, graceful shutdown, session purge, and
+  session delete so history never survives a restart. Nothing is persisted across restarts unless
+  you explicitly export rules or summaries.
 - **Raw visibility vs content-free telemetry:** `cardiscope` displays incoming metric names,
   labels, and values as-is in the workbench and exports so you can author exact rules. Its own
   structured logs, HTTP error responses, and `/metrics` endpoint remain free of raw label values

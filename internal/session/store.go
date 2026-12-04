@@ -22,6 +22,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
@@ -29,9 +30,11 @@ import (
 )
 
 // Compile-time seam checks guaranteeing *catalogue.Catalogue feeds rules.Predict
-// directly and *Store satisfies ingest.SessionResolver with zero adapters.
+// directly, sessionRecorder implements pipeline.Recorder, and *Store satisfies
+// ingest.SessionResolver with zero adapters.
 var (
 	_ rules.CatalogueReader  = (*catalogue.Catalogue)(nil)
+	_ pipeline.Recorder      = sessionRecorder{}
 	_ ingest.SessionResolver = (*Store)(nil)
 )
 
@@ -94,14 +97,16 @@ type CreatedSession struct {
 	SessionToken string
 }
 
-// Session holds the in-memory catalogue, rule set, compiled steps, and
-// memoised prediction cache for one isolated workbench session.
+// Session holds the in-memory catalogue, optional rolling scratch-disk history
+// store, rule set, compiled steps, and memoised prediction cache for one
+// isolated workbench session.
 type Session struct {
 	UID       string
 	ID        string
 	CreatedAt time.Time
 	ExpiresAt *time.Time
 	Catalogue *catalogue.Catalogue
+	History   *history.SessionStore
 
 	ingestTokenHash [32]byte
 	hasIngestToken  bool
@@ -109,7 +114,8 @@ type Session struct {
 	hasAccessToken  bool
 	rateLimiter     *tokenBucket
 
-	writeMu       sync.Mutex // serialises SetRules updates
+	recordMu      sync.RWMutex // lifecycle barrier across Catalogue and History
+	writeMu       sync.Mutex   // serialises SetRules updates
 	mu            sync.RWMutex
 	includedDPM   float64
 	rules         rules.RuleSet
@@ -118,6 +124,35 @@ type Session struct {
 	predCache     *rules.PredictionCache
 	amCache       *amCache
 	observer      selfobs.Observer
+}
+
+type sessionRecorder struct {
+	session *Session
+}
+
+func (r sessionRecorder) Record(
+	ctx context.Context,
+	eval pipeline.EvaluatedBatch,
+	fwd pipeline.ForwardResult,
+) (pipeline.RecordResult, error) {
+	s := r.session
+	s.recordMu.RLock()
+	defer s.recordMu.RUnlock()
+
+	res, admitted, err := s.Catalogue.RecordWithAdmissions(ctx, eval, fwd)
+	if err != nil {
+		return res, err
+	}
+	if s.History != nil {
+		res.HistorySamplesDroppedOutOfWindow = s.History.Record(ctx, eval, fwd, admitted)
+	}
+	return res, nil
+}
+
+// Recorder returns the Stage 5 pipeline.Recorder for s, coordinating writes to
+// both Catalogue and (when enabled) History under Session.recordMu.
+func (s *Session) Recorder() pipeline.Recorder {
+	return sessionRecorder{session: s}
 }
 
 // IsExpired reports whether s has reached or passed its fixed ExpiresAt time.
@@ -271,14 +306,34 @@ func (s *Session) AdaptiveMetrics(now time.Time) ([]emit.AggregationRule, emit.E
 	return cache.get(s.Catalogue, rs, rev, incDPM, now)
 }
 
-// Purge clears the session's catalogue and invalidates its cached prediction
-// and Adaptive Metrics projection while preserving the session, rules, and
-// settings.
+// Purge clears the session's catalogue and rolling history and invalidates its
+// cached prediction and Adaptive Metrics projection while preserving the
+// session, rules, and settings.
 func (s *Session) Purge() {
+	s.recordMu.Lock()
 	s.Catalogue.Purge()
+	if s.History != nil {
+		s.History.Purge()
+	}
+	s.recordMu.Unlock()
+
 	s.predCache.Invalidate()
 	if s.amCache != nil {
 		s.amCache.invalidate()
+	}
+}
+
+// Close closes the session's Catalogue and rolling history store, draining
+// in-flight writers under recordMu without holding recordMu during disk teardown.
+// Close is idempotent.
+func (s *Session) Close() {
+	s.recordMu.Lock()
+	s.Catalogue.Close()
+	h := s.History
+	s.recordMu.Unlock()
+
+	if h != nil {
+		h.Close()
 	}
 }
 
@@ -588,6 +643,7 @@ func cloneRuleSet(in rules.RuleSet) rules.RuleSet {
 // StoreOptions configures an ephemeral in-memory session Store.
 type StoreOptions struct {
 	Config        config.Config
+	History       *history.Manager
 	Observer      selfobs.Observer
 	Logger        *slog.Logger
 	SweepInterval time.Duration
@@ -600,6 +656,7 @@ type StoreOptions struct {
 type Store struct {
 	cfg                  config.Config
 	budget               *catalogue.GlobalBudget
+	history              *history.Manager
 	observer             selfobs.Observer
 	logger               *slog.Logger
 	sweepInterval        time.Duration
@@ -684,6 +741,7 @@ func NewStore(opts StoreOptions) *Store {
 	s := &Store{
 		cfg:                  cfg,
 		budget:               budget,
+		history:              opts.History,
 		observer:             obs,
 		logger:               logger,
 		sweepInterval:        sweepInterval,
@@ -698,33 +756,59 @@ func NewStore(opts StoreOptions) *Store {
 	}
 
 	if !authEnabled {
+		uid := mustNewSessionUID()
+		histSess := s.openSessionHistory(uid, config.DefaultSessionID)
 		s.sessions[config.DefaultSessionID] = s.newSession(
+			uid,
 			config.DefaultSessionID,
 			s.now().UTC(),
 			nil,
 			config.DefaultIncludedDPM,
 			[32]byte{}, false,
 			[32]byte{}, false,
+			histSess,
 		)
 	}
 	return s
 }
 
-func (s *Store) newSession(
-	id string,
-	createdAt time.Time,
-	expiresAt *time.Time,
-	includedDPM float64,
-	ingestHash [32]byte, hasIngest bool,
-	accessHash [32]byte, hasAccess bool,
-) *Session {
+func mustNewSessionUID() string {
 	uid, err := rules.NewRuleID()
 	if err != nil {
 		// crypto/rand failure is non-recoverable for UUID generation; fall back
 		// to a deterministic panic so no session runs with a blank UID.
 		panic("session: generate session UID: " + err.Error())
 	}
+	return uid
+}
 
+func (s *Store) openSessionHistory(uid, sessionID string) *history.SessionStore {
+	if s.history == nil || !s.history.Enabled() {
+		return nil
+	}
+	hs, err := s.history.OpenSession(uid)
+	if err != nil {
+		if hObs, ok := s.observer.(selfobs.HistoryObserver); ok {
+			hObs.ObserveDiskError("init")
+		}
+		s.logger.Warn("failed to open session history scratch directory; degrading session to memory-only",
+			"session_id", sessionID,
+		)
+		return nil
+	}
+	return hs
+}
+
+func (s *Store) newSession(
+	uid string,
+	id string,
+	createdAt time.Time,
+	expiresAt *time.Time,
+	includedDPM float64,
+	ingestHash [32]byte, hasIngest bool,
+	accessHash [32]byte, hasAccess bool,
+	histSess *history.SessionStore,
+) *Session {
 	emptyRules := rules.RuleSet{
 		SchemaVersion: rules.SchemaVersion,
 		Rules:         []rules.Rule{},
@@ -746,6 +830,7 @@ func (s *Store) newSession(
 		CreatedAt:       createdAt,
 		ExpiresAt:       expiresAt,
 		Catalogue:       cat,
+		History:         histSess,
 		ingestTokenHash: ingestHash,
 		hasIngestToken:  hasIngest,
 		accessTokenHash: accessHash,
@@ -822,8 +907,20 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 	}
 
 	// Evict and close any expired sessions BEFORE opening the new session's
-	// Catalogue so GlobalBudget floor reservations are released first and the
-	// replacement session receives its full dynamic floor under full budget.
+	// scratch history directory and Catalogue so budget floor reservations are
+	// released first and the replacement session receives its full dynamic floor
+	// under full budget. Per-session history scratch setup runs outside s.mu.Lock().
+	var (
+		uid      string
+		histSess *history.SessionStore
+	)
+	rollbackHistory := func() {
+		if histSess != nil {
+			histSess.Close()
+			histSess = nil
+		}
+	}
+
 	for {
 		now := s.now().UTC()
 		var expired []*Session
@@ -831,6 +928,7 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
+			rollbackHistory()
 			return CreatedSession{}, ErrStoreClosed
 		}
 
@@ -848,15 +946,24 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 
 		if _, exists := s.sessions[params.ID]; exists {
 			s.mu.Unlock()
+			rollbackHistory()
 			return CreatedSession{}, ErrSessionExists
 		}
 		if len(s.sessions) >= s.cfg.MaxSessions {
 			s.mu.Unlock()
+			rollbackHistory()
 			return CreatedSession{}, ErrSessionLimitExceeded
 		}
 
+		if uid == "" {
+			s.mu.Unlock()
+			uid = mustNewSessionUID()
+			histSess = s.openSessionHistory(uid, params.ID)
+			continue
+		}
+
 		exp := now.Add(ttl)
-		sess := s.newSession(params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess)
+		sess := s.newSession(uid, params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess, histSess)
 		s.sessions[params.ID] = sess
 		s.mu.Unlock()
 
@@ -869,9 +976,9 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 }
 
 // Delete removes session id, immediately revokes every login cookie bound to
-// its sessionUID, and closes its Catalogue so reserved floors return to
-// GlobalBudget. Deleting the loopback "default" session returns
-// ErrCannotDeleteDefault.
+// its sessionUID, and closes its Catalogue and rolling history store so
+// reserved floors return to GlobalBudget and scratch files are wiped. Deleting
+// the loopback "default" session returns ErrCannotDeleteDefault.
 func (s *Store) Delete(id string) error {
 	if id == config.DefaultSessionID && !s.authEnabled {
 		return ErrCannotDeleteDefault
@@ -893,7 +1000,7 @@ func (s *Store) Delete(id string) error {
 	s.mu.Unlock()
 
 	s.cookies.revokeSession(sess.UID)
-	sess.Catalogue.Close()
+	sess.Close()
 	if wasExpired {
 		return ErrSessionNotFound
 	}
@@ -903,7 +1010,7 @@ func (s *Store) Delete(id string) error {
 func (s *Store) cleanupRemoved(removed []*Session) {
 	for _, sess := range removed {
 		s.cookies.revokeSession(sess.UID)
-		sess.Catalogue.Close()
+		sess.Close()
 	}
 }
 
@@ -999,7 +1106,7 @@ func (s *Store) Close() {
 
 	s.cookies.clear()
 	for _, sess := range toClose {
-		sess.Catalogue.Close()
+		sess.Close()
 	}
 	s.logger.Debug("session store closed", "sessions_closed", len(toClose))
 }
@@ -1117,7 +1224,7 @@ func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
 		}
 		return ingest.SessionTarget{
 			SessionID: sess.ID,
-			Recorder:  sess.Catalogue,
+			Recorder:  sess.Recorder(),
 		}, nil
 	}
 
@@ -1134,6 +1241,6 @@ func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
 	}
 	return ingest.SessionTarget{
 		SessionID: sess.ID,
-		Recorder:  sess.Catalogue,
+		Recorder:  sess.Recorder(),
 	}, nil
 }
