@@ -21,6 +21,27 @@ import (
 // included in a Prediction.
 const MaxCollisionWarnings = 20
 
+// Canonical per-metric rule outcomes (exact 3-way partition) and per-rule
+// affecting actions.
+const (
+	RuleOutcomeKept      = "kept"
+	RuleOutcomeCollapsed = "collapsed"
+	RuleOutcomeDropped   = "dropped"
+
+	AffectingActionDropped   = "dropped"
+	AffectingActionCollapsed = "collapsed"
+	AffectingActionMutated   = "mutated"
+)
+
+// AffectingRuleRef identifies an enabled rule that dropped, collapsed, or
+// mutated at least one active series of a metric.
+type AffectingRuleRef struct {
+	ID     string `json:"id"`
+	Order  int    `json:"order"`
+	Kind   string `json:"kind"`
+	Action string `json:"action"`
+}
+
 // CatalogueReader is the read-only interface consumed by Predict and
 // PredictionCache. *catalogue.Catalogue implements it directly with zero
 // adapter.
@@ -43,14 +64,16 @@ type CollisionWarning struct {
 // MetricPrediction summarises per-metric pre- and post-rule cardinality and
 // proportional Alloy DPM projection so internal/api can populate MetricRow.
 type MetricPrediction struct {
-	MetricID             uint32   `json:"metric_id"`
-	MetricName           string   `json:"metric_name"`
-	ActiveSeries         int64    `json:"active_series"`
-	DroppedSeries        int64    `json:"dropped_series"`
-	SurvivingPreCollapse int64    `json:"surviving_pre_collapse"`
-	AfterSeries          int64    `json:"after_series"`
-	EstimatedDPM         *float64 `json:"estimated_dpm"`
-	AlloyProjectedDPM    *float64 `json:"alloy_projected_dpm"`
+	MetricID             uint32             `json:"metric_id"`
+	MetricName           string             `json:"metric_name"`
+	ActiveSeries         int64              `json:"active_series"`
+	DroppedSeries        int64              `json:"dropped_series"`
+	SurvivingPreCollapse int64              `json:"surviving_pre_collapse"`
+	AfterSeries          int64              `json:"after_series"`
+	RuleOutcome          string             `json:"rule_outcome"`
+	AffectingRules       []AffectingRuleRef `json:"affecting_rules"`
+	EstimatedDPM         *float64           `json:"estimated_dpm"`
+	AlloyProjectedDPM    *float64           `json:"alloy_projected_dpm"`
 }
 
 // Prediction holds the deterministic rule-prediction result for a catalogue
@@ -283,6 +306,64 @@ type collisionAccum struct {
 	droppedLabels map[string]struct{}
 }
 
+type metricAccum struct {
+	pred           MetricPrediction
+	droppedSteps   [stepBitsetWords]uint64
+	collapsedSteps [stepBitsetWords]uint64
+	mutatedSteps   [stepBitsetWords]uint64
+}
+
+func classifyRuleOutcome(activeSeries, survivingPreCollapse, afterSeries int64) string {
+	switch {
+	case activeSeries > 0 && survivingPreCollapse == 0:
+		return RuleOutcomeDropped
+	case activeSeries > 0 && survivingPreCollapse > 0 && afterSeries < activeSeries:
+		return RuleOutcomeCollapsed
+	default:
+		return RuleOutcomeKept
+	}
+}
+
+func materialiseAffectingRules(steps []CompiledStep, dropped, collapsed, mutated [stepBitsetWords]uint64) []AffectingRuleRef {
+	var union [stepBitsetWords]uint64
+	total := 0
+	for w := range union {
+		union[w] = dropped[w] | collapsed[w] | mutated[w]
+		total += bits.OnesCount64(union[w])
+	}
+	if total == 0 {
+		return []AffectingRuleRef{}
+	}
+	refs := make([]AffectingRuleRef, 0, total)
+	for w := range union {
+		for m := union[w]; m != 0; m &= m - 1 {
+			bit := bits.TrailingZeros64(m)
+			stepIdx := w*64 + bit
+			if stepIdx >= len(steps) {
+				break
+			}
+			mask := uint64(1) << bit
+			var action string
+			switch {
+			case dropped[w]&mask != 0:
+				action = AffectingActionDropped
+			case collapsed[w]&mask != 0:
+				action = AffectingActionCollapsed
+			default:
+				action = AffectingActionMutated
+			}
+			step := &steps[stepIdx]
+			refs = append(refs, AffectingRuleRef{
+				ID:     step.RuleID,
+				Order:  step.RuleOrder,
+				Kind:   step.RuleKind,
+				Action: action,
+			})
+		}
+	}
+	return refs
+}
+
 // PredictCompiled executes a single deterministic pass over cat against an
 // already-compiled rule chain, applying per-pass interned-ID predicate
 // memoisation and recording duration on obs when non-nil.
@@ -336,48 +417,54 @@ func PredictCompiled(
 		collisions     = make(map[string]*collisionAccum)
 		droppedIntern  droppedSetInterner
 		diffScratch    []string
-		metricFlat     []MetricPrediction
+		metricFlat     []metricAccum
 		metricFlatIDs  []uint32
-		metricOverflow map[uint32]*MetricPrediction
+		metricOverflow map[uint32]*metricAccum
 	)
 
 	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
 		pred.BeforeSeries++
 
-		var mp *MetricPrediction
+		var acc *metricAccum
 		if metricID < maxFlatMemoID {
 			idx := int(metricID)
 			if idx >= len(metricFlat) {
 				newLen := min(max(len(metricFlat)*2, idx+1, 256), maxFlatMemoID)
-				next := make([]MetricPrediction, newLen)
+				next := make([]metricAccum, newLen)
 				copy(next, metricFlat)
 				metricFlat = next
 			}
-			mp = &metricFlat[idx]
-			if mp.ActiveSeries == 0 {
-				mp.MetricID = metricID
-				mp.MetricName = metricName
+			acc = &metricFlat[idx]
+			if acc.pred.ActiveSeries == 0 {
+				acc.pred.MetricID = metricID
+				acc.pred.MetricName = metricName
 				metricFlatIDs = append(metricFlatIDs, metricID)
 			}
 		} else {
 			if metricOverflow == nil {
-				metricOverflow = make(map[uint32]*MetricPrediction)
+				metricOverflow = make(map[uint32]*metricAccum)
 			}
-			mp = metricOverflow[metricID]
-			if mp == nil {
-				mp = &MetricPrediction{
-					MetricID:   metricID,
-					MetricName: metricName,
+			acc = metricOverflow[metricID]
+			if acc == nil {
+				acc = &metricAccum{
+					pred: MetricPrediction{
+						MetricID:   metricID,
+						MetricName: metricName,
+					},
 				}
-				metricOverflow[metricID] = mp
+				metricOverflow[metricID] = acc
 			}
 		}
+		mp := &acc.pred
 		mp.ActiveSeries++
 
 		outcome := ws.eval(labels, labelIDs, metricID, metricName, true, steps, memo)
 		if !outcome.keep {
 			pred.DroppedSeries++
 			mp.DroppedSeries++
+			if outcome.droppedStep != 0 {
+				setStepBit(&acc.droppedSteps, int(outcome.droppedStep-1))
+			}
 			if outcome.droppedByRuleID != "" {
 				pred.DroppedByRule[outcome.droppedByRuleID]++
 			}
@@ -394,6 +481,12 @@ func PredictCompiled(
 		}
 
 		mp.SurvivingPreCollapse++
+		if outcome.mutated {
+			acc.mutatedSteps[0] |= outcome.mutatedSteps[0]
+			acc.mutatedSteps[1] |= outcome.mutatedSteps[1]
+			acc.mutatedSteps[2] |= outcome.mutatedSteps[2]
+			acc.mutatedSteps[3] |= outcome.mutatedSteps[3]
+		}
 
 		var droppedSetID uint32
 		if outcome.droppedFallback {
@@ -431,27 +524,31 @@ func PredictCompiled(
 				existing.lastMutatingStep = attrStep
 			}
 			if attrStep != 0 {
-				pred.CollapsedByRule[steps[attrStep-1].RuleID]++
+				stepIdx := int(attrStep - 1)
+				setStepBit(&acc.collapsedSteps, stepIdx)
+				if rid := steps[stepIdx].RuleID; rid != "" {
+					pred.CollapsedByRule[rid]++
+				}
 			}
 
 			postMetric := ws.getLabel(MetricNameLabel)
 			if postMetric == "" {
 				postMetric = metricName
 			}
-			acc := collisions[postMetric]
-			if acc == nil {
-				acc = &collisionAccum{
+			cAcc := collisions[postMetric]
+			if cAcc == nil {
+				cAcc = &collisionAccum{
 					metric:        postMetric,
 					droppedLabels: make(map[string]struct{}),
 				}
-				collisions[postMetric] = acc
+				collisions[postMetric] = cAcc
 			}
-			acc.seriesCount++
+			cAcc.seriesCount++
 			for _, ln := range droppedIntern.get(existing.droppedSetID) {
-				acc.droppedLabels[ln] = struct{}{}
+				cAcc.droppedLabels[ln] = struct{}{}
 			}
 			for _, ln := range droppedIntern.get(droppedSetID) {
-				acc.droppedLabels[ln] = struct{}{}
+				cAcc.droppedLabels[ln] = struct{}{}
 			}
 		} else {
 			pred.AfterSeries++
@@ -463,10 +560,15 @@ func PredictCompiled(
 
 	pred.Metrics = make(map[uint32]MetricPrediction, len(metricFlatIDs)+len(metricOverflow))
 	for _, id := range metricFlatIDs {
-		pred.Metrics[id] = metricFlat[id]
+		acc := &metricFlat[id]
+		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.SurvivingPreCollapse, acc.pred.AfterSeries)
+		acc.pred.AffectingRules = materialiseAffectingRules(steps, acc.droppedSteps, acc.collapsedSteps, acc.mutatedSteps)
+		pred.Metrics[id] = acc.pred
 	}
-	for id, mp := range metricOverflow {
-		pred.Metrics[id] = *mp
+	for id, acc := range metricOverflow {
+		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.SurvivingPreCollapse, acc.pred.AfterSeries)
+		acc.pred.AffectingRules = materialiseAffectingRules(steps, acc.droppedSteps, acc.collapsedSteps, acc.mutatedSteps)
+		pred.Metrics[id] = acc.pred
 	}
 
 	if pred.BeforeSeries > 0 {
@@ -506,8 +608,10 @@ func recomputeDPM(pred *Prediction, cat CatalogueReader, includedDPM float64, no
 		mp, ok := pred.Metrics[metricID]
 		if !ok {
 			mp = MetricPrediction{
-				MetricID:   metricID,
-				MetricName: name,
+				MetricID:       metricID,
+				MetricName:     name,
+				RuleOutcome:    RuleOutcomeKept,
+				AffectingRules: []AffectingRuleRef{},
 			}
 		}
 
@@ -747,6 +851,13 @@ func clonePrediction(in Prediction) Prediction {
 		if mp.AlloyProjectedDPM != nil {
 			v := *mp.AlloyProjectedDPM
 			mp.AlloyProjectedDPM = &v
+		}
+		if len(mp.AffectingRules) > 0 {
+			refs := make([]AffectingRuleRef, len(mp.AffectingRules))
+			copy(refs, mp.AffectingRules)
+			mp.AffectingRules = refs
+		} else {
+			mp.AffectingRules = []AffectingRuleRef{}
 		}
 		out.Metrics[id] = mp
 	}

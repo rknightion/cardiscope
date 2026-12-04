@@ -115,6 +115,7 @@ const (
 // evaluation or Alloy emission.
 type CompiledStep struct {
 	RuleID         string
+	RuleOrder      int
 	RuleKind       string
 	Comment        string
 	Action         Action
@@ -679,6 +680,7 @@ func Compile(rs RuleSet) (*CompiledRuleSet, error) {
 		if err != nil {
 			return nil, err
 		}
+		step.RuleOrder = i + 1
 
 		if step.Action == ActionReplace {
 			if lit, ok := parseStaticTemplate(step.TargetLabel); ok {
