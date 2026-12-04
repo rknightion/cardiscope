@@ -615,7 +615,7 @@ type familyMetaEntry struct {
 //
 // Strict acyclic lock hierarchy:
 //
-//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[j].mu | hllRing.mu | stateMu} -> tieredPool.mu
+//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[j].mu | hllRing.mu} -> {stateMu | tieredPool.mu}
 //
 // Two seriesShard locks are never held simultaneously, and no leaf lock ever
 // acquires an outer lock.
@@ -926,10 +926,16 @@ func (c *Catalogue) recordSeries(
 		return false, true
 	}
 
-	// Unseen series whose final observation is StaleNaN: never insert.
+	// Unseen series whose final observation is StaleNaN: never insert a series.
+	// Stale-only unseen series (!HasNonStale) are a complete no-op; mixed unseen
+	// batches (HasNonStale && LastIsStale) still record metric metadata, DPM,
+	// and intra-batch anomalies without retaining an active seriesEntry.
 	if rec.LastIsStale {
 		shard.mu.Unlock()
-		return false, false
+		if !rec.HasNonStale {
+			return false, false
+		}
+		return c.recordMixedUnseenStale(hash, metricName, rec, now, dpCount, commitDPM, commitAnomalies)
 	}
 
 	// Check series cap BEFORE mutating valueTable or structural maps.
@@ -1075,6 +1081,90 @@ func (c *Catalogue) updateExistingSeries(
 	if rec.Metadata != nil {
 		c.maybeApplySeriesMetadata(entry.metric, rec.Metadata)
 	}
+}
+
+// recordMixedUnseenStale records metric metadata, DPM, and intra-batch anomaly
+// observations for an unseen series that carried non-stale observations before
+// a trailing StaleNaN marker in the same batch, without inserting an active
+// seriesEntry or mutating valueTable/label maps.
+func (c *Catalogue) recordMixedUnseenStale(
+	hash uint64,
+	metricName string,
+	rec *pipeline.SeriesRecord,
+	now time.Time,
+	dpCount uint64,
+	commitDPM bool,
+	commitAnomalies bool,
+) (overflowed bool, touched bool) {
+	applyObs := func(m *metricEntry) {
+		if commitAnomalies && rec.HasTimestamp {
+			if rec.OutOfOrderCount > 0 {
+				ooo := uint64(rec.OutOfOrderCount)
+				m.oooSamples.Add(ooo)
+				c.totalOOOSamples.Add(ooo)
+			}
+			if rec.DuplicateTimestampCount > 0 {
+				dup := uint64(rec.DuplicateTimestampCount)
+				m.dupSamples.Add(dup)
+				c.totalDupSamples.Add(dup)
+			}
+		}
+		if (commitDPM && dpCount > 0) || rec.HistogramCount > 0 {
+			m.mu.Lock()
+			if commitDPM && dpCount > 0 {
+				m.dpm.add(now, dpCount)
+			}
+			if rec.HistogramCount > 0 {
+				m.hasNativeHistogram = true
+			}
+			m.mu.Unlock()
+		}
+		if rec.Metadata != nil {
+			c.maybeApplySeriesMetadata(m, rec.Metadata)
+		}
+	}
+
+	c.metaMu.RLock()
+	if m := c.metricsByName[metricName]; m != nil {
+		applyObs(m)
+		c.metaMu.RUnlock()
+		return false, true
+	}
+	c.metaMu.RUnlock()
+
+	c.metaMu.Lock()
+	if existing := c.metricsByName[metricName]; existing != nil {
+		applyObs(existing)
+		c.metaMu.Unlock()
+		return false, true
+	}
+
+	if !c.budget.metrics.tryAcquire(c.metricsQuota, 1) {
+		c.metaMu.Unlock()
+		c.handleOverflow(hash, metricName, rec, now, capReasonMetricLimit, false, commitAnomalies)
+		return true, true
+	}
+	if !c.budget.strings.tryAcquire(c.stringQuota, int64(len(metricName))) {
+		c.budget.metrics.release(c.metricsQuota, 1)
+		c.metaMu.Unlock()
+		c.handleOverflow(hash, metricName, rec, now, capReasonStringMemory, false, commitAnomalies)
+		return true, true
+	}
+
+	m := &metricEntry{
+		id:   c.nextMetricID,
+		name: metricName,
+	}
+	c.nextMetricID++
+	c.metricsByName[metricName] = m
+	c.metricsByID[m.id] = m
+
+	if fm := c.lookupFamilyMetaLocked(metricName); fm != nil {
+		c.applyMetadataStringsToMetric(m, fm.mtype, fm.help, fm.unit)
+	}
+	applyObs(m)
+	c.metaMu.Unlock()
+	return false, true
 }
 
 func (c *Catalogue) handleOverflow(
@@ -1676,61 +1766,63 @@ type seriesVisitItem struct {
 
 // VisitSeries iterates every active series across all 16 shards, copying
 // immutable metric names, sorted label pairs (including __name__), and label
-// IDs under shard and valueTable read locks before invoking fn with those
-// locks released. Iteration stops early if fn returns false.
+// IDs under purgeMu, shard, and valueTable read locks before releasing ALL
+// locks (including purgeMu) and invoking fn. Iteration stops early if fn
+// returns false.
 func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
 	if fn == nil {
-		return
-	}
-	c.purgeMu.RLock()
-	defer c.purgeMu.RUnlock()
-	if c.closed {
 		return
 	}
 
 	labelNames := make(map[uint32]string)
 	for i := range c.shards {
+		c.purgeMu.RLock()
+		if c.closed {
+			c.purgeMu.RUnlock()
+			return
+		}
+
 		shard := &c.shards[i]
 		shard.mu.RLock()
-		if shard.count == 0 {
-			shard.mu.RUnlock()
-			continue
-		}
-		batch := make([]seriesVisitItem, 0, shard.count)
-		appendEntry := func(entry *seriesEntry) {
-			n := len(entry.labels)
-			pairs := make([]pipeline.LabelPair, n)
-			ids := make([]uint32, n)
-			for j, lp := range entry.labels {
-				name, ok := labelNames[lp.labelID]
-				if !ok {
-					c.metaMu.RLock()
-					if le := c.labelsByID[lp.labelID]; le != nil {
-						name = le.name
+		var batch []seriesVisitItem
+		if shard.count > 0 {
+			batch = make([]seriesVisitItem, 0, shard.count)
+			appendEntry := func(entry *seriesEntry) {
+				n := len(entry.labels)
+				pairs := make([]pipeline.LabelPair, n)
+				ids := make([]uint32, n)
+				for j, lp := range entry.labels {
+					name, ok := labelNames[lp.labelID]
+					if !ok {
+						c.metaMu.RLock()
+						if le := c.labelsByID[lp.labelID]; le != nil {
+							name = le.name
+						}
+						c.metaMu.RUnlock()
+						labelNames[lp.labelID] = name
 					}
-					c.metaMu.RUnlock()
-					labelNames[lp.labelID] = name
+					val := c.values.get(lp.valueID)
+					pairs[j] = pipeline.LabelPair{Name: name, Value: val}
+					ids[j] = lp.labelID
 				}
-				val := c.values.get(lp.valueID)
-				pairs[j] = pipeline.LabelPair{Name: name, Value: val}
-				ids[j] = lp.labelID
+				batch = append(batch, seriesVisitItem{
+					metricID:   entry.metric.id,
+					metricName: entry.metric.name,
+					labels:     pairs,
+					labelIDs:   ids,
+				})
 			}
-			batch = append(batch, seriesVisitItem{
-				metricID:   entry.metric.id,
-				metricName: entry.metric.name,
-				labels:     pairs,
-				labelIDs:   ids,
-			})
-		}
-		for _, b := range shard.buckets {
-			if b.first != nil {
-				appendEntry(b.first)
-			}
-			for _, e := range b.extra {
-				appendEntry(e)
+			for _, b := range shard.buckets {
+				if b.first != nil {
+					appendEntry(b.first)
+				}
+				for _, e := range b.extra {
+					appendEntry(e)
+				}
 			}
 		}
 		shard.mu.RUnlock()
+		c.purgeMu.RUnlock()
 
 		for _, item := range batch {
 			if !fn(item.metricID, item.metricName, item.labels, item.labelIDs) {
@@ -1749,15 +1841,16 @@ type metricVisitItem struct {
 }
 
 // VisitMetrics iterates every live metric in deterministic metric-ID order,
-// invoking fn without holding structural or metric locks. Iteration stops
-// early if fn returns false.
+// releasing all locks (including purgeMu and metaMu) before invoking fn.
+// Iteration stops early if fn returns false.
 func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool) {
 	if fn == nil {
 		return
 	}
+
 	c.purgeMu.RLock()
-	defer c.purgeMu.RUnlock()
 	if c.closed {
+		c.purgeMu.RUnlock()
 		return
 	}
 
@@ -1783,6 +1876,7 @@ func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name st
 		})
 	}
 	c.metaMu.RUnlock()
+	c.purgeMu.RUnlock()
 
 	slices.SortFunc(items, func(a, b metricVisitItem) int {
 		return cmp.Compare(a.id, b.id)

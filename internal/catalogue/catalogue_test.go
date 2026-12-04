@@ -1738,3 +1738,240 @@ func TestOverflowMetadataEvictionDoesNotLeakStringBytes(t *testing.T) {
 		}
 	})
 }
+
+func TestMixedUnseenHasNonStaleAndLastIsStalePreservesMetricAndObservations(t *testing.T) {
+	t.Run("mixed_unseen_preserves_metric_dpm_anomalies_without_active_series", func(t *testing.T) {
+		budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+		cat := catalogue.New(catalogue.Options{
+			ActiveWindow: 10 * time.Minute,
+			Budget:       budget,
+		})
+		defer cat.Close()
+
+		rec := pipeline.SeriesRecord{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "transient_job_total"},
+				{Name: "job", Value: "batch-worker"},
+				{Name: "instance", Value: "192.0.2.5:9090"},
+			},
+			Metadata: &pipeline.MetricMetadata{
+				FamilyName: "transient_job_total",
+				Type:       pipeline.MetricTypeCounter,
+				Help:       "Transient batch job counter",
+				Unit:       "jobs",
+			},
+			SampleCount:             3,
+			MinTimestampMs:          1000,
+			MaxTimestampMs:          2000,
+			HasTimestamp:            true,
+			HasNonStale:             true,
+			LastIsStale:             true,
+			OutOfOrderCount:         1,
+			DuplicateTimestampCount: 2,
+		}
+
+		res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd())
+		if err != nil {
+			t.Fatalf("mixed unseen stale Record failed: %v", err)
+		}
+		if res.SamplesRecorded != 3 || res.SeriesOverflowed != 0 {
+			t.Fatalf("unexpected RecordResult: %+v", res)
+		}
+
+		// No active series, label names, label pairs, or interned label values should remain.
+		st := budget.Stats()
+		wantMetricBytes := int64(len("transient_job_total") + len("Transient batch job counter") + len("jobs"))
+		if st.SeriesUsed != 0 || st.LabelPairsUsed != 0 || st.LabelNamesUsed != 0 {
+			t.Fatalf("mixed unseen stale must not retain active series/labels: %+v", st)
+		}
+		if st.MetricsUsed != 1 || st.StringBytesUsed != wantMetricBytes {
+			t.Fatalf("expected 1 metric using %d string bytes, got %+v", wantMetricBytes, st)
+		}
+
+		t10 := baseTime.Add(10 * time.Second)
+		sum := cat.Summary(t10)
+		if sum.CapturedSeries != 0 || sum.MetricCount != 1 || sum.OutOfOrderSamples != 1 || sum.DuplicateTimestampSamples != 2 {
+			t.Fatalf("unexpected Summary for mixed unseen stale: %+v", sum)
+		}
+		if sum.EstimatedDPM == nil || math.Abs(*sum.EstimatedDPM-18.0) > 1e-6 {
+			t.Fatalf("expected 18.0 DPM (3 samples / 10s), got %v", sum.EstimatedDPM)
+		}
+
+		metrics := cat.Metrics(t10)
+		if len(metrics) != 1 {
+			t.Fatalf("expected 1 metric, got %d", len(metrics))
+		}
+		m := metrics[0]
+		if m.Name != "transient_job_total" || m.Type != pipeline.MetricTypeCounter || m.Help != "Transient batch job counter" || m.Unit != "jobs" ||
+			m.ActiveSeries != 0 || m.OutOfOrderSamples != 1 || m.DuplicateTimestampSamples != 2 || m.EstimatedDPM == nil || math.Abs(*m.EstimatedDPM-18.0) > 1e-6 {
+			t.Fatalf("unexpected metric snapshot for mixed unseen stale: %+v", m)
+		}
+
+		// Once 5m DPM ring drains, Sweep must evict the metric and reclaim all bytes.
+		cat.Sweep(baseTime.Add(6 * time.Minute))
+		if stAfter := budget.Stats(); stAfter.MetricsUsed != 0 || stAfter.StringBytesUsed != 0 {
+			t.Fatalf("expected drained mixed-unseen metric evicted after DPM drain, got %+v", stAfter)
+		}
+	})
+
+	t.Run("mixed_unseen_respects_metric_cap", func(t *testing.T) {
+		cfg := catalogue.DefaultBudgetConfig()
+		cfg.MaxSessions = 1
+		cfg.MaxMetricsPerSession = 1
+		cfg.MaxMetricsGlobal = 1
+		budget := catalogue.NewGlobalBudget(cfg)
+		cat := catalogue.New(catalogue.Options{Budget: budget})
+		defer cat.Close()
+
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("existing_metric", 1000),
+		}), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := makeSeries("capped_transient_metric", 1000)
+		rec.SampleCount = 2
+		rec.HasNonStale = true
+		rec.LastIsStale = true
+		res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := cat.Summary(baseTime)
+		if res.SeriesOverflowed != 1 || !sum.CapReached || sum.CapReason != "metric_limit" || sum.MetricCount != 1 {
+			t.Fatalf("expected metric_limit overflow on capped mixed unseen stale, got res=%+v summary=%+v", res, sum)
+		}
+	})
+
+	t.Run("stale_only_unseen_remains_complete_noop", func(t *testing.T) {
+		budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+		cat := catalogue.New(catalogue.Options{Budget: budget})
+		defer cat.Close()
+
+		rec := makeSeries("stale_only_unseen", 1000)
+		rec.HasNonStale = false
+		rec.LastIsStale = true
+		res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.SamplesRecorded != 1 || res.SeriesOverflowed != 0 {
+			t.Fatalf("unexpected RecordResult: %+v", res)
+		}
+		if st := budget.Stats(); st.SeriesUsed != 0 || st.MetricsUsed != 0 || st.StringBytesUsed != 0 || st.LabelNamesUsed != 0 || st.LabelPairsUsed != 0 {
+			t.Fatalf("stale-only unseen must remain complete no-op: %+v", st)
+		}
+		if _, dpm := cat.IngestDPM(baseTime.Add(10 * time.Second)); dpm != nil {
+			t.Fatalf("stale-only unseen must not start DPM clock: got %v", *dpm)
+		}
+	})
+}
+
+func TestVisitCallbacksWithConcurrentPurgeDoNotDeadlock(t *testing.T) {
+	t.Run("VisitSeries_callback_Record_with_concurrent_Purge", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute})
+
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("visit_deadlock_m1", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
+			makeSeries("visit_deadlock_m2", 1000, pipeline.LabelPair{Name: "k", Value: "2"}),
+		}), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+
+		inCallback := make(chan struct{})
+		purgeReady := make(chan struct{})
+		visitDone := make(chan struct{})
+		purgeDone := make(chan struct{})
+
+		go func() {
+			defer close(visitDone)
+			var once sync.Once
+			cat.VisitSeries(func(_ uint32, _ string, _ []pipeline.LabelPair, _ []uint32) bool {
+				once.Do(func() {
+					close(inCallback)
+					<-purgeReady
+					if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(time.Second), []pipeline.SeriesRecord{
+						makeSeries("visit_deadlock_m1", 2000, pipeline.LabelPair{Name: "k", Value: "reentrant"}),
+					}), acceptedFwd()); err != nil {
+						t.Errorf("Record inside VisitSeries failed: %v", err)
+					}
+				})
+				return true
+			})
+		}()
+
+		<-inCallback
+		go func() {
+			defer close(purgeDone)
+			cat.Purge()
+		}()
+		// Allow Purge goroutine time to queue on purgeMu.Lock() if VisitSeries is still holding purgeMu.RLock().
+		time.Sleep(25 * time.Millisecond)
+		close(purgeReady)
+
+		select {
+		case <-visitDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("deadlock: VisitSeries held purgeMu.RLock across callback while Purge waited for purgeMu.Lock")
+		}
+		select {
+		case <-purgeDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("deadlock: Purge did not complete after VisitSeries returned")
+		}
+		cat.Close()
+	})
+
+	t.Run("VisitMetrics_callback_Record_with_concurrent_Purge", func(t *testing.T) {
+		cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute})
+
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+			makeSeries("visit_metrics_m1", 1000, pipeline.LabelPair{Name: "k", Value: "1"}),
+			makeSeries("visit_metrics_m2", 1000, pipeline.LabelPair{Name: "k", Value: "2"}),
+		}), acceptedFwd()); err != nil {
+			t.Fatal(err)
+		}
+
+		inCallback := make(chan struct{})
+		purgeReady := make(chan struct{})
+		visitDone := make(chan struct{})
+		purgeDone := make(chan struct{})
+
+		go func() {
+			defer close(visitDone)
+			var once sync.Once
+			cat.VisitMetrics(baseTime, func(_ uint32, _ string, _ pipeline.MetricType, _ int64, _ *float64) bool {
+				once.Do(func() {
+					close(inCallback)
+					<-purgeReady
+					if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime.Add(time.Second), []pipeline.SeriesRecord{
+						makeSeries("visit_metrics_m1", 2000, pipeline.LabelPair{Name: "k", Value: "reentrant"}),
+					}), acceptedFwd()); err != nil {
+						t.Errorf("Record inside VisitMetrics failed: %v", err)
+					}
+				})
+				return true
+			})
+		}()
+
+		<-inCallback
+		go func() {
+			defer close(purgeDone)
+			cat.Purge()
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(purgeReady)
+
+		select {
+		case <-visitDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("deadlock: VisitMetrics held purgeMu.RLock across callback while Purge waited for purgeMu.Lock")
+		}
+		select {
+		case <-purgeDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("deadlock: Purge did not complete after VisitMetrics returned")
+		}
+		cat.Close()
+	})
+}
