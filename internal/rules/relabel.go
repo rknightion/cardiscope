@@ -44,6 +44,55 @@ func (c *CompiledRuleSet) Eval(in []pipeline.LabelPair) EvalResult {
 	return EvalSteps(in, c.steps)
 }
 
+// EvalWorkspace is a per-query reusable scratch workspace for evaluating a
+// CompiledRuleSet over many series without allocating per-series label slices.
+// An EvalWorkspace is not safe for concurrent use by multiple goroutines.
+type EvalWorkspace struct {
+	steps []CompiledStep
+	ws    evalWorkspace
+	out   []pipeline.LabelPair
+}
+
+// NewEvalWorkspace constructs a reusable scratch workspace bound to c for
+// evaluating many series without allocating per-series label slices. A nil c
+// produces a workspace with no rules, matching (*CompiledRuleSet)(nil).Eval.
+func (c *CompiledRuleSet) NewEvalWorkspace() *EvalWorkspace {
+	var steps []CompiledStep
+	if c != nil {
+		steps = c.steps
+	}
+	return &EvalWorkspace{steps: steps}
+}
+
+// EvalLabels evaluates the bound rule chain against in without mutating in.
+//
+// When keep is true, out holds the normalised post-rule labels sorted by name
+// and aliases workspace scratch memory until the next EvalLabels call; callers
+// that retain the labels across calls must copy them. When keep is false, out
+// is nil. Calling EvalLabels on a nil receiver returns (nil, false, false).
+func (w *EvalWorkspace) EvalLabels(in []pipeline.LabelPair) (out []pipeline.LabelPair, keep bool, mutated bool) {
+	if w == nil {
+		return nil, false, false
+	}
+	outcome := w.ws.eval(in, nil, 0, "", false, w.steps, nil)
+	if !outcome.keep {
+		return nil, false, outcome.mutated
+	}
+	n := len(w.ws.work)
+	if cap(w.out) < n {
+		w.out = make([]pipeline.LabelPair, n)
+	} else {
+		w.out = w.out[:n]
+	}
+	for i := range w.ws.work {
+		w.out[i] = pipeline.LabelPair{
+			Name:  w.ws.work[i].name,
+			Value: w.ws.work[i].value,
+		}
+	}
+	return w.out, true, outcome.mutated
+}
+
 // EvalSteps evaluates an arbitrary slice of CompiledSteps against in using the
 // five Prometheus relabel actions (drop, keep, replace, labeldrop, labelkeep).
 // The input slice in is never modified.

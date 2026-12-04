@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1577,4 +1578,576 @@ func TestValidateErrorsAreContentFree(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestCompiledRuleSetProvenance(t *testing.T) {
+	t.Run("nil and empty rule sets", func(t *testing.T) {
+		empty, err := rules.Compile(rules.RuleSet{SchemaVersion: rules.SchemaVersion})
+		if err != nil {
+			t.Fatalf("Compile empty failed: %v", err)
+		}
+		for _, tc := range []struct {
+			name     string
+			compiled *rules.CompiledRuleSet
+		}{
+			{"nil", nil},
+			{"empty", empty},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.compiled.MutatesAllLabels() {
+					t.Error("MutatesAllLabels() = true, want false")
+				}
+				if tc.compiled.MayMutateMetricName() {
+					t.Error("MayMutateMetricName() = true, want false")
+				}
+				if tc.compiled.MutatesLabel(rules.MetricNameLabel) {
+					t.Error("MutatesLabel(__name__) = true, want false")
+				}
+				if tc.compiled.MutatesLabel("env") {
+					t.Error("MutatesLabel(env) = true, want false")
+				}
+				if tc.compiled.DropsMetricByNameOnly("http_requests_total") {
+					t.Error("DropsMetricByNameOnly(http_requests_total) = true, want false")
+				}
+			})
+		}
+	})
+
+	t.Run("disabled rules are ignored", func(t *testing.T) {
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "d1", Kind: rules.KindDropMetric, Enabled: false, Metric: "drop_me", MatchType: rules.MatchExact},
+				{ID: "d2", Kind: rules.KindReplace, Enabled: false, SourceLabels: []string{"a"}, Regex: "(.*)", TargetLabel: "${1}", Replacement: strPtr("v")},
+				{ID: "d3", Kind: rules.KindReplace, Enabled: false, SourceLabels: []string{"__name__"}, Regex: "(.*)", TargetLabel: "__name__", Replacement: strPtr("new_$1")},
+				{ID: "d4", Kind: rules.KindDropLabel, Enabled: false, Regex: "pod"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		if compiled.MutatesAllLabels() || compiled.MayMutateMetricName() || compiled.MutatesLabel("pod") || compiled.DropsMetricByNameOnly("drop_me") {
+			t.Fatalf("expected all provenance helpers false for disabled rules")
+		}
+	})
+
+	t.Run("drop_metric match types and keep_metrics", func(t *testing.T) {
+		dropRS, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "exact", Kind: rules.KindDropMetric, Enabled: true, Metric: "exact_metric", MatchType: rules.MatchExact},
+				{ID: "prefix", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
+				{ID: "suffix", Kind: rules.KindDropMetric, Enabled: true, Metric: "_tmp", MatchType: rules.MatchSuffix},
+				{ID: "regex", Kind: rules.KindDropMetric, Enabled: true, Metric: "ephemeral_[0-9]+", MatchType: rules.MatchRegex},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile dropRS failed: %v", err)
+		}
+		if dropRS.MutatesAllLabels() || dropRS.MayMutateMetricName() || dropRS.MutatesLabel(rules.MetricNameLabel) {
+			t.Fatalf("drop_metric should not mutate labels or metric name")
+		}
+		for _, wantDrop := range []string{"exact_metric", "debug_foo", "debug_", "bar_tmp", "_tmp", "ephemeral_42"} {
+			if !dropRS.DropsMetricByNameOnly(wantDrop) {
+				t.Errorf("DropsMetricByNameOnly(%q) = false, want true", wantDrop)
+			}
+		}
+		for _, wantKeep := range []string{"exact_metric_2", "xdebug_foo", "bar_tmp_2", "ephemeral_abc", "http_requests_total"} {
+			if dropRS.DropsMetricByNameOnly(wantKeep) {
+				t.Errorf("DropsMetricByNameOnly(%q) = true, want false", wantKeep)
+			}
+		}
+
+		keepRS, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "km", Kind: rules.KindKeepMetrics, Enabled: true, Metrics: []string{"allowed_a", "allowed.b"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile keepRS failed: %v", err)
+		}
+		if keepRS.MutatesAllLabels() || keepRS.MayMutateMetricName() || keepRS.MutatesLabel(rules.MetricNameLabel) {
+			t.Fatalf("keep_metrics should not mutate labels or metric name")
+		}
+		if keepRS.DropsMetricByNameOnly("allowed_a") || keepRS.DropsMetricByNameOnly("allowed.b") {
+			t.Error("keep_metrics reported kept metric as dropped")
+		}
+		if !keepRS.DropsMetricByNameOnly("allowedXb") || !keepRS.DropsMetricByNameOnly("other_metric") {
+			t.Error("keep_metrics failed to report unlisted metric as dropped")
+		}
+	})
+
+	t.Run("drop_metric after drop_metric_label on dollar-bearing label and drop_series", func(t *testing.T) {
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "ds", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev"},
+				{ID: "ks", Kind: rules.KindKeepSeries, Enabled: true, Label: "region", Regex: "eu-.*"},
+				{ID: "dml-dollar", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "billing_usage", MatchType: rules.MatchExact, Label: "foo$bar"},
+				{ID: "dml-cost", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "billing_usage", MatchType: rules.MatchExact, Label: "cost$usd"},
+				{ID: "dm", Kind: rules.KindDropMetric, Enabled: true, Metric: "dropped_metric", MatchType: rules.MatchExact},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		if compiled.MutatesAllLabels() {
+			t.Error("MutatesAllLabels() = true, want false for $$-escaped drop_metric_label")
+		}
+		if compiled.MayMutateMetricName() {
+			t.Error("MayMutateMetricName() = true, want false for $$-escaped drop_metric_label")
+		}
+		if !compiled.DropsMetricByNameOnly("dropped_metric") {
+			t.Error("DropsMetricByNameOnly(dropped_metric) = false, want true after non-name-mutating steps")
+		}
+		if compiled.DropsMetricByNameOnly("billing_usage") {
+			t.Error("DropsMetricByNameOnly(billing_usage) = true, want false")
+		}
+		if !compiled.MutatesLabel("foo$bar") || !compiled.MutatesLabel("cost$usd") {
+			t.Error("MutatesLabel should return true for literal $-bearing label targeted by drop_metric_label")
+		}
+		if compiled.MutatesLabel("foo$$bar") || compiled.MutatesLabel("cost$$usd") {
+			t.Error("MutatesLabel should return false for escaped $$ form")
+		}
+		if compiled.MutatesLabel("env") || compiled.MutatesLabel("region") || compiled.MutatesLabel("other") || compiled.MutatesLabel(rules.MetricNameLabel) {
+			t.Error("MutatesLabel returned true for unmutated label")
+		}
+	})
+
+	t.Run("drop_metric before vs after __name__-mutating replace", func(t *testing.T) {
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "dm-before", Kind: rules.KindDropMetric, Enabled: true, Metric: "dropped_before", MatchType: rules.MatchExact},
+				{
+					ID:           "rename",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__"},
+					Regex:        "old_(.*)",
+					TargetLabel:  "__name__",
+					Replacement:  strPtr("new_$1"),
+				},
+				{ID: "dm-after", Kind: rules.KindDropMetric, Enabled: true, Metric: "dropped_after", MatchType: rules.MatchExact},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		if compiled.MutatesAllLabels() {
+			t.Error("MutatesAllLabels() = true, want false for static __name__ target")
+		}
+		if !compiled.MayMutateMetricName() {
+			t.Error("MayMutateMetricName() = false, want true")
+		}
+		if !compiled.MutatesLabel(rules.MetricNameLabel) {
+			t.Error("MutatesLabel(__name__) = false, want true")
+		}
+		if compiled.MutatesLabel("env") {
+			t.Error("MutatesLabel(env) = true, want false")
+		}
+		if !compiled.DropsMetricByNameOnly("dropped_before") {
+			t.Error("DropsMetricByNameOnly(dropped_before) = false, want true before __name__ mutation")
+		}
+		if compiled.DropsMetricByNameOnly("dropped_after") {
+			t.Error("DropsMetricByNameOnly(dropped_after) = true, want false after __name__ mutation")
+		}
+	})
+
+	t.Run("replace dynamic target vs literal $$ target", func(t *testing.T) {
+		dyn, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "dyn-target",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"raw"},
+					Regex:        "(.*)",
+					TargetLabel:  "${1}",
+					Replacement:  strPtr("v"),
+				},
+				{ID: "dm-after-dyn", Kind: rules.KindDropMetric, Enabled: true, Metric: "after_dyn", MatchType: rules.MatchExact},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile dyn failed: %v", err)
+		}
+		if !dyn.MutatesAllLabels() {
+			t.Error("MutatesAllLabels() = false, want true for ${1} target")
+		}
+		if !dyn.MayMutateMetricName() {
+			t.Error("MayMutateMetricName() = false, want true for ${1} target")
+		}
+		if !dyn.MutatesLabel("anything") || !dyn.MutatesLabel(rules.MetricNameLabel) {
+			t.Error("MutatesLabel should return true for any label when target is dynamic")
+		}
+		if dyn.DropsMetricByNameOnly("after_dyn") {
+			t.Error("DropsMetricByNameOnly(after_dyn) = true, want false after dynamic target replace")
+		}
+
+		lit, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "lit-dollar",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"env"},
+					Regex:        "(.*)",
+					TargetLabel:  "a$$b",
+					Replacement:  strPtr("$1"),
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile lit failed: %v", err)
+		}
+		if lit.MutatesAllLabels() {
+			t.Error("MutatesAllLabels() = true, want false for literal a$$b target")
+		}
+		if lit.MayMutateMetricName() {
+			t.Error("MayMutateMetricName() = true, want false for literal a$$b target")
+		}
+		if !lit.MutatesLabel("a$b") {
+			t.Error("MutatesLabel(a$b) = false, want true")
+		}
+		if lit.MutatesLabel("a$$b") {
+			t.Error("MutatesLabel(a$$b) = true, want false")
+		}
+		if lit.MutatesLabel("other") {
+			t.Error("MutatesLabel(other) = true, want false")
+		}
+	})
+
+	t.Run("drop_label and keep_labels", func(t *testing.T) {
+		ld, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "ld", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*|pod"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile drop_label failed: %v", err)
+		}
+		if ld.MutatesAllLabels() || ld.MayMutateMetricName() {
+			t.Fatal("drop_label should not report MutatesAllLabels or MayMutateMetricName")
+		}
+		if !ld.MutatesLabel("tmp_1") || !ld.MutatesLabel("pod") {
+			t.Error("drop_label should report MutatesLabel true for matching labels")
+		}
+		if ld.MutatesLabel("env") || ld.MutatesLabel(rules.MetricNameLabel) {
+			t.Error("drop_label should report MutatesLabel false for non-matching labels")
+		}
+
+		lk, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "lk", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|env|job"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile keep_labels failed: %v", err)
+		}
+		if lk.MutatesAllLabels() || lk.MayMutateMetricName() {
+			t.Fatal("keep_labels should not report MutatesAllLabels or MayMutateMetricName")
+		}
+		if lk.MutatesLabel(rules.MetricNameLabel) || lk.MutatesLabel("env") || lk.MutatesLabel("job") {
+			t.Error("keep_labels should report MutatesLabel false for kept labels")
+		}
+		if !lk.MutatesLabel("pod") || !lk.MutatesLabel("instance") {
+			t.Error("keep_labels should report MutatesLabel true for non-kept labels")
+		}
+	})
+}
+
+func TestEvalWorkspace(t *testing.T) {
+	t.Run("equivalence with CompiledRuleSet.Eval across all 8 IR kinds and edge cases", func(t *testing.T) {
+		compileMust := func(rs rules.RuleSet) *rules.CompiledRuleSet {
+			t.Helper()
+			c, err := rules.Compile(rs)
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			return c
+		}
+
+		ruleSets := []struct {
+			name     string
+			compiled *rules.CompiledRuleSet
+		}{
+			{
+				name:     "nil ruleset",
+				compiled: nil,
+			},
+			{
+				name: "drop_metric, drop_metric_label with $, drop_label, drop_series, replace",
+				compiled: compileMust(rules.RuleSet{
+					SchemaVersion: rules.SchemaVersion,
+					Rules: []rules.Rule{
+						{ID: "r1", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
+						{ID: "r2", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "billing_usage", MatchType: rules.MatchExact, Label: "cost$1"},
+						{ID: "r3", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+						{ID: "r4", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dropme"},
+						{ID: "r5", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"region", "env"}, Separator: strPtr("/"), Regex: "(.+)/(.+)", TargetLabel: "zone", Replacement: strPtr("$1-$2")},
+						{ID: "r6", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"dyn"}, Regex: "([a-z]+):([0-9]+)", TargetLabel: "k_$1", Replacement: strPtr("v_$2")},
+					},
+				}),
+			},
+			{
+				name: "keep_metrics, keep_labels, keep_series",
+				compiled: compileMust(rules.RuleSet{
+					SchemaVersion: rules.SchemaVersion,
+					Rules: []rules.Rule{
+						{ID: "k1", Kind: rules.KindKeepMetrics, Enabled: true, Metrics: []string{"app_requests_total", "billing_usage"}},
+						{ID: "k2", Kind: rules.KindKeepSeries, Enabled: true, Label: "env", Regex: "prod|staging"},
+						{ID: "k3", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|env|job"},
+					},
+				}),
+			},
+			{
+				name: "dynamic replace clearing __name__",
+				compiled: compileMust(rules.RuleSet{
+					SchemaVersion: rules.SchemaVersion,
+					Rules: []rules.Rule{
+						{ID: "c1", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"override"}, Regex: "(.*)", TargetLabel: "__name__", Replacement: strPtr("$1")},
+					},
+				}),
+			},
+		}
+
+		inputs := [][]pipeline.LabelPair{
+			// Sorted normal series
+			{
+				{Name: "__name__", Value: "app_requests_total"},
+				{Name: "env", Value: "prod"},
+				{Name: "job", Value: "api"},
+				{Name: "region", Value: "eu-west"},
+				{Name: "tmp_id", Value: "123"},
+			},
+			// Unsorted with duplicates and empty values
+			{
+				{Name: "tmp_a", Value: "x"},
+				{Name: "env", Value: "old"},
+				{Name: "empty_lbl", Value: ""},
+				{Name: "__name__", Value: "billing_usage"},
+				{Name: "cost$1", Value: "99"},
+				{Name: "dyn", Value: "tier:7"},
+				{Name: "env", Value: "prod"},
+			},
+			// Dropped by drop_metric
+			{
+				{Name: "__name__", Value: "debug_events_total"},
+				{Name: "env", Value: "prod"},
+			},
+			// Mutated by drop_label then dropped by drop_series
+			{
+				{Name: "__name__", Value: "app_requests_total"},
+				{Name: "env", Value: "dropme"},
+				{Name: "tmp_noise", Value: "1"},
+			},
+			// Missing __name__
+			{
+				{Name: "env", Value: "prod"},
+			},
+			// Empty __name__
+			{
+				{Name: "__name__", Value: ""},
+				{Name: "env", Value: "prod"},
+			},
+			// Series with override for dynamic __name__ replace
+			{
+				{Name: "__name__", Value: "orig_metric"},
+				{Name: "env", Value: "prod"},
+				{Name: "override", Value: "renamed_metric"},
+			},
+			// Empty input
+			nil,
+		}
+
+		for _, rsCase := range ruleSets {
+			t.Run(rsCase.name, func(t *testing.T) {
+				ws := rsCase.compiled.NewEvalWorkspace()
+				for i, in := range inputs {
+					origCopy := slices.Clone(in)
+					want := rsCase.compiled.Eval(in)
+					gotOut, gotKeep, gotMutated := ws.EvalLabels(in)
+
+					if !slices.Equal(in, origCopy) {
+						t.Fatalf("input[%d] was mutated by EvalLabels", i)
+					}
+					if gotKeep != want.Keep {
+						t.Fatalf("input[%d]: keep = %v, want %v", i, gotKeep, want.Keep)
+					}
+					if gotMutated != want.Mutated {
+						t.Fatalf("input[%d]: mutated = %v, want %v", i, gotMutated, want.Mutated)
+					}
+					if (gotOut == nil) != (want.Labels == nil) {
+						t.Fatalf("input[%d]: out nil=%v, want nil=%v", i, gotOut == nil, want.Labels == nil)
+					}
+					if !slices.Equal(gotOut, want.Labels) {
+						t.Fatalf("input[%d]: out = %+v, want %+v", i, gotOut, want.Labels)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("nil EvalWorkspace receiver fails closed", func(t *testing.T) {
+		var nilWS *rules.EvalWorkspace
+		out, keep, mutated := nilWS.EvalLabels([]pipeline.LabelPair{{Name: "__name__", Value: "m"}})
+		if out != nil || keep || mutated {
+			t.Fatalf("nil EvalWorkspace returned (%+v, %v, %v), want (nil, false, false)", out, keep, mutated)
+		}
+	})
+
+	t.Run("reuse across varying lengths and drops without leakage", func(t *testing.T) {
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "drop-dbg", Kind: rules.KindDropMetric, Enabled: true, Metric: "dbg_", MatchType: rules.MatchPrefix},
+				{ID: "drop-tmp", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		ws := compiled.NewEvalWorkspace()
+
+		// 1. Long kept series (10 labels, 2 dropped -> 8 kept).
+		longIn := []pipeline.LabelPair{
+			{Name: "__name__", Value: "long_metric"},
+			{Name: "a", Value: "1"},
+			{Name: "b", Value: "2"},
+			{Name: "c", Value: "3"},
+			{Name: "d", Value: "4"},
+			{Name: "e", Value: "5"},
+			{Name: "f", Value: "6"},
+			{Name: "g", Value: "7"},
+			{Name: "tmp_1", Value: "x"},
+			{Name: "tmp_2", Value: "y"},
+		}
+		out1, keep1, mut1 := ws.EvalLabels(longIn)
+		if !keep1 || !mut1 || len(out1) != 8 {
+			t.Fatalf("call 1: keep=%v mut=%v len=%d, want true, true, 8", keep1, mut1, len(out1))
+		}
+		saved1 := slices.Clone(out1)
+
+		// 2. Dropped series in between.
+		out2, keep2, mut2 := ws.EvalLabels([]pipeline.LabelPair{{Name: "__name__", Value: "dbg_hidden"}, {Name: "a", Value: "1"}})
+		if keep2 || mut2 || out2 != nil {
+			t.Fatalf("call 2: got (%+v, %v, %v), want (nil, false, false)", out2, keep2, mut2)
+		}
+
+		// 3. Shorter series (2 labels) must not retain any labels from call 1.
+		shortA := []pipeline.LabelPair{
+			{Name: "__name__", Value: "short_a"},
+			{Name: "env", Value: "prod"},
+		}
+		out3, keep3, mut3 := ws.EvalLabels(shortA)
+		if !keep3 || mut3 || !slices.Equal(out3, shortA) {
+			t.Fatalf("call 3: got (%+v, %v, %v), want (%+v, true, false)", out3, keep3, mut3, shortA)
+		}
+
+		// 4. Subsequent 2-label series reuses the same backing slice (aliasing contract).
+		shortB := []pipeline.LabelPair{
+			{Name: "__name__", Value: "short_b"},
+			{Name: "env", Value: "staging"},
+		}
+		out4, keep4, mut4 := ws.EvalLabels(shortB)
+		if !keep4 || mut4 || !slices.Equal(out4, shortB) {
+			t.Fatalf("call 4: got (%+v, %v, %v), want (%+v, true, false)", out4, keep4, mut4, shortB)
+		}
+		if &out3[0] != &out4[0] {
+			t.Fatalf("expected EvalLabels to reuse backing scratch slice across calls")
+		}
+		// Copy taken after call 1 remains unaffected.
+		if saved1[0].Value != "long_metric" || len(saved1) != 8 {
+			t.Fatalf("cloned slice unexpectedly changed: %+v", saved1)
+		}
+	})
+
+	t.Run("reuses scratch slices without per-series label allocations", func(t *testing.T) {
+		// 1. With no regex steps, EvalLabels must allocate 0 times per call even under -race,
+		// proving both ws.work and w.out are reused without reallocation.
+		empty, err := rules.Compile(rules.RuleSet{SchemaVersion: rules.SchemaVersion})
+		if err != nil {
+			t.Fatalf("Compile empty failed: %v", err)
+		}
+		emptyWS := empty.NewEvalWorkspace()
+		baseIn := []pipeline.LabelPair{
+			{Name: "__name__", Value: "svc_requests_total"},
+			{Name: "cost$usd", Value: "12"},
+			{Name: "env", Value: "prod"},
+			{Name: "tmp_req", Value: "abc"},
+		}
+		out, keep, mut := emptyWS.EvalLabels(baseIn)
+		if !keep || mut || len(out) != len(baseIn) {
+			t.Fatalf("warmup empty unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		allocsEmpty := testing.AllocsPerRun(100, func() {
+			out, keep, mut = emptyWS.EvalLabels(baseIn)
+		})
+		if !keep || mut || len(out) != len(baseIn) {
+			t.Fatalf("steady empty unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		if allocsEmpty != 0 {
+			t.Fatalf("warmed-up empty EvalLabels allocs/run = %.1f, want 0", allocsEmpty)
+		}
+
+		// 2. With mutating and dropping rules, EvalLabels reuses w.out backing storage and
+		// avoids the per-call work/output slice allocations of CompiledRuleSet.Eval.
+		// (Under -race, Go's stdlib regexp sync.Pool randomly drops bitState objects, so
+		// we assert backing-slice reuse directly and compare against CompiledRuleSet.Eval.)
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "r1", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
+				{ID: "r2", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "svc_requests_total", MatchType: rules.MatchExact, Label: "cost$usd"},
+				{ID: "r3", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+				{ID: "r4", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "prod", TargetLabel: "tier", Replacement: strPtr("gold")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		ws := compiled.NewEvalWorkspace()
+
+		droppedIn := []pipeline.LabelPair{
+			{Name: "__name__", Value: "debug_trace"},
+			{Name: "env", Value: "prod"},
+		}
+
+		// Warm up scratch buffers.
+		out, keep, mut = ws.EvalLabels(baseIn)
+		if !keep || !mut || len(out) != 3 {
+			t.Fatalf("warmup kept unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		backingPtr := &out[0]
+		if _, keep, _ := ws.EvalLabels(droppedIn); keep {
+			t.Fatal("warmup dropped unexpectedly kept")
+		}
+
+		wsAllocs := testing.AllocsPerRun(100, func() {
+			out, keep, mut = ws.EvalLabels(baseIn)
+		})
+		if !keep || !mut || len(out) != 3 {
+			t.Fatalf("steady kept unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		if &out[0] != backingPtr {
+			t.Fatal("EvalLabels reallocated w.out backing slice on warmed-up workspace")
+		}
+
+		var evalRes rules.EvalResult
+		evalAllocs := testing.AllocsPerRun(100, func() {
+			evalRes = compiled.Eval(baseIn)
+		})
+		if !evalRes.Keep || !evalRes.Mutated || len(evalRes.Labels) != 3 {
+			t.Fatalf("CompiledRuleSet.Eval unexpected: %+v", evalRes)
+		}
+		if wsAllocs >= evalAllocs {
+			t.Fatalf("EvalLabels allocs/run (%.1f) should be strictly less than Eval (%.1f)", wsAllocs, evalAllocs)
+		}
+	})
 }
