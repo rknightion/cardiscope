@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
@@ -312,15 +313,25 @@ func Validate(rs RuleSet) []FieldError {
 
 		// Validate ID if provided.
 		if rid != "" {
+			idInvalid := false
 			if len(rid) > config.MaxRuleFieldBytes {
-				addErr(rid, "id", fmt.Sprintf("id exceeds %d bytes", config.MaxRuleFieldBytes))
+				addErr("", "id", fmt.Sprintf("id exceeds %d bytes", config.MaxRuleFieldBytes))
+				idInvalid = true
 			} else if !IsValidLabelName(rid) {
-				addErr(rid, "id", "id must be valid UTF-8 with no ASCII control characters")
+				addErr("", "id", "id must be valid UTF-8 with no ASCII control characters")
+				idInvalid = true
 			}
 			if _, dup := seenIDs[rid]; dup {
-				addErr(rid, "id", "duplicate rule id")
+				errID := rid
+				if idInvalid {
+					errID = ""
+				}
+				addErr(errID, "id", "duplicate rule id")
 			}
 			seenIDs[rid] = struct{}{}
+			if idInvalid {
+				rid = ""
+			}
 		}
 
 		// Universal non-regex 4 KiB and UTF-8 field caps.
@@ -400,7 +411,7 @@ func Validate(rs RuleSet) []FieldError {
 		// Per-kind field validation.
 		switch r.Kind {
 		case KindDropMetric:
-			validateDropMetric(r, addErr)
+			validateDropMetric(r, rid, addErr)
 
 		case KindKeepMetrics:
 			if r.Enabled {
@@ -409,10 +420,10 @@ func Validate(rs RuleSet) []FieldError {
 					addErr(rid, "kind", "only one enabled keep_metrics rule is allowed per session")
 				}
 			}
-			validateKeepMetrics(r, addErr)
+			validateKeepMetrics(r, rid, addErr)
 
 		case KindDropMetricLabel:
-			validateDropMetricLabel(r, enabledDMLAggs, addErr)
+			validateDropMetricLabel(r, rid, enabledDMLAggs, addErr)
 
 		case KindDropLabel:
 			re := validateUserRegex(r.Regex, rid, "regex", addErr)
@@ -431,18 +442,17 @@ func Validate(rs RuleSet) []FieldError {
 			validateUserRegex(r.Regex, rid, "regex", addErr)
 
 		case KindReplace:
-			validateReplace(r, addErr)
+			validateReplace(r, rid, addErr)
 
 		default:
-			addErr(rid, "kind", fmt.Sprintf("unsupported rule kind %q", r.Kind))
+			addErr(rid, "kind", "unsupported rule kind")
 		}
 	}
 
 	return errs
 }
 
-func validateDropMetric(r *Rule, addErr func(ruleID, field, msg string)) {
-	rid := r.ID
+func validateDropMetric(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
 	switch r.MatchType {
 	case MatchExact, MatchPrefix, MatchSuffix:
 		validateRequiredLabel(r.Metric, rid, "metric", addErr)
@@ -453,8 +463,7 @@ func validateDropMetric(r *Rule, addErr func(ruleID, field, msg string)) {
 	}
 }
 
-func validateKeepMetrics(r *Rule, addErr func(ruleID, field, msg string)) {
-	rid := r.ID
+func validateKeepMetrics(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
 	if len(r.Metrics) == 0 {
 		addErr(rid, "metrics", "keep_metrics requires at least one metric name")
 		return
@@ -474,8 +483,7 @@ func validateKeepMetrics(r *Rule, addErr func(ruleID, field, msg string)) {
 	}
 }
 
-func validateDropMetricLabel(r *Rule, enabledAggs map[dmlKey]string, addErr func(ruleID, field, msg string)) {
-	rid := r.ID
+func validateDropMetricLabel(r *Rule, rid string, enabledAggs map[dmlKey]string, addErr func(ruleID, field, msg string)) {
 	validateRequiredLabel(r.Metric, rid, "metric", addErr)
 	switch r.MatchType {
 	case MatchExact, MatchPrefix, MatchSuffix:
@@ -491,7 +499,7 @@ func validateDropMetricLabel(r *Rule, enabledAggs map[dmlKey]string, addErr func
 		validAggs := true
 		for _, agg := range r.Aggregations {
 			if !IsValidAggregation(agg) {
-				addErr(rid, "aggregations", fmt.Sprintf("unsupported aggregation %q; must be one of sum:counter, sum, min, max, count", agg))
+				addErr(rid, "aggregations", "unsupported aggregation; must be one of sum:counter, sum, min, max, count")
 				validAggs = false
 			}
 		}
@@ -507,8 +515,7 @@ func validateDropMetricLabel(r *Rule, enabledAggs map[dmlKey]string, addErr func
 	}
 }
 
-func validateReplace(r *Rule, addErr func(ruleID, field, msg string)) {
-	rid := r.ID
+func validateReplace(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
 	if len(r.SourceLabels) == 0 {
 		addErr(rid, "source_labels", "replace requires at least one source label")
 	} else if len(r.SourceLabels) > config.MaxRuleSourceLabels {
@@ -562,7 +569,12 @@ func validateUserRegex(expr, ruleID, field string, addErr func(ruleID, field, ms
 	}
 	re, err := CompileRelabelRegexp(expr)
 	if err != nil {
-		addErr(ruleID, field, fmt.Sprintf("invalid regular expression: %v", err))
+		var synErr *syntax.Error
+		if errors.As(err, &synErr) {
+			addErr(ruleID, field, "invalid regular expression: "+synErr.Code.String())
+		} else {
+			addErr(ruleID, field, "invalid regular expression")
+		}
 		return nil
 	}
 	return re
@@ -790,7 +802,7 @@ func compileRule(r *Rule) (CompiledStep, error) {
 		return base, nil
 
 	default:
-		return CompiledStep{}, fmt.Errorf("unsupported rule kind %q", r.Kind)
+		return CompiledStep{}, errors.New("unsupported rule kind")
 	}
 }
 

@@ -5,174 +5,396 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cardiscope - metric preview workbench</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%231d6a8a'/%3E%3C/svg%3E">
-<style>
-/* m7kni Design System v2 - console family token block. */
-:root{
-  --t2o-sans:"Hanken Grotesk",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-  --t2o-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  --t2o-fs-2xs:10px;
-  --t2o-fs-xs:11px;
-  --t2o-fs-sm:12.5px;
-  --t2o-fs-md:13.5px;
-  --t2o-fs-lg:15px;
-  --t2o-fs-xl:18px;
-  --t2o-fs-2xl:24px;
-  --t2o-fw-regular:400;
-  --t2o-fw-medium:500;
-  --t2o-fw-semibold:600;
-  --t2o-tracking-label:0.13em;
-
-  --t2o-space-1:4px; --t2o-space-2:8px; --t2o-space-3:12px;
-  --t2o-space-4:16px; --t2o-space-5:20px; --t2o-space-6:24px;
-  --t2o-radius-control:3px;
-  --t2o-radius-container:0px;
-  --t2o-radius-overlay:6px;
-  --t2o-dur-fast:120ms;
-
-  --t2o-bg:#eef3f6;
-  --t2o-surface:#f6fafb;
-  --t2o-raised:#ffffff;
-  --t2o-hover:#e7eef1;
-  --t2o-fg:#192124;
-  --t2o-fg-soft:#384146;
-  --t2o-fg-muted:#59666b;
-  --t2o-accent:#1d6a8a;
-  --t2o-accent-hover:#175874;
-  --t2o-accent-soft:#e4eef4;
-  --t2o-on-accent:#ffffff;
-  --t2o-line:#d9dfe2;
-  --t2o-line-strong:#bec5c9;
-  --t2o-ok:#2f7d4f;
-  --t2o-warn:#8f6410;
-  --t2o-fail:#a83a2e;
-}
-@media (prefers-color-scheme: dark){
-  :root:not([data-theme]){
-    --t2o-bg:#101618; --t2o-surface:#161d20; --t2o-raised:#1e2529;
-    --t2o-hover:#1b2225;
-    --t2o-fg:#e1e5e8; --t2o-fg-soft:#b7bfc3; --t2o-fg-muted:#95a1a6;
-    --t2o-accent:#66aecb; --t2o-accent-hover:#7cbcd6; --t2o-accent-soft:#1f2f38;
-    --t2o-on-accent:#0e161b;
-    --t2o-line:#2a3235; --t2o-line-strong:#40494e;
-    --t2o-ok:#5fae7f; --t2o-warn:#c9a04a; --t2o-fail:#d97b64;
-  }
-}
-:root[data-theme="light"]{color-scheme:light}
-:root[data-theme="dark"]{
-  color-scheme:dark;
-  --t2o-bg:#101618; --t2o-surface:#161d20; --t2o-raised:#1e2529;
-  --t2o-hover:#1b2225;
-  --t2o-fg:#e1e5e8; --t2o-fg-soft:#b7bfc3; --t2o-fg-muted:#95a1a6;
-  --t2o-accent:#66aecb; --t2o-accent-hover:#7cbcd6; --t2o-accent-soft:#1f2f38;
-  --t2o-on-accent:#0e161b;
-  --t2o-line:#2a3235; --t2o-line-strong:#40494e;
-  --t2o-ok:#5fae7f; --t2o-warn:#c9a04a; --t2o-fail:#d97b64;
-}
-*{box-sizing:border-box}
-body{
-  margin:0;
-  background:var(--t2o-bg);
-  color:var(--t2o-fg-soft);
-  font:var(--t2o-fw-regular) var(--t2o-fs-md)/1.5 var(--t2o-sans);
-}
-header{
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  padding:var(--t2o-space-3) var(--t2o-space-5);
-  background:var(--t2o-surface);
-  border-bottom:1px solid var(--t2o-line);
-}
-.brand{
-  display:flex;
-  align-items:baseline;
-  gap:var(--t2o-space-3);
-}
-.brand h1{
-  margin:0;
-  font-size:var(--t2o-fs-lg);
-  font-weight:var(--t2o-fw-semibold);
-  color:var(--t2o-fg);
-}
-.meta{
-  font:var(--t2o-fw-regular) var(--t2o-fs-xs)/1.4 var(--t2o-mono);
-  color:var(--t2o-fg-muted);
-}
-.theme-btn{
-  padding:var(--t2o-space-1) var(--t2o-space-3);
-  border:1px solid var(--t2o-line-strong);
-  border-radius:var(--t2o-radius-control);
-  background:var(--t2o-raised);
-  color:var(--t2o-fg);
-  font:var(--t2o-fw-medium) var(--t2o-fs-xs)/1.4 var(--t2o-sans);
-  cursor:pointer;
-}
-.theme-btn:hover{background:var(--t2o-hover)}
-main{
-  max-width:760px;
-  margin:var(--t2o-space-6) auto;
-  padding:0 var(--t2o-space-5);
-}
-.panel{
-  background:var(--t2o-surface);
-  border:1px solid var(--t2o-line);
-  padding:var(--t2o-space-5);
-}
-.label{
-  font:var(--t2o-fw-medium) var(--t2o-fs-2xs)/1.4 var(--t2o-mono);
-  text-transform:uppercase;
-  letter-spacing:var(--t2o-tracking-label);
-  color:var(--t2o-fg-muted);
-  margin:0 0 var(--t2o-space-2);
-}
-.status{
-  display:inline-flex;
-  align-items:center;
-  gap:var(--t2o-space-2);
-  font:var(--t2o-fw-semibold) var(--t2o-fs-sm)/1.4 var(--t2o-mono);
-  color:var(--t2o-ok);
-  margin-bottom:var(--t2o-space-3);
-}
-pre{
-  margin:var(--t2o-space-3) 0 0;
-  padding:var(--t2o-space-3);
-  background:var(--t2o-raised);
-  border:1px solid var(--t2o-line);
-  font:var(--t2o-fw-regular) var(--t2o-fs-sm)/1.5 var(--t2o-mono);
-  color:var(--t2o-fg);
-  overflow-x:auto;
-}
-</style>
+<link rel="stylesheet" href="/assets/app.css?v={{.AssetHash}}">
+<script src="/assets/app.js?v={{.AssetHash}}" defer></script>
 </head>
-<body>
-<header>
+<body data-listen-addr="{{.ListenAddr}}">
+<header class="topbar">
   <div class="brand">
     <h1>cardiscope</h1>
     <span class="meta">{{.Version}}</span>
+    <span class="meta">{{.ListenAddr}}</span>
+    <span class="session-pill" id="session-badge">session: default</span>
   </div>
-  <button class="theme-btn" id="theme-toggle" type="button">Switch theme</button>
+  <div class="topbar-controls">
+    <form class="dpm-form" id="included-dpm-form">
+      <label for="included-dpm-input">Inc DPM</label>
+      <input id="included-dpm-input" type="number" min="0.01" max="1000" step="0.01" value="1.0">
+      <button class="btn btn-sm" type="submit">Apply</button>
+    </form>
+    <span class="status-badge status-ok" id="poll-status"><span aria-hidden="true">&#9632;</span> Live (5s)</span>
+    <button class="btn" id="btn-poll-toggle" type="button">Pause</button>
+    <button class="btn" id="btn-refresh" type="button">Refresh</button>
+    <button class="btn btn-danger" id="btn-purge" type="button">Purge</button>
+    <button class="btn" id="theme-toggle" type="button">Theme</button>
+  </div>
 </header>
-<main>
-  <section class="panel">
-    <p class="label">Runtime status</p>
-    <div class="status"><span aria-hidden="true">&#9632;</span> OK - Scaffold ready</div>
-    <p>This binary is the initial scaffold for cardiscope, a Prometheus remote-write metric preview and drop-rule workbench. Health checks are live on <code>/healthz</code> and <code>/readyz</code>.</p>
-    <p class="label">Listener</p>
-    <pre>{{.ListenAddr}}</pre>
+
+<nav class="tabbar" role="tablist" aria-label="Workbench views">
+  <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">Overview</button>
+  <button class="tab-btn" type="button" role="tab" id="tab-labels" data-tab="labels" aria-selected="false" aria-controls="view-labels">Labels</button>
+  <button class="tab-btn" type="button" role="tab" id="tab-rules" data-tab="rules" aria-selected="false" aria-controls="view-rules">Rules <span class="tab-count" id="rules-tab-count">0</span></button>
+  <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">Output</button>
+  <button class="tab-btn" type="button" role="tab" id="tab-sessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions" hidden>Sessions</button>
+</nav>
+
+<main class="workspace">
+  <section class="stat-strip" aria-label="Session summary">
+    <div class="stat-card">
+      <p class="stat-label">Active series (before -&gt; after)</p>
+      <div class="stat-value" id="stat-series">0 -&gt; 0</div>
+      <div class="stat-sub" id="stat-series-sub">0 metrics captured</div>
+    </div>
+    <div class="stat-card">
+      <p class="stat-label">Reduction</p>
+      <div class="stat-value" id="stat-reduction">0.0%</div>
+      <div class="stat-sub" id="stat-reduction-sub">0 dropped, 0 collapsed</div>
+    </div>
+    <div class="stat-card">
+      <p class="stat-label">Estimated DPM</p>
+      <div class="stat-value" id="stat-dpm">N/A</div>
+      <div class="stat-sub" id="stat-dpm-sub">Alloy projected: N/A</div>
+    </div>
+    <div class="stat-card">
+      <p class="stat-label">Billable series equiv (Alloy)</p>
+      <div class="stat-value" id="stat-billable">0.0 -&gt; 0.0</div>
+      <div class="stat-sub" id="stat-am-sub">Adaptive Metrics: M6</div>
+    </div>
+    <div class="stat-card">
+      <p class="stat-label">Active rules</p>
+      <div class="stat-value" id="stat-rules">0 / 0</div>
+      <div class="stat-sub" id="stat-rules-sub">revision 0</div>
+    </div>
+  </section>
+
+  <div class="banner banner-warn" id="banner-overflow" role="status" hidden>
+    <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> WARN</span>
+    <span id="banner-overflow-text"></span>
+  </div>
+
+  <div class="banner banner-info" id="banner-allowlist" role="status" hidden>
+    <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> ALLOWLIST</span>
+    <span>A keep_metrics rule is enabled: only explicitly listed metrics survive.</span>
+  </div>
+
+  <div class="banner banner-fail" id="banner-error" role="alert" hidden>
+    <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> ERROR</span>
+    <span id="banner-error-text"></span>
+  </div>
+
+  <!-- View 1: Overview & Metric Catalogue -->
+  <section id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+    <div class="panel">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <input class="search-input" id="metrics-search" type="search" placeholder="Filter metrics by name..." aria-label="Filter metrics">
+          <select id="metrics-type" aria-label="Metric type filter">
+            <option value="">All types</option>
+            <option value="counter">counter</option>
+            <option value="gauge">gauge</option>
+            <option value="histogram">histogram</option>
+            <option value="gauge_histogram">gauge_histogram</option>
+            <option value="summary">summary</option>
+            <option value="info">info</option>
+            <option value="stateset">stateset</option>
+            <option value="unknown">unknown</option>
+          </select>
+          <select id="metrics-sort" aria-label="Sort metrics">
+            <option value="series_desc">Series (high to low)</option>
+            <option value="series_asc">Series (low to high)</option>
+            <option value="dpm_desc">DPM (high to low)</option>
+            <option value="name_asc">Name (A-Z)</option>
+          </select>
+        </div>
+        <div class="toolbar-group">
+          <span class="meta" id="metrics-count-label">0 metrics</span>
+        </div>
+      </div>
+
+      <div class="empty-state" id="metrics-empty" hidden>
+        <h2>Waiting for remote-write traffic</h2>
+        <p>Point Grafana Alloy at this local receiver to populate the metric catalogue:</p>
+        <pre class="code-block">prometheus.remote_write "cardiscope" {
+	endpoint {
+		url              = "http://{{.ListenAddr}}/api/v1/write"
+		protobuf_message = "io.prometheus.write.v2.Request"
+	}
+}</pre>
+      </div>
+
+      <div class="table-wrap" id="metrics-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Type</th>
+              <th>Help</th>
+              <th class="col-num">Series</th>
+              <th class="col-num">% Total</th>
+              <th class="col-num">DPM</th>
+              <th class="col-num">After</th>
+              <th>Signals</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="metrics-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="pager" id="metrics-pager">
+        <span id="metrics-page-info">Page 1 of 1</span>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="metrics-prev" type="button">Previous</button>
+          <button class="btn btn-sm" id="metrics-next" type="button">Next</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- View 3: Labels View -->
+  <section id="view-labels" role="tabpanel" aria-labelledby="tab-labels" hidden>
+    <div class="panel">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <input class="search-input" id="labels-search" type="search" placeholder="Filter labels by name..." aria-label="Filter labels">
+          <select id="labels-sort" aria-label="Sort labels">
+            <option value="values_desc">Distinct values (high to low)</option>
+            <option value="metrics_desc">Affected metrics (high to low)</option>
+            <option value="name_asc">Name (A-Z)</option>
+          </select>
+        </div>
+        <div class="toolbar-group">
+          <span class="meta" id="labels-count-label">0 labels</span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Label name</th>
+              <th class="col-num">Distinct values</th>
+              <th class="col-num">Affected metrics</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="labels-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="pager" id="labels-pager">
+        <span id="labels-page-info">Page 1 of 1</span>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="labels-prev" type="button">Previous</button>
+          <button class="btn btn-sm" id="labels-next" type="button">Next</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- View 4: Rules Workbench -->
+  <section id="view-rules" role="tabpanel" aria-labelledby="tab-rules" hidden>
+    <div class="panel">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-primary" id="btn-toggle-add-rule" type="button">Add rule</button>
+          <a class="btn" id="btn-export-rules" href="/api/v1/sessions/default/rules?download=true">Export JSON</a>
+          <button class="btn" id="btn-toggle-import-rules" type="button">Import JSON</button>
+          <button class="btn btn-danger" id="btn-clear-rules" type="button">Clear all</button>
+        </div>
+        <div class="toolbar-group">
+          <span class="meta" id="rules-rev-label">Revision 0</span>
+        </div>
+      </div>
+
+      <div class="banner banner-warn" id="rules-collisions" hidden>
+        <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> COLLISIONS</span>
+        <div id="rules-collisions-list"></div>
+      </div>
+
+      <ul class="error-list" id="rules-errors" hidden></ul>
+
+      <form class="panel" id="add-rule-form" hidden>
+        <div class="form-grid">
+          <div class="field">
+            <label for="rule-kind">Rule kind</label>
+            <select id="rule-kind">
+              <option value="drop_metric">drop_metric</option>
+              <option value="keep_metrics">keep_metrics</option>
+              <option value="drop_metric_label">drop_metric_label</option>
+              <option value="drop_label">drop_label</option>
+              <option value="keep_labels">keep_labels</option>
+              <option value="drop_series">drop_series</option>
+              <option value="keep_series">keep_series</option>
+              <option value="replace">replace</option>
+            </select>
+          </div>
+          <div class="field" id="field-metric">
+            <label for="rule-metric">Metric</label>
+            <input class="mono" id="rule-metric" type="text" placeholder="app_debug_total">
+          </div>
+          <div class="field" id="field-match-type">
+            <label for="rule-match-type">Match type</label>
+            <select id="rule-match-type">
+              <option value="exact">exact</option>
+              <option value="prefix">prefix</option>
+              <option value="suffix">suffix</option>
+              <option value="regex">regex</option>
+            </select>
+          </div>
+          <div class="field" id="field-metrics" hidden>
+            <label for="rule-metrics">Metrics (one per line)</label>
+            <textarea class="mono" id="rule-metrics" rows="3" placeholder="app_http_requests_total"></textarea>
+          </div>
+          <div class="field" id="field-label" hidden>
+            <label for="rule-label">Label</label>
+            <input class="mono" id="rule-label" type="text" placeholder="pod">
+          </div>
+          <div class="field" id="field-regex" hidden>
+            <label for="rule-regex">Regex (RE2)</label>
+            <input class="mono" id="rule-regex" type="text" placeholder="debug_.*">
+          </div>
+          <div class="field" id="field-source-labels" hidden>
+            <label for="rule-source-labels">Source labels (comma-separated)</label>
+            <input class="mono" id="rule-source-labels" type="text" placeholder="env,region">
+          </div>
+          <div class="field" id="field-separator" hidden>
+            <label for="rule-separator">Separator (optional, default ;)</label>
+            <input class="mono" id="rule-separator" type="text" placeholder=";">
+          </div>
+          <div class="field" id="field-target-label" hidden>
+            <label for="rule-target-label">Target label</label>
+            <input class="mono" id="rule-target-label" type="text" placeholder="deployment">
+          </div>
+          <div class="field" id="field-replacement" hidden>
+            <label for="rule-replacement">Replacement (optional, default $1)</label>
+            <input class="mono" id="rule-replacement" type="text" placeholder="$1">
+          </div>
+          <div class="field">
+            <label for="rule-comment">Comment (optional)</label>
+            <input id="rule-comment" type="text" placeholder="Reason for rule">
+          </div>
+        </div>
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button class="btn" id="btn-validate-rule" type="button">Dry-run validate</button>
+            <button class="btn btn-primary" type="submit">Add rule</button>
+            <button class="btn" id="btn-cancel-add-rule" type="button">Cancel</button>
+          </div>
+          <span class="meta" id="rule-dryrun-summary"></span>
+        </div>
+      </form>
+
+      <div class="panel" id="import-rules-panel" hidden>
+        <div class="field">
+          <label for="import-rules-file">Load cardiscope-rules.v1.json file</label>
+          <input id="import-rules-file" type="file" accept=".json,application/json">
+        </div>
+        <div class="field">
+          <label for="import-rules-text">RuleSet JSON</label>
+          <textarea class="mono" id="import-rules-text" rows="8" placeholder='{"schema_version": 1, "rules": []}'></textarea>
+        </div>
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button class="btn" id="btn-validate-import" type="button">Dry-run validate</button>
+            <button class="btn btn-primary" id="btn-apply-import" type="button">Apply imported rules</button>
+            <button class="btn" id="btn-cancel-import" type="button">Cancel</button>
+          </div>
+          <span class="meta" id="import-dryrun-summary"></span>
+        </div>
+      </div>
+
+      <div id="rules-list"></div>
+    </div>
+  </section>
+
+  <!-- View 5: Output View -->
+  <section id="view-output" role="tabpanel" aria-labelledby="tab-output" hidden>
+    <div class="panel">
+      <div class="subtab-bar">
+        <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> Alloy prometheus.relabel</span>
+        <span class="meta">Adaptive Metrics JSON &amp; Markdown Summary land in M6</span>
+      </div>
+
+      <form id="alloy-options-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="alloy-component-label">Component label</label>
+            <input class="mono" id="alloy-component-label" type="text" value="cardiscope_drop">
+          </div>
+          <div class="field">
+            <label for="alloy-forward-to">Forward to receiver</label>
+            <input class="mono" id="alloy-forward-to" type="text" value="prometheus.remote_write.default.receiver">
+          </div>
+          <div class="field">
+            <label for="alloy-pipeline-name">Fleet pipeline name</label>
+            <input class="mono" id="alloy-pipeline-name" type="text" value="cardiscope-onboarding">
+          </div>
+          <div class="field">
+            <label for="alloy-matchers">Fleet matchers (one per line)</label>
+            <textarea class="mono" id="alloy-matchers" rows="2">collector.os="linux"</textarea>
+          </div>
+        </div>
+        <div class="toolbar">
+          <label class="field-check">
+            <input id="alloy-fleet-pipeline" type="checkbox">
+            Wrap with Fleet Management header comment
+          </label>
+          <div class="toolbar-group">
+            <button class="btn" type="submit">Regenerate</button>
+            <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
+            <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
+          </div>
+        </div>
+      </form>
+
+      <pre class="code-block" id="alloy-output"></pre>
+    </div>
+  </section>
+
+  <!-- M7 seam: Sessions view -->
+  <section id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+    <div class="panel">
+      <p class="meta">Multi-session management is enabled when authentication is configured (M7).</p>
+    </div>
   </section>
 </main>
-<script>
-(function(){
-  var root = document.documentElement;
-  var saved = localStorage.getItem("cardiscope-theme");
-  if (saved === "light" || saved === "dark") root.setAttribute("data-theme", saved);
-  document.getElementById("theme-toggle").addEventListener("click", function(){
-    var current = root.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    var next = current === "dark" ? "light" : "dark";
-    root.setAttribute("data-theme", next);
-    localStorage.setItem("cardiscope-theme", next);
-  });
-})();
-</script>
+
+<!-- View 2: Metric Detail Drawer -->
+<div class="drawer-backdrop" id="metric-drawer-backdrop" hidden>
+  <aside class="drawer" id="metric-drawer" role="dialog" aria-modal="true" aria-labelledby="metric-drawer-title">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="metric-drawer-title"></h2>
+        <div class="badge-group" id="metric-drawer-meta"></div>
+      </div>
+      <button class="btn" id="btn-close-metric-drawer" type="button">Close</button>
+    </div>
+    <p class="helper-note" id="metric-drawer-help"></p>
+    <div class="keep-helper-bar">
+      <div>
+        <button class="btn btn-primary btn-sm" id="btn-keep-selected-labels" type="button">Keep only selected labels</button>
+      </div>
+      <p class="helper-note">Expands into explicit drop_metric_label rules for unchecked labels currently observed; labels added by future exporter releases will not be dropped automatically.</p>
+    </div>
+    <div id="metric-drawer-labels"></div>
+  </aside>
+</div>
+
+<!-- Label Detail Drawer -->
+<div class="drawer-backdrop" id="label-drawer-backdrop" hidden>
+  <aside class="drawer" id="label-drawer" role="dialog" aria-modal="true" aria-labelledby="label-drawer-title">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="label-drawer-title"></h2>
+        <div class="meta" id="label-drawer-meta"></div>
+      </div>
+      <button class="btn" id="btn-close-label-drawer" type="button">Close</button>
+    </div>
+    <div id="label-drawer-body"></div>
+  </aside>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

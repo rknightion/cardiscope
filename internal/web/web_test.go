@@ -3,11 +3,21 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/rules"
 )
+
+const wantStrictCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func TestSecurityHeaders(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -26,18 +36,22 @@ func TestSecurityHeaders(t *testing.T) {
 		"X-Content-Type-Options":  "nosniff",
 		"X-Frame-Options":         "DENY",
 		"Referrer-Policy":         "no-referrer",
-		"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+		"Content-Security-Policy": wantStrictCSP,
 	}
 	for k, want := range wantHeaders {
 		if got := rec.Header().Get(k); got != want {
 			t.Errorf("%s = %q, want %q", k, got, want)
 		}
 	}
+	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "unsafe-inline") {
+		t.Error("CSP must not allow unsafe-inline")
+	}
 }
 
-func TestIndexAndUnknownPath(t *testing.T) {
-	h := NewHandler("127.0.0.1:9099")
+func TestIndexStaticAssetsAndContentHash(t *testing.T) {
+	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:9099"}))
 
+	// 1. GET / renders workbench shell with content-hashed static asset links and zero inline CSS/JS.
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -47,16 +61,810 @@ func TestIndexAndUnknownPath(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Errorf("Content-Type = %q, want text/html prefix", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "127.0.0.1:9099") {
+	if got := rec.Header().Get("Content-Security-Policy"); got != wantStrictCSP {
+		t.Errorf("GET / CSP = %q, want %q", got, wantStrictCSP)
+	}
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "127.0.0.1:9099") {
 		t.Error("index page does not include configured listen address")
 	}
 
-	for _, path := range []string{"/does-not-exist", "/healthz", "/readyz"} {
+	cssLinkRe := regexp.MustCompile(`href="/assets/app\.css\?v=([0-9a-f]{8})"`)
+	jsLinkRe := regexp.MustCompile(`src="/assets/app\.js\?v=([0-9a-f]{8})"`)
+	cssMatch := cssLinkRe.FindStringSubmatch(body)
+	jsMatch := jsLinkRe.FindStringSubmatch(body)
+	if len(cssMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/app.css?v=<8-hex> link")
+	}
+	if len(jsMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/app.js?v=<8-hex> script tag")
+	}
+	if cssMatch[1] != jsMatch[1] {
+		t.Errorf("CSS hash %q != JS hash %q", cssMatch[1], jsMatch[1])
+	}
+
+	// Ensure strict CSP compliance: zero inline <style>, zero inline <script>, zero on*= handlers.
+	lowerBody := strings.ToLower(body)
+	if strings.Contains(lowerBody, "<style") {
+		t.Error("index HTML must not contain inline <style> blocks")
+	}
+	if matched, _ := regexp.MatchString(`(?i)\bon[a-z]+\s*=`, body); matched {
+		t.Error("index HTML must not contain inline on*= event handler attributes")
+	}
+	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	for _, m := range scriptTagRe.FindAllStringSubmatch(body, -1) {
+		attrs := m[1]
+		inner := strings.TrimSpace(m[2])
+		if !strings.Contains(attrs, `src="/assets/app.js?v=`) || inner != "" {
+			t.Errorf("index HTML contains non-external or inline <script> tag: attrs=%q inner=%q", attrs, inner)
+		}
+	}
+
+	// 2. Static embedded /assets/app.css and /assets/app.js served with immutable cache headers.
+	assetCases := []struct {
+		path        string
+		contentType string
+		mustContain string
+	}{
+		{"/assets/app.css?v=" + cssMatch[1], "text/css; charset=utf-8", "--t2o-accent"},
+		{"/assets/app.js?v=" + jsMatch[1], "text/javascript; charset=utf-8", "X-Cardiscope-CSRF"},
+	}
+	for _, tc := range assetCases {
+		assetRec := httptest.NewRecorder()
+		h.ServeHTTP(assetRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if assetRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, assetRec.Code)
+		}
+		if got := assetRec.Header().Get("Content-Type"); got != tc.contentType {
+			t.Errorf("GET %s Content-Type = %q, want %q", tc.path, got, tc.contentType)
+		}
+		if got := assetRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Errorf("GET %s Cache-Control = %q, want immutable 1y header", tc.path, got)
+		}
+		if got := assetRec.Header().Get("Content-Security-Policy"); got != wantStrictCSP {
+			t.Errorf("GET %s CSP = %q, want %q", tc.path, got, wantStrictCSP)
+		}
+		if !strings.Contains(assetRec.Body.String(), tc.mustContain) {
+			t.Errorf("GET %s body missing expected token %q", tc.path, tc.mustContain)
+		}
+	}
+
+	// 3. Unknown paths and probes return 404 from web handler.
+	for _, path := range []string{"/does-not-exist", "/healthz", "/readyz", "/assets/missing.js"} {
 		missing := httptest.NewRequest(http.MethodGet, path, nil)
 		missingRec := httptest.NewRecorder()
 		h.ServeHTTP(missingRec, missing)
 		if missingRec.Code != http.StatusNotFound {
-			t.Errorf("GET %s status = %d, want %d (probes live in internal/selfobs)", path, missingRec.Code, http.StatusNotFound)
+			t.Errorf("GET %s status = %d, want %d", path, missingRec.Code, http.StatusNotFound)
 		}
+	}
+}
+
+func TestAuthCheckerSeamKeepsAssetsUnauthenticated(t *testing.T) {
+	h := NewHandler(Options{
+		ListenAddr:  "127.0.0.1:8080",
+		AuthChecker: func(*http.Request) bool { return false },
+	})
+
+	recIdx := httptest.NewRecorder()
+	h.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recIdx.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated GET / with AuthChecker status = %d, want 401", recIdx.Code)
+	}
+
+	for _, asset := range []string{"/assets/app.css", "/assets/app.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, asset, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s with AuthChecker status = %d, want 200", asset, rec.Code)
+		}
+	}
+}
+
+func TestAppJSRuleMutationSerialisationAndEmptyValueRegex(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const docListeners = Object.create(null);
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: (ev, fn) => {
+    if (!docListeners[ev]) docListeners[ev] = [];
+    docListeners[ev].push(fn);
+  }
+};
+
+let serverRules = { schema_version: 1, rules: [] };
+let serverRev = 0;
+let putHistory = [];
+let inFlightPuts = 0;
+let maxConcurrentPuts = 0;
+let nextPutGate = null;
+let failNextPutStatus = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 2,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 2,
+    reduction_percent: 0,
+    before_billable_series_equiv: 2,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 2,
+    am_projected_series: null,
+    am_projected_dpm: null,
+    am_billable_series_equiv: null,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 2 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, {
+      total: 2, page: 1, limit: 50,
+      items: [
+        { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+      ]
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics/1?")) {
+    return jsonResp(200, {
+      metric: { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+      labels: [
+        { label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "", series_count: 1 }, { value: "prod.eu+1", series_count: 1 }] }
+      ]
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    inFlightPuts++;
+    if (inFlightPuts > maxConcurrentPuts) maxConcurrentPuts = inFlightPuts;
+    const body = JSON.parse(opts.body);
+    putHistory.push(body);
+    if (nextPutGate) {
+      const gate = nextPutGate;
+      nextPutGate = null;
+      await gate;
+    }
+    inFlightPuts--;
+    if (failNextPutStatus) {
+      const st = failNextPutStatus;
+      failNextPutStatus = 0;
+      return jsonResp(st, { error: { code: "validation_failed", message: "simulated failure" }, field_errors: [{ field: "rules", message: "bad" }] });
+    }
+    serverRev++;
+    serverRules = {
+      schema_version: 1,
+      rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview" },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 10; i++) await flush();
+
+  // 1. Overlapping clicks on two Drop buttons while first PUT is pending.
+  const rows = byIdMap.get("metrics-tbody").children;
+  if (rows.length !== 2) throw new Error("expected 2 rendered metric rows, got " + rows.length);
+  const dropAlpha = rows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  const dropBeta = rows[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
+
+  let releaseFirstPut;
+  nextPutGate = new Promise((r) => { releaseFirstPut = r; });
+
+  dropAlpha.dispatch("click");
+  await flush();
+  dropBeta.dispatch("click");
+  await flush();
+
+  const putsWhileFirstPending = putHistory.length;
+  releaseFirstPut();
+  for (let i = 0; i < 20; i++) await flush();
+
+  // 2. Failure recovery: first edit fails with 422, queued second edit still succeeds.
+  failNextPutStatus = 422;
+  const clearBtn = byIdMap.get("btn-clear-rules");
+  let releaseFailPut;
+  nextPutGate = new Promise((r) => { releaseFailPut = r; });
+  clearBtn.dispatch("click");
+  await flush();
+  const keepAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Keep");
+  keepAlpha.dispatch("click");
+  await flush();
+  releaseFailPut();
+  for (let i = 0; i < 20; i++) await flush();
+  const rulesAfterRecovery = serverRules.rules.slice();
+
+  // 3. Empty label value emits ^$ and non-empty escapes RE2 metacharacters.
+  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Inspect");
+  inspectAlpha.dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  const drawerButtons = byIdMap.get("metric-drawer-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
+  if (drawerButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + drawerButtons.length);
+
+  drawerButtons[0].dispatch("click"); // value === ""
+  drawerButtons[1].dispatch("click"); // value === "prod.eu+1"
+  for (let i = 0; i < 25; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    maxConcurrentPuts,
+    putsWhileFirstPending,
+    firstTwoPuts: putHistory.slice(0, 2),
+    rulesAfterRecovery,
+    finalRuleSet: serverRules
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		MaxConcurrentPuts     int             `json:"maxConcurrentPuts"`
+		PutsWhileFirstPending int             `json:"putsWhileFirstPending"`
+		FirstTwoPuts          []rules.RuleSet `json:"firstTwoPuts"`
+		RulesAfterRecovery    []rules.Rule    `json:"rulesAfterRecovery"`
+		FinalRuleSet          rules.RuleSet   `json:"finalRuleSet"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.MaxConcurrentPuts != 1 {
+		t.Errorf("maxConcurrentPuts = %d, want 1 (overlapping rule PUTs must be serialised)", res.MaxConcurrentPuts)
+	}
+	if res.PutsWhileFirstPending != 1 {
+		t.Errorf("putsWhileFirstPending = %d, want 1 (second edit must wait for first PUT)", res.PutsWhileFirstPending)
+	}
+	if len(res.FirstTwoPuts) < 2 {
+		t.Fatalf("expected at least 2 PUT payloads, got %d", len(res.FirstTwoPuts))
+	}
+	secondPutMetrics := make([]string, 0, len(res.FirstTwoPuts[1].Rules))
+	for _, r := range res.FirstTwoPuts[1].Rules {
+		if r.Kind == rules.KindDropMetric {
+			secondPutMetrics = append(secondPutMetrics, r.Metric)
+		}
+	}
+	if len(secondPutMetrics) != 2 || secondPutMetrics[0] != "metric_alpha" || secondPutMetrics[1] != "metric_beta" {
+		t.Errorf("second PUT drop_metric targets = %v, want [metric_alpha metric_beta]", secondPutMetrics)
+	}
+
+	// After failed Clear (422), the queued Keep on metric_alpha must still have removed metric_alpha's drop rule while keeping metric_beta.
+	if len(res.RulesAfterRecovery) != 1 || res.RulesAfterRecovery[0].Metric != "metric_beta" {
+		t.Errorf("rules after failed-edit recovery = %+v, want only metric_beta drop rule", res.RulesAfterRecovery)
+	}
+
+	// Verify the final ruleset validates cleanly with Go's internal/rules and uses ^$ for empty values.
+	if errs := rules.Validate(res.FinalRuleSet); len(errs) > 0 {
+		t.Fatalf("final ruleset from app.js failed Go rules.Validate: %+v", errs)
+	}
+
+	var sawEmptyMatcher, sawEscapedMatcher bool
+	for _, r := range res.FinalRuleSet.Rules {
+		if r.Kind == rules.KindDropSeries && r.Label == "env" {
+			if r.Regex == "^$" {
+				sawEmptyMatcher = true
+			}
+			if r.Regex == `prod\.eu\+1` {
+				sawEscapedMatcher = true
+			}
+		}
+	}
+	if !sawEmptyMatcher {
+		t.Errorf("missing drop_series rule with regex \"^$\" for empty label value in %+v", res.FinalRuleSet.Rules)
+	}
+	if !sawEscapedMatcher {
+		t.Errorf("missing drop_series rule with escaped regex for prod.eu+1 in %+v", res.FinalRuleSet.Rules)
+	}
+
+	// Verify compiled ^$ rule actually drops empty env="" and keeps non-empty env="staging".
+	compiled, err := rules.Compile(res.FinalRuleSet)
+	if err != nil {
+		t.Fatalf("Compile final ruleset error = %v", err)
+	}
+	dropEmpty := compiled.Eval([]pipeline.LabelPair{
+		{Name: "__name__", Value: "metric_alpha"},
+		{Name: "env", Value: ""},
+	})
+	if dropEmpty.Keep {
+		t.Error("compiled ^$ rule did not drop series with empty env value")
+	}
+	keepStaging := compiled.Eval([]pipeline.LabelPair{
+		{Name: "__name__", Value: "metric_alpha"},
+		{Name: "env", Value: "staging"},
+	})
+	if !keepStaging.Keep {
+		t.Error("compiled ^$ rule unexpectedly dropped series with env=staging")
+	}
+}
+
+func TestAppJSRejectsStaleRulePolls(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+let serverRules = { schema_version: 1, rules: [] };
+let serverRev = 0;
+let pollCallback = null;
+let delayedGetRuleHandler = null;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 3,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 3,
+    reduction_percent: 0,
+    before_billable_series_equiv: 3,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 3,
+    am_projected_series: null,
+    am_projected_dpm: null,
+    am_billable_series_equiv: null,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, {
+      total: 3, page: 1, limit: 50,
+      items: [
+        { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 3, name: "metric_gamma", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+      ]
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    if (delayedGetRuleHandler) {
+      const handler = delayedGetRuleHandler;
+      delayedGetRuleHandler = null;
+      return await handler();
+    }
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    serverRev++;
+    serverRules = {
+      schema_version: 1,
+      rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: (fn) => { pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview" },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+  if (typeof pollCallback !== "function") throw new Error("expected setInterval poll callback");
+
+  // Scenario 1: Periodic GET /rules (rev 0) starts BEFORE edit, resolves AFTER edit + post-save refresh complete.
+  let releaseStaleRev0;
+  const staleRev0Gate = new Promise((r) => { releaseStaleRev0 = r; });
+  delayedGetRuleHandler = async () => {
+    const snap = { ruleset: { schema_version: 1, rules: [] }, revision: 0 };
+    await staleRev0Gate;
+    return jsonResp(200, snap);
+  };
+
+  pollCallback(); // starts delayed GET /rules (rev 0)
+  await flush();
+
+  const dropAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropAlpha.dispatch("click"); // PUT -> rev 1 + post-save refresh (pendingRuleEdits returns to 0)
+  for (let i = 0; i < 20; i++) await flush();
+
+  const revLabelAfterAlpha = byIdMap.get("rules-rev-label").textContent;
+
+  // Now release the stale pre-edit rev 0 GET /rules AFTER pendingRuleEdits is back to 0!
+  releaseStaleRev0();
+  for (let i = 0; i < 15; i++) await flush();
+
+  const revLabelAfterStaleRev0 = byIdMap.get("rules-rev-label").textContent;
+
+  // Next edit (Drop metric_beta) must still include metric_alpha.
+  const dropBeta = byIdMap.get("metrics-tbody").children[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropBeta.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const rulesAfterBeta = JSON.parse(JSON.stringify(serverRules));
+
+  // Scenario 2: Out-of-order GET /rules without any local edit (rev 2 delayed behind fast rev 5).
+  let releaseStaleRev2;
+  const staleRev2Gate = new Promise((r) => { releaseStaleRev2 = r; });
+  delayedGetRuleHandler = async () => {
+    const snap = { ruleset: JSON.parse(JSON.stringify(serverRules)), revision: 2 };
+    await staleRev2Gate;
+    return jsonResp(200, snap);
+  };
+
+  pollCallback(); // starts delayed GET /rules (rev 2)
+  await flush();
+
+  // External client advances server to rev 5 with metric_external.
+  serverRev = 5;
+  serverRules = {
+    schema_version: 1,
+    rules: serverRules.rules.concat([{
+      id: "00000000-0000-4000-8000-000000000501",
+      kind: "drop_metric",
+      enabled: true,
+      metric: "metric_external",
+      match_type: "exact"
+    }])
+  };
+
+  pollCallback(); // fast poll returns rev 5 immediately
+  for (let i = 0; i < 15; i++) await flush();
+  const revLabelAfterRev5 = byIdMap.get("rules-rev-label").textContent;
+
+  // Delayed rev 2 poll finishes late.
+  releaseStaleRev2();
+  for (let i = 0; i < 15; i++) await flush();
+  const revLabelAfterStaleRev2 = byIdMap.get("rules-rev-label").textContent;
+
+  // Next edit (Drop metric_gamma) must preserve metric_external from rev 5.
+  const dropGamma = byIdMap.get("metrics-tbody").children[2].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropGamma.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    revLabelAfterAlpha,
+    revLabelAfterStaleRev0,
+    rulesAfterBeta,
+    revLabelAfterRev5,
+    revLabelAfterStaleRev2,
+    finalRuleSet: serverRules
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RevLabelAfterAlpha     string        `json:"revLabelAfterAlpha"`
+		RevLabelAfterStaleRev0 string        `json:"revLabelAfterStaleRev0"`
+		RulesAfterBeta         rules.RuleSet `json:"rulesAfterBeta"`
+		RevLabelAfterRev5      string        `json:"revLabelAfterRev5"`
+		RevLabelAfterStaleRev2 string        `json:"revLabelAfterStaleRev2"`
+		FinalRuleSet           rules.RuleSet `json:"finalRuleSet"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.RevLabelAfterAlpha != "Revision 1" {
+		t.Errorf("revLabelAfterAlpha = %q, want %q", res.RevLabelAfterAlpha, "Revision 1")
+	}
+	if res.RevLabelAfterStaleRev0 != "Revision 1" {
+		t.Errorf("revLabelAfterStaleRev0 = %q, want %q (stale rev 0 poll regressed state)", res.RevLabelAfterStaleRev0, "Revision 1")
+	}
+
+	betaMetrics := make([]string, 0, len(res.RulesAfterBeta.Rules))
+	for _, r := range res.RulesAfterBeta.Rules {
+		betaMetrics = append(betaMetrics, r.Metric)
+	}
+	if len(betaMetrics) != 2 || betaMetrics[0] != "metric_alpha" || betaMetrics[1] != "metric_beta" {
+		t.Errorf("rules after beta edit = %v, want [metric_alpha metric_beta]", betaMetrics)
+	}
+
+	if res.RevLabelAfterRev5 != "Revision 5" {
+		t.Errorf("revLabelAfterRev5 = %q, want %q", res.RevLabelAfterRev5, "Revision 5")
+	}
+	if res.RevLabelAfterStaleRev2 != "Revision 5" {
+		t.Errorf("revLabelAfterStaleRev2 = %q, want %q (out-of-order rev 2 poll regressed state)", res.RevLabelAfterStaleRev2, "Revision 5")
+	}
+
+	finalMetrics := make([]string, 0, len(res.FinalRuleSet.Rules))
+	for _, r := range res.FinalRuleSet.Rules {
+		finalMetrics = append(finalMetrics, r.Metric)
+	}
+	if len(finalMetrics) != 4 || finalMetrics[0] != "metric_alpha" || finalMetrics[1] != "metric_beta" || finalMetrics[2] != "metric_external" || finalMetrics[3] != "metric_gamma" {
+		t.Errorf("final rules after out-of-order poll + gamma edit = %v, want [metric_alpha metric_beta metric_external metric_gamma]", finalMetrics)
 	}
 }

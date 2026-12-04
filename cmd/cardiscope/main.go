@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rknightion/cardiscope/internal/api"
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
@@ -73,7 +74,15 @@ func runServer(
 
 	boundAddr := ln.Addr().String()
 	readiness := selfobs.NewReadiness()
-	handler := buildRouter(cfg, boundAddr, readiness, logger)
+	store := session.NewStore(session.StoreOptions{
+		Config:   cfg,
+		Observer: selfobs.NopObserver{},
+		Logger:   logger,
+	})
+	store.Start(ctx)
+	defer store.Close()
+
+	handler := buildRouter(cfg, boundAddr, readiness, store, logger)
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -126,7 +135,13 @@ func runServer(
 	}
 }
 
-func buildRouter(cfg config.Config, boundAddr string, readiness *selfobs.Readiness, logger *slog.Logger) http.Handler {
+func buildRouter(
+	cfg config.Config,
+	boundAddr string,
+	readiness *selfobs.Readiness,
+	store *session.Store,
+	logger *slog.Logger,
+) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", selfobs.HandleHealthz(version.Version))
 	mux.HandleFunc("GET /readyz", selfobs.HandleReadyz(readiness))
@@ -135,17 +150,24 @@ func buildRouter(cfg config.Config, boundAddr string, readiness *selfobs.Readine
 		Mode:      pipeline.ModePredictOnly,
 		Evaluator: pipeline.NopEvaluator{},
 		Forwarder: pipeline.NopForwarder{},
-		Recorder:  pipeline.NopRecorder{},
 	}
 	ingestHandler := ingest.NewHandler(ingest.Options{
 		Readiness: readiness,
 		Observer:  selfobs.NopObserver{},
 		Pipeline:  pipe,
-		Resolver:  ingest.NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{}),
+		Resolver:  store,
 		Logger:    logger,
 	})
 	mux.Handle("/api/v1/write", ingestHandler)
-	mux.Handle("/", web.NewHandler(boundAddr))
+
+	apiHandler := api.NewHandler(api.Options{
+		Store:  store,
+		Logger: logger,
+	})
+	mux.Handle("/api/v1/", session.CSRF(apiHandler))
+	mux.Handle("/", web.NewHandler(web.Options{
+		ListenAddr: boundAddr,
+	}))
 
 	var h http.Handler = mux
 	if !cfg.AuthEnabled() {

@@ -1,0 +1,1130 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package api implements cardiscope's versioned /api/v1/ management JSON HTTP
+// endpoints, request limits, and download envelopes.
+package api
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"mime"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rknightion/cardiscope/internal/catalogue"
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/session"
+)
+
+const (
+	defaultPage  = 1
+	defaultLimit = 50
+	maxLimit     = 200
+	defaultTopK  = 20
+	maxTopK      = 100
+)
+
+// ErrorBody carries a fixed machine-readable error code and concise
+// content-free human message.
+type ErrorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// ErrorResponse is the standard JSON envelope for non-2xx /api/v1/ responses.
+type ErrorResponse struct {
+	Error ErrorBody `json:"error"`
+}
+
+// FieldError describes one field-level validation failure.
+type FieldError struct {
+	RuleID  string `json:"rule_id,omitempty"`
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+// ValidationErrorResponse is returned with HTTP 422 on validation failures.
+type ValidationErrorResponse struct {
+	Error       ErrorBody    `json:"error"`
+	FieldErrors []FieldError `json:"field_errors"`
+}
+
+// AuthMeResponse reports the caller's active authentication scope and session.
+type AuthMeResponse struct {
+	AuthEnabled bool   `json:"auth_enabled"`
+	Scope       string `json:"scope"`
+	SessionID   string `json:"session_id,omitempty"`
+}
+
+// SessionSummary describes a single in-memory session.
+type SessionSummary struct {
+	ID             string     `json:"id"`
+	IncludedDPM    float64    `json:"included_dpm"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	CapturedSeries int64      `json:"captured_series"`
+	MetricCount    int        `json:"metric_count"`
+}
+
+// SessionsResponse wraps the list returned by GET /api/v1/sessions.
+type SessionsResponse struct {
+	Sessions []SessionSummary `json:"sessions"`
+}
+
+// PatchSessionRequest carries mutable session settings for PATCH /api/v1/sessions/{id}.
+type PatchSessionRequest struct {
+	IncludedDPM *float64 `json:"included_dpm,omitempty"`
+}
+
+// PurgeResponse confirms catalogue purge on POST /api/v1/sessions/{id}/purge.
+type PurgeResponse struct {
+	Purged bool `json:"purged"`
+}
+
+// IngestSummary holds session-level ingest and cardinality metrics.
+type IngestSummary struct {
+	ActiveWindowSeconds       int      `json:"active_window_seconds"`
+	CapReached                bool     `json:"cap_reached"`
+	CapReason                 string   `json:"cap_reason"`
+	CapturedSeries            int64    `json:"captured_series"`
+	OverflowEstimatedSeries   int64    `json:"overflow_estimated_series"`
+	MetricCount               int      `json:"metric_count"`
+	EstimatedDPM              *float64 `json:"estimated_dpm"`
+	OutOfOrderSamples         uint64   `json:"out_of_order_samples"`
+	DuplicateTimestampSamples uint64   `json:"duplicate_timestamp_samples"`
+}
+
+// SummaryResponse is returned by GET /api/v1/sessions/{id}/summary.
+type SummaryResponse struct {
+	Session    SessionSummary    `json:"session"`
+	Ingest     IngestSummary     `json:"ingest"`
+	Prediction PredictionSummary `json:"prediction"`
+}
+
+// MetricRow represents one metric in the paginated catalogue table.
+type MetricRow struct {
+	MetricID                  uint64   `json:"metric_id"`
+	Name                      string   `json:"name"`
+	Type                      string   `json:"type"`
+	Help                      string   `json:"help"`
+	Unit                      string   `json:"unit"`
+	ActiveSeries              int64    `json:"active_series"`
+	PercentOfTotal            float64  `json:"percent_of_total"`
+	EstimatedDPM              *float64 `json:"estimated_dpm"`
+	AfterSeries               int64    `json:"after_series"`
+	HasNativeHistogram        bool     `json:"has_native_histogram"`
+	OutOfOrderSamples         uint64   `json:"out_of_order_samples"`
+	DuplicateTimestampSamples uint64   `json:"duplicate_timestamp_samples"`
+	OverflowSamples           uint64   `json:"overflow_samples"`
+}
+
+// MetricsResponse is returned by GET /api/v1/sessions/{id}/metrics.
+type MetricsResponse struct {
+	Total int         `json:"total"`
+	Page  int         `json:"page"`
+	Limit int         `json:"limit"`
+	Items []MetricRow `json:"items"`
+}
+
+// TopValue pairs a raw label value with its active series count.
+type TopValue struct {
+	Value       string `json:"value"`
+	SeriesCount int64  `json:"series_count"`
+}
+
+// MetricLabelStat reports per-label distinct cardinality and top-K values for a metric.
+type MetricLabelStat struct {
+	LabelID        uint64     `json:"label_id"`
+	Name           string     `json:"name"`
+	DistinctValues int        `json:"distinct_values"`
+	TopValues      []TopValue `json:"top_values"`
+}
+
+// MetricDetailResponse is returned by GET /api/v1/sessions/{id}/metrics/{metric_id}.
+type MetricDetailResponse struct {
+	Metric MetricRow         `json:"metric"`
+	Labels []MetricLabelStat `json:"labels"`
+}
+
+// LabelRow summarises one cross-metric label in GET /api/v1/sessions/{id}/labels.
+type LabelRow struct {
+	LabelID        uint64 `json:"label_id"`
+	Name           string `json:"name"`
+	DistinctValues int    `json:"distinct_values"`
+	MetricCount    int    `json:"metric_count"`
+}
+
+// LabelsResponse is returned by GET /api/v1/sessions/{id}/labels.
+type LabelsResponse struct {
+	Total int        `json:"total"`
+	Page  int        `json:"page"`
+	Limit int        `json:"limit"`
+	Items []LabelRow `json:"items"`
+}
+
+// LabelDetailResponse is returned by GET /api/v1/sessions/{id}/labels/{label_id}.
+type LabelDetailResponse struct {
+	Label     LabelRow   `json:"label"`
+	TopValues []TopValue `json:"top_values"`
+	Metrics   []string   `json:"metrics"`
+}
+
+// CollisionWarning reports a content-free post-rule series collapse warning.
+type CollisionWarning struct {
+	Metric        string   `json:"metric"`
+	DroppedLabels []string `json:"dropped_labels"`
+	SeriesCount   int64    `json:"series_count"`
+}
+
+// PredictionSummary carries rule-prediction totals and cost-shape projections.
+type PredictionSummary struct {
+	RulesRevision       uint64             `json:"rules_revision"`
+	BeforeSeries        int64              `json:"before_series"`
+	DroppedSeries       int64              `json:"dropped_series"`
+	CollapsedSeries     int64              `json:"collapsed_series"`
+	AfterSeries         int64              `json:"after_series"`
+	ReductionPercent    float64            `json:"reduction_percent"`
+	BeforeBillableEquiv float64            `json:"before_billable_series_equiv"`
+	AlloyProjectedDPM   *float64           `json:"alloy_projected_dpm"`
+	AlloyBillableEquiv  float64            `json:"alloy_billable_series_equiv"`
+	AMProjectedSeries   *int64             `json:"am_projected_series"`
+	AMProjectedDPM      *float64           `json:"am_projected_dpm"`
+	AMBillableEquiv     *float64           `json:"am_billable_series_equiv"`
+	DroppedByRule       map[string]int64   `json:"dropped_by_rule"`
+	CollapsedByRule     map[string]int64   `json:"collapsed_by_rule"`
+	CollisionWarnings   []CollisionWarning `json:"collision_warnings"`
+}
+
+// RulesResponse is returned by GET /api/v1/sessions/{id}/rules.
+type RulesResponse struct {
+	RuleSet  rules.RuleSet `json:"ruleset"`
+	Revision uint64        `json:"revision"`
+}
+
+// RulesPutResponse is returned by PUT /api/v1/sessions/{id}/rules.
+type RulesPutResponse struct {
+	RuleSet    rules.RuleSet     `json:"ruleset"`
+	Revision   uint64            `json:"revision"`
+	Prediction PredictionSummary `json:"prediction"`
+}
+
+// RulesValidateResponse is returned by POST /api/v1/sessions/{id}/rules/validate.
+type RulesValidateResponse struct {
+	Valid       bool               `json:"valid"`
+	FieldErrors []FieldError       `json:"field_errors"`
+	Prediction  *PredictionSummary `json:"prediction,omitempty"`
+}
+
+// AlloyEmitResponse wraps formatted Alloy configuration returned by GET .../emit/alloy.
+type AlloyEmitResponse struct {
+	Content string `json:"content"`
+}
+
+// Options configures the management JSON API Handler.
+type Options struct {
+	Store  *session.Store
+	Logger *slog.Logger
+	Now    func() time.Time
+}
+
+// Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
+type Handler struct {
+	store  *session.Store
+	logger *slog.Logger
+	now    func() time.Time
+	mux    *http.ServeMux
+}
+
+// NewHandler constructs a Handler for the /api/v1/ management API.
+func NewHandler(opts Options) *Handler {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	h := &Handler{
+		store:  opts.Store,
+		logger: logger,
+		now:    nowFn,
+		mux:    http.NewServeMux(),
+	}
+
+	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
+	h.mux.HandleFunc("/api/v1/sessions", h.routeSessions)
+	h.mux.HandleFunc("/api/v1/sessions/{id}", h.routeSessionByID)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/purge", h.routePurge)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/summary", h.routeSummary)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics", h.routeMetrics)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics/{metric_id}", h.routeMetricDetail)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/labels", h.routeLabels)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/labels/{label_id}", h.routeLabelDetail)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/rules", h.routeRules)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/rules/validate", h.routeRulesValidate)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/alloy", h.routeEmitAlloy)
+	h.mux.HandleFunc("/", h.routeNotFound)
+
+	return h
+}
+
+// ServeHTTP dispatches /api/v1/ management API requests.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) routeNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
+}
+
+func (h *Handler) routeAuthMe(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	writeJSON(w, http.StatusOK, AuthMeResponse{
+		AuthEnabled: h.store != nil && h.store.AuthEnabled(),
+		Scope:       "loopback",
+		SessionID:   config.DefaultSessionID,
+	})
+}
+
+func (h *Handler) routeSessions(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	now := h.now()
+	list := h.store.List()
+	out := make([]SessionSummary, 0, len(list))
+	for _, sess := range list {
+		snap := sess.Catalogue.Summary(now)
+		out = append(out, buildSessionSummary(sess, snap.CapturedSeries, snap.MetricCount))
+	}
+	writeJSON(w, http.StatusOK, SessionsResponse{Sessions: out})
+}
+
+func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPatch) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxSessionBodyBytes)
+	var req PatchSessionRequest
+	if !decodeStrictJSON(w, r.Body, &req) {
+		return
+	}
+
+	if req.IncludedDPM != nil {
+		if err := sess.SetIncludedDPM(*req.IncludedDPM); err != nil {
+			if errors.Is(err, session.ErrInvalidIncludedDPM) {
+				writeValidationError(w, []FieldError{{
+					Field:   "included_dpm",
+					Message: session.ErrInvalidIncludedDPM.Error(),
+				}})
+				return
+			}
+			h.logger.Error("failed to update session included_dpm", "session_id", sess.ID)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session")
+			return
+		}
+	}
+
+	snap := sess.Catalogue.Summary(h.now())
+	writeJSON(w, http.StatusOK, buildSessionSummary(sess, snap.CapturedSeries, snap.MetricCount))
+}
+
+func (h *Handler) routePurge(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	sess.Purge()
+	writeJSON(w, http.StatusOK, PurgeResponse{Purged: true})
+}
+
+func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	now := h.now()
+	catSnap := sess.Catalogue.Summary(now)
+	pred := sess.Predict(now)
+
+	writeJSON(w, http.StatusOK, SummaryResponse{
+		Session: buildSessionSummary(sess, catSnap.CapturedSeries, catSnap.MetricCount),
+		Ingest: IngestSummary{
+			ActiveWindowSeconds:       int(catSnap.ActiveWindow / time.Second),
+			CapReached:                catSnap.CapReached,
+			CapReason:                 catSnap.CapReason,
+			CapturedSeries:            catSnap.CapturedSeries,
+			OverflowEstimatedSeries:   catSnap.OverflowEstimatedSeries,
+			MetricCount:               catSnap.MetricCount,
+			EstimatedDPM:              catSnap.EstimatedDPM,
+			OutOfOrderSamples:         catSnap.OutOfOrderSamples,
+			DuplicateTimestampSamples: catSnap.DuplicateTimestampSamples,
+		},
+		Prediction: toPredictionSummary(pred),
+	})
+}
+
+func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	querySubstr := strings.ToLower(q.Get("q"))
+	typeFilter := q.Get("type")
+	if typeFilter != "" && !isValidMetricTypeFilter(typeFilter) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid type filter")
+		return
+	}
+
+	sortBy := q.Get("sort")
+	if sortBy == "" {
+		sortBy = "series_desc"
+	}
+	switch sortBy {
+	case "series_desc", "series_asc", "name_asc", "dpm_desc":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sort parameter")
+		return
+	}
+
+	page, limit, ok := parsePagination(w, q)
+	if !ok {
+		return
+	}
+
+	now := h.now()
+	// Snapshot metrics before Predict so Predict's catalogue generation is at
+	// least as recent as the metrics snapshot.
+	snaps := sess.Catalogue.Metrics(now)
+	pred := sess.Predict(now)
+
+	var totalSeries int64
+	for i := range snaps {
+		totalSeries += snaps[i].ActiveSeries
+	}
+
+	filtered := make([]MetricRow, 0, len(snaps))
+	for i := range snaps {
+		m := &snaps[i]
+		mType := m.Type.String()
+		if typeFilter != "" && mType != typeFilter {
+			continue
+		}
+		if querySubstr != "" && !strings.Contains(strings.ToLower(m.Name), querySubstr) {
+			continue
+		}
+		filtered = append(filtered, buildMetricRow(*m, totalSeries, pred.Metrics[m.MetricID].AfterSeries))
+	}
+
+	sortMetricRows(filtered, sortBy)
+
+	total := len(filtered)
+	items := paginateSlice(filtered, page, limit)
+	writeJSON(w, http.StatusOK, MetricsResponse{
+		Total: total,
+		Page:  page,
+		Limit: limit,
+		Items: items,
+	})
+}
+
+func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	metricID, status, errCode, errMsg := parseOpaqueID(r.PathValue("metric_id"), "metric_id")
+	if status != 0 {
+		writeError(w, status, errCode, errMsg)
+		return
+	}
+
+	topK, ok := parseTopK(w, r.URL.Query())
+	if !ok {
+		return
+	}
+
+	now := h.now()
+	detail, found := sess.Catalogue.MetricDetail(metricID, topK, now)
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "metric not found")
+		return
+	}
+
+	catSnap := sess.Catalogue.Summary(now)
+	pred := sess.Predict(now)
+	denom := max(catSnap.CapturedSeries, detail.Metric.ActiveSeries)
+
+	labels := make([]MetricLabelStat, 0, len(detail.Labels))
+	for _, ls := range detail.Labels {
+		labels = append(labels, MetricLabelStat{
+			LabelID:        uint64(ls.LabelID),
+			Name:           ls.Name,
+			DistinctValues: ls.DistinctValues,
+			TopValues:      convertTopValues(ls.TopValues),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, MetricDetailResponse{
+		Metric: buildMetricRow(detail.Metric, denom, pred.Metrics[detail.Metric.MetricID].AfterSeries),
+		Labels: labels,
+	})
+}
+
+func (h *Handler) routeLabels(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	querySubstr := strings.ToLower(q.Get("q"))
+	sortBy := q.Get("sort")
+	if sortBy == "" {
+		sortBy = "values_desc"
+	}
+	switch sortBy {
+	case "values_desc", "metrics_desc", "name_asc":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sort parameter")
+		return
+	}
+
+	page, limit, ok := parsePagination(w, q)
+	if !ok {
+		return
+	}
+
+	all := sess.Catalogue.LabelList()
+	filtered := make([]LabelRow, 0, len(all))
+	for _, ls := range all {
+		if querySubstr != "" && !strings.Contains(strings.ToLower(ls.Name), querySubstr) {
+			continue
+		}
+		filtered = append(filtered, LabelRow{
+			LabelID:        uint64(ls.LabelID),
+			Name:           ls.Name,
+			DistinctValues: ls.DistinctValues,
+			MetricCount:    ls.MetricCount,
+		})
+	}
+
+	sortLabelRows(filtered, sortBy)
+
+	total := len(filtered)
+	items := paginateSlice(filtered, page, limit)
+	writeJSON(w, http.StatusOK, LabelsResponse{
+		Total: total,
+		Page:  page,
+		Limit: limit,
+		Items: items,
+	})
+}
+
+func (h *Handler) routeLabelDetail(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	labelID, status, errCode, errMsg := parseOpaqueID(r.PathValue("label_id"), "label_id")
+	if status != 0 {
+		writeError(w, status, errCode, errMsg)
+		return
+	}
+
+	topK, ok := parseTopK(w, r.URL.Query())
+	if !ok {
+		return
+	}
+
+	detail, found := sess.Catalogue.LabelDetail(labelID, topK)
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "label not found")
+		return
+	}
+
+	metrics := detail.Metrics
+	if metrics == nil {
+		metrics = []string{}
+	}
+
+	writeJSON(w, http.StatusOK, LabelDetailResponse{
+		Label: LabelRow{
+			LabelID:        uint64(detail.Label.LabelID),
+			Name:           detail.Label.Name,
+			DistinctValues: detail.Label.DistinctValues,
+			MetricCount:    detail.Label.MetricCount,
+		},
+		TopValues: convertTopValues(detail.TopValues),
+		Metrics:   metrics,
+	})
+}
+
+func (h *Handler) routeRules(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		h.handleGetRules(w, r)
+	case http.MethodPut:
+		h.handlePutRules(w, r)
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
+}
+
+func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	download, ok := parseOptionalBool(w, r.URL.Query(), "download")
+	if !ok {
+		return
+	}
+
+	rs, rev := sess.Rules()
+	if rs.Rules == nil {
+		rs.Rules = []rules.Rule{}
+	}
+
+	if download {
+		ts := h.now().UTC()
+		rs.ExportedAt = &ts
+		data, err := json.MarshalIndent(rs, "", "  ")
+		if err != nil {
+			h.logger.Error("failed to marshal rules download", "session_id", sess.ID)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode rules")
+			return
+		}
+		data = append(data, '\n')
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="cardiscope-rules.v1.json"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, RulesResponse{
+		RuleSet:  rs,
+		Revision: rev,
+	})
+}
+
+func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxRulesBodyBytes)
+	rs, err := rules.DecodeRuleSetJSON(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid ruleset JSON")
+		return
+	}
+
+	stored, rev, pred, err := sess.SetRules(rs, h.now())
+	if err != nil {
+		var valErr *rules.ValidationError
+		if errors.As(err, &valErr) {
+			writeValidationError(w, convertFieldErrors(valErr.Errors))
+			return
+		}
+		h.logger.Error("failed to save session rules", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store ruleset")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, RulesPutResponse{
+		RuleSet:    stored,
+		Revision:   rev,
+		Prediction: toPredictionSummary(pred),
+	})
+}
+
+func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxRulesBodyBytes)
+	rs, err := rules.DecodeRuleSetJSON(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid ruleset JSON")
+		return
+	}
+
+	fieldErrs, pred := sess.ValidateRules(rs, h.now())
+	if len(fieldErrs) > 0 {
+		writeJSON(w, http.StatusOK, RulesValidateResponse{
+			Valid:       false,
+			FieldErrors: convertFieldErrors(fieldErrs),
+		})
+		return
+	}
+
+	ps := toPredictionSummary(*pred)
+	writeJSON(w, http.StatusOK, RulesValidateResponse{
+		Valid:       true,
+		FieldErrors: []FieldError{},
+		Prediction:  &ps,
+	})
+}
+
+func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	fleetPipeline, ok := parseOptionalBool(w, q, "fleet_pipeline")
+	if !ok {
+		return
+	}
+	download, ok := parseOptionalBool(w, q, "download")
+	if !ok {
+		return
+	}
+
+	opts := emit.AlloyOptions{
+		ComponentLabel: q.Get("component_label"),
+		ForwardTo:      q.Get("forward_to"),
+		FleetPipeline:  fleetPipeline,
+		PipelineName:   q.Get("pipeline_name"),
+	}
+	if q.Has("matcher") {
+		opts.Matchers = q["matcher"]
+	}
+
+	rs, _ := sess.Rules()
+	content, err := emit.EmitAlloy(rs, opts)
+	if err != nil {
+		if errors.Is(err, emit.ErrInvalidOptions) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid alloy emit options")
+			return
+		}
+		h.logger.Error("failed to emit alloy configuration", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit alloy configuration")
+		return
+	}
+
+	if download {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="relabel.alloy"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, "relabel.alloy", time.Time{}, strings.NewReader(content))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, AlloyEmitResponse{Content: content})
+}
+
+func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
+	if h.store == nil {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return nil, false
+	}
+	id := r.PathValue("id")
+	sess, ok := h.store.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return nil, false
+	}
+	return sess, true
+}
+
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		w.Header().Set("Allow", method)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return false
+	}
+	return true
+}
+
+func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	raw := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if raw == "" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil || mediaType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
+	return true
+}
+
+func decodeStrictJSON(w http.ResponseWriter, body io.Reader, dst any) bool {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return false
+	}
+	return true
+}
+
+func parseOpaqueID(raw, name string) (uint32, int, string, string) {
+	id64, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id64 == 0 {
+		return 0, http.StatusBadRequest, "invalid_request", "invalid " + name
+	}
+	if id64 > math.MaxUint32 {
+		return 0, http.StatusNotFound, "not_found", name + " not found"
+	}
+	return uint32(id64), 0, "", ""
+}
+
+func parsePagination(w http.ResponseWriter, q map[string][]string) (int, int, bool) {
+	page := defaultPage
+	if vals := q["page"]; len(vals) > 0 && vals[0] != "" {
+		p, err := strconv.Atoi(vals[0])
+		if err != nil || p < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "page must be an integer >= 1")
+			return 0, 0, false
+		}
+		page = p
+	}
+
+	limit := defaultLimit
+	if vals := q["limit"]; len(vals) > 0 && vals[0] != "" {
+		l, err := strconv.Atoi(vals[0])
+		if err != nil || l < 1 || l > maxLimit {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 200")
+			return 0, 0, false
+		}
+		limit = l
+	}
+	return page, limit, true
+}
+
+func parseTopK(w http.ResponseWriter, q map[string][]string) (int, bool) {
+	topK := defaultTopK
+	if vals := q["top_k"]; len(vals) > 0 && vals[0] != "" {
+		k, err := strconv.Atoi(vals[0])
+		if err != nil || k < 1 || k > maxTopK {
+			writeError(w, http.StatusBadRequest, "invalid_request", "top_k must be an integer between 1 and 100")
+			return 0, false
+		}
+		topK = k
+	}
+	return topK, true
+}
+
+func parseOptionalBool(w http.ResponseWriter, q map[string][]string, name string) (bool, bool) {
+	vals := q[name]
+	if len(vals) == 0 || vals[0] == "" {
+		return false, true
+	}
+	v, err := strconv.ParseBool(vals[0])
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid "+name+" parameter")
+		return false, false
+	}
+	return v, true
+}
+
+func isValidMetricTypeFilter(t string) bool {
+	switch t {
+	case "unknown", "counter", "gauge", "histogram", "gauge_histogram", "summary", "info", "stateset":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSessionSummary(sess *session.Session, capturedSeries int64, metricCount int) SessionSummary {
+	return SessionSummary{
+		ID:             sess.ID,
+		IncludedDPM:    sess.IncludedDPM(),
+		CreatedAt:      sess.CreatedAt,
+		ExpiresAt:      sess.ExpiresAt,
+		CapturedSeries: capturedSeries,
+		MetricCount:    metricCount,
+	}
+}
+
+func buildMetricRow(m catalogue.MetricSnapshot, totalSeries, afterSeries int64) MetricRow {
+	var pct float64
+	if totalSeries > 0 {
+		pct = float64(m.ActiveSeries) / float64(totalSeries) * 100.0
+	}
+	return MetricRow{
+		MetricID:                  uint64(m.MetricID),
+		Name:                      m.Name,
+		Type:                      m.Type.String(),
+		Help:                      m.Help,
+		Unit:                      m.Unit,
+		ActiveSeries:              m.ActiveSeries,
+		PercentOfTotal:            pct,
+		EstimatedDPM:              m.EstimatedDPM,
+		AfterSeries:               afterSeries,
+		HasNativeHistogram:        m.HasNativeHistogram,
+		OutOfOrderSamples:         m.OutOfOrderSamples,
+		DuplicateTimestampSamples: m.DuplicateTimestampSamples,
+		OverflowSamples:           m.OverflowSamples,
+	}
+}
+
+func sortMetricRows(rows []MetricRow, sortBy string) {
+	slices.SortFunc(rows, func(a, b MetricRow) int {
+		switch sortBy {
+		case "series_asc":
+			if c := cmp.Compare(a.ActiveSeries, b.ActiveSeries); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		case "name_asc":
+			if c := cmp.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.MetricID, b.MetricID)
+		case "dpm_desc":
+			if a.EstimatedDPM != nil && b.EstimatedDPM == nil {
+				return -1
+			}
+			if a.EstimatedDPM == nil && b.EstimatedDPM != nil {
+				return 1
+			}
+			if a.EstimatedDPM != nil && b.EstimatedDPM != nil {
+				if c := cmp.Compare(*b.EstimatedDPM, *a.EstimatedDPM); c != 0 {
+					return c
+				}
+			}
+			if c := cmp.Compare(b.ActiveSeries, a.ActiveSeries); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		default: // series_desc
+			if c := cmp.Compare(b.ActiveSeries, a.ActiveSeries); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		}
+	})
+}
+
+func sortLabelRows(rows []LabelRow, sortBy string) {
+	slices.SortFunc(rows, func(a, b LabelRow) int {
+		switch sortBy {
+		case "metrics_desc":
+			if c := cmp.Compare(b.MetricCount, a.MetricCount); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.DistinctValues, a.DistinctValues); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		case "name_asc":
+			if c := cmp.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.LabelID, b.LabelID)
+		default: // values_desc
+			if c := cmp.Compare(b.DistinctValues, a.DistinctValues); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.MetricCount, a.MetricCount); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		}
+	})
+}
+
+func paginateSlice[T any](items []T, page, limit int) []T {
+	if len(items) == 0 || page < 1 || limit < 1 {
+		return []T{}
+	}
+	// Guard (page-1)*limit against signed integer overflow before slicing.
+	if page-1 > (len(items)-1)/limit {
+		return []T{}
+	}
+	start := (page - 1) * limit
+	end := start + min(limit, len(items)-start)
+	return items[start:end]
+}
+
+func convertTopValues(in []catalogue.ValueCount) []TopValue {
+	out := make([]TopValue, 0, len(in))
+	for _, vc := range in {
+		out = append(out, TopValue{
+			Value:       vc.Value,
+			SeriesCount: vc.SeriesCount,
+		})
+	}
+	return out
+}
+
+func convertFieldErrors(in []rules.FieldError) []FieldError {
+	out := make([]FieldError, 0, len(in))
+	for _, fe := range in {
+		out = append(out, FieldError{
+			RuleID:  fe.RuleID,
+			Field:   fe.Field,
+			Message: fe.Message,
+		})
+	}
+	return out
+}
+
+func toPredictionSummary(pred rules.Prediction) PredictionSummary {
+	droppedByRule := pred.DroppedByRule
+	if droppedByRule == nil {
+		droppedByRule = map[string]int64{}
+	}
+	collapsedByRule := pred.CollapsedByRule
+	if collapsedByRule == nil {
+		collapsedByRule = map[string]int64{}
+	}
+	warnings := make([]CollisionWarning, 0, len(pred.CollisionWarnings))
+	for _, cw := range pred.CollisionWarnings {
+		dl := cw.DroppedLabels
+		if dl == nil {
+			dl = []string{}
+		}
+		warnings = append(warnings, CollisionWarning{
+			Metric:        cw.Metric,
+			DroppedLabels: dl,
+			SeriesCount:   cw.SeriesCount,
+		})
+	}
+
+	return PredictionSummary{
+		RulesRevision:       pred.RulesRevision,
+		BeforeSeries:        pred.BeforeSeries,
+		DroppedSeries:       pred.DroppedSeries,
+		CollapsedSeries:     pred.CollapsedSeries,
+		AfterSeries:         pred.AfterSeries,
+		ReductionPercent:    pred.ReductionPercent,
+		BeforeBillableEquiv: pred.BeforeBillableEquiv,
+		AlloyProjectedDPM:   pred.AlloyProjectedDPM,
+		AlloyBillableEquiv:  pred.AlloyBillableEquiv,
+		AMProjectedSeries:   nil, // Populated in M6
+		AMProjectedDPM:      nil, // Populated in M6
+		AMBillableEquiv:     nil, // Populated in M6
+		DroppedByRule:       droppedByRule,
+		CollapsedByRule:     collapsedByRule,
+		CollisionWarnings:   warnings,
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"internal encode error"}}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, ErrorResponse{
+		Error: ErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
+func writeValidationError(w http.ResponseWriter, fieldErrs []FieldError) {
+	if fieldErrs == nil {
+		fieldErrs = []FieldError{}
+	}
+	writeJSON(w, http.StatusUnprocessableEntity, ValidationErrorResponse{
+		Error: ErrorBody{
+			Code:    "validation_failed",
+			Message: "validation failed",
+		},
+		FieldErrors: fieldErrs,
+	})
+}

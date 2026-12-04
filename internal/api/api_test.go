@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/session"
+)
+
+func newTestAPI(t *testing.T, now time.Time) (*session.Store, http.Handler) {
+	t.Helper()
+	store := session.NewStore(session.StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return now },
+	})
+	t.Cleanup(store.Close)
+	h := session.CSRF(NewHandler(Options{
+		Store: store,
+		Now:   func() time.Time { return now },
+	}))
+	return store, h
+}
+
+func seedBatch(t *testing.T, store *session.Store, proto pipeline.Protocol, at time.Time, series []pipeline.SeriesRecord) {
+	t.Helper()
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+	batch := &pipeline.Batch{
+		SessionID:  sess.ID,
+		Protocol:   proto,
+		ReceivedAt: at,
+		Series:     series,
+	}
+	pipe := &pipeline.Pipeline{}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), batch, sess.Catalogue); err != nil {
+		t.Fatalf("seed batch error = %v", err)
+	}
+}
+
+func TestAuthMeAndSessionsList(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	_, h := newTestAPI(t, now)
+
+	// GET /api/v1/auth/me
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/auth/me status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var me AuthMeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode AuthMeResponse: %v", err)
+	}
+	if me.AuthEnabled || me.Scope != "loopback" || me.SessionID != "default" {
+		t.Errorf("AuthMeResponse = %+v, want {false loopback default}", me)
+	}
+
+	// GET /api/v1/sessions
+	reqSess := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
+	recSess := httptest.NewRecorder()
+	h.ServeHTTP(recSess, reqSess)
+	if recSess.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions status = %d, want 200", recSess.Code)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(recSess.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw sessions: %v", err)
+	}
+	var list SessionsResponse
+	if err := json.Unmarshal(recSess.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode SessionsResponse: %v", err)
+	}
+	if len(list.Sessions) != 1 || list.Sessions[0].ID != "default" || list.Sessions[0].ExpiresAt != nil || list.Sessions[0].IncludedDPM != 1.0 {
+		t.Errorf("SessionsResponse = %+v, want single default session with expires_at=nil included_dpm=1.0", list)
+	}
+}
+
+func TestPatchSessionValidationMediaTypeAndMaxBytes413(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	_, h := newTestAPI(t, now)
+
+	doPatch := func(path, contentType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Valid patch
+	rec := doPatch("/api/v1/sessions/default", "application/json; charset=utf-8", `{"included_dpm": 2.5}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid PATCH status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var sum SessionSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode SessionSummary: %v", err)
+	}
+	if sum.IncludedDPM != 2.5 {
+		t.Errorf("IncludedDPM = %v, want 2.5", sum.IncludedDPM)
+	}
+
+	// Out-of-range -> 422 ValidationErrorResponse
+	for _, body := range []string{`{"included_dpm": 0.005}`, `{"included_dpm": 1000.5}`} {
+		rec := doPatch("/api/v1/sessions/default", "application/json", body)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("PATCH %s status = %d, want 422", body, rec.Code)
+		}
+		var verr ValidationErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &verr); err != nil {
+			t.Fatalf("decode ValidationErrorResponse: %v", err)
+		}
+		if verr.Error.Code != "validation_failed" || len(verr.FieldErrors) != 1 || verr.FieldErrors[0].Field != "included_dpm" {
+			t.Errorf("ValidationErrorResponse = %+v", verr)
+		}
+	}
+
+	// Unknown field -> 400
+	recUnk := doPatch("/api/v1/sessions/default", "application/json", `{"included_dpm": 1.0, "extra": true}`)
+	if recUnk.Code != http.StatusBadRequest {
+		t.Errorf("unknown field PATCH status = %d, want 400", recUnk.Code)
+	}
+
+	// Wrong Content-Type -> 415
+	recCT := doPatch("/api/v1/sessions/default", "text/plain", `{"included_dpm": 1.0}`)
+	if recCT.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("wrong Content-Type PATCH status = %d, want 415", recCT.Code)
+	}
+
+	// > 64 KiB body -> 413 payload_too_large
+	oversize := `{"included_dpm": 1.0` + strings.Repeat(" ", config.MaxSessionBodyBytes+16) + `}`
+	rec413 := doPatch("/api/v1/sessions/default", "application/json", oversize)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversize PATCH status = %d, want 413 (%s)", rec413.Code, rec413.Body.String())
+	}
+	var err413 ErrorResponse
+	if err := json.Unmarshal(rec413.Body.Bytes(), &err413); err != nil {
+		t.Fatalf("decode 413 error: %v", err)
+	}
+	if err413.Error.Code != "payload_too_large" {
+		t.Errorf("413 error code = %q, want payload_too_large", err413.Error.Code)
+	}
+
+	// Unknown session -> 404
+	rec404 := doPatch("/api/v1/sessions/missing", "application/json", `{"included_dpm": 1.0}`)
+	if rec404.Code != http.StatusNotFound {
+		t.Errorf("unknown session PATCH status = %d, want 404", rec404.Code)
+	}
+}
+
+func TestSummaryMetricsLabelsOpaqueUTF8AndRawValues(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	utf8Metric := "http/requests?v=1#frag%20total"
+	utf8Label := "k8s/pod?tier#a%b"
+	rawHostVal := "192.0.2.10:9100"
+	rawEmailVal := "alice@example.com"
+	rawSlashVal := "ns/team-alpha?x=1#2"
+
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_http_requests_total"},
+				{Name: "instance", Value: rawHostVal},
+				{Name: "pod", Value: "svc-alpha-1"},
+			},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter, Help: "Total HTTP requests", Unit: "requests"},
+			SampleCount: 4,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_http_requests_total"},
+				{Name: "instance", Value: rawHostVal},
+				{Name: "pod", Value: "svc-alpha-2"},
+			},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter, Help: "Total HTTP requests", Unit: "requests"},
+			SampleCount: 4,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: utf8Metric},
+				{Name: utf8Label, Value: rawSlashVal},
+				{Name: "owner", Value: rawEmailVal},
+			},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge, Help: "UTF-8 slash metric"},
+			SampleCount: 2,
+			HasNonStale: true,
+		},
+	})
+
+	// 1. Summary check including AM null fields in M5.
+	recSum := httptest.NewRecorder()
+	h.ServeHTTP(recSum, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+	if recSum.Code != http.StatusOK {
+		t.Fatalf("GET /summary status = %d, want 200 (%s)", recSum.Code, recSum.Body.String())
+	}
+	var sumRaw map[string]any
+	if err := json.Unmarshal(recSum.Body.Bytes(), &sumRaw); err != nil {
+		t.Fatalf("decode raw summary: %v", err)
+	}
+	predRaw := sumRaw["prediction"].(map[string]any)
+	for _, key := range []string{"am_projected_series", "am_projected_dpm", "am_billable_series_equiv"} {
+		val, exists := predRaw[key]
+		if !exists || val != nil {
+			t.Errorf("prediction.%s = %#v (exists=%v), want explicit JSON null in M5", key, val, exists)
+		}
+	}
+	var sum SummaryResponse
+	if err := json.Unmarshal(recSum.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode SummaryResponse: %v", err)
+	}
+	if sum.Ingest.CapturedSeries != 3 || sum.Ingest.MetricCount != 2 || sum.Ingest.EstimatedDPM == nil {
+		t.Errorf("Ingest summary = %+v", sum.Ingest)
+	}
+	if sum.Prediction.BeforeSeries != 3 || sum.Prediction.AfterSeries != 3 {
+		t.Errorf("Prediction summary = %+v", sum.Prediction)
+	}
+
+	// 2. List metrics with sorting, filtering, pagination.
+	recMetrics := httptest.NewRecorder()
+	h.ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?sort=series_desc&page=1&limit=50", nil))
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", recMetrics.Code)
+	}
+	var metricsResp MetricsResponse
+	if err := json.Unmarshal(recMetrics.Body.Bytes(), &metricsResp); err != nil {
+		t.Fatalf("decode MetricsResponse: %v", err)
+	}
+	if metricsResp.Total != 2 || len(metricsResp.Items) != 2 {
+		t.Fatalf("MetricsResponse = %+v, want 2 items", metricsResp)
+	}
+	if metricsResp.Items[0].Name != "app_http_requests_total" || metricsResp.Items[0].ActiveSeries != 2 {
+		t.Errorf("first metric = %+v, want app_http_requests_total with 2 series", metricsResp.Items[0])
+	}
+
+	var utf8MetricID uint64
+	for _, item := range metricsResp.Items {
+		if item.Name == utf8Metric {
+			utf8MetricID = item.MetricID
+		}
+	}
+	if utf8MetricID == 0 {
+		t.Fatalf("did not find UTF-8 metric %q in metrics list", utf8Metric)
+	}
+
+	// Filter by type=gauge and q=frag
+	recFiltered := httptest.NewRecorder()
+	h.ServeHTTP(recFiltered, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?type=gauge&q=frag", nil))
+	if recFiltered.Code != http.StatusOK {
+		t.Fatalf("filtered GET /metrics status = %d", recFiltered.Code)
+	}
+	var filteredResp MetricsResponse
+	if err := json.Unmarshal(recFiltered.Body.Bytes(), &filteredResp); err != nil {
+		t.Fatalf("decode filtered MetricsResponse: %v", err)
+	}
+	if filteredResp.Total != 1 || filteredResp.Items[0].Name != utf8Metric {
+		t.Errorf("filtered metrics = %+v, want only %q", filteredResp, utf8Metric)
+	}
+
+	// 3. Opaque metric_id detail route for UTF-8 metric containing /, ?, #, % and raw values (D2).
+	recMDetail := httptest.NewRecorder()
+	h.ServeHTTP(recMDetail, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/metrics/%d?top_k=10", utf8MetricID), nil))
+	if recMDetail.Code != http.StatusOK {
+		t.Fatalf("GET /metrics/%d status = %d (%s)", utf8MetricID, recMDetail.Code, recMDetail.Body.String())
+	}
+	var mDetail MetricDetailResponse
+	if err := json.Unmarshal(recMDetail.Body.Bytes(), &mDetail); err != nil {
+		t.Fatalf("decode MetricDetailResponse: %v", err)
+	}
+	if mDetail.Metric.Name != utf8Metric {
+		t.Errorf("detail metric name = %q, want %q", mDetail.Metric.Name, utf8Metric)
+	}
+	var utf8LabelID uint64
+	var sawRawSlash, sawRawEmail bool
+	for _, ls := range mDetail.Labels {
+		if ls.Name == "__name__" {
+			t.Error("MetricDetailResponse.Labels must exclude __name__")
+		}
+		if ls.Name == utf8Label {
+			utf8LabelID = ls.LabelID
+			for _, tv := range ls.TopValues {
+				if tv.Value == rawSlashVal && tv.SeriesCount == 1 {
+					sawRawSlash = true
+				}
+			}
+		}
+		if ls.Name == "owner" {
+			for _, tv := range ls.TopValues {
+				if tv.Value == rawEmailVal && tv.SeriesCount == 1 {
+					sawRawEmail = true
+				}
+			}
+		}
+	}
+	if utf8LabelID == 0 || !sawRawSlash || !sawRawEmail {
+		t.Errorf("UTF-8/raw label values missing in metric detail: labelID=%d slash=%v email=%v detail=%+v", utf8LabelID, sawRawSlash, sawRawEmail, mDetail.Labels)
+	}
+
+	// 4. List labels excludes __name__ and routes opaque label_id for UTF-8 label containing /, ?, #, %.
+	recLabels := httptest.NewRecorder()
+	h.ServeHTTP(recLabels, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/labels?sort=values_desc", nil))
+	if recLabels.Code != http.StatusOK {
+		t.Fatalf("GET /labels status = %d", recLabels.Code)
+	}
+	var labelsResp LabelsResponse
+	if err := json.Unmarshal(recLabels.Body.Bytes(), &labelsResp); err != nil {
+		t.Fatalf("decode LabelsResponse: %v", err)
+	}
+	for _, lr := range labelsResp.Items {
+		if lr.Name == "__name__" {
+			t.Error("GET /labels must exclude __name__")
+		}
+	}
+
+	recLDetail := httptest.NewRecorder()
+	h.ServeHTTP(recLDetail, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/labels/%d?top_k=10", utf8LabelID), nil))
+	if recLDetail.Code != http.StatusOK {
+		t.Fatalf("GET /labels/%d status = %d (%s)", utf8LabelID, recLDetail.Code, recLDetail.Body.String())
+	}
+	var lDetail LabelDetailResponse
+	if err := json.Unmarshal(recLDetail.Body.Bytes(), &lDetail); err != nil {
+		t.Fatalf("decode LabelDetailResponse: %v", err)
+	}
+	if lDetail.Label.Name != utf8Label || len(lDetail.TopValues) != 1 || lDetail.TopValues[0].Value != rawSlashVal {
+		t.Errorf("LabelDetailResponse = %+v", lDetail)
+	}
+	if len(lDetail.Metrics) != 1 || lDetail.Metrics[0] != utf8Metric {
+		t.Errorf("LabelDetailResponse.Metrics = %v, want [%q]", lDetail.Metrics, utf8Metric)
+	}
+
+	// 5. Invalid IDs and query parameters -> 400 / 404.
+	badQueries := []string{
+		"/api/v1/sessions/default/metrics?page=0",
+		"/api/v1/sessions/default/metrics?limit=0",
+		"/api/v1/sessions/default/metrics?limit=201",
+		"/api/v1/sessions/default/metrics?sort=bogus",
+		"/api/v1/sessions/default/metrics?type=bogus",
+		"/api/v1/sessions/default/metrics/0",
+		"/api/v1/sessions/default/metrics/notanid",
+		fmt.Sprintf("/api/v1/sessions/default/metrics/%d?top_k=0", utf8MetricID),
+		fmt.Sprintf("/api/v1/sessions/default/metrics/%d?top_k=101", utf8MetricID),
+		"/api/v1/sessions/default/labels?sort=bogus",
+		"/api/v1/sessions/default/labels/0",
+		fmt.Sprintf("/api/v1/sessions/default/labels/%d?top_k=101", utf8LabelID),
+	}
+	for _, u := range badQueries {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400", u, rec.Code)
+		}
+	}
+
+	// > uint32 max ID does not truncate/alias ID 1 -> 404.
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/metrics/%d", uint64(1)<<32+utf8MetricID), nil))
+	if recBig.Code != http.StatusNotFound {
+		t.Errorf("overflow uint64 metric_id status = %d, want 404", recBig.Code)
+	}
+}
+
+func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_http_requests_total"},
+				{Name: "pod", Value: "web-1"},
+			},
+			SampleCount: 4,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_http_requests_total"},
+				{Name: "pod", Value: "web-2"},
+			},
+			SampleCount: 4,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_debug_total"},
+				{Name: "pod", Value: "web-1"},
+			},
+			SampleCount: 4,
+			HasNonStale: true,
+		},
+	})
+
+	candidate := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetric, Enabled: true, Metric: "app_debug_total", MatchType: rules.MatchExact, Comment: "Drop debug"},
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "app_http_requests_total", MatchType: rules.MatchExact, Label: "pod"},
+		},
+	}
+	candidateJSON, _ := json.Marshal(candidate)
+
+	// 1. Dry-run POST /rules/validate -> 200 valid=true with prediction, does not mutate rules.
+	reqVal := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/rules/validate", bytes.NewReader(candidateJSON))
+	reqVal.Header.Set("Content-Type", "application/json")
+	reqVal.Header.Set(session.HeaderCSRF, "1")
+	recVal := httptest.NewRecorder()
+	h.ServeHTTP(recVal, reqVal)
+	if recVal.Code != http.StatusOK {
+		t.Fatalf("POST /rules/validate status = %d (%s)", recVal.Code, recVal.Body.String())
+	}
+	var valResp RulesValidateResponse
+	if err := json.Unmarshal(recVal.Body.Bytes(), &valResp); err != nil {
+		t.Fatalf("decode RulesValidateResponse: %v", err)
+	}
+	if !valResp.Valid || len(valResp.FieldErrors) != 0 || valResp.Prediction == nil {
+		t.Fatalf("RulesValidateResponse = %+v", valResp)
+	}
+	if valResp.Prediction.BeforeSeries != 3 || valResp.Prediction.DroppedSeries != 1 || valResp.Prediction.CollapsedSeries != 1 || valResp.Prediction.AfterSeries != 1 {
+		t.Errorf("dry-run prediction = %+v, want before=3 dropped=1 collapsed=1 after=1", valResp.Prediction)
+	}
+
+	// Confirm rules still at revision 0.
+	recGet0 := httptest.NewRecorder()
+	h.ServeHTTP(recGet0, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/rules", nil))
+	var rules0 RulesResponse
+	_ = json.Unmarshal(recGet0.Body.Bytes(), &rules0)
+	if rules0.Revision != 0 || len(rules0.RuleSet.Rules) != 0 {
+		t.Fatalf("dry-run mutated rules: %+v", rules0)
+	}
+
+	// 2. Invalid ruleset on validate -> 200 valid=false; on PUT -> 422 ValidationErrorResponse.
+	badRules := `{"schema_version":1,"rules":[{"kind":"drop_metric_label","enabled":true,"metric":"app_http_requests_total","match_type":"exact","label":"__name__"}]}`
+	reqBadVal := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/rules/validate", strings.NewReader(badRules))
+	reqBadVal.Header.Set("Content-Type", "application/json")
+	reqBadVal.Header.Set(session.HeaderCSRF, "1")
+	recBadVal := httptest.NewRecorder()
+	h.ServeHTTP(recBadVal, reqBadVal)
+	if recBadVal.Code != http.StatusOK {
+		t.Fatalf("invalid POST /rules/validate status = %d, want 200", recBadVal.Code)
+	}
+	var badValResp RulesValidateResponse
+	_ = json.Unmarshal(recBadVal.Body.Bytes(), &badValResp)
+	if badValResp.Valid || len(badValResp.FieldErrors) == 0 || badValResp.Prediction != nil {
+		t.Errorf("invalid RulesValidateResponse = %+v", badValResp)
+	}
+
+	reqBadPut := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(badRules))
+	reqBadPut.Header.Set("Content-Type", "application/json")
+	reqBadPut.Header.Set(session.HeaderCSRF, "1")
+	recBadPut := httptest.NewRecorder()
+	h.ServeHTTP(recBadPut, reqBadPut)
+	if recBadPut.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid PUT /rules status = %d, want 422", recBadPut.Code)
+	}
+	var badPutResp ValidationErrorResponse
+	_ = json.Unmarshal(recBadPut.Body.Bytes(), &badPutResp)
+	if badPutResp.Error.Code != "validation_failed" || len(badPutResp.FieldErrors) == 0 {
+		t.Errorf("422 ValidationErrorResponse = %+v", badPutResp)
+	}
+
+	// 3. Oversize > 1 MiB on PUT /rules and POST /rules/validate -> 413 payload_too_large.
+	hugeBody := `{"schema_version":1,"rules":[` + strings.Repeat(" ", config.MaxRulesBodyBytes+32) + `]}`
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/api/v1/sessions/default/rules"},
+		{http.MethodPost, "/api/v1/sessions/default/rules/validate"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(hugeBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s %s oversize status = %d, want 413", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 4. Valid PUT /rules -> 200 with generated IDs, revision=1, fresh prediction.
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", bytes.NewReader(candidateJSON))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set(session.HeaderCSRF, "1")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /rules status = %d (%s)", recPut.Code, recPut.Body.String())
+	}
+	var putResp RulesPutResponse
+	if err := json.Unmarshal(recPut.Body.Bytes(), &putResp); err != nil {
+		t.Fatalf("decode RulesPutResponse: %v", err)
+	}
+	if putResp.Revision != 1 || len(putResp.RuleSet.Rules) != 2 || putResp.RuleSet.Rules[0].ID == "" || putResp.RuleSet.Rules[1].ID == "" {
+		t.Fatalf("PUT response rules/revision unexpected: %+v", putResp)
+	}
+	if putResp.Prediction.DroppedSeries != 1 || putResp.Prediction.CollapsedSeries != 1 || len(putResp.Prediction.CollisionWarnings) != 1 {
+		t.Errorf("PUT prediction = %+v", putResp.Prediction)
+	}
+
+	// 5. GET /rules?download=true returns unwrapped RuleSet JSON that round-trips into PUT /rules.
+	recDL := httptest.NewRecorder()
+	h.ServeHTTP(recDL, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/rules?download=true", nil))
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("GET /rules?download=true status = %d", recDL.Code)
+	}
+	if got := recDL.Header().Get("Content-Disposition"); got != `attachment; filename="cardiscope-rules.v1.json"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+	reqRT := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", bytes.NewReader(recDL.Body.Bytes()))
+	reqRT.Header.Set("Content-Type", "application/json")
+	reqRT.Header.Set(session.HeaderCSRF, "1")
+	recRT := httptest.NewRecorder()
+	h.ServeHTTP(recRT, reqRT)
+	if recRT.Code != http.StatusOK {
+		t.Fatalf("round-trip PUT /rules status = %d (%s)", recRT.Code, recRT.Body.String())
+	}
+
+	// 6. GET /emit/alloy (JSON and ?download=true with Fleet options, plus 400 on invalid options).
+	recAlloyJSON := httptest.NewRecorder()
+	h.ServeHTTP(recAlloyJSON, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/alloy", nil))
+	if recAlloyJSON.Code != http.StatusOK {
+		t.Fatalf("GET /emit/alloy status = %d", recAlloyJSON.Code)
+	}
+	var alloyResp AlloyEmitResponse
+	if err := json.Unmarshal(recAlloyJSON.Body.Bytes(), &alloyResp); err != nil {
+		t.Fatalf("decode AlloyEmitResponse: %v", err)
+	}
+	if !strings.Contains(alloyResp.Content, `prometheus.relabel "cardiscope_drop"`) || !strings.Contains(alloyResp.Content, `app_debug_total`) {
+		t.Errorf("unexpected Alloy output: %q", alloyResp.Content)
+	}
+
+	recAlloyDL := httptest.NewRecorder()
+	h.ServeHTTP(recAlloyDL, httptest.NewRequest(http.MethodGet, `/api/v1/sessions/default/emit/alloy?component_label=edge_filter&forward_to=prometheus.remote_write.prod.receiver&fleet_pipeline=true&pipeline_name=demo-pipe&matcher=env%3D%22staging%22&matcher=tier%3D%22web%22&download=true`, nil))
+	if recAlloyDL.Code != http.StatusOK {
+		t.Fatalf("GET /emit/alloy?download=true status = %d (%s)", recAlloyDL.Code, recAlloyDL.Body.String())
+	}
+	if ct := recAlloyDL.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Errorf("Alloy download Content-Type = %q", ct)
+	}
+	if cd := recAlloyDL.Header().Get("Content-Disposition"); cd != `attachment; filename="relabel.alloy"` {
+		t.Errorf("Alloy download Content-Disposition = %q", cd)
+	}
+	if !strings.Contains(recAlloyDL.Body.String(), "// Fleet Management pipeline: demo-pipe") || !strings.Contains(recAlloyDL.Body.String(), `env="staging", tier="web"`) {
+		t.Errorf("Alloy Fleet download body = %q", recAlloyDL.Body.String())
+	}
+
+	// Invalid Alloy option -> 400 without echoing arbitrary invalid value.
+	recBadAlloy := httptest.NewRecorder()
+	h.ServeHTTP(recBadAlloy, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/alloy?forward_to=bad_injection_token", nil))
+	if recBadAlloy.Code != http.StatusBadRequest {
+		t.Errorf("invalid Alloy emit status = %d, want 400", recBadAlloy.Code)
+	}
+	if strings.Contains(recBadAlloy.Body.String(), "bad_injection_token") {
+		t.Errorf("400 error echoed untrusted query value: %s", recBadAlloy.Body.String())
+	}
+
+	// 7. Purge clears catalogue while preserving rules.
+	reqPurge := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/purge", nil)
+	reqPurge.Header.Set(session.HeaderCSRF, "1")
+	recPurge := httptest.NewRecorder()
+	h.ServeHTTP(recPurge, reqPurge)
+	if recPurge.Code != http.StatusOK {
+		t.Fatalf("POST /purge status = %d (%s)", recPurge.Code, recPurge.Body.String())
+	}
+	var purgeResp PurgeResponse
+	if err := json.Unmarshal(recPurge.Body.Bytes(), &purgeResp); err != nil || !purgeResp.Purged {
+		t.Errorf("PurgeResponse = %+v, err=%v", purgeResp, err)
+	}
+	recAfterPurge := httptest.NewRecorder()
+	h.ServeHTTP(recAfterPurge, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+	var sumAfterPurge SummaryResponse
+	_ = json.Unmarshal(recAfterPurge.Body.Bytes(), &sumAfterPurge)
+	if sumAfterPurge.Ingest.CapturedSeries != 0 {
+		t.Errorf("CapturedSeries after purge = %d, want 0", sumAfterPurge.Ingest.CapturedSeries)
+	}
+}
+
+func TestSingleExpositionNullDPMAndErrorEnvelopes(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	seedBatch(t, store, pipeline.ProtocolExposition, now, []pipeline.SeriesRecord{
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "demo_one_shot_total"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /summary status = %d", rec.Code)
+	}
+	var sum SummaryResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &sum)
+	if sum.Ingest.EstimatedDPM != nil || sum.Prediction.AlloyProjectedDPM != nil {
+		t.Errorf("single exposition scrape should produce null DPM, got ingest=%v alloy=%v", sum.Ingest.EstimatedDPM, sum.Prediction.AlloyProjectedDPM)
+	}
+
+	// Unknown route -> 404 JSON ErrorResponse
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/api/v1/unknown", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Errorf("unknown API route status = %d, want 404", rec404.Code)
+	}
+	var err404 ErrorResponse
+	if err := json.Unmarshal(rec404.Body.Bytes(), &err404); err != nil || err404.Error.Code != "not_found" {
+		t.Errorf("404 ErrorResponse = %+v, err=%v", err404, err)
+	}
+
+	// Wrong method -> 405 JSON ErrorResponse with Allow header
+	req405 := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/default/summary", nil)
+	req405.Header.Set(session.HeaderCSRF, "1")
+	rec405 := httptest.NewRecorder()
+	h.ServeHTTP(rec405, req405)
+	if rec405.Code != http.StatusMethodNotAllowed {
+		t.Errorf("DELETE /summary status = %d, want 405", rec405.Code)
+	}
+	if rec405.Header().Get("Allow") != http.MethodGet {
+		t.Errorf("405 Allow header = %q, want GET", rec405.Header().Get("Allow"))
+	}
+	var err405 ErrorResponse
+	if err := json.Unmarshal(rec405.Body.Bytes(), &err405); err != nil || err405.Error.Code != "method_not_allowed" {
+		t.Errorf("405 ErrorResponse = %+v, err=%v", err405, err)
+	}
+}
+
+func TestSortingPaginationEmptyArraysAndAfterSeries(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "z_high_series"}, {Name: "env", Value: "a"}, {Name: "host", Value: "h1"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "z_high_series"}, {Name: "env", Value: "a"}, {Name: "host", Value: "h2"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "a_high_dpm"}, {Name: "env", Value: "b"}},
+			SampleCount: 20,
+			HasNonStale: true,
+		},
+	})
+
+	// Check every metrics sort order.
+	sortFirst := map[string]string{
+		"series_desc": "z_high_series",
+		"series_asc":  "a_high_dpm",
+		"name_asc":    "a_high_dpm",
+		"dpm_desc":    "a_high_dpm",
+	}
+	for sortBy, wantFirst := range sortFirst {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?sort="+sortBy, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics?sort=%s status = %d", sortBy, rec.Code)
+		}
+		var resp MetricsResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		if len(resp.Items) != 2 || resp.Items[0].Name != wantFirst {
+			t.Errorf("metrics sort=%s first=%q, want %q", sortBy, resp.Items[0].Name, wantFirst)
+		}
+	}
+
+	// Out-of-range page must serialise items as JSON [] (never null).
+	recPage := httptest.NewRecorder()
+	h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?page=99&limit=10", nil))
+	if !strings.Contains(recPage.Body.String(), `"items":[]`) {
+		t.Errorf("out-of-range metrics page did not encode empty array: %s", recPage.Body.String())
+	}
+
+	// Check every labels sort order: env has 2 distinct values across 2 metrics; host has 2 distinct values across 1 metric.
+	labelSortFirst := map[string]string{
+		"values_desc":  "env",
+		"metrics_desc": "env",
+		"name_asc":     "env",
+	}
+	for sortBy, wantFirst := range labelSortFirst {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/labels?sort="+sortBy, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /labels?sort=%s status = %d", sortBy, rec.Code)
+		}
+		var resp LabelsResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		if len(resp.Items) != 2 || resp.Items[0].Name != wantFirst {
+			t.Errorf("labels sort=%s items=%+v, want first=%q", sortBy, resp.Items, wantFirst)
+		}
+	}
+
+	// Apply drop_metric_label on z_high_series via Bearer token (without CSRF header) and verify AfterSeries updates.
+	body := `{"schema_version":1,"rules":[{"kind":"drop_metric_label","enabled":true,"metric":"z_high_series","match_type":"exact","label":"host"}]}`
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(body))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set("Authorization", "Bearer synthetic-token-ok")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /rules with Bearer status = %d (%s)", recPut.Code, recPut.Body.String())
+	}
+
+	recM := httptest.NewRecorder()
+	h.ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?q=z_high", nil))
+	var mResp MetricsResponse
+	_ = json.Unmarshal(recM.Body.Bytes(), &mResp)
+	if len(mResp.Items) != 1 || mResp.Items[0].ActiveSeries != 2 || mResp.Items[0].AfterSeries != 1 {
+		t.Errorf("after rule MetricRow = %+v, want active=2 after=1", mResp.Items)
+	}
+}
+
+func TestPaginationOverflowDoesNotPanic(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+
+	paths := []string{
+		"/api/v1/sessions/default/metrics?page=184467440737095518",
+		"/api/v1/sessions/default/labels?page=184467440737095518",
+		"/api/v1/sessions/default/metrics?page=9223372036854775807&limit=200",
+		"/api/v1/sessions/default/labels?page=9223372036854775807&limit=200",
+	}
+
+	for _, populated := range []bool{false, true} {
+		name := "empty_catalogue"
+		if populated {
+			name = "populated_catalogue"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, h := newTestAPI(t, now)
+			if populated {
+				seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+					{
+						Labels: []pipeline.LabelPair{
+							{Name: "__name__", Value: "demo_overflow_total"},
+							{Name: "env", Value: "staging"},
+						},
+						SampleCount: 1,
+						HasNonStale: true,
+					},
+				})
+			}
+
+			for _, path := range paths {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("GET %s status = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), `"items":[]`) {
+					t.Errorf("GET %s body = %s, want empty items array", path, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestRulesValidationResponsesAreContentFree(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	_, h := newTestAPI(t, now)
+
+	const (
+		regexSentinel = "SENTINEL_REGEX_VAL_99"
+		kindSentinel  = "kind_SENTINEL_99"
+		aggSentinel   = "agg_SENTINEL_99"
+		idSentinel    = "SENTINEL_CTRL_ID_99"
+	)
+
+	payload, err := json.Marshal(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				ID:      "rule-regex",
+				Kind:    rules.KindDropSeries,
+				Enabled: true,
+				Label:   "env",
+				Regex:   "[unclosed_" + regexSentinel,
+			},
+			{
+				ID:      "rule-kind",
+				Kind:    kindSentinel,
+				Enabled: true,
+			},
+			{
+				ID:           "rule-agg",
+				Kind:         rules.KindDropMetricLabel,
+				Enabled:      true,
+				Metric:       "demo_requests_total",
+				MatchType:    rules.MatchExact,
+				Label:        "pod",
+				Aggregations: []string{aggSentinel},
+			},
+			{
+				ID:        "bad\x00_" + idSentinel,
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				Metric:    "demo_requests_total",
+				MatchType: rules.MatchExact,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	sentinels := []string{regexSentinel, kindSentinel, aggSentinel, idSentinel}
+
+	checkErrors := func(t *testing.T, body string, fieldErrs []FieldError) {
+		t.Helper()
+		for _, s := range sentinels {
+			if strings.Contains(body, s) {
+				t.Errorf("HTTP response body leaked sentinel %q: %s", s, body)
+			}
+		}
+		var sawRegexCategory, sawKind, sawAgg, sawID bool
+		for _, fe := range fieldErrs {
+			switch fe.Field {
+			case "regex":
+				if strings.Contains(fe.Message, "missing closing ]") {
+					sawRegexCategory = true
+				}
+			case "kind":
+				if fe.Message == "unsupported rule kind" {
+					sawKind = true
+				}
+			case "aggregations":
+				if strings.Contains(fe.Message, "unsupported aggregation") {
+					sawAgg = true
+				}
+			case "id":
+				if fe.RuleID == "" {
+					sawID = true
+				}
+			}
+		}
+		if !sawRegexCategory || !sawKind || !sawAgg || !sawID {
+			t.Errorf("missing expected structured field errors (regex=%v kind=%v agg=%v id=%v): %+v",
+				sawRegexCategory, sawKind, sawAgg, sawID, fieldErrs)
+		}
+	}
+
+	t.Run("PUT /rules returns 422 without echoing sentinels", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("PUT /rules status = %d, want 422 (%s)", rec.Code, rec.Body.String())
+		}
+		var verr ValidationErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &verr); err != nil {
+			t.Fatalf("decode ValidationErrorResponse: %v", err)
+		}
+		checkErrors(t, rec.Body.String(), verr.FieldErrors)
+	})
+
+	t.Run("POST /rules/validate returns 200 valid=false without echoing sentinels", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/rules/validate", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /rules/validate status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		var resp RulesValidateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode RulesValidateResponse: %v", err)
+		}
+		if resp.Valid {
+			t.Fatal("expected valid=false")
+		}
+		checkErrors(t, rec.Body.String(), resp.FieldErrors)
+	})
+}

@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package session
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/rknightion/cardiscope/internal/catalogue"
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/selfobs"
+)
+
+// Compile-time seam checks guaranteeing *catalogue.Catalogue feeds rules.Predict
+// directly and *Store satisfies ingest.SessionResolver with zero adapters.
+var (
+	_ rules.CatalogueReader  = (*catalogue.Catalogue)(nil)
+	_ ingest.SessionResolver = (*Store)(nil)
+)
+
+const (
+	// DefaultSweepInterval is the cadence of the background catalogue reaper.
+	DefaultSweepInterval = 30 * time.Second
+
+	// MinIncludedDPM and MaxIncludedDPM bound Session.IncludedDPM.
+	MinIncludedDPM = 0.01
+	MaxIncludedDPM = 1000.0
+)
+
+// ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
+var ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
+
+// Session holds the in-memory catalogue, rule set, compiled steps, and
+// memoised prediction cache for one isolated workbench session.
+type Session struct {
+	UID       string
+	ID        string
+	CreatedAt time.Time
+	ExpiresAt *time.Time
+	Catalogue *catalogue.Catalogue
+
+	writeMu       sync.Mutex // serialises SetRules updates
+	mu            sync.RWMutex
+	includedDPM   float64
+	rules         rules.RuleSet
+	compiled      *rules.CompiledRuleSet
+	rulesRevision uint64
+	predCache     *rules.PredictionCache
+	observer      selfobs.Observer
+}
+
+// IncludedDPM returns the configured data-points-per-minute allowance used to
+// compute billable series equivalents.
+func (s *Session) IncludedDPM() float64 {
+	s.mu.RLock()
+	v := s.includedDPM
+	s.mu.RUnlock()
+	return v
+}
+
+// SetIncludedDPM validates and updates the session's included_dpm setting.
+func (s *Session) SetIncludedDPM(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < MinIncludedDPM || v > MaxIncludedDPM {
+		return ErrInvalidIncludedDPM
+	}
+	s.mu.Lock()
+	s.includedDPM = v
+	s.mu.Unlock()
+	return nil
+}
+
+// Rules returns a defensive copy of the session's current RuleSet and revision.
+func (s *Session) Rules() (rules.RuleSet, uint64) {
+	s.mu.RLock()
+	rs := cloneRuleSet(s.rules)
+	rev := s.rulesRevision
+	s.mu.RUnlock()
+	return rs, rev
+}
+
+// RulesRevision returns the monotonic rules revision counter for the session.
+func (s *Session) RulesRevision() uint64 {
+	s.mu.RLock()
+	rev := s.rulesRevision
+	s.mu.RUnlock()
+	return rev
+}
+
+// SetRules validates rs, populates missing RFC 9562 UUIDv4 rule IDs, compiles
+// the rule chain, increments RulesRevision, and returns a fresh Prediction.
+func (s *Session) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	if errs := rules.Validate(rs); len(errs) > 0 {
+		return rules.RuleSet{}, 0, rules.Prediction{}, &rules.ValidationError{Errors: errs}
+	}
+
+	cloned := cloneRuleSet(rs)
+	if err := rules.EnsureIDs(&cloned); err != nil {
+		return rules.RuleSet{}, 0, rules.Prediction{}, err
+	}
+	compiled, err := rules.Compile(cloned)
+	if err != nil {
+		return rules.RuleSet{}, 0, rules.Prediction{}, err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.Lock()
+	s.rules = cloned
+	s.compiled = compiled
+	s.rulesRevision++
+	rev := s.rulesRevision
+	incDPM := s.includedDPM
+	cache := s.predCache
+	s.mu.Unlock()
+
+	pred := cache.Get(s.Catalogue, compiled, rev, incDPM, now)
+	return cloneRuleSet(cloned), rev, pred, nil
+}
+
+// ValidateRules performs dry-run validation and prediction against the current
+// catalogue without mutating stored rules, RulesRevision, or PredictionCache.
+func (s *Session) ValidateRules(rs rules.RuleSet, now time.Time) ([]rules.FieldError, *rules.Prediction) {
+	if errs := rules.Validate(rs); len(errs) > 0 {
+		return errs, nil
+	}
+	compiled, err := rules.Compile(rs)
+	if err != nil {
+		var valErr *rules.ValidationError
+		if errors.As(err, &valErr) {
+			return valErr.Errors, nil
+		}
+		return []rules.FieldError{{Field: "rules", Message: "failed to compile ruleset"}}, nil
+	}
+
+	s.mu.RLock()
+	rev := s.rulesRevision
+	incDPM := s.includedDPM
+	obs := s.observer
+	s.mu.RUnlock()
+
+	pred := rules.PredictCompiled(s.Catalogue, compiled, rev, incDPM, now, obs)
+	return nil, &pred
+}
+
+// Predict returns the memoised or freshly evaluated Prediction for the session.
+func (s *Session) Predict(now time.Time) rules.Prediction {
+	s.mu.RLock()
+	compiled := s.compiled
+	rev := s.rulesRevision
+	incDPM := s.includedDPM
+	cache := s.predCache
+	s.mu.RUnlock()
+
+	return cache.Get(s.Catalogue, compiled, rev, incDPM, now)
+}
+
+// Purge clears the session's catalogue and invalidates its cached prediction
+// while preserving the session, rules, and settings.
+func (s *Session) Purge() {
+	s.Catalogue.Purge()
+	s.predCache.Invalidate()
+}
+
+func cloneRuleSet(in rules.RuleSet) rules.RuleSet {
+	out := rules.RuleSet{
+		SchemaVersion: in.SchemaVersion,
+		Rules:         make([]rules.Rule, len(in.Rules)),
+	}
+	if in.ExportedAt != nil {
+		ts := *in.ExportedAt
+		out.ExportedAt = &ts
+	}
+	for i, r := range in.Rules {
+		cp := r
+		if len(r.Metrics) > 0 {
+			cp.Metrics = slices.Clone(r.Metrics)
+		}
+		if len(r.SourceLabels) > 0 {
+			cp.SourceLabels = slices.Clone(r.SourceLabels)
+		}
+		if len(r.Aggregations) > 0 {
+			cp.Aggregations = slices.Clone(r.Aggregations)
+		}
+		if r.Separator != nil {
+			v := *r.Separator
+			cp.Separator = &v
+		}
+		if r.Replacement != nil {
+			v := *r.Replacement
+			cp.Replacement = &v
+		}
+		out.Rules[i] = cp
+	}
+	return out
+}
+
+// StoreOptions configures an ephemeral in-memory session Store.
+type StoreOptions struct {
+	Config        config.Config
+	Observer      selfobs.Observer
+	Logger        *slog.Logger
+	SweepInterval time.Duration
+	Now           func() time.Time
+}
+
+// Store owns the process-wide catalogue GlobalBudget, active in-memory
+// sessions, and the periodic 30-second catalogue sweep goroutine.
+type Store struct {
+	cfg           config.Config
+	budget        *catalogue.GlobalBudget
+	observer      selfobs.Observer
+	logger        *slog.Logger
+	sweepInterval time.Duration
+	now           func() time.Time
+
+	mu       sync.RWMutex
+	sessions map[string]*Session
+	closed   bool
+
+	sweepMu     sync.Mutex
+	sweepStop   context.CancelFunc
+	sweepActive bool
+	sweepClosed bool
+	sweepWG     sync.WaitGroup
+}
+
+// NewStore constructs a Store from opts, creating the loopback "default"
+// session whenever authentication is disabled.
+func NewStore(opts StoreOptions) *Store {
+	cfg := opts.Config
+	if cfg.ActiveWindow <= 0 {
+		cfg.ActiveWindow = config.DefaultActiveWindow
+	}
+	if cfg.MaxSeriesPerSession <= 0 {
+		cfg.MaxSeriesPerSession = config.DefaultMaxSeriesPerSession
+	}
+	if cfg.MaxSeriesGlobal <= 0 {
+		cfg.MaxSeriesGlobal = max(config.DefaultMaxSeriesGlobal, cfg.MaxSeriesPerSession)
+	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = config.DefaultMaxSessions
+	}
+
+	obs := opts.Observer
+	if obs == nil {
+		obs = selfobs.NopObserver{}
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	sweepInterval := opts.SweepInterval
+	if sweepInterval <= 0 {
+		sweepInterval = DefaultSweepInterval
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	budgetCfg := catalogue.DefaultBudgetConfig()
+	budgetCfg.MaxSessions = cfg.MaxSessions
+	budgetCfg.MaxSeriesPerSession = cfg.MaxSeriesPerSession
+	budgetCfg.MaxSeriesGlobal = cfg.MaxSeriesGlobal
+	budget := catalogue.NewGlobalBudget(budgetCfg)
+
+	s := &Store{
+		cfg:           cfg,
+		budget:        budget,
+		observer:      obs,
+		logger:        logger,
+		sweepInterval: sweepInterval,
+		now:           nowFn,
+		sessions:      make(map[string]*Session),
+	}
+
+	if !cfg.AuthEnabled() {
+		s.sessions[config.DefaultSessionID] = s.newSessionLocked(config.DefaultSessionID, nil)
+	}
+	return s
+}
+
+func (s *Store) newSessionLocked(id string, expiresAt *time.Time) *Session {
+	uid, err := rules.NewRuleID()
+	if err != nil {
+		// crypto/rand failure is non-recoverable for UUID generation; fall back
+		// to a deterministic panic so no session runs with a blank UID.
+		panic("session: generate session UID: " + err.Error())
+	}
+
+	emptyRules := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules:         []rules.Rule{},
+	}
+	compiled, err := rules.Compile(emptyRules)
+	if err != nil {
+		panic("session: compile empty ruleset: " + err.Error())
+	}
+
+	cat := catalogue.New(catalogue.Options{
+		ActiveWindow: s.cfg.ActiveWindow,
+		MaxSeries:    s.cfg.MaxSeriesPerSession,
+		Budget:       s.budget,
+	})
+
+	return &Session{
+		UID:         uid,
+		ID:          id,
+		CreatedAt:   s.now().UTC(),
+		ExpiresAt:   expiresAt,
+		Catalogue:   cat,
+		includedDPM: config.DefaultIncludedDPM,
+		rules:       emptyRules,
+		compiled:    compiled,
+		predCache:   rules.NewPredictionCache(s.observer),
+		observer:    s.observer,
+	}
+}
+
+// Start launches the background 30-second catalogue sweep goroutine. Calling
+// Start more than once or after Close is a no-op.
+func (s *Store) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.sweepMu.Lock()
+	if s.sweepClosed || s.sweepActive {
+		s.sweepMu.Unlock()
+		return
+	}
+	sweepCtx, cancel := context.WithCancel(ctx)
+	s.sweepStop = cancel
+	s.sweepActive = true
+	s.sweepWG.Add(1)
+	s.sweepMu.Unlock()
+
+	go func() {
+		defer s.sweepWG.Done()
+		ticker := time.NewTicker(s.sweepInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-sweepCtx.Done():
+				return
+			case <-ticker.C:
+				s.Sweep(s.now())
+			}
+		}
+	}()
+}
+
+// Sweep runs Catalogue.Sweep(now) on every active session without holding the
+// store mutex during per-session sweeping.
+func (s *Store) Sweep(now time.Time) {
+	sessions := s.List()
+	for _, sess := range sessions {
+		sess.Catalogue.Sweep(now)
+	}
+}
+
+// Close stops the background sweep goroutine and closes every session's
+// Catalogue, releasing all global budget reservations. Close is idempotent.
+func (s *Store) Close() {
+	s.sweepMu.Lock()
+	s.sweepClosed = true
+	cancel := s.sweepStop
+	s.sweepStop = nil
+	s.sweepActive = false
+	s.sweepMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.sweepWG.Wait()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	toClose := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		toClose = append(toClose, sess)
+	}
+	s.sessions = make(map[string]*Session)
+	s.mu.Unlock()
+
+	for _, sess := range toClose {
+		sess.Catalogue.Close()
+	}
+	s.logger.Debug("session store closed", "sessions_closed", len(toClose))
+}
+
+// Get returns the session with id if present and the store is open.
+func (s *Store) Get(id string) (*Session, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, false
+	}
+	sess, ok := s.sessions[id]
+	return sess, ok
+}
+
+// List returns all open sessions sorted by ID ascending.
+func (s *Store) List() []*Session {
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return []*Session{}
+	}
+	out := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		out = append(out, sess)
+	}
+	s.mu.RUnlock()
+
+	slices.SortFunc(out, func(a, b *Session) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+// AuthEnabled reports whether token authentication is active for this store.
+func (s *Store) AuthEnabled() bool {
+	return s.cfg.AuthEnabled()
+}
+
+// BudgetStats returns a snapshot of the process-wide catalogue GlobalBudget.
+func (s *Store) BudgetStats() catalogue.BudgetStats {
+	return s.budget.Stats()
+}
+
+// ResolveIngest implements ingest.SessionResolver. When authentication is
+// disabled it routes remote-write requests to the loopback "default" session.
+func (s *Store) ResolveIngest(_ *http.Request) (ingest.SessionTarget, error) {
+	if s.cfg.AuthEnabled() {
+		return ingest.SessionTarget{}, ingest.ErrUnauthorized
+	}
+	sess, ok := s.Get(config.DefaultSessionID)
+	if !ok {
+		return ingest.SessionTarget{}, ingest.ErrUnauthorized
+	}
+	return ingest.SessionTarget{
+		SessionID: sess.ID,
+		Recorder:  sess.Catalogue,
+	}, nil
+}
