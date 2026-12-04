@@ -92,6 +92,19 @@ func TestNopObserverSatisfiesObserver(t *testing.T) {
 	obs.ObservePredict(time.Millisecond)
 }
 
+func TestNopHistoryObserverSatisfiesHistoryObserver(t *testing.T) {
+	var obs HistoryObserver = NopHistoryObserver{}
+	obs.ObserveSegmentSealed("interval")
+	obs.ObserveEviction("disk_budget", 3)
+	obs.ObserveDiskError("write")
+	obs.ObserveSamplesDropped("ooo_window", 5)
+}
+
+func TestNopQueryObserverSatisfiesQueryObserver(t *testing.T) {
+	var obs QueryObserver = NopQueryObserver{}
+	obs.ObserveQuery("query_range", "ok", 5*time.Millisecond)
+}
+
 func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	activeSeries := int64(42)
 	activeSessions := 3

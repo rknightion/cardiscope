@@ -73,6 +73,48 @@ func (NopObserver) ObserveIngestCounts(string, uint64, uint64) {}
 // ObservePredict is a no-op.
 func (NopObserver) ObservePredict(time.Duration) {}
 
+// HistoryObserver records low-cardinality self-observability counters for
+// rolling sample history storage, compaction, eviction, and disk health.
+// Implementations must never record raw label values, sample values, or paths.
+type HistoryObserver interface {
+	ObserveSegmentSealed(reason string)
+	ObserveEviction(reason string, n uint64)
+	ObserveDiskError(op string)
+	ObserveSamplesDropped(reason string, n uint64)
+}
+
+// NopHistoryObserver discards all history self-observability observations.
+type NopHistoryObserver struct{}
+
+var _ HistoryObserver = NopHistoryObserver{}
+
+// ObserveSegmentSealed is a no-op.
+func (NopHistoryObserver) ObserveSegmentSealed(string) {}
+
+// ObserveEviction is a no-op.
+func (NopHistoryObserver) ObserveEviction(string, uint64) {}
+
+// ObserveDiskError is a no-op.
+func (NopHistoryObserver) ObserveDiskError(string) {}
+
+// ObserveSamplesDropped is a no-op.
+func (NopHistoryObserver) ObserveSamplesDropped(string, uint64) {}
+
+// QueryObserver records low-cardinality self-observability counters and
+// histograms for PromQL query endpoints. Implementations must never record raw
+// query strings, label values, or tenant identifiers.
+type QueryObserver interface {
+	ObserveQuery(endpoint, outcome string, dur time.Duration)
+}
+
+// NopQueryObserver discards all query self-observability observations.
+type NopQueryObserver struct{}
+
+var _ QueryObserver = NopQueryObserver{}
+
+// ObserveQuery is a no-op.
+func (NopQueryObserver) ObserveQuery(string, string, time.Duration) {}
+
 // HandleHealthz returns an HTTP handler serving unconditional liveness status
 // and the stamped build version. If ver is empty, version.Version is used.
 func HandleHealthz(ver string) http.HandlerFunc {

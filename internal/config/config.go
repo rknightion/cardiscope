@@ -20,26 +20,36 @@ import (
 // Fixed internal safety caps compiled into v1 rather than exposed as CLI flags.
 const (
 	// Ingest byte and wire caps.
-	MaxRequestBytes          = 8 << 20  // 8 MiB compressed HTTP request body cap
-	MaxDecodedBytes          = 32 << 20 // 32 MiB Snappy-decompressed payload cap
-	MaxInflightWrites        = 64       // global concurrent remote-write request cap
-	CompressedPoolGlobal     = 16 << 20 // 16 MiB Pool A global byte budget
-	CompressedPoolPerSession = 8 << 20  // 8 MiB Pool A per-session byte budget
-	DecodedPoolGlobal        = 48 << 20 // 48 MiB Pool B global byte budget
-	DecodedPoolPerSession    = 32 << 20 // 32 MiB Pool B per-session byte budget
-	MaxTimeSeriesPerRequest  = 20_000
-	MaxLabelPairsPerRequest  = 320_000
-	MaxLabelsPerSeries       = 128
-	MaxSymbols               = 200_000
-	MaxSymbolBytes           = 4 << 10 // 4 KiB
-	MaxSamplesPerRequest     = 100_000
-	MaxHistogramsPerRequest  = 20_000
-	MaxExemplarsPerRequest   = 20_000
-	MaxMetadataPerRequest    = 20_000
-	MaxLabelNameBytes        = 1 << 10 // 1 KiB
-	MaxLabelValueBytes       = 4 << 10 // 4 KiB
-	MaxHelpBytes             = 1024
-	MaxUnitBytes             = 128
+	MaxRequestBytes               = 8 << 20  // 8 MiB compressed HTTP request body cap
+	MaxDecodedBytes               = 32 << 20 // 32 MiB Snappy-decompressed payload cap
+	MaxInflightWrites             = 64       // global concurrent remote-write request cap
+	CompressedPoolGlobal          = 16 << 20 // 16 MiB Pool A global byte budget
+	CompressedPoolPerSession      = 8 << 20  // 8 MiB Pool A per-session byte budget
+	DecodedPoolGlobal             = 48 << 20 // 48 MiB Pool B global byte budget
+	DecodedPoolPerSession         = 32 << 20 // 32 MiB Pool B per-session byte budget
+	MaxTimeSeriesPerRequest       = 20_000
+	MaxLabelPairsPerRequest       = 320_000
+	MaxLabelsPerSeries            = 128
+	MaxSymbols                    = 200_000
+	MaxSymbolBytes                = 4 << 10 // 4 KiB
+	MaxSamplesPerRequest          = 100_000
+	MaxHistogramsPerRequest       = 20_000
+	MaxExemplarsPerRequest        = 20_000
+	MaxMetadataPerRequest         = 20_000
+	MaxLabelNameBytes             = 1 << 10 // 1 KiB
+	MaxLabelValueBytes            = 4 << 10 // 4 KiB
+	MaxHelpBytes                  = 1024
+	MaxUnitBytes                  = 128
+	MaxBatchBytes                 = 32 << 20 // 32 MiB
+	MaxHistogramBucketsPerRequest = 200_000
+	MaxHistogramSpansPerRequest   = 50_000
+	MaxCustomValuesPerRequest     = 50_000
+	MaxHistogramBucketsPerSample  = 1_024
+	MaxHistogramSpansPerSide      = 256
+	MaxCustomValuesPerSample      = 1_024
+	MaxExemplarLabels             = 32
+	MaxExemplarLabelBytes         = 512
+	MaxExemplarBytesPerRequest    = 1 << 20 // 1 MiB
 
 	// Ingest runtime mechanics.
 	IngestReadChunkBytes = 64 << 10
@@ -80,6 +90,42 @@ const (
 	LoginRateBurst         = 40
 	WriteAuthFailRateLimit = 20
 	WriteAuthFailRateBurst = 40
+
+	// History storage, spool, and eviction mechanics.
+	HistorySpoolInterval              = 2 * time.Minute
+	HistorySpoolMaxBytes        int64 = 16 << 20 // 16 MiB
+	HistoryMaxPendingSpools           = 2
+	HistoryCoalesceSpan               = 15 * time.Minute
+	HistorySubBlockMaxSeries          = 512
+	HistorySubBlockMaxBytes           = 128 << 10 // 128 KiB
+	HistoryChunkMaxSamples            = 120
+	HistoryTier1MaxLabelValues        = 256
+	HistoryTmpfsDefaultCapBytes int64 = 64 << 20 // 64 MiB
+	HistoryMaxConcurrentSeals         = 2
+	HistoryMaxOOOWindow               = 30 * time.Minute
+	HistoryMaxFutureSkew              = 10 * time.Minute
+	HistoryENOSPCBackoff              = 30 * time.Second
+
+	// M10 query safety caps.
+	MaxQueryBodyBytes                    = 64 << 10 // 64 KiB
+	MaxQueryGetBytes                     = 16 << 10 // 16 KiB
+	MaxConcurrentQueries                 = 4
+	QueryMemPoolGlobalBytes        int64 = 32 << 20 // 32 MiB
+	QueryMemPoolSessionBytes       int64 = 24 << 20 // 24 MiB
+	QueryMaxOpenFDs                      = 8
+	QueryTimeout                         = 15 * time.Second
+	QueryLookbackDelta                   = 5 * time.Minute
+	QueryMaxSamples                      = 1_000_000
+	QueryMaxHistogramBuckets             = 2_000_000
+	QueryMaxSteps                        = 1_200
+	QueryDefaultSeriesLimit              = 50
+	QueryDefaultExemplarsLimit           = 100
+	QueryMaxSeriesLimit                  = 500
+	QueryMaxCollapseFanIn                = 1_000
+	QueryMaxHistogramSeries              = 10
+	QueryMaxHistogramSteps               = 120
+	QueryMaxHistogramResponseBytes       = 8 << 20 // 8 MiB
+	HistorySeriesMaxPageBuckets          = 2_048
 )
 
 // Validation bounds for configurable settings.
@@ -103,6 +149,13 @@ const (
 	MaxSessionsCap        = 128
 	MinSessionTTL         = 15 * time.Minute
 	MaxSessionTTL         = 24 * time.Hour
+
+	DefaultHistoryRetention          = time.Hour
+	MinHistoryRetention              = 5 * time.Minute
+	MaxHistoryRetention              = 24 * time.Hour
+	DefaultHistoryMaxDiskBytes int64 = 10 << 30  // 10 GiB
+	MinHistoryMaxDiskBytes     int64 = 64 << 20  // 64 MiB
+	MaxHistoryMaxDiskBytes     int64 = 100 << 30 // 100 GiB
 )
 
 // Config holds the parsed and validated runtime configuration for cardiscope.
@@ -122,6 +175,10 @@ type Config struct {
 	AdminToken           string
 	ResolvedAdminToken   string
 	CookieSecure         bool
+	DataDir              string
+	HistoryRetention     time.Duration
+	HistoryMaxDiskBytes  int64
+	HistoryMaxDiskSet    bool
 }
 
 // Defaults returns a Config populated with built-in default values.
@@ -134,6 +191,10 @@ func Defaults() Config {
 		ActiveWindow:        DefaultActiveWindow,
 		MaxSessions:         DefaultMaxSessions,
 		DefaultSessionTTL:   DefaultSessionTTL,
+		// History stays disabled by default until M10 slice Q3 enables DefaultHistoryRetention (1h),
+		// because every merge cuts a release candidate and there is no query path until Q3.
+		HistoryRetention:    0,
+		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
 	}
 }
 
@@ -378,6 +439,12 @@ func (c *Config) validateAndResolve() error {
 	}
 	if c.DefaultSessionTTL < MinSessionTTL || c.DefaultSessionTTL > MaxSessionTTL {
 		return fmt.Errorf("invalid -default-session-ttl %v: must be between %v and %v", c.DefaultSessionTTL, MinSessionTTL, MaxSessionTTL)
+	}
+	if c.HistoryRetention != 0 && (c.HistoryRetention < MinHistoryRetention || c.HistoryRetention > MaxHistoryRetention) {
+		return fmt.Errorf("invalid -history-retention %v: must be 0 or between %v and %v", c.HistoryRetention, MinHistoryRetention, MaxHistoryRetention)
+	}
+	if c.HistoryMaxDiskBytes < MinHistoryMaxDiskBytes || c.HistoryMaxDiskBytes > MaxHistoryMaxDiskBytes {
+		return fmt.Errorf("invalid -history-max-disk-bytes %d: must be between %d and %d", c.HistoryMaxDiskBytes, MinHistoryMaxDiskBytes, MaxHistoryMaxDiskBytes)
 	}
 	return nil
 }
