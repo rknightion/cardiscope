@@ -103,10 +103,14 @@ func ParseExpositionWithOptions(
 			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_utf8"}
 		}
 
-		line := strings.TrimLeft(string(lineBytes), " \t")
-		if line == "" {
+		trimStart := 0
+		for trimStart < len(lineBytes) && (lineBytes[trimStart] == ' ' || lineBytes[trimStart] == '\t') {
+			trimStart++
+		}
+		if trimStart == len(lineBytes) {
 			continue
 		}
+		line := string(lineBytes[trimStart:])
 		if sawEOF {
 			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "trailing_content_after_eof"}
 		}
@@ -224,13 +228,14 @@ func parseExpositionComment(
 		if len(batch.Metadata) >= config.MaxMetadataPerRequest {
 			return false, &ExpositionParseError{Line: lineNum, Class: "metadata_limit_exceeded"}
 		}
-		if err := budget.charge(estBytesPerMetadata + int64(len(metricName))); err != nil {
+		clonedName := strings.Clone(metricName)
+		if err := budget.charge(estBytesPerMetadata + int64(len(clonedName))); err != nil {
 			return false, err
 		}
 		idx = len(batch.Metadata)
-		metaIndex[metricName] = idx
+		metaIndex[clonedName] = idx
 		batch.Metadata = append(batch.Metadata, pipeline.MetricMetadata{
-			FamilyName: metricName,
+			FamilyName: clonedName,
 		})
 	}
 
@@ -255,7 +260,7 @@ func parseExpositionComment(
 		if err != nil {
 			return false, err
 		}
-		truncated := truncateUTF8(helpText, config.MaxHelpBytes)
+		truncated := strings.Clone(truncateUTF8(helpText, config.MaxHelpBytes))
 		if delta := len(truncated) - len(batch.Metadata[idx].Help); delta > 0 {
 			if err := budget.charge(int64(delta)); err != nil {
 				return false, err
@@ -268,7 +273,7 @@ func parseExpositionComment(
 		if strings.ContainsAny(unitTok, " \t") {
 			return false, &ExpositionParseError{Line: lineNum, Class: "invalid_unit_line"}
 		}
-		truncated := truncateUTF8(unitTok, config.MaxUnitBytes)
+		truncated := strings.Clone(truncateUTF8(unitTok, config.MaxUnitBytes))
 		if delta := len(truncated) - len(batch.Metadata[idx].Unit); delta > 0 {
 			if err := budget.charge(int64(delta)); err != nil {
 				return false, err
@@ -359,7 +364,7 @@ func parseExpositionSampleLine(
 		return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "label_limit_exceeded"}
 	}
 
-	labels = append(labels, pipeline.LabelPair{Name: "__name__", Value: metricName})
+	labels = append(labels, pipeline.LabelPair{Name: "__name__", Value: strings.Clone(metricName)})
 	slices.SortFunc(labels, func(a, b pipeline.LabelPair) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
@@ -581,7 +586,7 @@ func parseExemplarBracedLabels(
 		if labelBytes > config.MaxExemplarLabelBytes {
 			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "exemplar_label_bytes_exceeded"}
 		}
-		labels = append(labels, pipeline.LabelPair{Name: name, Value: val})
+		labels = append(labels, pipeline.LabelPair{Name: strings.Clone(name), Value: strings.Clone(val)})
 
 		pos = skipSpacesTabs(line, valEnd)
 		if pos >= len(line) {
@@ -673,7 +678,7 @@ func parseBracedLabelsAndOptionalMetric(
 			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_value_too_long"}
 		}
 		if val != "" {
-			labels = append(labels, pipeline.LabelPair{Name: name, Value: val})
+			labels = append(labels, pipeline.LabelPair{Name: strings.Clone(name), Value: strings.Clone(val)})
 		}
 
 		pos = skipSpacesTabs(line, valEnd)

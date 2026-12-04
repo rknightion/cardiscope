@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -26,19 +27,22 @@ type DecodeOptions struct {
 	ReserveExtra  func(delta int64) error
 }
 
-// Conservative Go-heap byte estimates for structures retained on pipeline.Batch.
+// Conservative Go-heap byte estimates derived from unsafe.Sizeof for structures
+// retained on pipeline.Batch so estimates never undercount on any architecture.
 const (
-	estBytesPerSeriesRecord    int64 = 96
-	estBytesPerLabelPair       int64 = 32
-	estBytesPerMetadata        int64 = 64
-	estBytesPerFloatSample     int64 = 24
-	estBytesPerHistogramBase   int64 = 160
-	estBytesPerHistogramBucket int64 = 16
-	estBytesPerHistogramSpan   int64 = 8
-	estBytesPerHistogramSlot   int64 = 32
-	estBytesPerCustomValue     int64 = 8
-	estBytesPerExemplar        int64 = 64
-	estBytesPerExemplarSlot    int64 = 24
+	estBytesPerSeriesRecord    = int64(unsafe.Sizeof(pipeline.SeriesRecord{}))
+	estBytesPerLabelPair       = int64(unsafe.Sizeof(pipeline.LabelPair{}))
+	estBytesPerMetadata        = int64(unsafe.Sizeof(pipeline.MetricMetadata{}))
+	estBytesPerFloatSample     = int64(unsafe.Sizeof(pipeline.FloatSample{}))
+	estBytesPerHistogramSample = int64(unsafe.Sizeof(pipeline.HistogramSample{}))
+	estBytesPerIntHistogram    = int64(unsafe.Sizeof(histogram.Histogram{}))
+	estBytesPerFloatHistogram  = int64(unsafe.Sizeof(histogram.FloatHistogram{}))
+	estBytesPerHistogramSpan   = int64(unsafe.Sizeof(histogram.Span{}))
+	estBytesPerIntBucket       = max(16, int64(unsafe.Sizeof(int64(0))))
+	estBytesPerFloatBucket     = max(16, int64(unsafe.Sizeof(float64(0))))
+	estBytesPerCustomValue     = int64(unsafe.Sizeof(float64(0)))
+	estBytesPerExemplar        = max(64, int64(unsafe.Sizeof(pipeline.Exemplar{})))
+	estBytesPerExemplarSlot    = int64(unsafe.Sizeof(pipeline.Exemplar{}))
 )
 
 type batchBudget struct {
@@ -152,8 +156,8 @@ func finalizeIntHistogramSlices(h *histogram.Histogram) int64 {
 	var unused int64
 	unused += spareSliceBytes(len(h.PositiveSpans), cap(h.PositiveSpans), estBytesPerHistogramSpan)
 	unused += spareSliceBytes(len(h.NegativeSpans), cap(h.NegativeSpans), estBytesPerHistogramSpan)
-	unused += spareSliceBytes(len(h.PositiveBuckets), cap(h.PositiveBuckets), estBytesPerHistogramBucket)
-	unused += spareSliceBytes(len(h.NegativeBuckets), cap(h.NegativeBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(h.PositiveBuckets), cap(h.PositiveBuckets), estBytesPerIntBucket)
+	unused += spareSliceBytes(len(h.NegativeBuckets), cap(h.NegativeBuckets), estBytesPerIntBucket)
 	unused += spareSliceBytes(len(h.CustomValues), cap(h.CustomValues), estBytesPerCustomValue)
 	return unused
 }
@@ -177,8 +181,8 @@ func finalizeFloatHistogramSlices(fh *histogram.FloatHistogram) int64 {
 	var unused int64
 	unused += spareSliceBytes(len(fh.PositiveSpans), cap(fh.PositiveSpans), estBytesPerHistogramSpan)
 	unused += spareSliceBytes(len(fh.NegativeSpans), cap(fh.NegativeSpans), estBytesPerHistogramSpan)
-	unused += spareSliceBytes(len(fh.PositiveBuckets), cap(fh.PositiveBuckets), estBytesPerHistogramBucket)
-	unused += spareSliceBytes(len(fh.NegativeBuckets), cap(fh.NegativeBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(fh.PositiveBuckets), cap(fh.PositiveBuckets), estBytesPerFloatBucket)
+	unused += spareSliceBytes(len(fh.NegativeBuckets), cap(fh.NegativeBuckets), estBytesPerFloatBucket)
 	unused += spareSliceBytes(len(fh.CustomValues), cap(fh.CustomValues), estBytesPerCustomValue)
 	return unused
 }
@@ -214,7 +218,7 @@ func finalizeBatchRetainedSlices(batch *pipeline.Batch) int64 {
 	unused += spareSliceBytes(len(batch.Series), cap(batch.Series), estBytesPerSeriesRecord)
 	unused += spareSliceBytes(len(batch.Metadata), cap(batch.Metadata), estBytesPerMetadata)
 	unused += spareSliceBytes(len(batch.FloatSamples), cap(batch.FloatSamples), estBytesPerFloatSample)
-	unused += spareSliceBytes(len(batch.Histograms), cap(batch.Histograms), estBytesPerHistogramSlot)
+	unused += spareSliceBytes(len(batch.Histograms), cap(batch.Histograms), estBytesPerHistogramSample)
 	unused += spareSliceBytes(len(batch.Exemplars), cap(batch.Exemplars), estBytesPerExemplarSlot)
 	unused += spareSliceBytes(len(batch.ExemplarLabels), cap(batch.ExemplarLabels), estBytesPerLabelPair)
 
@@ -574,8 +578,8 @@ func decodeHistogram(hb []byte, readStartTS bool, totals *batchTotals, retain bo
 				StartTimestampMs: res.startTS,
 				Float:            fh,
 			}
-			res.estBytes = estBytesPerHistogramBase +
-				estBytesPerHistogramBucket*int64(len(posCounts)+len(negCounts)) +
+			res.estBytes = estBytesPerHistogramSample + estBytesPerFloatHistogram +
+				estBytesPerFloatBucket*int64(len(posCounts)+len(negCounts)) +
 				estBytesPerHistogramSpan*int64(len(posSpans)+len(negSpans)) +
 				estBytesPerCustomValue*int64(len(customValues))
 		}
@@ -605,8 +609,8 @@ func decodeHistogram(hb []byte, readStartTS bool, totals *batchTotals, retain bo
 			StartTimestampMs: res.startTS,
 			Int:              h,
 		}
-		res.estBytes = estBytesPerHistogramBase +
-			estBytesPerHistogramBucket*int64(len(posDeltas)+len(negDeltas)) +
+		res.estBytes = estBytesPerHistogramSample + estBytesPerIntHistogram +
+			estBytesPerIntBucket*int64(len(posDeltas)+len(negDeltas)) +
 			estBytesPerHistogramSpan*int64(len(posSpans)+len(negSpans)) +
 			estBytesPerCustomValue*int64(len(customValues))
 	}

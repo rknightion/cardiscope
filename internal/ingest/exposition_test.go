@@ -5,11 +5,13 @@ package ingest_test
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/ingest"
@@ -513,24 +515,24 @@ func TestParseExpositionWithOptionsExemplarsAndBudget(t *testing.T) {
 			t.Fatalf("ReserveExtra delta = %d, want > 0", calledDelta)
 		}
 
-		// Retained slice backing capacity: 3 lines ("m 1\nm 2\nm 3\n") charge 483 B
-		// during parsing, while 4-slot Series (1*96 B) + FloatSamples (1*24 B) retain
-		// an extra 120 B (603 B total > 500 B). Both MaxBatchBytes and ReserveExtra
-		// must enforce this final backing-capacity charge.
+		// Retained slice backing capacity: 3 lines ("m 1\nm 2\nm 3\n") charge 507 B
+		// during parsing (3 * (104 + 32 + 9 + 24)), while 4-slot Series (1*104 B) +
+		// FloatSamples (1*24 B) retain an extra 128 B (635 B total > 550 B). Both
+		// MaxBatchBytes and ReserveExtra must enforce this final backing-capacity charge.
 		threeLines := []byte("m 1\nm 2\nm 3\n")
 		if _, _, err := ingest.ParseExpositionWithOptions(threeLines, "text/plain", receivedAt, ingest.DecodeOptions{
 			RetainSamples: true,
-			MaxBatchBytes: 500,
+			MaxBatchBytes: 550,
 		}); !errors.Is(err, ingest.ErrBatchTooLarge) {
-			t.Fatalf("exposition backing-cap MaxBatchBytes=500 err = %v, want ErrBatchTooLarge", err)
+			t.Fatalf("exposition backing-cap MaxBatchBytes=550 err = %v, want ErrBatchTooLarge", err)
 		}
 
 		reserved := int64(len(threeLines))
 		if _, _, err := ingest.ParseExpositionWithOptions(threeLines, "text/plain", receivedAt, ingest.DecodeOptions{
 			RetainSamples: true,
 			ReserveExtra: func(delta int64) error {
-				// Allow mid-parse 483 B, reject final backing-capacity overage (> 500 B).
-				if reserved+delta > 500 {
+				// Allow mid-parse 507 B, reject final backing-capacity overage (> 550 B).
+				if reserved+delta > 550 {
 					return limit.ErrPoolExhausted
 				}
 				reserved += delta
@@ -566,4 +568,102 @@ func TestParseExpositionWithOptionsExemplarsAndBudget(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestParseExpositionClonesRetainedStrings(t *testing.T) {
+	receivedAt := time.Date(2026, 12, 3, 21, 30, 0, 0, time.UTC)
+
+	// Measure baseline heap BEFORE constructing the 20 MiB padded payload.
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	var batch *pipeline.Batch
+	func() {
+		pad := strings.Repeat(" ", 1<<20) // 1 MiB whitespace per line
+
+		// Build 20 x 1 MiB padded lines covering every retained string category:
+		// - 5 # HELP lines (including truncated > 1024 B help) -> FamilyName & Help
+		// - 5 # UNIT lines (including truncated > 128 B unit)  -> Unit
+		// - 5 sample lines (unquoted metric + unquoted label)  -> SeriesRecord.Labels
+		// - 5 OpenMetrics exemplar lines (unquoted ex label)   -> Batch.ExemplarLabels
+		// If ANY category aliases its 1 MiB line string, post-GC retained heap grows by >= 5 MiB.
+		var sb strings.Builder
+		for i := range 5 {
+			helpBody := "short help"
+			if i >= 3 {
+				helpBody = strings.Repeat("h", config.MaxHelpBytes+200)
+			}
+			fmt.Fprintf(&sb, "# HELP m_%d %s%s\n", i, pad, helpBody)
+		}
+		for i := range 5 {
+			unitBody := "seconds"
+			if i >= 3 {
+				unitBody = strings.Repeat("u", config.MaxUnitBytes+64)
+			}
+			fmt.Fprintf(&sb, "# UNIT m_%d %s%s\n", i, pad, unitBody)
+		}
+		for i := range 5 {
+			fmt.Fprintf(&sb, "sample_m_%d{env=\"prod\"}%s1\n", i, pad)
+		}
+		for i := range 5 {
+			fmt.Fprintf(&sb, "ex_m_%d 1 %s# {trace_id=\"t%d\"} 0.5\n", i, pad, i)
+		}
+		payload := []byte(sb.String())
+
+		var estBytes int64
+		var err error
+		batch, estBytes, err = ingest.ParseExpositionWithOptions(
+			payload,
+			"application/openmetrics-text; version=1.0.0; charset=utf-8",
+			receivedAt,
+			ingest.DecodeOptions{
+				RetainSamples: true,
+				MaxBatchBytes: 64 << 10, // cloned tokens + structs fit well under 64 KiB
+			},
+		)
+		if err != nil {
+			t.Fatalf("ParseExpositionWithOptions failed: %v", err)
+		}
+		if estBytes <= 0 || estBytes > 64<<10 {
+			t.Fatalf("estBytes = %d, want in (0, 65536]", estBytes)
+		}
+	}()
+
+	if len(batch.Metadata) != 5 || len(batch.Series) != 10 || len(batch.Exemplars) != 5 {
+		t.Fatalf("unexpected counts: meta=%d series=%d ex=%d", len(batch.Metadata), len(batch.Series), len(batch.Exemplars))
+	}
+
+	// Deterministic same-line backing-pointer non-aliasing check: if two unquoted
+	// tokens separated by a 1 MiB gap aliased the same line buffer, their
+	// unsafe.StringData addresses would sit exactly ~1 MiB apart inside that line.
+	const gap = 1 << 20
+	var exMetric, exLabel string
+	for _, lp := range batch.Series[5].Labels {
+		if lp.Name == "__name__" {
+			exMetric = lp.Value
+		}
+	}
+	exLabel = batch.ExemplarLabels[batch.Exemplars[0].LabelsOff].Name
+	p1 := uintptr(unsafe.Pointer(unsafe.StringData(exMetric)))
+	p2 := uintptr(unsafe.Pointer(unsafe.StringData(exLabel)))
+	if p2 > p1 && p2-p1 >= gap && p2-p1 < gap+256 {
+		t.Fatalf("retained metric %q and exemplar label %q alias the same 1 MiB line buffer (delta=%d)", exMetric, exLabel, p2-p1)
+	}
+
+	// Force GC while keeping only batch live; all 20 MiB of line buffers must be collected.
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(batch)
+
+	var retained int64
+	if after.HeapAlloc > before.HeapAlloc {
+		retained = int64(after.HeapAlloc - before.HeapAlloc)
+	}
+	const maxRetained = 3 << 20 // 3 MiB ceiling vs 20 MiB padded input (5 MiB per category)
+	if retained > maxRetained {
+		t.Fatalf("batch retained %d bytes on heap after GC (> %d B): retained strings are aliasing padded line buffers", retained, maxRetained)
+	}
 }

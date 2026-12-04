@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/klauspost/compress/snappy"
+	"github.com/prometheus/prometheus/model/histogram"
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/rknightion/cardiscope/internal/config"
@@ -2445,5 +2447,62 @@ func TestM9NestedSliceSpareCapacityEnforcesBudget(t *testing.T) {
 				t.Fatalf("PRW1 %s ReserveExtra cap=%d err = %v, want limit.ErrPoolExhausted", tc.name, tc.limit, err)
 			}
 		})
+	}
+}
+
+func TestM9StructSizeEstimatesMatchUnsafeSizeof(t *testing.T) {
+	checks := []struct {
+		name string
+		est  int64
+		size int64
+	}{
+		{"SeriesRecord", estBytesPerSeriesRecord, int64(unsafe.Sizeof(pipeline.SeriesRecord{}))},
+		{"LabelPair", estBytesPerLabelPair, int64(unsafe.Sizeof(pipeline.LabelPair{}))},
+		{"MetricMetadata", estBytesPerMetadata, int64(unsafe.Sizeof(pipeline.MetricMetadata{}))},
+		{"FloatSample", estBytesPerFloatSample, int64(unsafe.Sizeof(pipeline.FloatSample{}))},
+		{"HistogramSample", estBytesPerHistogramSample, int64(unsafe.Sizeof(pipeline.HistogramSample{}))},
+		{"IntHistogram", estBytesPerIntHistogram, int64(unsafe.Sizeof(histogram.Histogram{}))},
+		{"FloatHistogram", estBytesPerFloatHistogram, int64(unsafe.Sizeof(histogram.FloatHistogram{}))},
+		{"HistogramSpan", estBytesPerHistogramSpan, int64(unsafe.Sizeof(histogram.Span{}))},
+		{"IntBucket", estBytesPerIntBucket, int64(unsafe.Sizeof(int64(0)))},
+		{"FloatBucket", estBytesPerFloatBucket, int64(unsafe.Sizeof(float64(0)))},
+		{"CustomValue", estBytesPerCustomValue, int64(unsafe.Sizeof(float64(0)))},
+		{"Exemplar", estBytesPerExemplar, int64(unsafe.Sizeof(pipeline.Exemplar{}))},
+		{"ExemplarSlot", estBytesPerExemplarSlot, int64(unsafe.Sizeof(pipeline.Exemplar{}))},
+	}
+	for _, c := range checks {
+		if c.est < c.size {
+			t.Errorf("%s estimate %d < unsafe.Sizeof %d", c.name, c.est, c.size)
+		}
+	}
+
+	// Verify 1-series PRW 2.0 batch charges at least unsafe.Sizeof(SeriesRecord) + unsafe.Sizeof(LabelPair) + label string bytes.
+	rawSeries := encodePRW2Request([]string{"", "__name__", "m"}, []testPRW2Series{{
+		labelRefs: []uint32{1, 2},
+		samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+	}}, false)
+	minSeriesBytes := int64(unsafe.Sizeof(pipeline.SeriesRecord{})) +
+		int64(unsafe.Sizeof(pipeline.LabelPair{})) +
+		int64(len("__name__")+len("m"))
+	if _, err := DecodePRW2WithOptions(rawSeries, PRW2ModeNone, DecodeOptions{
+		RetainSamples: false,
+		MaxBatchBytes: minSeriesBytes - 1,
+	}); !errors.Is(err, ErrBatchTooLarge) {
+		t.Fatalf("1-series MaxBatchBytes=%d err = %v, want ErrBatchTooLarge", minSeriesBytes-1, err)
+	}
+
+	// Verify 1-histogram PRW 2.0 batch charges at least HistogramSample slot + pointed-to histogram.Histogram struct.
+	rawHist := encodePRW2Request([]string{"", "__name__", "m"}, []testPRW2Series{{
+		labelRefs:  []uint32{1, 2},
+		histograms: []testPRW2Hist{{sumBits: math.Float64bits(0), timestamp: 1000}},
+	}}, false)
+	minHistBytes := minSeriesBytes +
+		int64(unsafe.Sizeof(pipeline.HistogramSample{})) +
+		int64(unsafe.Sizeof(histogram.Histogram{}))
+	if _, err := DecodePRW2WithOptions(rawHist, PRW2ModeNone, DecodeOptions{
+		RetainSamples: true,
+		MaxBatchBytes: minHistBytes - 1,
+	}); !errors.Is(err, ErrBatchTooLarge) {
+		t.Fatalf("1-histogram MaxBatchBytes=%d err = %v, want ErrBatchTooLarge", minHistBytes-1, err)
 	}
 }
