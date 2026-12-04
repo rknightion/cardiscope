@@ -249,14 +249,14 @@ func readAndDecodeSection(
 		return nil, nil, fmt.Errorf("%w: %s crc32c mismatch", errCorruptSegment, name)
 	}
 
-	raw, decReserved, err := pool.decodeBounded(comp, maxDecoded, mem, sessionID)
+	raw, decRelease, err := pool.decodeBounded(comp, maxDecoded, mem, sessionID)
 	if mem != nil {
 		mem.Release(sessionID, compBytes)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	return raw, makeMemRelease(mem, sessionID, decReserved), nil
+	return raw, decRelease, nil
 }
 
 type binReader struct {

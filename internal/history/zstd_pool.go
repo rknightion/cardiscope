@@ -18,7 +18,13 @@ const (
 	zstdWindowSizeBytes    = 128 << 10 // 128 KiB window matching .csg sub-block target
 	zstdDecoderMaxMemBytes = 32 << 20  // 32 MiB hard decoder safety ceiling
 	zstdDecodeChunkBytes   = 32 << 10  // 32 KiB streaming read chunk
+	zstdDecodeMinGrowBytes = 4 << 10   // 4 KiB minimum multi-chunk growth capacity
 )
+
+type pooledZstdDecoder struct {
+	dec *zstd.Decoder
+	buf [zstdDecodeChunkBytes]byte
+}
 
 // zstdCodecPool pools low-memory single-threaded Zstd encoders and decoders
 // configured with a 128 KiB window so process-wide Zstd state stays well under
@@ -50,21 +56,25 @@ func (p *zstdCodecPool) putEncoder(enc *zstd.Encoder) {
 	}
 }
 
-func (p *zstdCodecPool) getDecoder() (*zstd.Decoder, error) {
+func (p *zstdCodecPool) getDecoder() (*pooledZstdDecoder, error) {
 	if v := p.decPool.Get(); v != nil {
-		return v.(*zstd.Decoder), nil
+		return v.(*pooledZstdDecoder), nil
 	}
-	return zstd.NewReader(nil,
+	dec, err := zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxWindow(zstdWindowSizeBytes),
 		zstd.WithDecoderMaxMemory(zstdDecoderMaxMemBytes),
 	)
+	if err != nil {
+		return nil, err
+	}
+	return &pooledZstdDecoder{dec: dec}, nil
 }
 
-func (p *zstdCodecPool) putDecoder(dec *zstd.Decoder) {
-	if dec != nil {
-		_ = dec.Reset(nil)
-		p.decPool.Put(dec)
+func (p *zstdCodecPool) putDecoder(pd *pooledZstdDecoder) {
+	if pd != nil {
+		_ = pd.dec.Reset(nil)
+		p.decPool.Put(pd)
 	}
 }
 
@@ -87,71 +97,90 @@ func (p *zstdCodecPool) encode(src []byte) ([]byte, error) {
 // strict maxDecoded byte cap so crafted Zstd memory bombs fail immediately
 // with errCorruptSegment without unbounded allocation.
 //
-// When mem is non-nil, decoded output bytes are reserved incrementally from
-// mem via TryAcquire for sessionID; the caller owns releasing the returned
-// byte count (on error, all bytes reserved during decode are released).
-func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.BytePool, sessionID string) ([]byte, int64, error) {
+// When mem is non-nil, buffer growth reserves the full new backing capacity
+// from mem via TryAcquire before allocating, immediately releases the replaced
+// backing capacity via ReleasePartial after copy, and returns a release callback
+// holding exact int64(cap(out)) bytes (on error, 100% of reserved bytes are
+// released).
+func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
 	if len(src) == 0 {
-		return nil, 0, fmt.Errorf("%w: empty zstd section", errCorruptSegment)
+		return nil, nil, fmt.Errorf("%w: empty zstd section", errCorruptSegment)
 	}
 	if maxDecoded < 0 {
-		return nil, 0, fmt.Errorf("%w: negative decode limit", errCorruptSegment)
+		return nil, nil, fmt.Errorf("%w: negative decode limit", errCorruptSegment)
 	}
 	if p == nil {
 		p = defaultZstdPool
 	}
 
-	dec, err := p.getDecoder()
+	pd, err := p.getDecoder()
 	if err != nil {
-		return nil, 0, fmt.Errorf("create zstd decoder: %w", err)
+		return nil, nil, fmt.Errorf("create zstd decoder: %w", err)
 	}
-	defer p.putDecoder(dec)
+	defer p.putDecoder(pd)
 
 	// bytes.NewReader does not implement klauspost's internal byter interface,
 	// ensuring Reset always uses the synchronous streaming decoder rather than
 	// DecodeAll's full-buffer shortcut.
-	if err := dec.Reset(bytes.NewReader(src)); err != nil {
-		return nil, 0, fmt.Errorf("%w: zstd reset: %w", errCorruptSegment, err)
+	if err := pd.dec.Reset(bytes.NewReader(src)); err != nil {
+		return nil, nil, fmt.Errorf("%w: zstd reset: %w", errCorruptSegment, err)
 	}
 
-	lr := io.LimitReader(dec, int64(maxDecoded)+1)
+	lr := io.LimitReader(pd.dec, int64(maxDecoded)+1)
 	var (
-		out      []byte
-		reserved int64
-		buf      [zstdDecodeChunkBytes]byte
+		out  []byte
+		held int64
 	)
 	releaseOnErr := func() {
-		if mem != nil && reserved > 0 {
-			mem.Release(sessionID, reserved)
-			reserved = 0
+		if mem != nil && held > 0 {
+			mem.Release(sessionID, held)
+			held = 0
 		}
 	}
 
 	for {
-		n, readErr := lr.Read(buf[:])
+		n, readErr := lr.Read(pd.buf[:])
 		if n > 0 {
 			nextLen := len(out) + n
 			if nextLen > maxDecoded {
 				releaseOnErr()
-				return nil, 0, fmt.Errorf("%w: zstd section exceeds %d byte limit", errCorruptSegment, maxDecoded)
+				return nil, nil, fmt.Errorf("%w: zstd section exceeds %d byte limit", errCorruptSegment, maxDecoded)
 			}
-			if mem != nil {
-				if err := mem.TryAcquire(sessionID, int64(n)); err != nil {
-					releaseOnErr()
-					return nil, 0, err
+			if nextLen > cap(out) {
+				var newCap int
+				if errors.Is(readErr, io.EOF) {
+					newCap = nextLen
+				} else {
+					newCap = min(max(cap(out)*2, nextLen, zstdDecodeMinGrowBytes), maxDecoded)
 				}
-				reserved += int64(n)
+				oldCap := int64(cap(out))
+				if mem != nil {
+					if err := mem.TryAcquire(sessionID, int64(newCap)); err != nil {
+						releaseOnErr()
+						return nil, nil, err
+					}
+					held += int64(newCap)
+				}
+				next := make([]byte, len(out), newCap)
+				copy(next, out)
+				out = next
+				if mem != nil && oldCap > 0 {
+					mem.ReleasePartial(sessionID, oldCap)
+					held -= oldCap
+				}
 			}
-			out = append(out, buf[:n]...)
+			prevLen := len(out)
+			out = out[:nextLen]
+			copy(out[prevLen:], pd.buf[:n])
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
 			releaseOnErr()
-			return nil, 0, fmt.Errorf("%w: zstd decode: %w", errCorruptSegment, readErr)
+			return nil, nil, fmt.Errorf("%w: zstd decode: %w", errCorruptSegment, readErr)
 		}
 	}
 
-	return out, reserved, nil
+	return out, makeMemRelease(mem, sessionID, held), nil
 }

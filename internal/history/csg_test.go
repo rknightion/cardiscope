@@ -2338,3 +2338,100 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		}
 	})
 }
+
+func TestZstdDecodeBoundedReservesBackingCapacity(t *testing.T) {
+	makePayload := func(size int) []byte {
+		b := make([]byte, size)
+		for i := range b {
+			b[i] = byte((i / 64) & 0xff)
+		}
+		return b
+	}
+
+	t.Run("300 KiB payload reserves grown backing capacity before allocation", func(t *testing.T) {
+		const plainSize = 300 << 10
+		plain := makePayload(plainSize)
+		comp, err := defaultZstdPool.encode(plain)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+
+		// Pool slightly above len(plain) (300 KiB + 4 KiB) cannot cover the 512 KiB
+		// grown backing array (or 256 KiB + 512 KiB transient peak), so decodeBounded
+		// must fail with a pool error before allocating and leak 0 bytes.
+		tightCap := int64(plainSize) + 4<<10
+		tightPool := limit.NewBytePool(tightCap, tightCap)
+		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool, "s-300k"); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+			t.Fatalf("decodeBounded(300KiB, tightCap=%d): err = %v, want pool error", tightCap, err)
+		}
+		if got := tightPool.GlobalUsed(); got != 0 {
+			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
+		}
+
+		roomyPool := limit.NewBytePool(4<<20, 4<<20)
+		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool, "s-300k")
+		if err != nil {
+			t.Fatalf("decodeBounded(300KiB, roomy): %v", err)
+		}
+		if cap(out) > csgMaxSectionReadBytes {
+			rel()
+			t.Fatalf("cap(out) = %d, exceeds maxDecoded %d", cap(out), csgMaxSectionReadBytes)
+		}
+		if got := roomyPool.GlobalUsed(); got != int64(cap(out)) {
+			rel()
+			t.Fatalf("roomyPool.GlobalUsed() while held = %d, want cap(out) %d (len=%d)", got, cap(out), len(out))
+		}
+		if !bytes.Equal(out, plain) {
+			rel()
+			t.Fatal("decoded 300 KiB payload mismatch")
+		}
+		rel()
+		if got := roomyPool.GlobalUsed(); got != 0 {
+			t.Fatalf("roomyPool.GlobalUsed() after release = %d, want 0", got)
+		}
+	})
+
+	t.Run("4 MiB payload clamps cap to maxDecoded and charges full backing capacity", func(t *testing.T) {
+		const plainSize = csgMaxSectionReadBytes // 4 MiB (128 x 32 KiB chunks)
+		plain := makePayload(plainSize)
+		comp, err := defaultZstdPool.encode(plain)
+		if err != nil {
+			t.Fatalf("encode(4MiB): %v", err)
+		}
+
+		// Pool equal to 4 MiB cannot cover the 2 MiB + 4 MiB = 6 MiB transient copy peak.
+		tightPool := limit.NewBytePool(plainSize, plainSize)
+		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool, "s-4m"); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+			t.Fatalf("decodeBounded(4MiB, 4MiB pool): err = %v, want pool error", err)
+		}
+		if got := tightPool.GlobalUsed(); got != 0 {
+			t.Fatalf("tightPool.GlobalUsed() after 4MiB rejection = %d, want 0", got)
+		}
+
+		roomyPool := limit.NewBytePool(16<<20, 16<<20)
+		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool, "s-4m")
+		if err != nil {
+			t.Fatalf("decodeBounded(4MiB, roomy): %v", err)
+		}
+		if len(out) != plainSize {
+			rel()
+			t.Fatalf("len(out) = %d, want %d", len(out), plainSize)
+		}
+		if cap(out) != plainSize {
+			rel()
+			t.Fatalf("cap(out) = %d, want exact maxDecoded %d (no geometric overshoot)", cap(out), plainSize)
+		}
+		if got := roomyPool.GlobalUsed(); got != int64(cap(out)) {
+			rel()
+			t.Fatalf("roomyPool.GlobalUsed() while 4MiB held = %d, want cap(out) %d", got, cap(out))
+		}
+		if !bytes.Equal(out, plain) {
+			rel()
+			t.Fatal("decoded 4 MiB payload mismatch")
+		}
+		rel()
+		if got := roomyPool.GlobalUsed(); got != 0 {
+			t.Fatalf("roomyPool.GlobalUsed() after 4MiB release = %d, want 0", got)
+		}
+	})
+}
