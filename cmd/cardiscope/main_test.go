@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1255,4 +1256,243 @@ func TestRunForeignDataDirFailsClosedBeforeBindingSocket(t *testing.T) {
 	if readErr != nil || string(gotDecoy) != "keep-me" {
 		t.Errorf("decoy file damaged or removed: content=%q err=%v", string(gotDecoy), readErr)
 	}
+}
+
+func TestRunHistoryDegradedStartupAndRuntime(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission-bit unwritable directory checks require non-root Unix")
+	}
+
+	t.Run("unwritable default temp dir degrades gracefully over HTTP", func(t *testing.T) {
+		roTmp := t.TempDir()
+		if err := os.Chmod(roTmp, 0o500); err != nil {
+			t.Fatalf("chmod roTmp 0500: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roTmp, 0o700) })
+		t.Setenv("TMPDIR", roTmp)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		addrCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		var stdout, stderr bytes.Buffer
+
+		// Omit -data-dir and -history-retention so default 1h retention hits unwritable TMPDIR.
+		go func() {
+			errCh <- runServer(
+				ctx,
+				[]string{"-listen", "127.0.0.1:0"},
+				envMap(nil),
+				&stdout,
+				&stderr,
+				func(addr string) { addrCh <- addr },
+			)
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-addrCh:
+		case err := <-errCh:
+			t.Fatalf("server exited early instead of degrading gracefully: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server to bind")
+		}
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		baseURL := "http://" + boundAddr
+
+		// 1. GET /readyz remains 200 OK.
+		readyResp, err := client.Get(baseURL + "/readyz")
+		if err != nil {
+			t.Fatalf("GET /readyz error = %v", err)
+		}
+		readyBody, _ := io.ReadAll(readyResp.Body)
+		readyResp.Body.Close()
+		if readyResp.StatusCode != http.StatusOK || !strings.Contains(string(readyBody), `"ready"`) {
+			t.Fatalf("GET /readyz = %d %s, want 200 ready", readyResp.StatusCode, string(readyBody))
+		}
+
+		// 2. POST /api/v1/write with valid PRW 2.0 batch returns 204 No Content.
+		nowMs := time.Now().UTC().UnixMilli()
+		reqWrite, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makePRW2SnappyAt("degraded_default_total", nowMs, 7)))
+		reqWrite.Header.Set("Content-Type", ingest.ContentTypePRW2)
+		reqWrite.Header.Set("Content-Encoding", "snappy")
+		respWrite, err := client.Do(reqWrite)
+		if err != nil {
+			t.Fatalf("POST /api/v1/write error = %v", err)
+		}
+		_, _ = io.Copy(io.Discard, respWrite.Body)
+		respWrite.Body.Close()
+		if respWrite.StatusCode != http.StatusNoContent || respWrite.Header.Get(ingest.HeaderSamplesWritten) != "1" {
+			t.Fatalf("POST /api/v1/write status=%d written=%q, want 204/1", respWrite.StatusCode, respWrite.Header.Get(ingest.HeaderSamplesWritten))
+		}
+
+		// 3. GET /summary reports catalogue active while history is disabled with dir_unwritable.
+		sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+		if err != nil {
+			t.Fatalf("GET /summary error = %v", err)
+		}
+		var sum api.SummaryResponse
+		if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		sumResp.Body.Close()
+		if sum.Ingest.CapturedSeries != 1 {
+			t.Errorf("CapturedSeries = %d, want 1", sum.Ingest.CapturedSeries)
+		}
+		if sum.History.Enabled || sum.History.StorageMode != "disabled" || sum.History.DegradedDiskError != "dir_unwritable" {
+			t.Errorf("summary history = %+v, want enabled=false storage_mode=disabled degraded_disk_error=dir_unwritable", sum.History)
+		}
+
+		// 4. POST /prom/api/v1/query returns 503 unavailable.
+		reqProm, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/prom/api/v1/query", strings.NewReader("query=degraded_default_total"))
+		reqProm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		respProm, err := client.Do(reqProm)
+		if err != nil {
+			t.Fatalf("POST /prom/api/v1/query error = %v", err)
+		}
+		promBody, _ := io.ReadAll(respProm.Body)
+		respProm.Body.Close()
+		if respProm.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(promBody), `"unavailable"`) {
+			t.Errorf("POST /prom/api/v1/query = %d %s, want 503 unavailable", respProm.StatusCode, string(promBody))
+		}
+
+		// 5. GET /metrics records the init disk error without leaking raw temp path.
+		metricsResp, err := client.Get(baseURL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics error = %v", err)
+		}
+		metricsBytes, _ := io.ReadAll(metricsResp.Body)
+		metricsResp.Body.Close()
+		if !strings.Contains(string(metricsBytes), `cardiscope_history_disk_errors_total{op="init"} 1`+"\n") {
+			t.Errorf("/metrics missing init disk error:\n%s", string(metricsBytes))
+		}
+		if strings.Contains(string(metricsBytes), roTmp) || strings.Contains(stderr.String(), roTmp) {
+			t.Errorf("degraded startup leaked raw filesystem path %q", roTmp)
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("server shutdown error = %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server shutdown")
+		}
+	})
+
+	t.Run("runtime spool disk error keeps ingest 204 and readyz 200", func(t *testing.T) {
+		dataDir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		addrCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		var stdout, stderr bytes.Buffer
+
+		go func() {
+			errCh <- runServer(
+				ctx,
+				[]string{"-listen", "127.0.0.1:0", "-data-dir", dataDir},
+				envMap(nil),
+				&stdout,
+				&stderr,
+				func(addr string) { addrCh <- addr },
+			)
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-addrCh:
+		case err := <-errCh:
+			t.Fatalf("server exited early: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server to bind")
+		}
+
+		// Locate the default session's scratch subdirectory and make it read-only
+		// before the first spool file is created so Record hits a runtime disk error.
+		sessionsDir := filepath.Join(dataDir, "sessions")
+		entries, err := os.ReadDir(sessionsDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("expected 1 session dir under %s, got %d (err=%v)", sessionsDir, len(entries), err)
+		}
+		sessSubdir := filepath.Join(sessionsDir, entries[0].Name())
+		if err := os.Chmod(sessSubdir, 0o500); err != nil {
+			t.Fatalf("chmod session subdir 0500: %v", err)
+		}
+		restorePerms := func() { _ = os.Chmod(sessSubdir, 0o700) }
+		t.Cleanup(restorePerms)
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		baseURL := "http://" + boundAddr
+
+		// 1. POST /api/v1/write still returns 204 No Content despite runtime spool write error.
+		nowMs := time.Now().UTC().UnixMilli()
+		reqWrite, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makePRW2SnappyAt("degraded_runtime_total", nowMs, 13)))
+		reqWrite.Header.Set("Content-Type", ingest.ContentTypePRW2)
+		reqWrite.Header.Set("Content-Encoding", "snappy")
+		respWrite, err := client.Do(reqWrite)
+		if err != nil {
+			t.Fatalf("POST /api/v1/write error = %v", err)
+		}
+		_, _ = io.Copy(io.Discard, respWrite.Body)
+		respWrite.Body.Close()
+		if respWrite.StatusCode != http.StatusNoContent || respWrite.Header.Get(ingest.HeaderSamplesWritten) != "1" {
+			t.Fatalf("POST /api/v1/write status=%d written=%q, want 204/1", respWrite.StatusCode, respWrite.Header.Get(ingest.HeaderSamplesWritten))
+		}
+
+		// 2. GET /readyz remains 200 OK.
+		readyResp, err := client.Get(baseURL + "/readyz")
+		if err != nil {
+			t.Fatalf("GET /readyz error = %v", err)
+		}
+		readyBody, _ := io.ReadAll(readyResp.Body)
+		readyResp.Body.Close()
+		if readyResp.StatusCode != http.StatusOK || !strings.Contains(string(readyBody), `"ready"`) {
+			t.Fatalf("GET /readyz = %d %s, want 200 ready", readyResp.StatusCode, string(readyBody))
+		}
+
+		// 3. Live catalogue captured the series while /metrics records the runtime disk error and dropped sample.
+		sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+		if err != nil {
+			t.Fatalf("GET /summary error = %v", err)
+		}
+		var sum api.SummaryResponse
+		if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		sumResp.Body.Close()
+		if sum.Ingest.CapturedSeries != 1 {
+			t.Errorf("CapturedSeries = %d, want 1", sum.Ingest.CapturedSeries)
+		}
+
+		metricsResp, err := client.Get(baseURL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics error = %v", err)
+		}
+		metricsBytes, _ := io.ReadAll(metricsResp.Body)
+		metricsResp.Body.Close()
+		metricsText := string(metricsBytes)
+		if !strings.Contains(metricsText, `cardiscope_history_disk_errors_total{op="seal"} 1`+"\n") {
+			t.Errorf("/metrics missing runtime seal disk error:\n%s", metricsText)
+		}
+		if !strings.Contains(metricsText, `cardiscope_history_samples_dropped_total{reason="disk_degraded"} 1`+"\n") {
+			t.Errorf("/metrics missing disk_degraded dropped sample count:\n%s", metricsText)
+		}
+
+		// Restore directory permissions before graceful shutdown so scratch wipe succeeds cleanly.
+		restorePerms()
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("server shutdown error = %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server shutdown")
+		}
+	})
 }
