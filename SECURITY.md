@@ -32,30 +32,35 @@ This is a single-maintainer open-source project. Target response times:
 
 ## Scope
 
-In scope: the `cardiscope` binary, embedded web UI, HTTP/remote-write decoders, redaction layer,
-and container image. Particularly in scope:
+In scope: the `cardiscope` binary, embedded web UI, HTTP/remote-write decoders, and container
+image. Particularly in scope:
 
 - decompression bombs, memory exhaustion, or denial-of-service bypasses on the remote-write
   endpoint;
 - cross-site scripting (XSS) or injection via untrusted metric names, help strings, or label
   values rendered in the web UI or emitted into Alloy / Adaptive Metrics configs;
 - cross-session data leaks or authentication bypasses;
-- unredacted sensitive label values leaking into logs, self-telemetry, or redacted exports.
+- raw incoming label values or credentials leaking into `cardiscope`'s own logs, self-telemetry, or
+  error responses.
 
 Out of scope: vulnerabilities in Grafana Alloy, Prometheus, Grafana Cloud, or reverse proxies
 deployed in front of `cardiscope`.
 
 ## Runtime data handling
 
-`cardiscope` receives live metric streams whose label values can contain hostnames, IP addresses,
-email addresses, user names, and device identifiers.
+`cardiscope` receives live metric streams and displays all incoming metric names, labels, and
+values as-is so operators can inspect cardinality and author exact drop rules. Treat access to a
+running workbench and any files you explicitly export accordingly.
 
 - **Ephemeral in memory by default**: received samples and cardinality state stay in memory and
   expire automatically with their session. No raw samples are written to disk by default.
 - **Bounded memory**: per-session and global memory/series caps bound resource usage on untrusted
   or runaway senders.
-- **Redaction by default**: logs, self-telemetry, and shareable exports redact sensitive values
-  by default using patterns aligned with the repository privacy sweep.
+- **Content-free self-logs and errors**: `cardiscope`'s own structured logs, self-telemetry, and
+  error responses never include raw incoming label values or credentials.
+- **Safe network defaults**: binds to loopback (`127.0.0.1:8080`) with `Host` header validation
+  when authentication is disabled, and refuses non-loopback listeners unless authentication or an
+  explicit opt-in is configured.
 - **Untrusted endpoint posture**: the remote-write endpoint enforces strict request-size limits,
   pre-allocation Snappy decoded-size checks, timeouts, and rate limits. Deploy behind a
   TLS-terminating reverse proxy when exposing outside loopback.

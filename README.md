@@ -70,10 +70,13 @@ just check       # full local and CI gate
 
 ## Security and data handling
 
-Incoming metric labels often contain hostnames, IP addresses, or user identifiers. `cardiscope`
-treats all ingested data as sensitive, stores preview state ephemerally in memory by default, and
-is designed around default-on redaction for exported snapshots, rules, and logs. See
-[`SECURITY.md`](./SECURITY.md) for vulnerability reporting and operational security boundaries.
+`cardiscope` displays incoming metric names, labels, and values as-is so you can inspect live
+traffic accurately and author exact keep, drop, and relabel rules. Preview state stays ephemeral in
+memory by default and is never written to disk unless you explicitly export rules or summaries.
+`cardiscope` binds to loopback (`127.0.0.1:8080`) with `Host` header validation by default, refuses
+unauthenticated non-loopback binds unless explicitly overridden, and keeps its own logs and error
+responses free of raw label values. See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting
+and operational security boundaries.
 
 ## Licence
 

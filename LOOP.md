@@ -9,7 +9,6 @@ guarded-paths:
   - .github/workflows/
   - .github/privacy/
   - internal/session/
-  - internal/redact/
   - internal/ingest/
 
 Issues and pull requests are public-bound: no personal data, customer names, real hostnames,

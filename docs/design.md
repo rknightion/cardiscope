@@ -16,9 +16,9 @@ Platform teams and service owners onboarding a new Prometheus exporter face a vi
 
 ### Proposed Solution
 
-`cardiscope` is a single static Go binary with an embedded web UI that acts as a Prometheus Remote-Write (PRW 2.0 and 1.0) receiver and metric preview and drop-rule workbench. A user points Grafana Alloy - or any Prometheus Remote-Write sender - at `cardiscope` with live exporter traffic before routing that exporter to a paid backend. `cardiscope` catalogues incoming active series, per-label cardinality, DPM, and ingestion anomalies in bounded process memory. Users assemble and preview keep, drop, and relabel rules, inspect projected before-and-after active series and cost-shape impact, and export formatted Grafana Alloy `prometheus.relabel` blocks (to be verified in tests and CI via `alloy fmt` and `alloy validate`), Grafana Cloud Adaptive Metrics (AM) JSON rules, and redacted Markdown change summaries.
+`cardiscope` is a single static Go binary with an embedded web UI that acts as a Prometheus Remote-Write (PRW 2.0 and 1.0) receiver and metric preview and drop-rule workbench. A user points Grafana Alloy - or any Prometheus Remote-Write sender - at `cardiscope` with live exporter traffic before routing that exporter to a paid backend. `cardiscope` catalogues incoming active series, per-label cardinality, DPM, and ingestion anomalies in bounded process memory. Users assemble and preview keep, drop, and relabel rules, inspect projected before-and-after active series and cost-shape impact, and export formatted Grafana Alloy `prometheus.relabel` blocks (to be verified in tests and CI via `alloy fmt` and `alloy validate`), Grafana Cloud Adaptive Metrics (AM) JSON rules, and Markdown change summaries.
 
-In v1, `cardiscope` is read-only and non-forwarding. Received telemetry remains in ephemeral process memory by default and is never written to disk unless the user explicitly downloads rules or summaries. Sensitive label values and metric help text are pseudonymised by default across the web UI, JSON API, and exported files.
+In v1, `cardiscope` is read-only and non-forwarding. Received telemetry remains in ephemeral process memory by default and is never written to disk unless the user explicitly downloads rules or summaries. Incoming metric names, labels, and values are shown as-is across the web UI, JSON API, and exports so operators can inspect live data accurately. Safe deployment defaults still apply: `cardiscope` refuses non-loopback listeners without authentication unless explicitly overridden, enforces loopback `Host` header validation whenever auth is disabled, isolates multi-team sessions via scoped capability tokens, and keeps its own logs and error responses free of raw label values.
 
 A fixed architectural constraint governs v1: a later release (v2) will evaluate the same rule set in flight to filter incoming batches and forward surviving series to a downstream Prometheus Remote-Write backend. To avoid redesigning core packages when v2 lands, v1 uses a single Rule Intermediate Representation (Rule IR) shared by the preview predictor and every emitter, and routes all ingestion through a five-stage pipeline (`Receiver -> Decoder -> RuleEvaluator -> Forwarder -> CatalogueRecorder`) whose evaluator runs in pass-through `ModePredictOnly` mode and whose forwarder is a no-op stub in v1.
 
@@ -35,9 +35,10 @@ A fixed architectural constraint governs v1: a later release (v2) will evaluate 
 - **G5 - Copy-ready rule emitters with explicit gap reporting:** Emit:
   1. Formatted Grafana Alloy `prometheus.relabel` blocks (and optional Grafana Cloud Fleet Management pipeline wrappers - Fleet Management is Grafana Cloud's remote configuration service for Alloy collectors), to be verified in tests and CI by `alloy fmt` and `alloy validate`.
   2. Grafana Cloud Adaptive Metrics JSON rules (`[]AggregationRule`) with an `ExpressibilityReport` detailing every rule that is exact, order-dependent, requires an explicit aggregation choice, or cannot be expressed in Adaptive Metrics.
-  3. A redacted Markdown change summary for pull requests and onboarding reviews.
-- **G6 - Privacy by default and safe deployment defaults:** Pseudonymise sensitive label values and metric help strings by default across the UI, API, and exports, scrub recognised high-confidence credential patterns on ingest, refuse non-loopback listeners without authentication unless explicitly overridden, enforce loopback `Host` header validation whenever auth is disabled, isolate multi-team sessions via scoped capability tokens, and keep received series out of process logs and disk storage.
+  3. A Markdown change summary for pull requests and onboarding reviews.
 - **G7 - Forward-compatible pipeline seam (fixed architectural constraint):** Maintain a single Rule IR and a five-stage ingest pipeline (`Receiver -> Decoder -> RuleEvaluator -> Forwarder -> CatalogueRecorder`) in v1 so v2 can enable in-flight enforcement (`ModeEnforce`) and downstream Remote-Write forwarding without redesigning the ingest, catalogue, or rule packages.
+
+*(Goal G6 was dropped per owner decision; `cardiscope` displays received metric data as-is while keeping auth, loopback `Host` guard, ephemeral in-memory storage, and content-free self-logs.)*
 
 ### Non-Goals (v1)
 
@@ -67,7 +68,7 @@ None. All v1 engineering decisions and post-v1 owner questions are settled:
    `docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated`.
 2. `cardiscope` writes the local UI URL (`http://127.0.0.1:8080`) and a copy-ready Alloy `prometheus.remote_write` snippet to `stdout`.
 3. The engineer points a local or test Alloy instance at `http://127.0.0.1:8080/api/v1/write` (Remote-Write 2.0 or 1.0).
-4. After the first scrape interval (typically 15-60 seconds), the UI stat strip refreshes automatically and displays live metric count, active series count, estimated DPM, and top cardinality drivers, with sensitive label values pseudonymised by default.
+4. After the first scrape interval (typically 15-60 seconds), the UI stat strip refreshes automatically and displays live metric count, active series count, estimated DPM, and top cardinality drivers.
 5. The engineer opens a high-cardinality metric, inspects per-label distinct counts, adds a `drop_metric` rule for unused diagnostics and a `drop_metric_label` rule for an unbounded label, and checks before-and-after active series, projected Alloy versus Adaptive Metrics cost-shape impact, and duplicate-timestamp collision warnings.
 6. The engineer switches to **Output**, copies the generated `prometheus.relabel` block or Adaptive Metrics JSON, pastes it into the pipeline repository, and stops `cardiscope`. No telemetry remains on disk.
 
@@ -76,14 +77,14 @@ None. All v1 engineering decisions and post-v1 owner questions are settled:
 1. A platform engineer deploys `cardiscope` on an internal staging host behind TLS termination with `-listen 0.0.0.0:8080 -admin-token-file /run/secrets/cardiscope-admin -cookie-secure` (or container env `CARDISCOPE_ADMIN_TOKEN`).
 2. Using the admin token (via UI login or `POST /api/v1/sessions`), the platform engineer creates two isolated sessions: `team-alpha-net` (4h TTL) and `team-beta-lb` (4h TTL). Each creation response returns two one-time secrets: an `ingest_token` (write-only for Alloy) and a `session_token` (scoped read/write workbench access for that team only).
 3. Team Alpha configures its Alloy test pipeline with HTTP Basic Auth (`username = "team-alpha-net"`, `password = <alpha-ingest-token>`) and logs into the `cardiscope` UI using `<alpha-session-token>`. Team Beta does the same with its own pair of tokens.
-4. Both teams inspect their own metrics, iterate on rules, and export Alloy blocks simultaneously. Neither team can list, read, unredact, modify, or purge the other team's session, and an `ingest_token` leaked from Alloy config cannot read metrics, toggle redaction, or view rules.
+4. Both teams inspect their own metrics, iterate on rules, and export Alloy blocks simultaneously. Neither team can list, read, modify, or purge the other team's session, and an `ingest_token` leaked from Alloy config cannot read metrics or view rules.
 5. Each session expires automatically after its TTL (or on manual purge/delete), freeing all in-memory series, strings, and login cookies.
 
 ### CUJ 3 - Rule Export and Peer Review Across Teams
 
 1. During an onboarding review, a platform engineer builds a candidate rule set against live staging metrics.
-2. In the **Rules** and **Output** views, `cardiscope` scans rule `regex`, `replacement`, `metric`, `metrics`, and `comment` fields for sensitive patterns and displays any `privacy_warnings` before export. The engineer downloads the redacted Markdown change summary (`GET /api/v1/sessions/{id}/emit/summary?download=true`) and the portable rule set (`GET /api/v1/sessions/{id}/rules?download=true` as `cardiscope-rules.v1.json`; download responses also emit `X-Cardiscope-Privacy-Warnings: <count>`).
-3. The engineer attaches the Markdown summary and `cardiscope-rules.v1.json` to a pull request. A peer reviewer without access to the staging collector can inspect the summary directly, or start a local `cardiscope` instance, paste a redacted `/metrics` sample via **Paste Exposition** (`POST /api/v1/sessions/{id}/ingest/exposition`), import `cardiscope-rules.v1.json` (`PUT /api/v1/sessions/{id}/rules`), adjust rules, and re-export the Alloy block.
+2. In the **Rules** and **Output** views, the engineer reviews the generated rules and downloads the Markdown change summary (`GET /api/v1/sessions/{id}/emit/summary?download=true`) and the portable rule set (`GET /api/v1/sessions/{id}/rules?download=true` as `cardiscope-rules.v1.json`).
+3. The engineer attaches the Markdown summary and `cardiscope-rules.v1.json` to a pull request. A peer reviewer without access to the staging collector can inspect the summary directly, or start a local `cardiscope` instance, paste a `/metrics` sample via **Paste Exposition** (`POST /api/v1/sessions/{id}/ingest/exposition`), import `cardiscope-rules.v1.json` (`PUT /api/v1/sessions/{id}/rules`), adjust rules, and re-export the Alloy block.
 
 ---
 
@@ -150,7 +151,6 @@ Milestone labels (`M1`-`M8`) referenced below are defined in [Milestone Sequence
   +-----------+------------+                  +----------------------------+
               |
               +---> internal/rules (predict + cache)
-              +---> internal/redact (egress scrub)
               +---> internal/emit (Alloy, Adaptive Metrics, Markdown)
 ```
 
@@ -190,8 +190,8 @@ type LabelPair struct {
 type MetricMetadata struct {
     FamilyName string // PRW 1.0 family name, or PRW 2.0 / exposition metric name
     Type       MetricType
-    Help       string // scrubbed then UTF-8-safely truncated to 1024 bytes
-    Unit       string // scrubbed then UTF-8-safely truncated to 128 bytes
+    Help       string // UTF-8-safely truncated to 1024 bytes
+    Unit       string // UTF-8-safely truncated to 128 bytes
 }
 
 // SeriesRecord carries compact v1 summary fields (no per-sample slice allocation).
@@ -335,7 +335,7 @@ Error responses on `/api/v1/write` use concise `text/plain; charset=utf-8` match
    - **Stale markers (`StaleNaN`):** Float samples with `math.Float64bits(v) == 0x7ff0000000000002` and histograms with `math.Float64bits(h.Sum) == 0x7ff0000000000002` set `LastIsStale = true` when they are the final observation for that series in the batch; `HasNonStale` is set `true` if any observation in the batch is non-stale.
    - **Intra-batch and cross-batch timestamps:** During Stage 2 decode, each `SeriesRecord` tracks `MinTimestampMs`, `MaxTimestampMs`, and intra-batch `OutOfOrderCount` / `DuplicateTimestampCount`. In Stage 5, `CatalogueRecorder` checks `rec.MinTimestampMs` against the series' stored `lastSampleTimestampMs` (adding 1 OOO if `<` or 1 duplicate if `==`), adds Stage 2's intra-batch counts, and updates `lastSampleTimestampMs = max(lastSampleTimestampMs, rec.MaxTimestampMs)` without double-counting multi-sample batches.
    - **Histograms and exemplars:** Counted in `HistogramsWritten` and `ExemplarsWritten`. Each native histogram observation counts as 1 data point in the DPM ring and sets `has_native_histogram = true` on the metric. Exemplar-only PRW 2.0 `TimeSeries` (allowed in `none` mode) update `lastSeenAt` on the series and count in `ExemplarsWritten`, adding `0` to the DPM ring. Full bucket spans and exemplar trace IDs are skipped during v1 decoding.
-   - **Metadata resolution:** PRW 2.0 attaches `Metadata` (`type`, `help_ref`, `unit_ref`) per `TimeSeries`. PRW 1.0 sends `WriteRequest.metadata` keyed by `metric_family_name`; `CatalogueRecorder` stores family metadata in a bounded per-session `familyMetadata` map (globally capped at `max_family_metadata_global = 25,000`, bytes charged to the unified string budget, unused entries reaped after `activeWindow`), retroactively updating existing metrics and hydrating future metrics by exact match on `__name__` first, then stripping canonical Prometheus suffixes (`_total`, `_bucket`, `_sum`, `_count`, `_created`, `_info`). Phase A `ScrubSecrets` runs on `help` and `unit` **before** UTF-8-safe byte truncation to `1024` and `128` bytes respectively.
+   - **Metadata resolution:** PRW 2.0 attaches `Metadata` (`type`, `help_ref`, `unit_ref`) per `TimeSeries`. PRW 1.0 sends `WriteRequest.metadata` keyed by `metric_family_name`; `CatalogueRecorder` stores family metadata in a bounded per-session `familyMetadata` map (globally capped at `max_family_metadata_global = 25,000`, bytes charged to the unified string budget, unused entries reaped after `activeWindow`), retroactively updating existing metrics and hydrating future metrics by exact match on `__name__` first, then stripping canonical Prometheus suffixes (`_total`, `_bucket`, `_sum`, `_count`, `_created`, `_info`). `help` and `unit` strings are UTF-8-safely truncated to `1024` and `128` bytes respectively.
 10. **Response:** On success (including when series, label-pair, label-name, string, or metric caps route excess series to HLL overflow), return `204 No Content` with exact PRW 2.0 `Written` headers (`RecordResult` includes accepted overflowed items) so upstream Alloy senders do not enter retry loops.
 
 #### Secondary Ingest: Exposition Text (`POST /api/v1/sessions/{id}/ingest/exposition`)
@@ -359,8 +359,8 @@ Exposition text ingest ships in M6 to support CUJ 3 and offline testing without 
 
 1. **Catalogue lifecycle barrier (`purgeMu` + `closed`) and acyclic leaf-lock discipline:**
    - Each `Catalogue` owns a `purgeMu sync.RWMutex` and `closed bool`. `Record`, `Sweep`, and read queries hold `purgeMu.RLock()` (checking `closed` immediately); `Purge()` and session `Close()`/`Delete()` acquire exclusive `purgeMu.Lock()` to drain all in-flight writers before clearing tables or returning exact global atomic counters. This prevents dangling IDs on `Purge()` and global-counter leaks after session deletion.
-   - **Strict lock hierarchy (`purgeMu -> seriesShard -> valueTable`):** `valueTable` is strictly a leaf lock. Readers (`Predict`, `MetricDetail`, `LabelList`, `LabelDetail`) hold `seriesShard.RLock() -> valueTable.RLock()` and copy immutable Go `string` values (and `scrubbed` flags) before unlocking, eliminating ABA slot-reuse races.
-   - **Read-first fast path on `Record()`:** Hash incoming raw `(name, value)` bytes with `hash/maphash` and probe `seriesShard.RLock() -> valueTable.RLock()` first. Because `valueTable` never stores unscrubbed Phase A secrets, an exact match on the fast path proves incoming values are already clean and active, updating timestamps and DPM without calling `SecretScrubber` or acquiring any `valueTable` write lock (>99% of steady-state traffic). Only misses (new series, `StaleNaN`, or repeat series containing a raw secret) take the slow path: check series, label-pair, metric, and label-name caps **before** interning unseen strings (routing straight to HLL overflow without mutating `valueTable` if capped).
+   - **Strict lock hierarchy (`purgeMu -> seriesShard -> valueTable`):** `valueTable` is strictly a leaf lock. Readers (`Predict`, `MetricDetail`, `LabelList`, `LabelDetail`) hold `seriesShard.RLock() -> valueTable.RLock()` and copy immutable Go `string` values before unlocking, eliminating ABA slot-reuse races.
+   - **Read-first fast path on `Record()`:** Hash incoming raw `(name, value)` bytes with `hash/maphash` and probe `seriesShard.RLock() -> valueTable.RLock()` first. An exact match on the fast path updates timestamps and DPM without acquiring any `valueTable` write lock (>99% of steady-state traffic). Only misses (new series or `StaleNaN`) take the slow path: check series, label-pair, metric, and label-name caps **before** interning unseen strings (routing straight to HLL overflow without mutating `valueTable` if capped).
 2. **Sharded series index (`16` shards per session):**
    - Each series is fingerprinted over sorted UTF-8 `(name, value)` string bytes (never internal table IDs) using Go standard-library `hash/maphash` seeded once per session via `maphash.MakeSeed()` (hardware-accelerated, keyed against hash-flooding DoS, no custom hash implementation).
    - Shard index = top 4 bits of the 64-bit hash (`hash >> 60`). Each shard has its own `sync.RWMutex` and `map[uint64][]*seriesEntry` storing compact `[]labelPairID` (`struct { labelID uint32; valueID uint32 }`, strictly `8 bytes/pair`).
@@ -370,7 +370,7 @@ Exposition text ingest ships in M6 to support CUJ 3 and offline testing without 
    - Capped globally and per session: `max_metrics_per_session = 10,000` / `max_metrics_global = 25,000`, and `max_label_names_per_session = 10,000` / `max_label_names_global = 25,000` (each with dynamic guaranteed per-session floor `min(500, global / (2 * max_sessions))`).
 4. **16-shard reference-counted label-value interner (`valueTable`):**
    - High-churn label values are partitioned across 16 independent string shards (hashed by UTF-8 value bytes so shared values deduplicate across series shards).
-   - Each interned entry tracks `refCount uint32`, `scrubbed bool` (set when Phase A secret scrubbing altered the value), and a per-shard free list of `uint32` slot IDs.
+   - Each interned entry tracks `refCount uint32` and a per-shard free list of `uint32` slot IDs.
    - When `refCount` reaches `0` (on synchronous `StaleNaN` deletion or 30-second eviction), delete the entry immediately and decrement session and global string-byte counters in O(1). Memory reclaims on deletion rather than waiting for periodic compaction, avoiding compaction-driven 2x transient heap spikes and cross-shard ID remapping.
 5. **Unified string-byte budget and coupled global/per-session hard caps:**
    - **Series budget:** `max_series_per_session = 100,000`, `max_series_global = 250,000`, `max_sessions = 32`. Dynamic guaranteed floor per session: `series_floor = min(4000, max_series_per_session, max_series_global / (2 * max_sessions))` (`3,906` slots/session at defaults; `32 * 3,906 = 124,992 <= 125,000`). Opening a session reserves `series_floor` slots from `max_series_global` (released on delete/expiry); slots above `series_floor` draw atomically from the shared global burst pool (`max_series_global - open_sessions * series_floor`), guaranteeing that at least 50% of `max_series_global` remains available for single-session bursting while no noisy team can starve other sessions.
@@ -483,7 +483,7 @@ Validation and compilation invariants (enforced before save and compile; JSON de
 
 #### Emitters (`internal/emit`)
 
-Package dependencies remain strictly unidirectional (`internal/api -> internal/emit -> internal/rules -> internal/catalogue`; `internal/emit` never imports `internal/api` or `internal/redact`):
+Package dependencies remain strictly unidirectional (`internal/api -> internal/emit -> internal/rules -> internal/catalogue`; `internal/emit` never imports `internal/api`):
 
 1. **Alloy `prometheus.relabel` emitter (`internal/emit/alloy.go` - M3):**
    - Accepts `AlloyOptions`:
@@ -507,10 +507,8 @@ Package dependencies remain strictly unidirectional (`internal/api -> internal/e
      - `info`, `stateset`, `unknown` (or `prefix`/`suffix` rules matching mixed metric types) -> omitted from emitted `[]AggregationRule` and reported as `needs_aggregation_choice` until the user selects explicit `aggregations` on that rule.
    - `aggregation_interval` and `aggregation_delay` are omitted in v1 (Grafana Cloud server defaults apply).
 3. **Markdown Change Summary emitter (`internal/emit/summary.go` - M6):**
-   - Owns decoupled `SummaryInput` and `SummaryMetricRow` structs (populated by `internal/api` from already-redacted summary and top-20 metric data) and exposes:
+   - Owns decoupled `SummaryInput` and `SummaryMetricRow` structs (populated by `internal/api` from session summary and top-20 metric data) and exposes:
      `EmitSummary(in SummaryInput, rs rules.RuleSet, alloy string, am []AggregationRule) string`.
-   - Respects the session's `redaction_mode` (strict by default; when `"off"`, prepends an explicit warning banner noting that non-secret values are unredacted while Phase A secret scrubbing remains active).
-4. **Privacy pre-check placement:** `internal/api` (M5) invokes `redact.ScanRuleLiterals(ruleset)` on `/rules` and `/emit/*` responses and attaches `privacy_warnings` (and `X-Cardiscope-Privacy-Warnings` header on `?download=true`), keeping `internal/emit` free of any M3 -> M4 dependency on `internal/redact`.
 
 ### 5. Sessions, Authentication, and Persistence (`internal/session`)
 
@@ -523,7 +521,6 @@ Every session lives strictly in process memory (`max_sessions = 32` default):
 - `CreatedAt`, `ExpiresAt time.Time` (`ExpiresAt = CreatedAt.Add(ttl)` fixed from creation; TTL default `-default-session-ttl` = `4h`, range `15m-24h`; the loopback `default` session is exempt from TTL expiry, `POST .../purge` clears its catalogue while keeping the session, and `DELETE .../default` returns `409 Conflict`)
 - `IngestTokenHash [32]byte` (SHA-256 of 16-byte `crypto/rand` base64url write-only token; always minted on `POST /api/v1/sessions`, including loopback-created named sessions; zero only on the unauthenticated `default` session)
 - `AccessTokenHash [32]byte` (SHA-256 of 16-byte `crypto/rand` base64url session-scoped workbench token; zero in unauthenticated mode)
-- `RedactionMode string` (`"strict"` default | `"off"` when permitted)
 - `IncludedDPM float64` (default `1.0`, valid range `0.01-1000.0`)
 - `Catalogue *catalogue.Catalogue`
 - `Rules rules.RuleSet` + `RulesRevision uint64` + memoised `Prediction` & `AMProjection` cache
@@ -538,8 +535,8 @@ When `-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN` is configured (minimum `32`
 | Scope | Credential | Permitted Operations | Forbidden Operations |
 | :--- | :--- | :--- | :--- |
 | **Admin** | `-admin-token-file` / `CARDISCOPE_ADMIN_TOKEN` (Bearer header or login cookie; **Bearer only** on `GET /metrics`) | List/create/delete any session; read/edit/emit/purge/ingest-exposition on any session; `GET /metrics` (Bearer only) | None |
-| **Session Access** | Per-session `session_token` returned once on `POST /api/v1/sessions` (Bearer header or login cookie) | Read, edit rules, toggle redaction (unless `-lock-redaction`), emit, paste exposition, and purge **only** `/api/v1/sessions/{id}/*` for its own `{id}`; `GET /api/v1/auth/me` | Listing/reading/editing/deleting any other session; creating or deleting sessions; `GET /metrics` |
-| **Session Ingest** | Per-session `ingest_token` returned once on `POST /api/v1/sessions` (HTTP Basic `username=<id>, password=<ingest_token>` on `POST /api/v1/write`, or Bearer on `POST /api/v1/sessions/{id}/ingest/exposition`) | Write PRW or exposition data **only** to its own `{id}` | Reading metrics/labels/rules, emitting configs, toggling redaction, purging, or accessing the UI |
+| **Session Access** | Per-session `session_token` returned once on `POST /api/v1/sessions` (Bearer header or login cookie) | Read, edit rules, emit, paste exposition, and purge **only** `/api/v1/sessions/{id}/*` for its own `{id}`; `GET /api/v1/auth/me` | Listing/reading/editing/deleting any other session; creating or deleting sessions; `GET /metrics` |
+| **Session Ingest** | Per-session `ingest_token` returned once on `POST /api/v1/sessions` (HTTP Basic `username=<id>, password=<ingest_token>` on `POST /api/v1/write`, or Bearer on `POST /api/v1/sessions/{id}/ingest/exposition`) | Write PRW or exposition data **only** to its own `{id}` | Reading metrics/labels/rules, emitting configs, purging, or accessing the UI |
 
 #### Fail-Closed Startup, Host Guard, Browser Login, Cookies, and CSRF
 
@@ -559,50 +556,14 @@ When `-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN` is configured (minimum `32`
   - **No `Authorization: Basic` on UI or management API routes:** HTTP Basic Auth is accepted strictly on `POST /api/v1/write` so cached browser Basic credentials cannot bypass CSRF protection.
 - **CSRF rule (M5+):** Every mutating `/api/v1/` endpoint (`POST`, `PUT`, `PATCH`, `DELETE`) except `POST /api/v1/write` requires either an `Authorization: Bearer <token>` header or `X-Cardiscope-CSRF: 1` (exact string `"1"`). JSON-body endpoints additionally require `Content-Type: application/json`; `POST /api/v1/sessions/{id}/ingest/exposition` accepts `text/plain` or `application/openmetrics-text`.
 - **Probe and `/metrics` auth:** `GET /healthz` and `GET /readyz` are always unauthenticated. `GET /metrics` (M7) is unauthenticated when auth is disabled and requires an Admin **Bearer token** (never a login cookie) when auth is enabled.
-- **Persistence:** None by default. Users explicitly export/import `cardiscope-rules.v1.json` via `GET/PUT /api/v1/sessions/{id}/rules` and download redacted Markdown via `GET /api/v1/sessions/{id}/emit/summary?download=true`.
+- **Persistence:** None by default. Users explicitly export/import `cardiscope-rules.v1.json` via `GET/PUT /api/v1/sessions/{id}/rules` and download Markdown summaries via `GET /api/v1/sessions/{id}/emit/summary?download=true`.
+- **Content-free self-logs:** Structured `slog` JSON logs and HTTP error responses record session IDs, counts, HTTP status codes, and timings only - never raw label values, metric values, or credentials.
 
-### 6. Runtime PII Handling and Redaction Layer (`internal/redact`)
-
-Every session derives an ephemeral 32-byte HMAC-SHA256 key (`crypto/rand`) discarded on purge or expiry. Redacted values use the format:
-
-`[redacted:<class>:<12-hex>]`
-
-where `<12-hex>` is the first 6 bytes (48 bits, 12 lowercase hex characters) of `HMAC-SHA256(sessionKey, class + ":" + canonicalRawValue)`. Canonicalisation rules for `canonicalRawValue`: lowercased and whitespace-trimmed for `email` and `host`; `netip.Addr.String()` canonical form for `ip`; raw matched substring for `secret`, `url`, and `id`. At `10,000` distinct values, 48-bit tags keep birthday collision probability below `0.00002%` while preserving referential equality across views within one session. Allowed `<class>` values: `secret`, `url`, `email`, `ip`, `host`, `id`.
-
-No egress `stringID -> redactedString` cache is used in v1: egress redaction runs on the fly over the ~20-200 strings returned per API or export call, avoiding cross-key sensitive-label bypasses (where the same value appears under both a non-sensitive key and a sensitive key in Detector 6) and eliminating cache heap overhead.
-
-#### Two-Phase Detector Split (Intern-Time Secrets versus Egress PII)
-
-1. **Exemptions (apply to Detectors 2-6 only, never to Detector 1 `secret`):** RFC 5737 documentation IP ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), loopback (`127.0.0.0/8`, `::1`, `localhost`), and RFC 2606 example domains (`example.com`, `*.example.com`, `*.example`, `*.invalid`, `*.test`).
-2. **Phase A - Detector 1 `secret` (intern-time on label values, `help`, and `unit`; always active even in `"off"` raw mode):**
-   - Runs strictly **built-in high-confidence credential patterns** so non-secret hostnames and label values remain unmodified in `valueTable` for accurate regex rule prediction and raw-mode inspection:
-     - JWT shape (`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-     - AWS access key IDs (`(?:AKIA|ASIA)[0-9A-Z]{16}`)
-     - GitHub tokens (`gh[pousr]_[A-Za-z0-9_]{36,}`)
-     - Grafana tokens (`gl(?:c|sa|p)_[A-Za-z0-9_+/=-]{20,}`)
-     - GCP API keys (`AIza[0-9A-Za-z_-]{35}`)
-     - PEM private key headers (`-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}`)
-     - URL userinfo credentials: replaces the `userinfo` segment in-place with an RFC 3986-valid unreserved HMAC pseudonym (`redacted-secret-<12-hex>@`, containing no `[` or `]` characters) rather than stripping it. This preserves distinct fingerprints for series differing only in URL credentials AND ensures Go's `net/url.Parse` succeeds in Phase B Detector 2 (converting `redacted-secret-<12-hex>@` to `[redacted:secret:<12-hex>]@` on egress after URL parsing completes).
-   - Runs on `help` and `unit` **before** UTF-8-safe byte truncation so credentials straddling the truncation boundary are never partially retained.
-   - Any interned value modified by Detector 1 sets `scrubbed = true` on its `valueTable` entry so API detail endpoints report `is_redacted: true` even when `redaction_mode == "off"`.
-3. **Phase B - Detectors 2-6 (egress-only in `"strict"` mode on label values and metric `help`):**
-   - **Detector 2 (`url`):** Detects `http://`, `https://`, `grpc://`, `ws://`, `wss://`, or `postgres://` URLs via `net/url.Parse`, replaces every query parameter value with `[redacted]` (`?a=[redacted]&b=[redacted]`), strips fragments, runs Detectors 4 (`ip`) and 5 (`host`) on the URL host component, and renders any Phase A `redacted-secret-<12-hex>@` userinfo as `[redacted:secret:<12-hex>]@` (for example, `http://10.0.1.5:8080/metrics?token=abc` becomes `http://[redacted:ip:<12-hex>]:8080/metrics?token=[redacted]`).
-   - **Detector 3 (`email`):** Matches RFC 5322-style email address substrings (`<local>@<domain>`) and replaces non-exempt matches with `[redacted:email:<12-hex>]`.
-   - **Detector 4 (`ip`):** Checks whole values via `netip.ParseAddr` (`[redacted:ip:<12-hex>]`) and `net.SplitHostPort` (preserving the port suffix: `[redacted:ip:<12-hex>]:9100`), plus a substring scanner for embedded IPv4 addresses/CIDRs (`10.0.0.0/24`) and IPv6 literals, replacing non-exempt matches inline.
-   - **Detector 5 (`host` / identifier patterns):** Runs compiled Go RE2 patterns from embedded `internal/redact/identifier-patterns.txt` (copied verbatim in M4 from the maintainer's public [`rknightion/.github`](https://github.com/rknightion/.github) repository at tag `v1.42.2`, commit `47daba3c58a92980a69a843ce966a3d3e6192ab5`, file `vended/privacy/identifier-patterns.txt`, which covers private overlay domains, workstation paths, and personal/account identifiers; UTF-8 lines, `#` comments and blank lines ignored, one RE2 pattern per line) plus a curated FQDN TLD and internal-suffix allowlist (`.com`, `.net`, `.org`, `.io`, `.dev`, `.app`, `.cloud`, `.co`, `.uk`, `.de`, `.fr`, `.eu`, `.gov`, `.edu`, `.internal`, `.local`, `.corp`, `.lan`, `.home`, `.arpa`, `.svc`, `.cluster.local`) so ordinary dotted identifiers such as `orders.api` or `v1.health` do not trigger false positives.
-   - **Detector 6 (sensitive label-key catch-all -> `id`):** If the lowercased label name matches `instance`, `host`, `hostname`, `host_name`, `node`, `k8s_node_name`, `pod`, `k8s_pod_name`, `exported_instance`, `client_ip`, `client_address`, `remote_addr`, `user`, `username`, `user_id`, `email`, `account`, `account_id`, `tenant`, `tenant_id`, `customer`, `org`, `url`, `target`, `address`, `peer`, `src`, or `dst`, and the value is not exempt and is not **wholly** a single `[redacted:...]` token (partially scrubbed strings still undergo full redaction), replaces the entire value with `[redacted:id:<12-hex>]`.
-
-Additional redaction invariants:
-
-- **Per-session raw toggle and `-lock-redaction`:** Strict redaction is on by default. Admin or Session Access callers may set `redaction_mode: "off"` via `PATCH /api/v1/sessions/{id}` (showing a persistent UI warning banner) unless the process was started with `-lock-redaction` (`403 Forbidden`). Detector 1 (`secret`) remains active in `"off"` mode.
-- **Redacted value-drop UI rule:** In Metric Detail, any top-K row with `is_redacted == true` disables the **Drop series matching value** button with explanatory text (*"Value is redacted; drop the label instead, or switch session to raw mode on an unlocked instance to filter by exact value"*). `cardiscope` never inserts a `[redacted:...]` token into a Rule IR regex and never substitutes a raw value implicitly.
-- **Rule literal scanner (`redact.ScanRuleLiterals`):** Owns `redact.RulePrivacyWarning` (`RuleID`, `Field`, `MatchedClass`). Scans every rule's `regex`, `replacement`, `metric`, `metrics`, and `comment` fields through Detectors 1-5 and returns `[]RulePrivacyWarning`. Invoked by `internal/api` (M5+).
-- **Content-free logs:** Structured `slog` JSON logs record session IDs, counts, HTTP status codes, and timings only - never raw label values, metric values, or credentials.
-- **Pattern sync verification (`TestIdentifierPatternsInSync`):** Always verifies that embedded `internal/redact/identifier-patterns.txt` is non-empty, compiles every pattern under `regexp.Compile`, and passes built-in test vectors. When `.github/privacy/identifier-patterns.txt` is also present in the checkout (after the maintainer's [`rknightion/.github`](https://github.com/rknightion/.github) `vend-sync` workflow copies shared privacy files into enrolled repositories), the test additionally asserts exact byte equality between the two files.
+*(Section 6 was removed per owner decision; `cardiscope` displays received metric data as-is while keeping authentication, loopback `Host` guard, ephemeral in-memory storage, UTF-8 metadata truncation, and content-free self-logs.)*
 
 ### 7. Versioned JSON API (`/api/v1/`) (`internal/api`)
 
-All `/api/v1/` responses use `application/json; charset=utf-8` except `204 No Content`, `POST /api/v1/write` (`text/plain; charset=utf-8` on errors), and `?download=true` downloads (each download response uses a fixed static filename and includes `X-Cardiscope-Privacy-Warnings: <count>`):
+All `/api/v1/` responses use `application/json; charset=utf-8` except `204 No Content`, `POST /api/v1/write` (`text/plain; charset=utf-8` on errors), and `?download=true` downloads (each download response uses a fixed static filename):
 
 - `GET /api/v1/sessions/{id}/rules?download=true`: `application/json; charset=utf-8`, `Content-Disposition: attachment; filename="cardiscope-rules.v1.json"`, returns **unwrapped** `RuleSet` JSON (round-tripping directly into `PUT /api/v1/sessions/{id}/rules`).
 - `GET /api/v1/sessions/{id}/emit/alloy?download=true`: `text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="relabel.alloy"`, returns raw Alloy configuration text.
@@ -640,7 +601,7 @@ Metric and label detail routes use opaque never-reused `uint64` JSON IDs (`metri
 | `POST /api/v1/auth/logout` | Any authenticated (CSRF) | M7 | Revokes and clears login cookie. Returns `204`. |
 | `GET /api/v1/sessions` | Admin | M5 (`default`) / M7 (multi) | Returns `200` `{"sessions": [SessionSummary]}`. |
 | `POST /api/v1/sessions` | Admin | M7 | Body `CreateSessionRequest` (`id` required, cannot be `"default"`; optional `ttl_seconds` default `-default-session-ttl`, `included_dpm` default `1.0`). Returns `201` `CreateSessionResponse` (`422` `ValidationErrorResponse`, `409` duplicate, `429` `limit_exceeded`). |
-| `PATCH /api/v1/sessions/{id}` | Admin or Session Access | M5 (settings) / M7 (auth) | Body `PatchSessionRequest` (pointer fields `redaction_mode`, `included_dpm`). Returns `200` `SessionSummary` (`403` if `-lock-redaction` blocks `"off"`, `422` `ValidationErrorResponse`). |
+| `PATCH /api/v1/sessions/{id}` | Admin or Session Access | M5 (settings) / M7 (auth) | Body `PatchSessionRequest` (pointer field `included_dpm`). Returns `200` `SessionSummary` (`422` `ValidationErrorResponse`). |
 | `DELETE /api/v1/sessions/{id}` | Admin | M7 | Deletes session, revokes its cookies, frees memory (`409` `conflict` on loopback `default`). Returns `204`. |
 | `POST /api/v1/sessions/{id}/purge` | Admin or Session Access | M5 | Clears catalogue, value table, and HLL overflow while keeping session, rules, and tokens. Returns `200` `{"purged": true}`. |
 | `GET /api/v1/sessions/{id}/summary` | Admin or Session Access | M5 (AM fields M6) | Returns `200` `SummaryResponse`. |
@@ -651,13 +612,13 @@ Metric and label detail routes use opaque never-reused `uint64` JSON IDs (`metri
 | `GET /api/v1/sessions/{id}/rules` | Admin or Session Access | M5 | Returns `200` `RulesResponse` (or unwrapped `RuleSet` JSON on `?download=true`). |
 | `PUT /api/v1/sessions/{id}/rules` | Admin or Session Access | M5 | Body: `RuleSet` (`<= 1 MiB`). Returns `200` `RulesPutResponse` or `422` `ValidationErrorResponse`. |
 | `POST /api/v1/sessions/{id}/rules/validate` | Admin or Session Access | M5 | Dry-run validation and prediction without mutating rules (`<= 1 MiB`). Returns `200` `RulesValidateResponse`. |
-| `GET /api/v1/sessions/{id}/emit/alloy` | Admin or Session Access | M5 | Query: `?component_label=...&forward_to=...&fleet_pipeline=true&pipeline_name=...&matcher=...&download=true` (`matcher` repeatable). Returns `200` `{"content": string, "privacy_warnings": [redact.RulePrivacyWarning]}` (or raw Alloy `text/plain` on `?download=true`). |
-| `GET /api/v1/sessions/{id}/emit/adaptive-metrics` | Admin or Session Access | M6 | Query: `?download=true`. Returns `200` `{"rules": [emit.AggregationRule], "expressibility": emit.ExpressibilityReport, "privacy_warnings": [redact.RulePrivacyWarning]}` (or unwrapped `[]emit.AggregationRule` JSON on `?download=true`). |
-| `GET /api/v1/sessions/{id}/emit/summary` | Admin or Session Access | M6 | Query: `?download=true`. Returns `200` `{"markdown": string, "privacy_warnings": [redact.RulePrivacyWarning]}` (or raw `text/markdown` on `?download=true`). |
+| `GET /api/v1/sessions/{id}/emit/alloy` | Admin or Session Access | M5 | Query: `?component_label=...&forward_to=...&fleet_pipeline=true&pipeline_name=...&matcher=...&download=true` (`matcher` repeatable). Returns `200` `{"content": string}` (or raw Alloy `text/plain` on `?download=true`). |
+| `GET /api/v1/sessions/{id}/emit/adaptive-metrics` | Admin or Session Access | M6 | Query: `?download=true`. Returns `200` `{"rules": [emit.AggregationRule], "expressibility": emit.ExpressibilityReport}` (or unwrapped `[]emit.AggregationRule` JSON on `?download=true`). |
+| `GET /api/v1/sessions/{id}/emit/summary` | Admin or Session Access | M6 | Query: `?download=true`. Returns `200` `{"markdown": string}` (or raw `text/markdown` on `?download=true`). |
 
 #### Complete Go/JSON API v1 Schemas
 
-`internal/api` references `emit.AggregationRule`, `emit.ExpressibilityReport`, `emit.RuleExpressibility`, and `redact.RulePrivacyWarning` directly (single-package ownership; no duplicated wire structs):
+`internal/api` references `emit.AggregationRule`, `emit.ExpressibilityReport`, and `emit.RuleExpressibility` directly (single-package ownership; no duplicated wire structs):
 
 ```go
 type ErrorBody struct {
@@ -681,21 +642,18 @@ type ValidationErrorResponse struct {
 }
 
 type AuthMeResponse struct {
-    AuthEnabled     bool   `json:"auth_enabled"`
-    Scope           string `json:"scope"` // "loopback" (when auth disabled) | "admin" | "session"
-    SessionID       string `json:"session_id,omitempty"`
-    RedactionLocked bool   `json:"redaction_locked"`
+    AuthEnabled bool   `json:"auth_enabled"`
+    Scope       string `json:"scope"` // "loopback" (when auth disabled) | "admin" | "session"
+    SessionID   string `json:"session_id,omitempty"`
 }
 
 type SessionSummary struct {
-    ID              string     `json:"id"`
-    RedactionMode   string     `json:"redaction_mode"` // "strict" | "off"
-    RedactionLocked bool       `json:"redaction_locked"`
-    IncludedDPM     float64    `json:"included_dpm"`
-    CreatedAt       time.Time  `json:"created_at"`
-    ExpiresAt       *time.Time `json:"expires_at"` // null for loopback default
-    CapturedSeries  int64      `json:"captured_series"`
-    MetricCount     int        `json:"metric_count"`
+    ID             string     `json:"id"`
+    IncludedDPM    float64    `json:"included_dpm"`
+    CreatedAt      time.Time  `json:"created_at"`
+    ExpiresAt      *time.Time `json:"expires_at"` // null for loopback default
+    CapturedSeries int64      `json:"captured_series"`
+    MetricCount    int        `json:"metric_count"`
 }
 
 type CreateSessionRequest struct {
@@ -711,8 +669,7 @@ type CreateSessionResponse struct {
 }
 
 type PatchSessionRequest struct {
-    RedactionMode *string  `json:"redaction_mode,omitempty"`
-    IncludedDPM   *float64 `json:"included_dpm,omitempty"`
+    IncludedDPM *float64 `json:"included_dpm,omitempty"`
 }
 
 type IngestSummary struct {
@@ -752,7 +709,6 @@ type MetricRow struct {
 type TopValue struct {
     Value       string `json:"value"`
     SeriesCount int64  `json:"series_count"`
-    IsRedacted  bool   `json:"is_redacted"`
 }
 
 type MetricLabelStat struct {
@@ -805,36 +761,26 @@ type PredictionSummary struct {
 }
 
 type RulesResponse struct {
-    RuleSet         rules.RuleSet               `json:"ruleset"`
-    Revision        uint64                      `json:"revision"`
-    PrivacyWarnings []redact.RulePrivacyWarning `json:"privacy_warnings"`
+    RuleSet  rules.RuleSet `json:"ruleset"`
+    Revision uint64        `json:"revision"`
 }
 
 type RulesPutResponse struct {
-    RuleSet         rules.RuleSet               `json:"ruleset"`
-    Revision        uint64                      `json:"revision"`
-    PrivacyWarnings []redact.RulePrivacyWarning `json:"privacy_warnings"`
-    Prediction      PredictionSummary           `json:"prediction"`
+    RuleSet    rules.RuleSet     `json:"ruleset"`
+    Revision   uint64            `json:"revision"`
+    Prediction PredictionSummary `json:"prediction"`
 }
 
 type RulesValidateResponse struct {
-    Valid           bool                        `json:"valid"`
-    FieldErrors     []FieldError                `json:"field_errors"`
-    PrivacyWarnings []redact.RulePrivacyWarning `json:"privacy_warnings"`
-    Prediction      *PredictionSummary          `json:"prediction,omitempty"`
+    Valid       bool               `json:"valid"`
+    FieldErrors []FieldError       `json:"field_errors"`
+    Prediction  *PredictionSummary `json:"prediction,omitempty"`
 }
 ```
 
-Shared types owned by `internal/emit` and `internal/redact`:
+Shared types owned by `internal/emit`:
 
 ```go
-// Owned by internal/redact:
-type RulePrivacyWarning struct {
-    RuleID       string `json:"rule_id"`
-    Field        string `json:"field"`
-    MatchedClass string `json:"matched_class"` // secret | url | email | ip | host
-}
-
 // Owned by internal/emit:
 type AggregationRule struct {
     Metric       string   `json:"metric"`
@@ -860,7 +806,7 @@ Example `SummaryResponse` (`GET /api/v1/sessions/{id}/summary`, illustrating a 3
 
 ```json
 {
-  "session": {"id": "default", "redaction_mode": "strict", "redaction_locked": false, "included_dpm": 1.0, "created_at": "2026-12-03T20:00:00Z", "expires_at": null, "captured_series": 4200, "metric_count": 38},
+  "session": {"id": "default", "included_dpm": 1.0, "created_at": "2026-12-03T20:00:00Z", "expires_at": null, "captured_series": 4200, "metric_count": 38},
   "ingest": {"active_window_seconds": 1200, "cap_reached": false, "cap_reason": "", "captured_series": 4200, "overflow_estimated_series": 0, "metric_count": 38, "estimated_dpm": 16800.0, "out_of_order_samples": 0, "duplicate_timestamp_samples": 0},
   "prediction": {
     "rules_revision": 4,
@@ -898,16 +844,16 @@ Example `SummaryResponse` (`GET /api/v1/sessions/{id}/summary`, illustrating a 3
 - **Routing and live-refresh architecture:**
   - `web.NewHandler(opts web.Options)` accepts `ListenAddr` and `AuthChecker func(*http.Request) (authenticated bool)` (computing the asset hash internally).
   - `GET /` serves the single server-rendered workbench shell (`internal/web/index.html.tmpl`) when authenticated or in unauthenticated mode, or `internal/web/login.html.tmpl` when unauthenticated in auth mode.
-  - On load, `app.js` calls `GET /api/v1/auth/me` to establish `scope`, `session_id`, and `redaction_locked`, manages the active tab (`Overview`, `Labels`, `Rules`, `Output`, `Sessions`) via URL hash state, sends `X-Cardiscope-CSRF: 1` on mutating API calls, and polls `/summary` and the active table every `5s` via `setInterval` (paused automatically when `document.hidden` is true or when the user clicks **Pause**, with a manual **Refresh** button). Polling avoids long-lived Server-Sent Events (SSE) streams conflicting with `http.Server.WriteTimeout: 30s`.
+  - On load, `app.js` calls `GET /api/v1/auth/me` to establish `scope` and `session_id`, manages the active tab (`Overview`, `Labels`, `Rules`, `Output`, `Sessions`) via URL hash state, sends `X-Cardiscope-CSRF: 1` on mutating API calls, and polls `/summary` and the active table every `5s` via `setInterval` (paused automatically when `document.hidden` is true or when the user clicks **Pause**, with a manual **Refresh** button). Polling avoids long-lived Server-Sent Events (SSE) streams conflicting with `http.Server.WriteTimeout: 30s`.
 
 #### Workbench Views
 
-1. **Overview & Metric Catalogue:** Persistent top stat strip (Active Series before -> after, Reduction %, Estimated DPM, Alloy versus Adaptive Metrics Billable Series Equivalent, Active Rules, Redaction status badge, overflow banner when `cap_reached == true`). Filterable, sortable table of metrics showing name, type badge, redacted help preview, active series, % of total, DPM, anomaly badges (OOO, duplicates, overflow, native histogram), and **Drop** / **Keep** / **Inspect** row actions. Includes a **Paste Exposition** modal (M6).
-2. **Metric Detail (drawer/panel):** Opened via `GET /api/v1/sessions/{id}/metrics/{metric_id}`. Displays full redacted help/unit, per-label exact distinct value count, top-K redacted values, **Drop label on this metric**, **"Keep only selected labels"** helper (expanding into explicit `drop_metric_label` rules), and **Drop series matching value** (enabled only when `is_redacted == false`; disabled with explanation when redacted).
+1. **Overview & Metric Catalogue:** Persistent top stat strip (Active Series before -> after, Reduction %, Estimated DPM, Alloy versus Adaptive Metrics Billable Series Equivalent, Active Rules, overflow banner when `cap_reached == true`). Filterable, sortable table of metrics showing name, type badge, help preview, active series, % of total, DPM, anomaly badges (OOO, duplicates, overflow, native histogram), and **Drop** / **Keep** / **Inspect** row actions. Includes a **Paste Exposition** modal (M6).
+2. **Metric Detail (drawer/panel):** Opened via `GET /api/v1/sessions/{id}/metrics/{metric_id}`. Displays full help/unit, per-label exact distinct value count, top-K values, **Drop label on this metric**, **"Keep only selected labels"** helper (expanding into explicit `drop_metric_label` rules), and **Drop series matching value**.
 3. **Labels View:** Cross-metric high-cardinality labels ranked by distinct value count and affected metric count, with global `drop_label` rule creation.
-4. **Rules Workbench:** Ordered list of IR rules with reorder controls, enable/disable toggle, per-rule drop and collapse impact badges, collision warning callouts, **Export / Import `cardiscope-rules.v1.json`**, and inline validation plus privacy warnings.
-5. **Output View:** Three tabs - **Alloy `prometheus.relabel`** (with Fleet Management wrapper options), **Adaptive Metrics JSON** (with `ExpressibilityReport` table and inline aggregation picker for `needs_aggregation_choice` rules, M6), and **Markdown Summary** (M6) - each with **Copy**, **Download**, and privacy warning banners.
-6. **Sessions & Settings (M7):** Session selector (Admin sees all; Session Access token sees only its own session), create/purge/delete actions, one-time token display modal on creation, `included_dpm` input, and redaction toggle (disabled when `-lock-redaction` is set).
+4. **Rules Workbench:** Ordered list of IR rules with reorder controls, enable/disable toggle, per-rule drop and collapse impact badges, collision warning callouts, **Export / Import `cardiscope-rules.v1.json`**, and inline validation.
+5. **Output View:** Three tabs - **Alloy `prometheus.relabel`** (with Fleet Management wrapper options), **Adaptive Metrics JSON** (with `ExpressibilityReport` table and inline aggregation picker for `needs_aggregation_choice` rules, M6), and **Markdown Summary** (M6) - each with **Copy** and **Download**.
+6. **Sessions & Settings (M7):** Session selector (Admin sees all; Session Access token sees only its own session), create/purge/delete actions, one-time token display modal on creation, and `included_dpm` input.
 
 ### 9. Self-Observability, Configuration, and Packaging (`internal/selfobs`, `internal/config`)
 
@@ -928,7 +874,7 @@ Example `SummaryResponse` (`GET /api/v1/sessions/{id}/summary`, illustrating a 3
 
 #### Authoritative Configuration Surface (`internal/config`)
 
-Precedence (highest to lowest): **CLI flags > flat `CARDISCOPE_*` environment variables > built-in defaults**. Using standard-library `flag.FlagSet` plus flat environment variables avoids storing secrets in a general-purpose configuration file and keeps `go.mod` free of a YAML dependency. All 14 CLI flags plus the environment-only `CARDISCOPE_ADMIN_TOKEN` setting are parsed and validated in M1 (with M1-M6 rejecting non-empty admin-token settings fail-closed until M7 enables auth); durations use `time.ParseDuration`.
+Precedence (highest to lowest): **CLI flags > flat `CARDISCOPE_*` environment variables > built-in defaults**. Using standard-library `flag.FlagSet` plus flat environment variables avoids storing secrets in a general-purpose configuration file and keeps `go.mod` free of a YAML dependency. All 13 CLI flags plus the environment-only `CARDISCOPE_ADMIN_TOKEN` setting are parsed and validated in M1 (with M1-M6 rejecting non-empty admin-token settings fail-closed until M7 enables auth); durations use `time.ParseDuration`.
 
 | CLI Flag | Environment Variable | Go Type | Default | Constraint / Active Milestone |
 | :--- | :--- | :--- | :--- | :--- |
@@ -941,7 +887,6 @@ Precedence (highest to lowest): **CLI flags > flat `CARDISCOPE_*` environment va
 | `-max-series-per-session` | `CARDISCOPE_MAX_SERIES_PER_SESSION` | `int` | `100000` | `100-500000` (M2). |
 | `-max-series-global` | `CARDISCOPE_MAX_SERIES_GLOBAL` | `int` | `250000` | `>= max-series-per-session`, `<= 1000000` (M2). |
 | `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `duration` | `20m` | `1m-2h` (M2). |
-| `-lock-redaction` | `CARDISCOPE_LOCK_REDACTION` | `bool` | `false` | Disables raw-mode toggle process-wide (M4/M5). |
 | `-max-sessions` | `CARDISCOPE_MAX_SESSIONS` | `int` | `32` | `1-128` (M7). |
 | `-default-session-ttl` | `CARDISCOPE_DEFAULT_SESSION_TTL` | `duration` | `4h` | `15m-24h` (M7). |
 | `-admin-token-file` | `CARDISCOPE_ADMIN_TOKEN_FILE` | `string` | `""` | File path holding `>= 32`-byte admin token after trimming `\r\n`; fails closed in M1-M6; conflicts with `CARDISCOPE_ADMIN_TOKEN` (M7). |
@@ -971,11 +916,11 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 | :--- | :--- | :--- |
 | T1 | Snappy decompression bomb, concurrent body buffering, or protobuf repeated-field OOM bomb on `/api/v1/write`, `/ingest/exposition`, or management JSON routes | `Content-Length` pre-check (`8 MiB`), chunked body reads under disjoint Pool A (`16 MiB`) and Pool B (`48 MiB`) byte semaphores with staged release, `snappy.DecodedLen` pre-check (`32 MiB`), incremental `protowire` decoding enforcing all repeated-field and `max_label_pairs_per_request` caps before allocation, `http.MaxBytesReader` on management JSON endpoints, and `GOMEMLIMIT=400MiB`. |
 | T2 | High-cardinality, wide-label, metadata-only, or high-churn memory exhaustion across sessions | Per-session (`100k`) and global (`250k`) two-tier series caps with dynamic floor, `max_label_pairs_global = 4,000,000`, `max_metrics_global = 25,000`, `max_label_names_global = 25,000`, `max_family_metadata_global = 25,000` with reaper eviction, `96 MiB` unified ref-counted string cap across all string categories, `purgeMu` lifecycle barrier, lazy per-label aggregation, memoised `LabelList`, and decaying `16 KiB` HLL overflow ring. |
-| T3 | PII or credentials exposed in UI, API, logs, or exported files | Default-on redaction with 48-bit ephemeral HMAC pseudonyms, Phase A intern-time built-in secret scrubbing (including RFC 3986-safe HMAC-pseudonymised URL userinfo), `help`/`unit` scrubbing before truncation, disabled value-drop buttons on redacted rows, `-lock-redaction` display/export guardrail, `ScanRuleLiterals` pre-check, opaque `metric_id`/`label_id` URLs, and content-free `slog` logging. |
+| T3 | Raw incoming label values leaking into logs, proxy access logs, error responses, or disk | Ephemeral in-memory storage (no raw samples written to disk by default), opaque `metric_id`/`label_id` URLs keeping UTF-8 metric and label names out of reverse-proxy access logs, UTF-8-safe byte truncation on `help` (`1024 B`) and `unit` (`128 B`), and content-free `slog` logging and error responses. |
 | T4 | Cross-team session data access, leaked Alloy token escalation, or cookie hijack on slug reuse | Three distinct stateless token scopes (Admin, Session Access, write-only Session Ingest), constant-time SHA-256 comparison, per-incarnation `sessionUID` cookie binding with immediate revocation, `max_auth_cookies = 1,024` with `64` reserved Admin slots, and decoupled global login and write-auth-failure rate limiters. |
 | T5 | Stored XSS via untrusted metric names, help text, or label values in the UI | Go `html/template` auto-escaping, static embedded `/assets/app.css` and `/assets/app.js` with `textContent` DOM rendering, and strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`). |
 | T6 | Regex Denial of Service (ReDoS) or Alloy River configuration injection | Go `regexp` (RE2 linear-time engine), `max_regex_length = 1,024`, `max_rules_per_session = 200`, strict `ComponentLabel` and `ForwardTo` validation, and control-character rejection/stripping on comments, pipeline names, and matchers. |
-| T7 | CSRF or loopback DNS rebinding triggering raw mode or session purge | `HttpOnly; SameSite=Strict` cookies (`-cookie-secure` for TLS), no Basic Auth on management routes, mandatory `X-Cardiscope-CSRF: 1` or `Authorization: Bearer` on all mutating `/api/v1/` routes, and strict `Host` validation active whenever auth is disabled (including `-allow-unauthenticated`). |
+| T7 | CSRF or loopback DNS rebinding triggering rule edits or session purge | `HttpOnly; SameSite=Strict` cookies (`-cookie-secure` for TLS), no Basic Auth on management routes, mandatory `X-Cardiscope-CSRF: 1` or `Authorization: Bearer` on all mutating `/api/v1/` routes, and strict `Host` validation active whenever auth is disabled (including `-allow-unauthenticated`). |
 | T8 | Unauthenticated non-loopback network exposure | Default `-listen 127.0.0.1:8080`; fail-closed startup refusing non-loopback listeners unless `-admin-token-file` / `CARDISCOPE_ADMIN_TOKEN` or explicit `-allow-unauthenticated` is set (and refusing admin-token flags in M1-M6 before auth is implemented). |
 
 ### Scalability, Accuracy, and Operational Limits
@@ -985,13 +930,13 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 - **Process restart loses all state:** Because v1 is ephemeral in memory, restarting `cardiscope` drops all active sessions, catalogues, login cookies, and unsaved rules. Operators should download `cardiscope-rules.v1.json` before stopping long review sessions.
 - **Single-scrape exposition DPM:** One-shot exposition paste cannot measure sample rate; `estimated_dpm` and `am_projected_dpm` are returned as `null` until multiple scrapes or a Remote-Write stream arrive.
 - **Upstream specification and schema drift:** Prometheus Remote-Write 2.0 is at `v2.0-rc.6`, and Grafana Cloud Adaptive Metrics rule schemas can evolve. Automated CI checks (`tools/relabeldiff` and `alloy validate` against pinned Prometheus `v0.316.0` and Alloy `v1.22.0`) detect regressions when those dependencies are bumped; Grafana Cloud Adaptive Metrics API changes require manual schema review against upstream provider releases.
-- **Redaction and `-lock-redaction` boundary:** Default-on redaction covers built-in credential shapes, URLs, emails, IPs, curated hostnames/internal suffixes, `identifier-patterns.txt`, and common sensitive label keys, but cannot detect arbitrary free-form personal text under unrecognised label keys. Furthermore, `-lock-redaction` is a display and export guardrail against accidental leakage rather than a cryptographic isolation boundary against authorised rule-engine callers (who can still test `drop_series` regexes against non-secret strings in `valueTable`; Phase A intern-time secret scrubbing prevents recovery of recognised credentials even via regex probing). Operators handling high-sensitivity telemetry should review exported rules and summaries before committing to public repositories.
+- **Full metric data visibility:** `cardiscope` displays all received metric names, labels, and values as-is in the UI, API, and explicit exports. Operators should restrict access to shared instances with authentication and review exported rules and summaries before committing them to public repositories.
 
 ---
 
 ## Testing Strategy
 
-1. **Unit and table-driven tests (`internal/*`):** Standard-library `testing` only, `-race` enabled. Cover `config` parsing and conflict/fail-closed guards, `protowire` PRW 2.0 and 1.0 wire edge cases, `stateless`/`stateless-st`, two-pool byte semaphores, `catalogue` sharding/ref-counting/fast-path/`purgeMu`/floor fairness/HLL decay/PRW 1.0 metadata backfill, `rules` validation/`^(?s:...)` relabel/prediction/caching, `redact` Phase A secret scrub/Phase B URL+egress detectors/sync, `session` token scoping/cookies/CSRF/`Host` guard/decoupled rate limiting, `api` schemas/error codes/`MaxBytesReader`/`?download=true`, `web` strict CSP/assets/templates, and `selfobs` `/healthz`/`/readyz`/`/metrics`.
+1. **Unit and table-driven tests (`internal/*`):** Standard-library `testing` only, `-race` enabled. Cover `config` parsing and conflict/fail-closed guards, `protowire` PRW 2.0 and 1.0 wire edge cases, `stateless`/`stateless-st`, two-pool byte semaphores, `catalogue` sharding/ref-counting/fast-path/`purgeMu`/floor fairness/HLL decay/PRW 1.0 metadata backfill, `rules` validation/`^(?s:...)` relabel/prediction/caching, `session` token scoping/cookies/CSRF/`Host` guard/decoupled rate limiting, `api` schemas/error codes/`MaxBytesReader`/`?download=true`, `web` strict CSP/assets/templates, and `selfobs` `/healthz`/`/readyz`/`/metrics`.
 2. **Differential verification (`tools/relabeldiff`):** Separate Go module importing `github.com/prometheus/prometheus v0.316.0` (`model/relabel`, `prompb`, `prompb/io/prometheus/write/v2`) and `github.com/prometheus/common v0.74.0` (`expfmt`), with `replace github.com/rknightion/cardiscope => ../..`. Verifies:
    - Identical surviving labels and drop verdicts between `internal/rules` and upstream `model/relabel` across 10,000+ deterministic and seeded random cases (including multiline values exercising `(?s:...)`).
    - Identical v1-decoded `pipeline.Batch` fields (labels, float sample counts and timestamps, stale markers, metadata, start timestamps, and histogram/exemplar counts) between `internal/ingest` `protowire` decoders and upstream marshalled PRW 2.0 and 1.0 structs.
@@ -999,7 +944,7 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 
    Wired explicitly into `just tools-check` and `.github/workflows/ci.yml` (root `./...` does not descend into nested Go modules).
 3. **Emitter validation against Alloy CLI (`internal/emit/alloy_test.go`):** Golden tests verify exact byte-for-byte `alloy fmt` formatting and execute `alloy validate` on a synthetic harness using pinned Alloy `v1.22.0`. Under `CI=true` or `CARDISCOPE_REQUIRE_ALLOY=1`, a missing `alloy` binary fails the test rather than skipping.
-4. **Fuzz testing (`internal/ingest/fuzz_test.go`, `internal/redact/fuzz_test.go`):** Native Go fuzz targets (`FuzzDecodePRW2`, `FuzzDecodePRW1`, `FuzzParseExposition`, `FuzzRedactValue`) with checked-in seed corpora exercised during `just check` and bounded 15s local runs via `just fuzz`.
+4. **Fuzz testing (`internal/ingest/fuzz_test.go`):** Native Go fuzz targets (`FuzzDecodePRW2`, `FuzzDecodePRW1`, `FuzzParseExposition`) with checked-in seed corpora exercised during `just check` and bounded 15s local runs via `just fuzz`.
 5. **Live Alloy end-to-end test (`test/e2e/alloy_e2e_test.go`, build tag `//go:build e2e`):** Builds `./cmd/cardiscope` into `t.TempDir()`, spawns a local mock `/metrics` server, `cardiscope`, and a Grafana Alloy `v1.22.0` process configured with `prometheus.scrape` -> `prometheus.remote_write` (tested in both PRW 2.0 and 1.0 modes), applies rules via `/api/v1/`, reloads Alloy with the emitted `prometheus.relabel` block, and verifies that surviving active series match `cardiscope`'s prediction.
 6. **Memory, prediction latency, and ingest throughput suite (`internal/rules/budget_test.go`, `internal/ingest/bench_test.go`, build tag `//go:build loadbudget`):** Runs without `-race` via `just bench-load`. `TestBudget100k` asserts post-GC `runtime.MemStats.HeapInuse < 100 MiB` and p95 prediction latency `< 250 ms` on `100,000` standard-shape series (plus adversarial `128`-label, `10,000`-metric, and `catalogue.LabelList` polling heap checks). `BenchmarkPredict100k` and `BenchmarkIngestPRW2` report allocation and throughput metrics against the Non-Functional Requirements (NFR) target of `>= 50,000 samples/sec` (verified from benchmark output rather than as a failing CI gate). Container RSS under `250,000` global series is verified manually in a `512 MiB` container soak run before tagging v1.0.0.
 
@@ -1084,7 +1029,7 @@ Deferred explicitly to post-v1 issues (`needs-triage`):
 2. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding (`#14`):** Implement `ModeEnforce` in `internal/rules` and a downstream PRW 2.0 and 1.0 `RemoteWriteForwarder` behind `internal/pipeline.Forwarder` (extending `SeriesRecord` with full sample, histogram, and exemplar fields for lossless re-encoding) so `cardiscope` can act as an inline filter proxy during onboarding cutovers.
 3. **Active `/metrics` URL Scraper (SSRF-Hardened):** Pull-mode scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
 4. **Dedicated Visual Design Pass and Self-Hosted `.woff2` Fonts:** Bundle Hanken Grotesk and JetBrains Mono `.woff2` assets via `go:embed` (adding `font-src 'self'` to CSP) and perform a dedicated console polish pass.
-5. **Cardinality-Preserving Redacted Offline Catalogue Snapshots:** Weighted, cardinality-preserving redacted catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
+5. **Offline Catalogue Snapshots:** Weighted, cardinality-preserving catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
 6. **Per-Metric Stratified Overflow Sampling:** Add bounded per-metric overflow HLL sketches or soft per-metric caps if operators encounter single-metric floods starving discovery of smaller metrics inside a session.
 7. **Optional YAML Config File and OTLP/HTTP Self-Telemetry:** Add `-config` YAML loading or OTLP/HTTP metric push if operator feedback requests them beyond CLI flags, env vars, and `/metrics` scraping.
 8. **Additional Emitters:** OpenTelemetry Collector `filter`/`transform` processor emitter and Terraform `grafana_adaptive_metrics_rule` HCL emitter.
@@ -1106,18 +1051,18 @@ The repository `main` branch contains a compiling Go 1.27.4 scaffold (zero exter
 
 ### Milestone Sequence and Thinnest Vertical Slice
 
-Implementation is divided into **8 sequential one-PR milestones (M1-M8)**. Each milestone must compile, pass `just check`, and uphold fail-closed security invariants with no dependency on later milestones. **M1-M5** form the thinnest privacy-safe end-to-end vertical slice for local loopback preview (ingest -> bounded catalogue -> Rule IR and Alloy emitter -> default-on PII redaction -> API and embedded UI).
+Implementation is divided into **7 sequential one-PR milestones (M1-M3, M5-M8; M4 was dropped per owner decision)**. Each milestone must compile, pass `just check`, and uphold fail-closed security invariants with no dependency on later milestones. **M1-M3 and M5** form the thinnest end-to-end vertical slice for local loopback preview (ingest -> bounded catalogue -> Rule IR and Alloy emitter -> API and embedded UI).
 
 | Milestone | Scope | Exit Gate & Required Checks |
 | :--- | :--- | :--- |
 | **M1** | Config (`internal/config`), 5-stage pipeline interface (`internal/pipeline`), readiness gate and `Observer` hook (`internal/selfobs`), exported `web.SecurityHeaders` and probe extraction (`internal/web`), loopback `Host` guard (`internal/session/hostguard.go`), `LOOP.md` `guarded-paths` update, streaming `protowire` PRW 2.0 and 1.0 receiver (`internal/ingest`), fail-closed startup checks, and router/drain wiring (`cmd/cardiscope`) | `just check` (targeted packages: `CGO_ENABLED=1 go test -race ./internal/config ./internal/pipeline ./internal/selfobs ./internal/ingest ./internal/session ./internal/web ./cmd/cardiscope`) must verify PRW 2.0 and 1.0 negotiation, `415`, `Written` headers, two-pool byte semaphores, `protowire` allocation-bomb rejection, `503` draining, `403` `Host` guard, and non-loopback / premature admin-token refusal. |
 | **M2** | Bounded sharded cardinality engine (`internal/catalogue`): `maphash` 16-shard index, `purgeMu` barrier, leaf-locked 16-shard ref-counted `valueTable` with read-first fast path, monotonic never-reused `uint32` `metric_id`/`label_id`, dynamic floors and unified string/label-pair/label-name/metric/family-metadata caps, four-bucket decaying HLL overflow ring, lazy per-label stats and memoised `LabelList`, PRW 1.0 `familyMetadata` backfill, `ReceivedAt` eviction, `lastSampleTimestampMs` anomalies, synchronous `StaleNaN`, clamped DPM ring | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/catalogue`) must verify cap enforcement, cross-session floor fairness, immediate zero-refcount reclamation, `purgeMu` concurrency safety, HLL decay, lazy exact top-K, `LabelList` caching, and PRW 1.0 suffix metadata backfill. |
 | **M3** | Rule IR, validator, pure-Go 5-action `^(?s:...)` relabel engine, single-pass predictor and cache (`internal/rules`), Alloy `prometheus.relabel` emitter (`internal/emit/alloy.go`), differential module (`tools/relabeldiff`), `just tools-check`, `LOOP.md` fmt fix, and pinned Alloy `v1.22.0` in CI | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/rules`) must verify validation, merged `keep_metrics`, `*string` replacement/separator, `$` escaping, and Alloy cost-shape calculations; `just tools-check` must verify 10,000+ differential `model/relabel` cases and PRW 2.0 and 1.0 decode parity; `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -race ./internal/emit/...` must verify `alloy fmt`, `alloy validate`, and `ForwardTo` injection rejection. |
-| **M4** | Runtime PII redaction layer (`internal/redact`): embedded `identifier-patterns.txt` copied from `rknightion/.github` `v1.42.2`, Phase A intern-time built-in secret scrub (RFC 3986-safe HMAC URL userinfo, `scrubbed` bit), Phase B egress detectors (URL, email, whole and substring IP, curated host TLD/internal suffixes and `identifier-patterns.txt`, sensitive label keys), 12-character hex HMAC pseudonyms, `help` redaction, `ScanRuleLiterals` | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/redact`) must verify all six detector classes (Phase A secret plus Phase B URL, email, IP, host, and sensitive key), RFC 5737/loopback exemptions, Phase A -> Phase B URL round-trip parsing, `ScanRuleLiterals`, and `TestIdentifierPatternsInSync`. |
-| **M5** | Default-session store with 30-second catalogue sweep and CSRF middleware (`internal/session`), core JSON API v1 (`internal/api`: read, rules, preview, Alloy emit, purge, `GET /api/v1/auth/me`, `ScanRuleLiterals`, `-lock-redaction` `403`, `?download=true`), embedded Web UI (`internal/web`: static `/assets/app.css` and `/assets/app.js` with content-hash `?v=`, CSP without `'unsafe-inline'`, 5 workbench views, 5s polling, disabled value-drop on redacted rows), and M5 `SessionResolver`/`SecretScrubber` wiring (**Thinnest vertical slice complete**) | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/session ./internal/api ./internal/web ./cmd/cardiscope`) must verify full local PRW -> catalogue -> rules -> Alloy flow, opaque `metric_id`/`label_id` UTF-8 `/` routing, CSRF enforcement, `-lock-redaction` `403`, exact strict CSP header, and default-on PII redaction on API responses. |
+| **M4** | *(Dropped per owner decision)* | Removed; `cardiscope` displays received metric data as-is without runtime redaction. |
+| **M5** | Default-session store with 30-second catalogue sweep and CSRF middleware (`internal/session`), core JSON API v1 (`internal/api`: read, rules, preview, Alloy emit, purge, `GET /api/v1/auth/me`, `?download=true`), embedded Web UI (`internal/web`: static `/assets/app.css` and `/assets/app.js` with content-hash `?v=`, CSP without `'unsafe-inline'`, 5 workbench views, 5s polling), and M5 `SessionResolver` wiring (**Thinnest vertical slice complete**) | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/session ./internal/api ./internal/web ./cmd/cardiscope`) must verify full local PRW -> catalogue -> rules -> Alloy flow, opaque `metric_id`/`label_id` UTF-8 `/` routing, CSRF enforcement, and exact strict CSP header. |
 | **M6** | Adaptive Metrics (AM) emitter and AM cost-shape projection (`internal/emit/adaptive.go`), Markdown summary emitter (`internal/emit/summary.go` with decoupled `SummaryInput`), exposition text parser (`internal/ingest/exposition.go` and `expfmt` parity in `tools/relabeldiff`), and API/UI wiring for `/ingest/exposition`, `/emit/adaptive-metrics`, `/emit/summary`, and AM fields in `SummaryResponse` | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/emit ./internal/ingest ./internal/api ./internal/web ./cmd/cardiscope`) must verify AM rule merging, order-dependent and specificity-overlap warnings, `SUMMARY` `sum:counter`, histogram `le` warnings, exposition parsing and CSRF checks, `null` DPM on one-shot pastes, and AM projections; `just tools-check` must verify `expfmt` differential parity. |
 | **M7** | Multi-session CRUD and TTL expiry, three-scope stateless capability auth, `sessionUID`-bound cookie login/logout with reserved Admin quota, decoupled global login/write-fail rate limiters and per-session rate limiters (`internal/session`), standard-library `/metrics` exposition (`internal/selfobs/metrics.go`), `-admin-token-file` and `CARDISCOPE_ADMIN_TOKEN` enforcement (`internal/config`, `cmd/cardiscope`, `Dockerfile` comments), and UI Login and Sessions views | `just check` (targeted: `CGO_ENABLED=1 go test -race ./internal/config ./internal/session ./internal/selfobs ./internal/api ./internal/web ./cmd/cardiscope`) must verify cross-session isolation, ingest-token privilege boundaries, Basic Auth rejection on management routes, CSRF enforcement, cookie revocation, `-admin-token-file` fail-closed startup, and `/metrics` Bearer auth. |
-| **M8** | Live Alloy E2E suite (`test/e2e/alloy_e2e_test.go`, `//go:build e2e`), Go fuzz targets and seed corpora (`internal/ingest/fuzz_test.go`, `internal/redact/fuzz_test.go`), `//go:build loadbudget` memory/latency/throughput suite (`internal/rules/budget_test.go`, `internal/ingest/bench_test.go`), `just fuzz` and `just bench-load`, and public-safe Alloy examples (`examples/alloy-remote-write-v2.alloy`, `examples/alloy-remote-write-v1.alloy`, `examples/fleet-management-pipeline.alloy`) | `just check` (runs checked-in fuzz seed corpora); `just tools-check`; `just fuzz` (local pre-merge check); `just bench-load` (must pass `TestBudget100k` `< 100 MiB` heap and `< 250 ms` p95 prediction without `-race`, and report `BenchmarkIngestPRW2`); `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -tags=e2e -race ./test/e2e/...` (must verify emitted `prometheus.relabel` blocks match `internal/rules` keep/drop predictions under live Alloy PRW 2.0 and 1.0). |
+| **M8** | Live Alloy E2E suite (`test/e2e/alloy_e2e_test.go`, `//go:build e2e`), Go fuzz targets and seed corpora (`internal/ingest/fuzz_test.go`), `//go:build loadbudget` memory/latency/throughput suite (`internal/rules/budget_test.go`, `internal/ingest/bench_test.go`), `just fuzz` and `just bench-load`, and public-safe Alloy examples (`examples/alloy-remote-write-v2.alloy`, `examples/alloy-remote-write-v1.alloy`, `examples/fleet-management-pipeline.alloy`) | `just check` (runs checked-in fuzz seed corpora); `just tools-check`; `just fuzz` (local pre-merge check); `just bench-load` (must pass `TestBudget100k` `< 100 MiB` heap and `< 250 ms` p95 prediction without `-race`, and report `BenchmarkIngestPRW2`); `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -tags=e2e -race ./test/e2e/...` (must verify emitted `prometheus.relabel` blocks match `internal/rules` keep/drop predictions under live Alloy PRW 2.0 and 1.0). |
 
 ### Target Files to Create / Modify
 
@@ -1128,20 +1073,19 @@ Every repository-relative file path (and generated fuzz corpus directory) is lis
 - `go.sum` (`Create` - M1): generated checksums for the two approved modules.
 - `.gitignore` (`Modify` - M1, M3, M8): remove unused `!proto/`, `!proto/**`, and `!config.example.yaml` in M1; add `!tools/`, `!tools/**` in M3; add `!test/`, `!test/**` in M8.
 - `Dockerfile` (`Modify` - M1, M7): retain `CMD ["-listen", "0.0.0.0:8080"]` (which fails closed unless `-allow-unauthenticated` or an admin token is configured); document `GOMEMLIMIT=400MiB` and `-allow-unauthenticated` in comments in M1 and add `CARDISCOPE_ADMIN_TOKEN` container usage in M7.
-- `LOOP.md` (`Modify` - M1, M3): update `guarded-paths` from `internal/auth/` to `internal/session/` in M1; replace `alloy fmt -t` with `alloy fmt` diff check in M3.
+- `LOOP.md` (`Modify` - M1, M3): update `guarded-paths` from `internal/auth/` to `internal/session/` in M1 (removing `internal/redact/` when M4 was dropped); replace `alloy fmt -t` with `alloy fmt` diff check in M3.
 - `justfile` (`Modify` - M3, M8):
   - M3: add `tools-check` (`cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...`).
-  - M8: add `bench-load` (`go test -tags=loadbudget -v -run TestBudget100k -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2' -benchmem ./internal/rules ./internal/ingest`) and `fuzz` running the four single-target commands sequentially:
+  - M8: add `bench-load` (`go test -tags=loadbudget -v -run TestBudget100k -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2' -benchmem ./internal/rules ./internal/ingest`) and `fuzz` running the three single-target commands sequentially:
     `go test -run=^$ -fuzz=^FuzzDecodePRW2$ -fuzztime=15s ./internal/ingest`,
-    `go test -run=^$ -fuzz=^FuzzDecodePRW1$ -fuzztime=15s ./internal/ingest`,
-    `go test -run=^$ -fuzz=^FuzzParseExposition$ -fuzztime=15s ./internal/ingest`, and
-    `go test -run=^$ -fuzz=^FuzzRedactValue$ -fuzztime=15s ./internal/redact`.
+    `go test -run=^$ -fuzz=^FuzzDecodePRW1$ -fuzztime=15s ./internal/ingest`, and
+    `go test -run=^$ -fuzz=^FuzzParseExposition$ -fuzztime=15s ./internal/ingest`.
 - `.github/workflows/ci.yml` (`Modify` - M3, M8):
   - M3: inside the existing `check` job, **before** `just check </dev/null`, install pinned Grafana Alloy `v1.22.0` from `https://github.com/grafana/alloy/releases/download/v1.22.0/alloy-linux-amd64.zip` verified against SHA-256 `62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9`, place `alloy` on `PATH`, export `CARDISCOPE_REQUIRE_ALLOY=1`, and add a `just tools-check </dev/null` step.
   - M8: inside the existing `check` job (already aggregated by `ci-success`), add `just bench-load </dev/null` and `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -tags=e2e -race ./test/e2e/...` steps.
 
 #### 2. Configuration (`internal/config` - M1, M7)
-- `internal/config/config.go` (`Create` - M1, `Modify` - M7): `Config` struct with all 14 CLI flags, flat `CARDISCOPE_*` env bindings (including env-only `CARDISCOPE_ADMIN_TOKEN`), and fixed internal safety constants, `Parse(args, getenv)`, `IsLoopbackHost`, and startup validation (M1 rejects non-loopback without `-allow-unauthenticated` and fails closed if `-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN` is non-empty; M7 enables `>= 32`-byte trimmed token loading and mutual-exclusion conflict errors).
+- `internal/config/config.go` (`Create` - M1, `Modify` - M7): `Config` struct with all 13 CLI flags, flat `CARDISCOPE_*` env bindings (including env-only `CARDISCOPE_ADMIN_TOKEN`), and fixed internal safety constants, `Parse(args, getenv)`, `IsLoopbackHost`, and startup validation (M1 rejects non-loopback without `-allow-unauthenticated` and fails closed if `-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN` is non-empty; M7 enables `>= 32`-byte trimmed token loading and mutual-exclusion conflict errors).
 - `internal/config/config_test.go` (`Create` - M1, `Modify` - M7): test flag > env > default precedence, invalid ranges/durations, loopback detection (accepts `127.0.0.1`, `::1`, `localhost`; rejects empty host and non-loopback hosts), fail-closed non-loopback and premature admin-token rejection (M1), and M7 token file trimming/length/conflict errors.
 
 #### 3. Pipeline Seam (`internal/pipeline` - M1)
@@ -1161,7 +1105,7 @@ Every repository-relative file path (and generated fuzz corpus directory) is lis
 - `internal/ingest/bench_test.go` (`Create` - M8, `//go:build loadbudget`): `BenchmarkIngestPRW2` reporting PRW 2.0 decode and ingest throughput (`samples/s`) against the `>= 50,000 samples/sec` NFR target.
 
 #### 5. Cardinality Engine (`internal/catalogue` - M2)
-- `internal/catalogue/valuetable.go` (`Create` - M2): leaf-locked 16-shard reference-counted label-value interner with `scrubbed` flag, dynamic per-session string-byte floor and `96 MiB` global cap (shared with structural names and `familyMetadata`), O(1) zero-refcount deletion, and optional `SecretScrubber` hook (wired in M5).
+- `internal/catalogue/valuetable.go` (`Create` - M2): leaf-locked 16-shard reference-counted label-value interner with dynamic per-session string-byte floor and `96 MiB` global cap (shared with structural names and `familyMetadata`), and O(1) zero-refcount deletion.
 - `internal/catalogue/hll.go` (`Create` - M2): pure-Go dense 12-bit HLL (`4,096` registers) and four-bucket decaying overflow ring (`activeWindow / 4` per bucket, `16 KiB` per session).
 - `internal/catalogue/catalogue.go` (`Create` - M2): `purgeMu` lifecycle barrier, read-first fast path on `Record`, 16-shard `maphash` series index, monotonic never-reused `uint32` `metric_id`/`label_id` maps with eviction and caps (`max_metrics_global = 25,000`, `max_label_names_global = 25,000`), two-tier atomic global series budget with dynamic floor, `max_label_pairs_global = 4,000,000`, bounded PRW 1.0 `familyMetadata` backfill (`max_family_metadata_global = 25,000`), `Record(ctx, eval, fwd)`, synchronous `StaleNaN` deletion, `Sweep(now)`, `Purge()`, `Close()`, lazy `MetricDetail` / `LabelDetail`, and generation-memoised `LabelList`.
 - `internal/catalogue/catalogue_test.go` (`Create` - M2): test sharded `-race` writes/reads, `purgeMu` safety under concurrent `Purge()`/`Close()`, dynamic series/string/metric/label-name floor fairness, `max_label_pairs_global`, immediate zero-refcount reclamation, HLL decay across custom `-active-window`, lazy exact counts after eviction, `StaleNaN` delete and reinsert (plus stale-only unseen series no-op), intra-batch and cross-batch out-of-order and duplicate millisecond timestamps, PRW 1.0 metadata-only backfill, and clamped DPM warm-up.
@@ -1186,42 +1130,35 @@ Every repository-relative file path (and generated fuzz corpus directory) is lis
 - `internal/emit/adaptive.go` (`Create` - M6): owns `AggregationRule`, `RuleExpressibility`, `ExpressibilityReport`, `AMProjection`, and `EmitAdaptiveMetrics(rs, cat, includedDPM)` with rule merging, shadowing, order-dependent and specificity-overlap warnings, `SUMMARY` `sum:counter` / `needs_aggregation_choice` quantiles, histogram `le` warning, and `1.0`-DPM AM cost-shape calculations.
 - `internal/emit/adaptive_test.go` (`Create` - M6) and `internal/emit/testdata/adaptive_basic.golden` (`Create` - M6): test merging, shadowing, order-dependent and overlap warnings, all metric types, and AM cost-shape calculations.
 - `internal/emit/summary.go` (`Create` - M6): owns `SummaryInput` and `SummaryMetricRow` (zero dependency on `internal/api`) and exposes `EmitSummary(in SummaryInput, rs rules.RuleSet, alloy string, am []AggregationRule) string`.
-- `internal/emit/summary_test.go` (`Create` - M6) and `internal/emit/testdata/summary_basic.golden` (`Create` - M6): verify Markdown sections, redaction-mode warning banner, and redacted output.
+- `internal/emit/summary_test.go` (`Create` - M6) and `internal/emit/testdata/summary_basic.golden` (`Create` - M6): verify Markdown sections and summary output.
 
-#### 9. Runtime PII Redaction (`internal/redact` - M4, M8)
-- `internal/redact/identifier-patterns.txt` (`Create` - M4): copied verbatim from `rknightion/.github` `v1.42.2` (`47daba3c58a92980a69a843ce966a3d3e6192ab5`) `vended/privacy/identifier-patterns.txt`.
-- `internal/redact/redact.go` (`Create` - M4): owns `RulePrivacyWarning`, Phase A built-in `ScrubSecrets` (JWT, AWS, GitHub, Grafana, GCP, PEM, RFC 3986-safe `redacted-secret-<12-hex>@` URL userinfo before truncation), Phase B egress classifiers (URL with `net/url.Parse`, email, whole and substring IP, curated host TLD/internal suffixes and embedded `identifier-patterns.txt`, sensitive label keys skipping only wholly redacted tokens), 12-character hex HMAC pseudonymiser with `canonicalRawValue`, `RedactHelp`, and `ScanRuleLiterals`.
-- `internal/redact/redact_test.go` (`Create` - M4): test all six detector classes, exemptions, `ip:port`, Phase A URL userinfo round-tripping through Phase B `net/url.Parse`, `ScanRuleLiterals`, and `TestIdentifierPatternsInSync`.
-- `internal/redact/fuzz_test.go` (`Create` - M8): `FuzzRedactValue`.
-- `internal/redact/testdata/fuzz/**` (`Create` - M8, generated corpus directory): seed corpus for redaction fuzzer.
-
-#### 10. Sessions, Scoped Auth, CSRF, Host Guard, and Rate Limiting (`internal/session` - M1, M5, M7)
+#### 9. Sessions, Scoped Auth, CSRF, Host Guard, and Rate Limiting (`internal/session` - M1, M5, M7)
 - `internal/session/hostguard.go` (`Create` - M1): loopback DNS-rebinding `Host` header validation middleware (enforced whenever auth is disabled, exempting only `GET /healthz` and `GET /readyz`, returning `403 Forbidden`).
-- `internal/session/store.go` (`Create` - M5, `Modify` - M7): ephemeral session store (`default` session wired with M4 `ScrubSecrets` and 30-second catalogue sweep goroutine `Start(ctx)`/`Close()` in M5; multi-session CRUD with `sessionUID`, fixed `ExpiresAt` TTL expiry, atomic dynamic floors, and per-session token-bucket rate limiter in M7).
+- `internal/session/store.go` (`Create` - M5, `Modify` - M7): ephemeral session store (`default` session with 30-second catalogue sweep goroutine `Start(ctx)`/`Close()` in M5; multi-session CRUD with `sessionUID`, fixed `ExpiresAt` TTL expiry, atomic dynamic floors, and per-session token-bucket rate limiter in M7).
 - `internal/session/csrf.go` (`Create` - M5): CSRF middleware (`Authorization: Bearer` or `X-Cardiscope-CSRF: 1` on all mutating `/api/v1/` routes except `/api/v1/write`).
 - `internal/session/auth.go` (`Create` - M7): three-scope constant-time SHA-256 token verification, `sessionUID`-bound `HttpOnly; SameSite=Strict` cookie state (`max_auth_cookies = 1,024` with `64` reserved Admin slots and oldest-Session-Access eviction, `8h` Admin TTL, `-cookie-secure`, immediate session-delete revocation), decoupled global login (`20 req/s`) and write-auth-fail (`20 req/s`) rate limiters, and Admin Bearer-only guard for `/metrics`.
 - `internal/session/session_test.go` (`Create` - M1, `Modify` - M5, M7): test `Host` guard and `/healthz`/`/readyz` exemption (M1); `default` session, 30-second sweep, and CSRF middleware across `POST`/`PUT`/`PATCH`/`DELETE` including a synthetic `text/plain` route (M5); and cross-session isolation, ingest-token privilege boundary, Basic Auth rejection on management routes, cookie revocation and Admin slot reservation, and decoupled `429` rate limiters (M7).
 
-#### 11. Versioned JSON API (`internal/api` - M5, M6, M7)
-- `internal/api/api.go` (`Create` - M5, `Modify` - M6, M7): `/api/v1/` HTTP handlers implementing all endpoints, Go/JSON schemas, `http.MaxBytesReader` caps, and `?download=true` + `X-Cardiscope-Privacy-Warnings` contracts in [Section 7](#7-versioned-json-api-apiv1-internalapi), invoking `internal/redact` (label values, help text, `ScanRuleLiterals`), sharing `ingest` Pool A semaphore and pipeline for `/ingest/exposition` (M6), wiring `internal/emit/adaptive.go` and `summary.go` via `emit.SummaryInput` (M6), and owning `/api/v1/auth/*` and `/api/v1/sessions` handlers backed by `internal/session` (M7).
-- `internal/api/api_test.go` (`Create` - M5, `Modify` - M6, M7): test every endpoint schema, `ErrorResponse` and `ValidationErrorResponse` taxonomy, `413` body limits, opaque `metric_id`/`label_id` with UTF-8 `/` names, pagination/sorting, `-lock-redaction` `403`, `?download=true` unwrapped envelopes and filenames, default-on PII redaction, M6 exposition upload CSRF and parsing, and M7 auth endpoints.
+#### 10. Versioned JSON API (`internal/api` - M5, M6, M7)
+- `internal/api/api.go` (`Create` - M5, `Modify` - M6, M7): `/api/v1/` HTTP handlers implementing all endpoints, Go/JSON schemas, `http.MaxBytesReader` caps, and `?download=true` contracts in [Section 7](#7-versioned-json-api-apiv1-internalapi), sharing `ingest` Pool A semaphore and pipeline for `/ingest/exposition` (M6), wiring `internal/emit/adaptive.go` and `summary.go` via `emit.SummaryInput` (M6), and owning `/api/v1/auth/*` and `/api/v1/sessions` handlers backed by `internal/session` (M7).
+- `internal/api/api_test.go` (`Create` - M5, `Modify` - M6, M7): test every endpoint schema, `ErrorResponse` and `ValidationErrorResponse` taxonomy, `413` body limits, opaque `metric_id`/`label_id` with UTF-8 `/` names, pagination/sorting, `?download=true` unwrapped envelopes and filenames, M6 exposition upload CSRF and parsing, and M7 auth endpoints.
 
-#### 12. Embedded Web UI (`internal/web` - M1, M5, M6, M7)
+#### 11. Embedded Web UI (`internal/web` - M1, M5, M6, M7)
 - `internal/web/web.go` (`Modify` - M1, M5, M7): M1 extracts `/healthz` and `/readyz` registration to `internal/selfobs` and exports `SecurityHeaders` (preserving scaffold CSP until M5); M5 updates `SecurityHeaders` to the strict CSP without `'unsafe-inline'`, embeds `assets/app.css` and `assets/app.js` with internally computed startup SHA-256 asset hash, and introduces `NewHandler(opts Options)`; M7 embeds `login.html.tmpl` and gates `GET /` on `AuthChecker`.
 - `internal/web/index.html.tmpl` (`Modify` - M5, M6, M7): replace inline `<style>`/`<script>` with `/assets/app.css?v=...` and `/assets/app.js?v=...` references and implement the 5-tab workbench shell.
 - `internal/web/login.html.tmpl` (`Create` - M7): static token login view (zero session data).
 - `internal/web/assets/app.css` (`Create` - M5, `Modify` - M6, M7): extracted `--t2o-*` design tokens and workbench styles (extended for M6 exposition modal/AM table and M7 login/sessions views).
-- `internal/web/assets/app.js` (`Create` - M5, `Modify` - M6, M7): plain JavaScript for `GET /api/v1/auth/me` bootstrap, tab navigation, 5s visibility-aware polling, rule workbench, disabled value-drop on redacted rows, copy/download, Paste Exposition and AM/Summary tabs (M6), and login/logout and Sessions view (M7).
+- `internal/web/assets/app.js` (`Create` - M5, `Modify` - M6, M7): plain JavaScript for `GET /api/v1/auth/me` bootstrap, tab navigation, 5s visibility-aware polling, rule workbench, copy/download, Paste Exposition and AM/Summary tabs (M6), and login/logout and Sessions view (M7).
 - `internal/web/web_test.go` (`Modify` - M1, M5, M7): M1 removes moved `/healthz`/`/readyz` assertions (tested in `selfobs_test.go`) and tests `SecurityHeaders`; M5 asserts exact strict CSP header (including `img-src 'self' data:` and `connect-src 'self'`, without `'unsafe-inline'`), static assets, and content-hash query; M7 tests unauthenticated login view versus authenticated workbench view.
 
-#### 13. Self-Observability and Entrypoint (`internal/selfobs`, `cmd/cardiscope` - M1, M5, M6, M7)
+#### 12. Self-Observability and Entrypoint (`internal/selfobs`, `cmd/cardiscope` - M1, M5, M6, M7)
 - `internal/selfobs/probes.go` (`Create` - M1): `Readiness` (`atomic.Bool`), `Observer` interface (`NopObserver`), `HandleHealthz`, `HandleReadyz`.
 - `internal/selfobs/metrics.go` (`Create` - M7): standard-library Prometheus text formatter implementing `Observer` and `HandleMetrics` for the 7 `cardiscope_*` metrics plus `go_memstats_heap_inuse_bytes`, `go_memstats_alloc_bytes`, and `go_goroutines`.
 - `internal/selfobs/selfobs_test.go` (`Create` - M1, `Modify` - M7): test `200 -> 503` readiness transition and valid Prometheus text exposition on `/metrics`.
-- `cmd/cardiscope/main.go` (`Modify` - M1, M5, M6, M7): own top-level `http.ServeMux` wrapped outermost with `web.SecurityHeaders`, then `session.HostGuard` (when auth is disabled); mount `/healthz`, `/readyz`, `/api/v1/write`, and `/` in M1; wire `internal/session.Store` (starting 30s sweep and `ScrubSecrets`), CSRF middleware, `internal/api`, and `/assets/*` in M5; wire exposition Pool A semaphore and pipeline in M6; wire `internal/session` auth, `/metrics`, and `selfobs.Metrics` observer in M7; preserve `-version`, print local URL and Alloy snippet to `stdout` on loopback startup, and implement `-shutdown-drain-delay` before `srv.Shutdown`.
+- `cmd/cardiscope/main.go` (`Modify` - M1, M5, M6, M7): own top-level `http.ServeMux` wrapped outermost with `web.SecurityHeaders`, then `session.HostGuard` (when auth is disabled); mount `/healthz`, `/readyz`, `/api/v1/write`, and `/` in M1; wire `internal/session.Store` (starting 30s sweep), CSRF middleware, `internal/api`, and `/assets/*` in M5; wire exposition Pool A semaphore and pipeline in M6; wire `internal/session` auth, `/metrics`, and `selfobs.Metrics` observer in M7; preserve `-version`, print local URL and Alloy snippet to `stdout` on loopback startup, and implement `-shutdown-drain-delay` before `srv.Shutdown`.
 - `cmd/cardiscope/main_test.go` (`Modify` - M1, M5, M6, M7): test `-version`, loopback startup banner, fail-closed non-loopback and premature admin-token exit, `Host` guard `403` with security headers, `503` drain transition, and end-to-end HTTP wiring.
 
-#### 14. End-to-End Tests and Public-Safe Examples (`test/e2e`, `examples` - M8)
+#### 13. End-to-End Tests and Public-Safe Examples (`test/e2e`, `examples` - M8)
 - `test/e2e/alloy_e2e_test.go` (`Create` - M8, `//go:build e2e`): builds `./cmd/cardiscope` into `t.TempDir()` and runs live Grafana Alloy `v1.22.0` -> `cardiscope` PRW 2.0 and 1.0 E2E tests verifying that emitted `prometheus.relabel` blocks match `internal/rules` keep/drop predictions under live Alloy.
 - `examples/alloy-remote-write-v2.alloy` (`Create` - M8): RFC 5737 / `example.com` Alloy PRW 2.0 sender config.
 - `examples/alloy-remote-write-v1.alloy` (`Create` - M8): RFC 5737 / `example.com` Alloy PRW 1.0 sender config.
@@ -1236,5 +1173,5 @@ Run these checks before merging each applicable milestone PR (stdin from `/dev/n
 3. **Differential verification gate (M3+):** `just tools-check </dev/null` (runs `CGO_ENABLED=1 go test -race ./...` inside `tools/relabeldiff`, verifying `model/relabel`, PRW 2.0 and PRW 1.0 decode parity against upstream `prompb` protobuf types, and M6 `expfmt` parity).
 4. **Alloy emitter and live E2E gates (M3+, M8):** `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -race ./internal/emit/...` (M3+; requires `alloy` `v1.22.0` on `PATH` locally; CI installs it from a SHA-256-verified archive) and `CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -tags=e2e -race ./test/e2e/...` (M8).
 5. **Memory and prediction latency gate plus reported throughput benchmark (M8):** `just bench-load </dev/null` (runs `//go:build loadbudget` without `-race`: `TestBudget100k` fails if `HeapInuse >= 100 MiB` or p95 prediction `>= 250 ms`; `BenchmarkPredict100k` and `BenchmarkIngestPRW2` report allocation and throughput metrics for manual verification against the `>= 50,000 samples/sec` NFR target).
-6. **Fuzzing check (M8):** `just fuzz </dev/null` (local pre-merge check running the four bounded 15s single-target fuzz invocations; CI runs the checked-in regression seed corpora on every `just check`).
+6. **Fuzzing check (M8):** `just fuzz </dev/null` (local pre-merge check running the three bounded 15s single-target fuzz invocations; CI runs the checked-in regression seed corpora on every `just check`).
 7. **Privacy and secret hygiene (every PR):** `.github/workflows/privacy-sweep.yml` runs on every pull request in CI. Before pushing, run `python3 .github/privacy/sweep --staged` when `.github/privacy/sweep` is present in the checkout (after `vend-sync` enrolment), and run `gitleaks git` locally (requires `gitleaks` on `PATH`).

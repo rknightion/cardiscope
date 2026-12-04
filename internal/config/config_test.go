@@ -47,9 +47,6 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.ActiveWindow != 20*time.Minute {
 		t.Errorf("ActiveWindow = %v, want 20m", cfg.ActiveWindow)
 	}
-	if cfg.LockRedaction {
-		t.Error("LockRedaction = true, want false")
-	}
 	if cfg.MaxSessions != 32 {
 		t.Errorf("MaxSessions = %d, want 32", cfg.MaxSessions)
 	}
@@ -77,7 +74,6 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 		"CARDISCOPE_MAX_SERIES_PER_SESSION": "5000",
 		"CARDISCOPE_MAX_SERIES_GLOBAL":      "10000",
 		"CARDISCOPE_ACTIVE_WINDOW":          "10m",
-		"CARDISCOPE_LOCK_REDACTION":         "true",
 		"CARDISCOPE_MAX_SESSIONS":           "8",
 		"CARDISCOPE_DEFAULT_SESSION_TTL":    "2h",
 		"CARDISCOPE_COOKIE_SECURE":          "true",
@@ -100,7 +96,7 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 	if fromEnv.MaxSeriesPerSession != 5000 || fromEnv.MaxSeriesGlobal != 10000 {
 		t.Errorf("env series caps = %d/%d", fromEnv.MaxSeriesPerSession, fromEnv.MaxSeriesGlobal)
 	}
-	if fromEnv.ActiveWindow != 10*time.Minute || !fromEnv.LockRedaction || fromEnv.MaxSessions != 8 || fromEnv.DefaultSessionTTL != 2*time.Hour || !fromEnv.CookieSecure {
+	if fromEnv.ActiveWindow != 10*time.Minute || fromEnv.MaxSessions != 8 || fromEnv.DefaultSessionTTL != 2*time.Hour || !fromEnv.CookieSecure {
 		t.Errorf("unexpected env fields: %+v", fromEnv)
 	}
 
@@ -114,7 +110,6 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 		"-max-series-per-session", "200",
 		"-max-series-global", "400",
 		"-active-window", "30m",
-		"-lock-redaction=false",
 		"-max-sessions", "4",
 		"-default-session-ttl", "1h",
 		"-cookie-secure=false",
@@ -135,7 +130,7 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 	if fromFlags.MaxSeriesPerSession != 200 || fromFlags.MaxSeriesGlobal != 400 || fromFlags.ActiveWindow != 30*time.Minute {
 		t.Errorf("flags did not override series/window: %+v", fromFlags)
 	}
-	if fromFlags.LockRedaction || fromFlags.MaxSessions != 4 || fromFlags.DefaultSessionTTL != time.Hour || fromFlags.CookieSecure {
+	if fromFlags.MaxSessions != 4 || fromFlags.DefaultSessionTTL != time.Hour || fromFlags.CookieSecure {
 		t.Errorf("flags did not override remaining fields: %+v", fromFlags)
 	}
 }
@@ -252,7 +247,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{"max-sessions too high", []string{"-max-sessions", "129"}, nil},
 		{"default-session-ttl too short", []string{"-default-session-ttl", "14m"}, nil},
 		{"default-session-ttl too long", []string{"-default-session-ttl", "25h"}, nil},
-		{"bad env bool", nil, map[string]string{"CARDISCOPE_LOCK_REDACTION": "maybe"}},
+		{"bad env bool", nil, map[string]string{"CARDISCOPE_COOKIE_SECURE": "maybe"}},
 		{"bad env int", nil, map[string]string{"CARDISCOPE_MAX_SESSIONS": "twelve"}},
 		{"bad env duration", nil, map[string]string{"CARDISCOPE_ACTIVE_WINDOW": "soon"}},
 		{"positional argument", []string{"extra-arg"}, nil},

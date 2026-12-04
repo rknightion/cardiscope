@@ -108,10 +108,10 @@ The task surface is `justfile`. Run `just` with stdin from `/dev/null`.
 - **UI**: server-rendered Go `html/template` embedded via `go:embed`, following the m7kni design
   system v2 console family (petrol accent, light default honouring `prefers-color-scheme`, dark
   mode toggle, semantic status colour paired with shape and word, AA contrast in both themes).
-- **Privacy by default**: incoming label values can carry sensitive data (hostnames, IP addresses,
-  user names, emails). Keep received data ephemeral in memory by default, never write raw samples
-  to disk unless explicitly exported, and redact sensitive values by default on any output leaving
-  the process.
+- **Ephemeral data handling**: received metric data stays ephemeral in memory by default and is
+  never written to disk unless explicitly exported. Incoming metric names, labels, and values are
+  shown as-is in the workbench and exports, while `cardiscope`'s own logs, self-telemetry, and
+  error responses remain free of raw label values.
 - **Work tracking**: GitHub issues and managed labels only (`ready` is the queue). Do not add
   `specs/`, `decisions.md`, roadmap, ledger, or checklist files. `docs/design.md` is the single
   settled architectural design document.
