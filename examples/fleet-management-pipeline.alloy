@@ -1,0 +1,46 @@
+// Fleet Management pipeline: cardiscope-onboarding
+// Matchers: collector.os="linux", env="staging"
+// Note: Grafana Alloy v1.22.0 requires --stability.level=experimental when
+// remote_write uses protobuf_message = "io.prometheus.write.v2.Request".
+
+prometheus.scrape "fleet_target" {
+	targets = [
+		{
+			__address__ = "203.0.113.30:9090",
+			job         = "web-gateway",
+			env         = "staging",
+		},
+		{
+			__address__ = "app.example.com:9090",
+			job         = "worker-pool",
+			env         = "staging",
+		},
+	]
+
+	scrape_interval = "30s"
+	forward_to      = [prometheus.relabel.cardiscope_drop.receiver]
+}
+
+// Replace the rules below with the prometheus.relabel block exported from cardiscope.
+prometheus.relabel "cardiscope_drop" {
+	forward_to = [prometheus.remote_write.metrics_prod.receiver]
+
+	// Example: drop noisy debug metrics before remote write
+	rule {
+		source_labels = ["__name__"]
+		regex         = "debug_.*"
+		action        = "drop"
+	}
+}
+
+prometheus.remote_write "metrics_prod" {
+	endpoint {
+		url              = "https://metrics.example.com/api/v1/push"
+		protobuf_message = "io.prometheus.write.v2.Request"
+
+		basic_auth {
+			username = sys.env("METRICS_USERNAME")
+			password = sys.env("METRICS_TOKEN")
+		}
+	}
+}

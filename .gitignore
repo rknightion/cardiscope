@@ -37,6 +37,8 @@
 !examples/**
 !tools/
 !tools/**
+!test/
+!test/**
 
 # GitHub workflows, templates, and privacy configuration (vended and repo-owned)
 !.github/

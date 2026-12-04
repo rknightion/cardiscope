@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("# arbitrary comment\r\n\r\n\tsvc_up{region=\"eu-west\"} 1\r\n")

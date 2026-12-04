@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("svc_broken{unclosed=\"yes\" 1\n# EOF\ntrailing_metric 1")
