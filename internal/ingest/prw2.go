@@ -28,11 +28,13 @@ const (
 )
 
 // DecodeResult contains the valid portion of a decoded batch together with a
-// content-free summary of any skipped invalid individual series.
+// content-free summary of any skipped invalid individual series and the
+// estimated Go-heap bytes retained on Batch.
 type DecodeResult struct {
 	Batch              *pipeline.Batch
 	InvalidSeries      int
 	FirstInvalidReason string
+	EstBatchBytes      int64
 }
 
 // DecodePRW2 decodes an uncompressed io.prometheus.write.v2.Request protobuf
@@ -43,6 +45,13 @@ type DecodeResult struct {
 // written). Per-series validation failures are skipped and counted in
 // DecodeResult.InvalidSeries.
 func DecodePRW2(data []byte, mode PRW2Mode) (DecodeResult, error) {
+	return DecodePRW2WithOptions(data, mode, DecodeOptions{})
+}
+
+// DecodePRW2WithOptions decodes an uncompressed io.prometheus.write.v2.Request
+// protobuf payload with configurable sample payload retention and Go-heap byte
+// budget tracking.
+func DecodePRW2WithOptions(data []byte, mode PRW2Mode, opts DecodeOptions) (DecodeResult, error) {
 	// Pass 1: collect symbols (field 4) and count timeseries (field 5) while
 	// validating top-level wire framing and caps without allocating TimeSeries.
 	var (
@@ -113,9 +122,11 @@ func DecodePRW2(data []byte, mode PRW2Mode) (DecodeResult, error) {
 
 	// Pass 2: decode each TimeSeries (field 5) against the completed symbol table.
 	var (
-		totals  batchTotals
-		res     = DecodeResult{Batch: batch}
-		initCap = min(tsCount, 256)
+		totals        batchTotals
+		budget        = newBatchBudget(int64(len(data)), opts)
+		symbolCharged = make([]bool, len(symbols))
+		res           = DecodeResult{Batch: batch}
+		initCap       = min(tsCount, 256)
 	)
 	batch.Series = make([]pipeline.SeriesRecord, 0, initCap)
 
@@ -142,7 +153,16 @@ func DecodePRW2(data []byte, mode PRW2Mode) (DecodeResult, error) {
 		}
 		b = b[m:]
 
-		rec, valid, reason, err := decodePRW2TimeSeries(tsRaw, symbols, mode, &totals)
+		rec, valid, reason, err := decodePRW2TimeSeries(
+			tsRaw,
+			symbols,
+			symbolCharged,
+			mode,
+			&totals,
+			opts.RetainSamples,
+			batch,
+			&budget,
+		)
 		if err != nil {
 			return DecodeResult{}, err
 		}
@@ -156,26 +176,33 @@ func DecodePRW2(data []byte, mode PRW2Mode) (DecodeResult, error) {
 		batch.Series = append(batch.Series, rec)
 	}
 
+	if err := budget.charge(finalizeBatchRetainedSlices(batch)); err != nil {
+		return DecodeResult{}, err
+	}
+	res.EstBatchBytes = budget.estBytes
 	return res, nil
-}
-
-type batchTotals struct {
-	labelPairs int
-	samples    int
-	histograms int
-	exemplars  int
-	metadata   int
 }
 
 func decodePRW2TimeSeries(
 	tsRaw []byte,
 	symbols []string,
+	symbolCharged []bool,
 	mode PRW2Mode,
 	totals *batchTotals,
+	retain bool,
+	batch *pipeline.Batch,
+	budget *batchBudget,
 ) (pipeline.SeriesRecord, bool, string, error) {
+	snapSamples := len(batch.FloatSamples)
+	snapHistograms := len(batch.Histograms)
+	snapExemplars := len(batch.Exemplars)
+	snapExLabels := len(batch.ExemplarLabels)
+	startEstBytes := budget.estBytes
+
 	var (
 		rec                        pipeline.SeriesRecord
 		labels                     []pipeline.LabelPair
+		newlyChargedSyms           []int
 		pendingRef                 int
 		hasPendingRef              bool
 		seriesPairs                int
@@ -200,6 +227,23 @@ func decodePRW2TimeSeries(
 			invalidReason = reason
 		}
 		labels = nil
+	}
+
+	chargeSymbol := func(idx int) int64 {
+		if !symbolCharged[idx] {
+			symbolCharged[idx] = true
+			newlyChargedSyms = append(newlyChargedSyms, idx)
+			return int64(len(symbols[idx]))
+		}
+		return 0
+	}
+
+	rollbackSeries := func() {
+		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		for _, idx := range newlyChargedSyms {
+			symbolCharged[idx] = false
+		}
+		budget.estBytes = startEstBytes
 	}
 
 	consumeRef := func(v uint64) error {
@@ -231,6 +275,10 @@ func decodePRW2TimeSeries(
 		if reason := validateLabelPair(name, val, prevName, hasPrevName); reason != "" {
 			markInvalid(reason)
 			return nil
+		}
+		cost := estBytesPerLabelPair + chargeSymbol(pendingRef) + chargeSymbol(idx)
+		if err := budget.charge(cost); err != nil {
+			return err
 		}
 		prevName = name
 		hasPrevName = true
@@ -305,6 +353,16 @@ func decodePRW2TimeSeries(
 			if !stale && startTS == 0 {
 				hasNonStaleSampleWithoutST = true
 			}
+			if retain && invalidReason == "" {
+				if err := budget.charge(estBytesPerFloatSample); err != nil {
+					return pipeline.SeriesRecord{}, false, "", err
+				}
+				batch.FloatSamples = append(batch.FloatSamples, pipeline.FloatSample{
+					TimestampMs:      ts,
+					StartTimestampMs: startTS,
+					Value:            math.Float64frombits(valBits),
+				})
+			}
 
 		case 3: // repeated Histogram histograms
 			if typ != protowire.BytesType {
@@ -319,15 +377,25 @@ func decodePRW2TimeSeries(
 			if totals.histograms > config.MaxHistogramsPerRequest {
 				return pipeline.SeriesRecord{}, false, "", errors.New("histograms limit exceeded")
 			}
-			sumBits, ts, startTS, err := decodeHistogram(hb, true)
+			dh, err := decodeHistogram(hb, true, totals, retain && invalidReason == "")
 			if err != nil {
 				return pipeline.SeriesRecord{}, false, "", err
 			}
+			if dh.invalidReason != "" {
+				markInvalid(dh.invalidReason)
+				continue
+			}
 			rec.HistogramCount++
-			stale := sumBits == StaleNaNBits
-			recordObservation(&rec, ts, stale)
-			if !stale && startTS == 0 {
+			stale := dh.sumBits == StaleNaNBits
+			recordObservation(&rec, dh.timestamp, stale)
+			if !stale && dh.startTS == 0 {
 				hasNonStaleHistWithoutST = true
+			}
+			if retain && invalidReason == "" {
+				if err := budget.charge(dh.estBytes); err != nil {
+					return pipeline.SeriesRecord{}, false, "", err
+				}
+				batch.Histograms = append(batch.Histograms, dh.sample)
 			}
 
 		case 4: // repeated Exemplar exemplars
@@ -343,8 +411,13 @@ func decodePRW2TimeSeries(
 			if totals.exemplars > config.MaxExemplarsPerRequest {
 				return pipeline.SeriesRecord{}, false, "", errors.New("exemplars limit exceeded")
 			}
-			if err := skipSubmessage(eb); err != nil {
+			exInvalid, err := decodePRW2Exemplar(eb, symbols, chargeSymbol, totals, retain && invalidReason == "", batch, budget)
+			if err != nil {
 				return pipeline.SeriesRecord{}, false, "", err
+			}
+			if exInvalid != "" {
+				markInvalid(exInvalid)
+				continue
 			}
 			rec.ExemplarCount++
 
@@ -404,7 +477,23 @@ func decodePRW2TimeSeries(
 	}
 
 	if invalidReason != "" {
+		rollbackSeries()
 		return pipeline.SeriesRecord{}, false, invalidReason, nil
+	}
+
+	seriesCost := estBytesPerSeriesRecord
+	if metaSeen {
+		seriesCost += estBytesPerMetadata
+		if helpRefSet {
+			seriesCost += chargeSymbol(helpRef)
+		}
+		if unitRefSet {
+			seriesCost += chargeSymbol(unitRef)
+		}
+	}
+	if err := budget.charge(seriesCost); err != nil {
+		rollbackSeries()
+		return pipeline.SeriesRecord{}, false, "", err
 	}
 
 	rec.Labels = labels
@@ -421,6 +510,20 @@ func decodePRW2TimeSeries(
 			Type:       metaType,
 			Help:       truncateUTF8(help, config.MaxHelpBytes),
 			Unit:       truncateUTF8(unit, config.MaxUnitBytes),
+		}
+	}
+	if retain {
+		if n := len(batch.FloatSamples) - snapSamples; n > 0 {
+			rec.SamplesOff = checkedUint32(snapSamples)
+			rec.SamplesLen = checkedUint32(n)
+		}
+		if n := len(batch.Histograms) - snapHistograms; n > 0 {
+			rec.HistogramsOff = checkedUint32(snapHistograms)
+			rec.HistogramsLen = checkedUint32(n)
+		}
+		if n := len(batch.Exemplars) - snapExemplars; n > 0 {
+			rec.ExemplarsOff = checkedUint32(snapExemplars)
+			rec.ExemplarsLen = checkedUint32(n)
 		}
 	}
 	return rec, true, "", nil
@@ -560,85 +663,6 @@ func decodeSample(sb []byte, readStartTS bool) (valBits uint64, ts int64, startT
 		}
 	}
 	return valBits, ts, startTS, nil
-}
-
-func decodeHistogram(hb []byte, readStartTS bool) (sumBits uint64, ts int64, startTS int64, err error) {
-	b := hb
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, 0, 0, errors.New("malformed histogram wire data")
-		}
-		b = b[n:]
-
-		switch num {
-		case 3: // double sum
-			if typ != protowire.Fixed64Type {
-				return 0, 0, 0, errors.New("malformed histogram sum wire type")
-			}
-			v, m := protowire.ConsumeFixed64(b)
-			if m < 0 {
-				return 0, 0, 0, errors.New("malformed histogram sum")
-			}
-			b = b[m:]
-			sumBits = v
-
-		case 15: // int64 timestamp
-			if typ != protowire.VarintType {
-				return 0, 0, 0, errors.New("malformed histogram timestamp wire type")
-			}
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, 0, 0, errors.New("malformed histogram timestamp")
-			}
-			b = b[m:]
-			ts = varintToInt64(v)
-
-		case 17: // int64 start_timestamp (PRW 2.0 only)
-			if readStartTS {
-				if typ != protowire.VarintType {
-					return 0, 0, 0, errors.New("malformed histogram start_timestamp wire type")
-				}
-				v, m := protowire.ConsumeVarint(b)
-				if m < 0 {
-					return 0, 0, 0, errors.New("malformed histogram start_timestamp")
-				}
-				b = b[m:]
-				startTS = varintToInt64(v)
-			} else {
-				m := protowire.ConsumeFieldValue(num, typ, b)
-				if m < 0 {
-					return 0, 0, 0, errors.New("malformed histogram field")
-				}
-				b = b[m:]
-			}
-
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return 0, 0, 0, errors.New("malformed histogram field")
-			}
-			b = b[m:]
-		}
-	}
-	return sumBits, ts, startTS, nil
-}
-
-func skipSubmessage(raw []byte) error {
-	b := raw
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return errors.New("malformed nested protobuf wire data")
-		}
-		b = b[n:]
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return errors.New("malformed nested protobuf field")
-		}
-		b = b[m:]
-	}
-	return nil
 }
 
 func recordObservation(rec *pipeline.SeriesRecord, ts int64, stale bool) {

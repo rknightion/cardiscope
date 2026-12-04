@@ -45,9 +45,22 @@ func (e *ExpositionParseError) Is(target error) bool {
 // (application/openmetrics-text) into a pipeline.Batch with ProtocolExposition,
 // enforcing all batch and per-series bounds.
 func ParseExposition(data []byte, contentType string, receivedAt time.Time) (*pipeline.Batch, error) {
+	batch, _, err := ParseExpositionWithOptions(data, contentType, receivedAt, DecodeOptions{})
+	return batch, err
+}
+
+// ParseExpositionWithOptions parses Prometheus text exposition (text/plain) or
+// OpenMetrics (application/openmetrics-text) into a pipeline.Batch with
+// configurable payload retention and Go-heap byte budget tracking.
+func ParseExpositionWithOptions(
+	data []byte,
+	contentType string,
+	receivedAt time.Time,
+	opts DecodeOptions,
+) (*pipeline.Batch, int64, error) {
 	isOpenMetrics, ok := negotiateExpositionMediaType(contentType)
 	if !ok {
-		return nil, &ExpositionParseError{Class: "unsupported_media_type"}
+		return nil, 0, &ExpositionParseError{Class: "unsupported_media_type"}
 	}
 	if receivedAt.IsZero() {
 		receivedAt = time.Now().UTC()
@@ -59,10 +72,13 @@ func ParseExposition(data []byte, contentType string, receivedAt time.Time) (*pi
 	}
 
 	var (
-		metaIndex       = make(map[string]int)
-		totalLabelPairs int
-		sawEOF          bool
-		defaultTsMs     = receivedAt.UnixMilli()
+		metaIndex          = make(map[string]int)
+		budget             = newBatchBudget(int64(len(data)), opts)
+		totalLabelPairs    int
+		totalExemplars     int
+		totalExemplarBytes int
+		sawEOF             bool
+		defaultTsMs        = receivedAt.UnixMilli()
 	)
 
 	offset := 0
@@ -84,21 +100,25 @@ func ParseExposition(data []byte, contentType string, receivedAt time.Time) (*pi
 			lineBytes = lineBytes[:len(lineBytes)-1]
 		}
 		if !utf8.Valid(lineBytes) {
-			return nil, &ExpositionParseError{Line: lineNum, Class: "invalid_utf8"}
+			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_utf8"}
 		}
 
-		line := strings.TrimLeft(string(lineBytes), " \t")
-		if line == "" {
+		trimStart := 0
+		for trimStart < len(lineBytes) && (lineBytes[trimStart] == ' ' || lineBytes[trimStart] == '\t') {
+			trimStart++
+		}
+		if trimStart == len(lineBytes) {
 			continue
 		}
+		line := string(lineBytes[trimStart:])
 		if sawEOF {
-			return nil, &ExpositionParseError{Line: lineNum, Class: "trailing_content_after_eof"}
+			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "trailing_content_after_eof"}
 		}
 
 		if line[0] == '#' {
-			isEOF, err := parseExpositionComment(line[1:], lineNum, batch, metaIndex)
+			isEOF, err := parseExpositionComment(line[1:], lineNum, batch, metaIndex, &budget)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if isEOF {
 				sawEOF = true
@@ -107,21 +127,34 @@ func ParseExposition(data []byte, contentType string, receivedAt time.Time) (*pi
 		}
 
 		if len(batch.Series) >= config.MaxTimeSeriesPerRequest {
-			return nil, &ExpositionParseError{Line: lineNum, Class: "timeseries_limit_exceeded"}
+			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "timeseries_limit_exceeded"}
 		}
 
-		rec, err := parseExpositionSampleLine(line, lineNum, isOpenMetrics, defaultTsMs)
+		rec, err := parseExpositionSampleLine(
+			line,
+			lineNum,
+			isOpenMetrics,
+			defaultTsMs,
+			opts.RetainSamples,
+			batch,
+			&budget,
+			&totalExemplars,
+			&totalExemplarBytes,
+		)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		totalLabelPairs += len(rec.Labels)
 		if totalLabelPairs > config.MaxLabelPairsPerRequest {
-			return nil, &ExpositionParseError{Line: lineNum, Class: "label_pairs_limit_exceeded"}
+			return nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_pairs_limit_exceeded"}
 		}
 		batch.Series = append(batch.Series, rec)
 	}
 
-	return batch, nil
+	if err := budget.charge(finalizeBatchRetainedSlices(batch)); err != nil {
+		return nil, 0, err
+	}
+	return batch, budget.estBytes, nil
 }
 
 func negotiateExpositionMediaType(contentType string) (isOpenMetrics bool, ok bool) {
@@ -147,6 +180,7 @@ func parseExpositionComment(
 	lineNum int,
 	batch *pipeline.Batch,
 	metaIndex map[string]int,
+	budget *batchBudget,
 ) (isEOF bool, err error) {
 	s := strings.TrimLeft(rest, " \t")
 	if s == "" {
@@ -194,10 +228,14 @@ func parseExpositionComment(
 		if len(batch.Metadata) >= config.MaxMetadataPerRequest {
 			return false, &ExpositionParseError{Line: lineNum, Class: "metadata_limit_exceeded"}
 		}
+		clonedName := strings.Clone(metricName)
+		if err := budget.charge(estBytesPerMetadata + int64(len(clonedName))); err != nil {
+			return false, err
+		}
 		idx = len(batch.Metadata)
-		metaIndex[metricName] = idx
+		metaIndex[clonedName] = idx
 		batch.Metadata = append(batch.Metadata, pipeline.MetricMetadata{
-			FamilyName: metricName,
+			FamilyName: clonedName,
 		})
 	}
 
@@ -222,14 +260,26 @@ func parseExpositionComment(
 		if err != nil {
 			return false, err
 		}
-		batch.Metadata[idx].Help = truncateUTF8(helpText, config.MaxHelpBytes)
+		truncated := strings.Clone(truncateUTF8(helpText, config.MaxHelpBytes))
+		if delta := len(truncated) - len(batch.Metadata[idx].Help); delta > 0 {
+			if err := budget.charge(int64(delta)); err != nil {
+				return false, err
+			}
+		}
+		batch.Metadata[idx].Help = truncated
 
 	case "UNIT":
 		unitTok := strings.TrimRight(valPart, " \t")
 		if strings.ContainsAny(unitTok, " \t") {
 			return false, &ExpositionParseError{Line: lineNum, Class: "invalid_unit_line"}
 		}
-		batch.Metadata[idx].Unit = truncateUTF8(unitTok, config.MaxUnitBytes)
+		truncated := strings.Clone(truncateUTF8(unitTok, config.MaxUnitBytes))
+		if delta := len(truncated) - len(batch.Metadata[idx].Unit); delta > 0 {
+			if err := budget.charge(int64(delta)); err != nil {
+				return false, err
+			}
+		}
+		batch.Metadata[idx].Unit = truncated
 	}
 
 	return false, nil
@@ -263,6 +313,11 @@ func parseExpositionSampleLine(
 	lineNum int,
 	isOpenMetrics bool,
 	defaultTsMs int64,
+	retain bool,
+	batch *pipeline.Batch,
+	budget *batchBudget,
+	totalExemplars *int,
+	totalExemplarBytes *int,
 ) (pipeline.SeriesRecord, error) {
 	var (
 		metricName string
@@ -309,7 +364,7 @@ func parseExpositionSampleLine(
 		return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "label_limit_exceeded"}
 	}
 
-	labels = append(labels, pipeline.LabelPair{Name: "__name__", Value: metricName})
+	labels = append(labels, pipeline.LabelPair{Name: "__name__", Value: strings.Clone(metricName)})
 	slices.SortFunc(labels, func(a, b pipeline.LabelPair) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
@@ -331,6 +386,7 @@ func parseExpositionSampleLine(
 		return pipeline.SeriesRecord{}, err
 	}
 	pos = skipSpacesTabs(line, valEnd)
+	hasSpaceBeforeHash := pos > valEnd
 
 	tsMs := defaultTsMs
 	if pos < len(line) && line[pos] != '#' {
@@ -344,17 +400,206 @@ func parseExpositionSampleLine(
 			return pipeline.SeriesRecord{}, err
 		}
 		pos = skipSpacesTabs(line, tsEnd)
+		hasSpaceBeforeHash = pos > tsEnd
 		if pos < len(line) && line[pos] != '#' {
 			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "trailing_tokens"}
 		}
+	}
+
+	var (
+		hasExemplar bool
+		exLabels    []pipeline.LabelPair
+		exBytes     int
+		exVal       float64
+		exTsMs      int64
+	)
+	if pos < len(line) {
+		if !isOpenMetrics {
+			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "exemplar_unsupported"}
+		}
+		if !hasSpaceBeforeHash {
+			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "invalid_exemplar"}
+		}
+		*totalExemplars++
+		if *totalExemplars > config.MaxExemplarsPerRequest {
+			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "exemplars_limit_exceeded"}
+		}
+		exLabels, exBytes, exVal, exTsMs, err = parseOpenMetricsExemplar(line, pos, lineNum, defaultTsMs, totalExemplarBytes)
+		if err != nil {
+			return pipeline.SeriesRecord{}, err
+		}
+		hasExemplar = true
+	}
+
+	cost := estBytesPerSeriesRecord + int64(len(labels))*estBytesPerLabelPair
+	for _, lp := range labels {
+		cost += int64(len(lp.Name) + len(lp.Value))
+	}
+	if retain {
+		cost += estBytesPerFloatSample
+		if hasExemplar {
+			cost += estBytesPerExemplar + int64(len(exLabels))*estBytesPerLabelPair + int64(exBytes)
+		}
+	}
+	if err := budget.charge(cost); err != nil {
+		return pipeline.SeriesRecord{}, err
 	}
 
 	rec := pipeline.SeriesRecord{
 		Labels:      labels,
 		SampleCount: 1,
 	}
+	if hasExemplar {
+		rec.ExemplarCount = 1
+	}
 	recordObservation(&rec, tsMs, math.Float64bits(val) == StaleNaNBits)
+
+	if retain {
+		rec.SamplesOff = checkedUint32(len(batch.FloatSamples))
+		rec.SamplesLen = 1
+		batch.FloatSamples = append(batch.FloatSamples, pipeline.FloatSample{
+			TimestampMs: tsMs,
+			Value:       val,
+		})
+		if hasExemplar {
+			labelsOff := checkedUint32(len(batch.ExemplarLabels))
+			batch.ExemplarLabels = append(batch.ExemplarLabels, exLabels...)
+			rec.ExemplarsOff = checkedUint32(len(batch.Exemplars))
+			rec.ExemplarsLen = 1
+			batch.Exemplars = append(batch.Exemplars, pipeline.Exemplar{
+				TimestampMs: exTsMs,
+				Value:       exVal,
+				LabelsOff:   labelsOff,
+				LabelsLen:   checkedUint32(len(exLabels)),
+			})
+		}
+	}
 	return rec, nil
+}
+
+func parseOpenMetricsExemplar(
+	line string,
+	hashPos int,
+	lineNum int,
+	defaultTsMs int64,
+	totalExemplarBytes *int,
+) (labels []pipeline.LabelPair, labelBytes int, val float64, tsMs int64, err error) {
+	pos := skipSpacesTabs(line, hashPos+1)
+	if pos == hashPos+1 || pos >= len(line) || line[pos] != '{' {
+		return nil, 0, 0, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_exemplar"}
+	}
+
+	labels, labelBytes, afterBrace, err := parseExemplarBracedLabels(line, pos+1, lineNum, totalExemplarBytes)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+
+	valStart := skipSpacesTabs(line, afterBrace)
+	if valStart == afterBrace || valStart >= len(line) {
+		return nil, 0, 0, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_exemplar"}
+	}
+	valEnd := valStart
+	for valEnd < len(line) && line[valEnd] != ' ' && line[valEnd] != '\t' {
+		valEnd++
+	}
+	val, err = parseExpositionFloat(line[valStart:valEnd], lineNum)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		return nil, 0, 0, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_exemplar"}
+	}
+
+	tsMs = defaultTsMs
+	tsStart := skipSpacesTabs(line, valEnd)
+	if tsStart < len(line) {
+		tsEnd := tsStart
+		for tsEnd < len(line) && line[tsEnd] != ' ' && line[tsEnd] != '\t' {
+			tsEnd++
+		}
+		tsMs, err = parseExpositionTimestamp(line[tsStart:tsEnd], true, lineNum)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
+		tail := skipSpacesTabs(line, tsEnd)
+		if tail < len(line) {
+			return nil, 0, 0, 0, &ExpositionParseError{Line: lineNum, Class: "trailing_tokens"}
+		}
+	}
+
+	slices.SortFunc(labels, func(a, b pipeline.LabelPair) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return labels, labelBytes, val, tsMs, nil
+}
+
+func parseExemplarBracedLabels(
+	line string,
+	pos int,
+	lineNum int,
+	totalExemplarBytes *int,
+) (labels []pipeline.LabelPair, labelBytes int, nextPos int, err error) {
+	var seenNames []string
+	for {
+		pos = skipSpacesTabs(line, pos)
+		if pos >= len(line) {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
+		}
+		if line[pos] == '}' {
+			return labels, labelBytes, pos + 1, nil
+		}
+
+		name, afterTok, _, tokErr := parseLabelOrMetricToken(line, pos, lineNum)
+		if tokErr != nil {
+			return nil, 0, 0, tokErr
+		}
+		if name == "__name__" {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "reserved_label_name"}
+		}
+		if slices.Contains(seenNames, name) {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "duplicate_exemplar_label"}
+		}
+
+		pos = skipSpacesTabs(line, afterTok)
+		if pos >= len(line) || line[pos] != '=' {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "expected_equals"}
+		}
+		pos = skipSpacesTabs(line, pos+1)
+		if pos >= len(line) || line[pos] != '"' {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "expected_label_value"}
+		}
+		val, valEnd, valErr := parseQuotedString(line, pos, lineNum)
+		if valErr != nil {
+			return nil, 0, 0, valErr
+		}
+		if val == "" {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "invalid_exemplar_label"}
+		}
+
+		seenNames = append(seenNames, name)
+		if len(seenNames) > config.MaxExemplarLabels {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "exemplar_label_limit_exceeded"}
+		}
+		pairBytes := len(name) + len(val)
+		*totalExemplarBytes += pairBytes
+		if *totalExemplarBytes > config.MaxExemplarBytesPerRequest {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "exemplar_bytes_limit_exceeded"}
+		}
+		labelBytes += pairBytes
+		if labelBytes > config.MaxExemplarLabelBytes {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "exemplar_label_bytes_exceeded"}
+		}
+		labels = append(labels, pipeline.LabelPair{Name: strings.Clone(name), Value: strings.Clone(val)})
+
+		pos = skipSpacesTabs(line, valEnd)
+		if pos >= len(line) {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
+		}
+		if line[pos] == '}' {
+			return labels, labelBytes, pos + 1, nil
+		}
+		if line[pos] != ',' {
+			return nil, 0, 0, &ExpositionParseError{Line: lineNum, Class: "expected_comma_or_brace"}
+		}
+		pos++
+	}
 }
 
 func parseBracedLabelsAndOptionalMetric(
@@ -433,7 +678,7 @@ func parseBracedLabelsAndOptionalMetric(
 			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_value_too_long"}
 		}
 		if val != "" {
-			labels = append(labels, pipeline.LabelPair{Name: name, Value: val})
+			labels = append(labels, pipeline.LabelPair{Name: strings.Clone(name), Value: strings.Clone(val)})
 		}
 
 		pos = skipSpacesTabs(line, valEnd)
