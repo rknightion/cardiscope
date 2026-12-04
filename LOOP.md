@@ -10,6 +10,7 @@ guarded-paths:
   - .github/privacy/
   - internal/session/
   - internal/ingest/
+  - internal/history/
 
 Issues and pull requests are public-bound: no personal data, customer names, real hostnames,
 addresses, emails, or account IDs anywhere in code, docs, issues, or pull requests.
