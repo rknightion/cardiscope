@@ -60,7 +60,8 @@
       seriesItems: [],
       histogramItems: [],
       selectedHistIdx: 0,
-      expandedLabels: Object.create(null)
+      expandedLabels: Object.create(null),
+      uncheckedLabels: new Set()
     },
     explore: {
       query: "",
@@ -70,6 +71,7 @@
       autoRefresh: false,
       refreshTimer: null,
       zoomed: false,
+      zoomBounds: null,
       chartHandle: null,
       lastFormatted: null
     },
@@ -645,6 +647,9 @@
     activateTabView(name, updateHash);
     if (name === "explore") {
       populateExploreExamples();
+      if (state.explore.lastFormatted && !state.explore.chartHandle) {
+        mountExploreChart(state.explore.lastFormatted);
+      }
       syncExploreAutoRefresh();
     }
     if (name !== "metric") {
@@ -1066,7 +1071,10 @@
     state.metricDetail.seriesItems = [];
     state.metricDetail.histogramItems = [];
     state.metricDetail.expandedLabels = Object.create(null);
+    state.metricDetail.uncheckedLabels = new Set();
     state.explore.zoomed = false;
+    state.explore.zoomBounds = null;
+    state.explore.lastFormatted = null;
     state.amDraftAggs = Object.create(null);
     state.lastAMExpressibilityKey = "";
     state.metrics.page = 1;
@@ -2248,9 +2256,16 @@
       var checkTd = el("td", "col-check");
       var cb = el("input");
       cb.type = "checkbox";
-      cb.checked = true;
+      cb.checked = !state.metricDetail.uncheckedLabels.has(ls.name);
       cb.setAttribute("data-keep-label", ls.name);
       cb.setAttribute("aria-label", "Keep " + ls.name);
+      cb.addEventListener("change", function () {
+        if (cb.checked) {
+          state.metricDetail.uncheckedLabels.delete(ls.name);
+        } else {
+          state.metricDetail.uncheckedLabels.add(ls.name);
+        }
+      });
       checkTd.append(cb);
 
       var nameTd = el("td", "mono-cell", ls.name);
@@ -2409,6 +2424,7 @@
     state.metricDetail.metricId = metricId;
     state.metricDetail.seriesPage = 1;
     state.metricDetail.expandedLabels = Object.create(null);
+    state.metricDetail.uncheckedLabels = new Set();
     byId("metric-labels-dryrun-out").textContent = "";
     switchTab("metric", false);
     if (updateHash) {
@@ -2499,6 +2515,35 @@
     }, EXPLORE_REFRESH_MS);
   }
 
+  function mountExploreChart(formatted) {
+    var container = byId("explore-chart-container");
+    var resetBtn = byId("btn-explore-reset-zoom");
+    var metaEl = byId("explore-result-meta");
+    if (!container || !formatted || !window.CardiscopeCharts) {
+      return;
+    }
+    destroyExploreChart();
+    var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
+      height: 300,
+      initialBounds: state.explore.zoomBounds || null,
+      onZoom: function (z) {
+        state.explore.zoomed = true;
+        state.explore.zoomBounds = z ? { min: z.startSec, max: z.endSec } : null;
+        if (resetBtn) {
+          resetBtn.disabled = false;
+        }
+        if (metaEl) {
+          metaEl.textContent = "Zoomed (auto-refresh paused) \u00b7 click Reset zoom";
+        }
+      }
+    });
+    state.explore.chartHandle = handle;
+    if (resetBtn) {
+      resetBtn.disabled = !state.explore.zoomed;
+    }
+    renderStatsTable("explore-stats-tbody", "explore-stats-wrap", formatted, handle);
+  }
+
   async function runExploreQuery() {
     if (!state.sessionId) {
       return;
@@ -2537,6 +2582,8 @@
 
     destroyExploreChart();
     state.explore.zoomed = false;
+    state.explore.zoomBounds = null;
+    state.explore.lastFormatted = null;
     resetBtn.disabled = true;
 
     var t0 = Date.now();
@@ -2573,17 +2620,7 @@
         var stepsCount = formatted.data[0] ? formatted.data[0].length : 0;
         metaEl.textContent =
           stepsCount + " steps \u00b7 " + durMs + " ms \u00b7 drag to zoom";
-        destroyExploreChart();
-        var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
-          height: 300,
-          onZoom: function () {
-            state.explore.zoomed = true;
-            resetBtn.disabled = false;
-            metaEl.textContent = "Zoomed (auto-refresh paused) \u00b7 click Reset zoom";
-          }
-        });
-        state.explore.chartHandle = handle;
-        renderStatsTable("explore-stats-tbody", "explore-stats-wrap", formatted, handle);
+        mountExploreChart(formatted);
       } else if (histSeries.length > 0) {
         destroyExploreChart();
         container.replaceChildren(
@@ -4667,6 +4704,7 @@
         state.explore.chartHandle.resetZoom();
       }
       state.explore.zoomed = false;
+      state.explore.zoomBounds = null;
       byId("btn-explore-reset-zoom").disabled = true;
       byId("explore-result-meta").textContent = "Reset to full range · drag to zoom";
     });

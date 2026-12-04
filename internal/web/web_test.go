@@ -5229,3 +5229,384 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		t.Errorf("Explore example for classic _count = %q, want rate(...[5m])", got)
 	}
 }
+
+func TestAppJSM12DecisionD5Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Decision D5 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === ".tab-btn" ? tabBtns : []),
+  addEventListener: () => {}
+};
+
+let rulesState = { schema_version: 1, rules: [] };
+let rulesRev = 0;
+let dryRunRules = null;
+let savedRules = null;
+let exploreQueryRangeFetches = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 6, dropped_series: 0, collapsed_series: 0, after_series: 6,
+    reduction_percent: 0, before_billable_series_equiv: 6, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 6, am_projected_series: 6, am_projected_dpm: null,
+    am_billable_series_equiv: 6, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricObj = {
+  metric_id: 1, name: "app_http_requests_total", type: "counter", help: "", unit: "",
+  active_series: 6, percent_of_total: 100, estimated_dpm: null, after_series: 6,
+  rule_outcome: "kept", affecting_rules: [], has_native_histogram: false,
+  out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0
+};
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 6, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 1, page: 1, limit: 50, items: [metricObj] });
+  if (path.includes("/metrics/1?")) {
+    return jsonResp(200, {
+      metric: metricObj,
+      labels: [
+        { label_id: 1, name: "request_id", distinct_values: 6, top_values: [{ value: "req-1", series_count: 1 }, { value: "req-2", series_count: 1 }] },
+        { label_id: 2, name: "route", distinct_values: 2, top_values: [{ value: "/v1/orders", series_count: 3 }, { value: "/v1/checkout", series_count: 3 }] }
+      ]
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    dryRunRules = JSON.parse(opts.body);
+    return jsonResp(200, { valid: true, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    savedRules = JSON.parse(opts.body);
+    rulesState = savedRules;
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    const body = String(opts.body || "");
+    if (body.includes("explore_test_metric")) exploreQueryRangeFetches++;
+    return jsonResp(200, {
+      status: "success",
+      data: {
+        resultType: "matrix",
+        result: [
+          { metric: { route: "/v1/orders" }, values: [[1700000000, "1"], [1700000060, "2"]] },
+          { metric: { route: "/v1/checkout" }, values: [[1700000000, "3"], [1700000060, "4"]] }
+        ]
+      }
+    });
+  }
+  if (path.endsWith("/prom/api/v1/query_exemplars") && method === "POST") {
+    return jsonResp(200, { status: "success", data: [] });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const exploreHandles = [];
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: (res) => ({
+      data: [[1700000000, 1700000060], [1, 2], [3, 4]],
+      series: res.map((r, i) => ({
+        index: i,
+        label: '{route="' + r.metric.route + '"}',
+        swatchClass: "series-swatch-" + i,
+        dashGlyph: "━",
+        stats: { min: 1, avg: 2, max: 3, latest: 2 }
+      }))
+    }),
+    renderTimeSeries: (container, _fmt, opts) => {
+      const h = {
+        id: exploreHandles.length + 1,
+        containerId: container.id,
+        destroyed: false,
+        isolatedCalls: [],
+        initialBounds: opts && opts.initialBounds ? opts.initialBounds : null,
+        isolateSeries(idx) { this.isolatedCalls.push(idx); return idx; },
+        resetZoom() {},
+        destroy() { this.destroyed = true; }
+      };
+      if (container.id === "explore-chart-container") exploreHandles.push(h);
+      return h;
+    },
+    destroy: (h) => { if (h && typeof h.destroy === "function") h.destroy(); },
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Metric Detail: untick request_id -> Show values -> Hide values -> Dry run & Keep only ticked labels.
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  let labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCb = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id");
+  reqCb.checked = false;
+  reqCb.dispatch("change");
+
+  const showBtn = getOrCreate("metric-detail-labels").querySelectorAll("button").find((b) => b.textContent === "Show values");
+  if (!showBtn) throw new Error("missing Show values button");
+  showBtn.dispatch("click");
+  await flush();
+
+  labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCheckedAfterShow = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id").checked;
+  const routeCheckedAfterShow = labelChecks.find((c) => c.getAttribute("data-keep-label") === "route").checked;
+
+  const hideBtn = getOrCreate("metric-detail-labels").querySelectorAll("button").find((b) => b.textContent === "Hide values");
+  if (!hideBtn) throw new Error("missing Hide values button");
+  hideBtn.dispatch("click");
+  await flush();
+
+  labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCheckedAfterHide = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id").checked;
+
+  getOrCreate("btn-metric-labels-dryrun").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("btn-keep-selected-labels").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 2. Explore: run query with auto-refresh OFF -> switch to Overview -> switch back to Explore -> isolate stats row.
+  getOrCreate("tab-explore").dispatch("click");
+  getOrCreate("explore-autorefresh").checked = false;
+  getOrCreate("explore-query-input").value = "rate(explore_test_metric[5m])";
+  getOrCreate("btn-explore-run").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const fetchesBeforeTabRoundTrip = exploreQueryRangeFetches;
+
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const firstHandleDestroyed = exploreHandles[0] ? exploreHandles[0].destroyed : false;
+
+  getOrCreate("tab-explore").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const fetchesAfterTabRoundTrip = exploreQueryRangeFetches;
+
+  const statsRows = getOrCreate("explore-stats-tbody").querySelectorAll("tr");
+  if (statsRows[0]) statsRows[0].dispatch("click");
+
+  process.stdout.write(JSON.stringify({
+    reqCheckedAfterShow,
+    routeCheckedAfterShow,
+    reqCheckedAfterHide,
+    dryRunLabels: dryRunRules ? dryRunRules.rules.map((r) => r.label) : [],
+    savedLabels: savedRules ? savedRules.rules.map((r) => r.label) : [],
+    exploreHandleCount: exploreHandles.length,
+    firstHandleDestroyed,
+    secondHandleDestroyed: exploreHandles[1] ? exploreHandles[1].destroyed : true,
+    firstHandleIsolations: exploreHandles[0] ? exploreHandles[0].isolatedCalls : [],
+    secondHandleIsolations: exploreHandles[1] ? exploreHandles[1].isolatedCalls : [],
+    fetchesBeforeTabRoundTrip,
+    fetchesAfterTabRoundTrip
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Decision D5 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		ReqCheckedAfterShow       bool     `json:"reqCheckedAfterShow"`
+		RouteCheckedAfterShow     bool     `json:"routeCheckedAfterShow"`
+		ReqCheckedAfterHide       bool     `json:"reqCheckedAfterHide"`
+		DryRunLabels              []string `json:"dryRunLabels"`
+		SavedLabels               []string `json:"savedLabels"`
+		ExploreHandleCount        int      `json:"exploreHandleCount"`
+		FirstHandleDestroyed      bool     `json:"firstHandleDestroyed"`
+		SecondHandleDestroyed     bool     `json:"secondHandleDestroyed"`
+		FirstHandleIsolations     []int    `json:"firstHandleIsolations"`
+		SecondHandleIsolations    []int    `json:"secondHandleIsolations"`
+		FetchesBeforeTabRoundTrip int      `json:"fetchesBeforeTabRoundTrip"`
+		FetchesAfterTabRoundTrip  int      `json:"fetchesAfterTabRoundTrip"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Decision D5 output %q: %v", outBuf.String(), err)
+	}
+
+	if res.ReqCheckedAfterShow || !res.RouteCheckedAfterShow || res.ReqCheckedAfterHide {
+		t.Errorf("label checkbox state lost across Show/Hide values: reqAfterShow=%v routeAfterShow=%v reqAfterHide=%v",
+			res.ReqCheckedAfterShow, res.RouteCheckedAfterShow, res.ReqCheckedAfterHide)
+	}
+	if strings.Join(res.DryRunLabels, ",") != "request_id" {
+		t.Errorf("dryRunLabels = %v, want [request_id]", res.DryRunLabels)
+	}
+	if strings.Join(res.SavedLabels, ",") != "request_id" {
+		t.Errorf("savedLabels = %v, want [request_id]", res.SavedLabels)
+	}
+	if !res.FirstHandleDestroyed {
+		t.Error("expected first Explore handle to be destroyed when leaving Explore tab")
+	}
+	if res.ExploreHandleCount != 2 || res.SecondHandleDestroyed {
+		t.Errorf("expected fresh Explore chart handle restored on return: count=%d secondDestroyed=%v", res.ExploreHandleCount, res.SecondHandleDestroyed)
+	}
+	if len(res.SecondHandleIsolations) != 1 || res.SecondHandleIsolations[0] != 0 || len(res.FirstHandleIsolations) != 0 {
+		t.Errorf("stats row isolation did not bind to restored Explore handle: first=%v second=%v", res.FirstHandleIsolations, res.SecondHandleIsolations)
+	}
+	if res.FetchesAfterTabRoundTrip != res.FetchesBeforeTabRoundTrip {
+		t.Errorf("restoring cached Explore chart triggered extra query_range fetch: before=%d after=%d", res.FetchesBeforeTabRoundTrip, res.FetchesAfterTabRoundTrip)
+	}
+}
