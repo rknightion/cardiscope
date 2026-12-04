@@ -4,7 +4,7 @@ name: PR text
 
 on:
   pull_request:
-    types: [opened, reopened, edited, synchronize, ready_for_review]
+    types: [opened, reopened, edited, synchronize]
 
 permissions:
   contents: read
