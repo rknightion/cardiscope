@@ -80,6 +80,14 @@ jobs:
       - name: Run differential tests
         run: just tools-check </dev/null
 
+      - name: Run 100k load budget and throughput check
+        run: just bench-load </dev/null
+
+      - name: Run live Alloy E2E suite
+        env:
+          CARDISCOPE_REQUIRE_ALLOY: "1"
+        run: CGO_ENABLED=1 go test -tags=e2e -race -count=1 ./test/e2e/...
+
   # Runs on every pull request and push, whatever `changes` decides: the private term list
   # must be checked against documentation-only and vendored changes too.
   hygiene:
