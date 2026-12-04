@@ -83,8 +83,8 @@ type LabelPair struct {
 type MetricMetadata struct {
 	FamilyName string // PRW 1.0 family name, or PRW 2.0 / exposition metric name
 	Type       MetricType
-	Help       string // scrubbed then UTF-8-safely truncated to 1024 bytes
-	Unit       string // scrubbed then UTF-8-safely truncated to 128 bytes
+	Help       string // UTF-8-safely truncated to 1024 bytes
+	Unit       string // UTF-8-safely truncated to 128 bytes
 }
 
 // SeriesRecord carries compact v1 summary fields (no per-sample slice allocation).

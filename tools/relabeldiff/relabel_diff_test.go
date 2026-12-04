@@ -735,7 +735,7 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		{"OptimizedMarshal", wireOpt},
 	} {
 		t.Run(wireCase.name, func(t *testing.T) {
-			res, err := ingest.DecodePRW2(wireCase.data, ingest.PRW2ModeStatelessST, nil)
+			res, err := ingest.DecodePRW2(wireCase.data, ingest.PRW2ModeStatelessST)
 			if err != nil {
 				t.Fatalf("DecodePRW2 failed: %v", err)
 			}
@@ -836,7 +836,7 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Marshal allTypes failed: %v", err)
 		}
-		decoded, err := ingest.DecodePRW2(raw, ingest.PRW2ModeNone, nil)
+		decoded, err := ingest.DecodePRW2(raw, ingest.PRW2ModeNone)
 		if err != nil {
 			t.Fatalf("DecodePRW2 allTypes failed: %v", err)
 		}
@@ -867,7 +867,7 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Marshal noST failed: %v", err)
 		}
-		decNoST, err := ingest.DecodePRW2(rawNoST, ingest.PRW2ModeStatelessST, nil)
+		decNoST, err := ingest.DecodePRW2(rawNoST, ingest.PRW2ModeStatelessST)
 		if err != nil {
 			t.Fatalf("DecodePRW2 noST unexpected hard error: %v", err)
 		}
@@ -907,7 +907,7 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Marshal modeReq failed: %v", err)
 		}
-		decNone, err := ingest.DecodePRW2(rawMode, ingest.PRW2ModeNone, nil)
+		decNone, err := ingest.DecodePRW2(rawMode, ingest.PRW2ModeNone)
 		if err != nil {
 			t.Fatalf("DecodePRW2 PRW2ModeNone failed: %v", err)
 		}
@@ -915,7 +915,7 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 			t.Fatalf("PRW2ModeNone expected 4 valid series, got %d valid, %d invalid (%s)",
 				len(decNone.Batch.Series), decNone.InvalidSeries, decNone.FirstInvalidReason)
 		}
-		decST, err := ingest.DecodePRW2(rawMode, ingest.PRW2ModeStatelessST, nil)
+		decST, err := ingest.DecodePRW2(rawMode, ingest.PRW2ModeStatelessST)
 		if err != nil {
 			t.Fatalf("DecodePRW2 PRW2ModeStatelessST failed: %v", err)
 		}
@@ -991,7 +991,7 @@ func TestPRW1DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		t.Fatalf("prompb.WriteRequest.Marshal failed: %v", err)
 	}
 
-	res, err := ingest.DecodePRW1(raw, nil)
+	res, err := ingest.DecodePRW1(raw)
 	if err != nil {
 		t.Fatalf("DecodePRW1 failed: %v", err)
 	}
@@ -1059,7 +1059,7 @@ func TestPRW1DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal metaOnly failed: %v", err)
 	}
-	decMeta, err := ingest.DecodePRW1(rawMetaOnly, nil)
+	decMeta, err := ingest.DecodePRW1(rawMetaOnly)
 	if err != nil {
 		t.Fatalf("DecodePRW1 metaOnly failed: %v", err)
 	}

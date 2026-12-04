@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/snappy"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -682,6 +683,34 @@ func TestPRW2ModesAndWireOrdering(t *testing.T) {
 		}
 	})
 
+	t.Run("PRW 2.0 metadata help and unit are UTF-8-safely truncated to byte limits", func(t *testing.T) {
+		longHelp := "a" + strings.Repeat("é", 600) // 1201 bytes; multi-byte rune straddles byte 1024
+		longUnit := "u" + strings.Repeat("é", 80)  // 161 bytes; multi-byte rune straddles byte 128
+		truncSyms := []string{"", "__name__", "demo_trunc_metric", longHelp, longUnit}
+		payload := encodePRW2Request(truncSyms, []testPRW2Series{
+			{
+				labelRefs: []uint32{1, 2},
+				samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+				meta:      testPRW2Meta{present: true, typ: 2, helpRef: 3, unitRef: 4},
+			},
+		}, false)
+
+		res, err := DecodePRW2(payload, PRW2ModeNone)
+		if err != nil {
+			t.Fatalf("DecodePRW2 error = %v", err)
+		}
+		if len(res.Batch.Series) != 1 || res.Batch.Series[0].Metadata == nil {
+			t.Fatalf("expected 1 series with metadata, got %+v", res.Batch.Series)
+		}
+		m := res.Batch.Series[0].Metadata
+		if !utf8.ValidString(m.Help) || len(m.Help) != config.MaxHelpBytes-1 || !strings.HasPrefix(m.Help, "aé") {
+			t.Errorf("PRW 2.0 Help truncation: valid=%v len=%d prefix=%q", utf8.ValidString(m.Help), len(m.Help), m.Help[:min(8, len(m.Help))])
+		}
+		if !utf8.ValidString(m.Unit) || len(m.Unit) != config.MaxUnitBytes-1 || !strings.HasPrefix(m.Unit, "ué") {
+			t.Errorf("PRW 2.0 Unit truncation: valid=%v len=%d prefix=%q", utf8.ValidString(m.Unit), len(m.Unit), m.Unit[:min(8, len(m.Unit))])
+		}
+	})
+
 	t.Run("empty PRW 2.0 request returns 204 with zero Written headers", func(t *testing.T) {
 		h := newTestHandler(nil, nil, nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, nil)))
@@ -737,19 +766,14 @@ func TestPRW1IngestAndMetadataOnly204(t *testing.T) {
 		}
 	})
 
-	t.Run("PRW 1.0 metadata-only request passes metadata to pipeline and returns 204", func(t *testing.T) {
+	t.Run("PRW 1.0 metadata-only request passes metadata to pipeline, UTF-8-safely truncates help and unit, and returns 204", func(t *testing.T) {
 		capRec := &captureRecorder{}
-		h := NewHandler(Options{
-			Pipeline: &pipeline.Pipeline{Recorder: capRec},
-			Resolver: NewStaticSessionResolver(config.DefaultSessionID, capRec),
-			SecretScrubber: func(s string) string {
-				return strings.ReplaceAll(s, "SECRET_TOKEN", "[REDACTED]")
-			},
-		})
+		h := newTestHandler(capRec, nil, nil)
 
-		longHelp := "SECRET_TOKEN " + strings.Repeat("é", 600) // > 1024 bytes UTF-8 multi-byte runes
+		longHelp := "a" + strings.Repeat("é", 600) // 1201 bytes; multi-byte rune straddles byte 1024
+		longUnit := "u" + strings.Repeat("é", 80)  // 161 bytes; multi-byte rune straddles byte 128
 		payload := encodePRW1Request(nil, []testPRW1Meta{
-			{typ: 2, family: "demo_mem_bytes", help: longHelp, unit: "bytes"},
+			{typ: 2, family: "demo_mem_bytes", help: longHelp, unit: longUnit},
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, payload)))
@@ -766,14 +790,14 @@ func TestPRW1IngestAndMetadataOnly204(t *testing.T) {
 			t.Fatalf("expected 1 batch with 1 metadata entry, got %+v", capRec.batches)
 		}
 		m := capRec.batches[0].Metadata[0]
-		if m.FamilyName != "demo_mem_bytes" || m.Type != pipeline.MetricTypeGauge || m.Unit != "bytes" {
+		if m.FamilyName != "demo_mem_bytes" || m.Type != pipeline.MetricTypeGauge {
 			t.Errorf("metadata = %+v", m)
 		}
-		if strings.Contains(m.Help, "SECRET_TOKEN") || !strings.HasPrefix(m.Help, "[REDACTED] ") {
-			t.Errorf("scrubber did not run before truncation: %q", m.Help[:min(32, len(m.Help))])
+		if !utf8.ValidString(m.Help) || len(m.Help) != config.MaxHelpBytes-1 || !strings.HasPrefix(m.Help, "aé") {
+			t.Errorf("Help truncation: valid=%v len=%d prefix=%q", utf8.ValidString(m.Help), len(m.Help), m.Help[:min(8, len(m.Help))])
 		}
-		if len(m.Help) > config.MaxHelpBytes {
-			t.Errorf("len(Help) = %d, want <= %d", len(m.Help), config.MaxHelpBytes)
+		if !utf8.ValidString(m.Unit) || len(m.Unit) != config.MaxUnitBytes-1 || !strings.HasPrefix(m.Unit, "ué") {
+			t.Errorf("Unit truncation: valid=%v len=%d prefix=%q", utf8.ValidString(m.Unit), len(m.Unit), m.Unit[:min(8, len(m.Unit))])
 		}
 	})
 
@@ -816,7 +840,7 @@ func TestPRW1IngestAndMetadataOnly204(t *testing.T) {
 func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 	t.Run("non-empty symbols[0] rejects whole batch", func(t *testing.T) {
 		payload := encodePRW2Request([]string{"nonempty"}, nil, false)
-		if _, err := DecodePRW2(payload, PRW2ModeNone, nil); err == nil {
+		if _, err := DecodePRW2(payload, PRW2ModeNone); err == nil {
 			t.Fatal("expected whole-batch error for non-empty symbols[0]")
 		}
 	})
@@ -828,7 +852,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
 			},
 		}, false)
-		if _, err := DecodePRW2(payload, PRW2ModeNone, nil); err == nil {
+		if _, err := DecodePRW2(payload, PRW2ModeNone); err == nil {
 			t.Fatal("expected whole-batch error for odd labels_refs")
 		}
 	})
@@ -840,7 +864,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
 			},
 		}, false)
-		if _, err := DecodePRW2(payload, PRW2ModeNone, nil); err == nil {
+		if _, err := DecodePRW2(payload, PRW2ModeNone); err == nil {
 			t.Fatal("expected whole-batch error for out-of-range symbol ref")
 		}
 	})
@@ -853,7 +877,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				histograms: []testPRW2Hist{{sumBits: math.Float64bits(1), timestamp: 1000}},
 			},
 		}, false)
-		res, err := DecodePRW2(payload, PRW2ModeNone, nil)
+		res, err := DecodePRW2(payload, PRW2ModeNone)
 		if err != nil {
 			t.Fatalf("unexpected whole-batch error: %v", err)
 		}
@@ -873,7 +897,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
 			},
 		}, false)
-		res, err := DecodePRW2(payload, PRW2ModeNone, nil)
+		res, err := DecodePRW2(payload, PRW2ModeNone)
 		if err != nil {
 			t.Fatalf("unexpected whole-batch error: %v", err)
 		}
@@ -889,7 +913,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
 			},
 		}, false)
-		res, err := DecodePRW2(payload, PRW2ModeNone, nil)
+		res, err := DecodePRW2(payload, PRW2ModeNone)
 		if err != nil {
 			t.Fatalf("unexpected whole-batch error: %v", err)
 		}
@@ -901,12 +925,12 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 	t.Run("PRW 2.0 symbol > 4 KiB and PRW 1.0 metric_family_name > 4 KiB reject whole batch", func(t *testing.T) {
 		big := strings.Repeat("x", config.MaxSymbolBytes+1)
 		p2 := encodePRW2Request([]string{"", big}, nil, false)
-		if _, err := DecodePRW2(p2, PRW2ModeNone, nil); err == nil {
+		if _, err := DecodePRW2(p2, PRW2ModeNone); err == nil {
 			t.Error("DecodePRW2 accepted symbol > 4 KiB")
 		}
 
 		p1 := encodePRW1Request(nil, []testPRW1Meta{{typ: 1, family: big}})
-		if _, err := DecodePRW1(p1, nil); err == nil {
+		if _, err := DecodePRW1(p1); err == nil {
 			t.Error("DecodePRW1 accepted metric_family_name > 4 KiB")
 		}
 	})
@@ -921,7 +945,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				meta:      testPRW2Meta{present: true, typ: 4}, // GAUGEHISTOGRAM
 			},
 		}, false)
-		resBad, err := DecodePRW2(badGH, PRW2ModeStateless, nil)
+		resBad, err := DecodePRW2(badGH, PRW2ModeStateless)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -937,7 +961,7 @@ func TestPRW2StructuralWholeBatchAndPerSeriesRejections(t *testing.T) {
 				meta:       testPRW2Meta{present: true, typ: 4},
 			},
 		}, false)
-		resOK, err := DecodePRW2(okGH, PRW2ModeStatelessST, nil)
+		resOK, err := DecodePRW2(okGH, PRW2ModeStatelessST)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -978,7 +1002,7 @@ func TestProtowireAllocationBombRejectedBeforeAllocation(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	_, err := DecodePRW2(bomb, PRW2ModeNone, nil)
+	_, err := DecodePRW2(bomb, PRW2ModeNone)
 
 	runtime.ReadMemStats(&after)
 	if err == nil {
@@ -1004,7 +1028,7 @@ func TestProtowireAllocationBombRejectedBeforeAllocation(t *testing.T) {
 
 	// Also verify PRW 1.0 empty TimeSeries bomb (tag 1, len 0: 0x0a, 0x00).
 	bombV1 := bytes.Repeat([]byte{0x0a, 0x00}, config.MaxTimeSeriesPerRequest+1000)
-	if _, err := DecodePRW1(bombV1, nil); err == nil {
+	if _, err := DecodePRW1(bombV1); err == nil {
 		t.Fatal("expected whole-batch error for PRW 1.0 timeseries bomb")
 	}
 
@@ -1024,7 +1048,7 @@ func TestProtowireAllocationBombRejectedBeforeAllocation(t *testing.T) {
 	reqBomb = protowire.AppendTag(reqBomb, 5, protowire.BytesType)
 	reqBomb = protowire.AppendBytes(reqBomb, tsb)
 
-	if _, err := DecodePRW2(reqBomb, PRW2ModeNone, nil); err == nil {
+	if _, err := DecodePRW2(reqBomb, PRW2ModeNone); err == nil {
 		t.Fatal("expected whole-batch error for labels_refs bomb exceeding 320,000 pairs")
 	}
 }

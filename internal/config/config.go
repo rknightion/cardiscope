@@ -113,7 +113,6 @@ type Config struct {
 	MaxSeriesPerSession  int
 	MaxSeriesGlobal      int
 	ActiveWindow         time.Duration
-	LockRedaction        bool
 	MaxSessions          int
 	DefaultSessionTTL    time.Duration
 	AdminTokenFile       string
@@ -147,7 +146,6 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.IntVar(&cfg.MaxSeriesPerSession, "max-series-per-session", DefaultMaxSeriesPerSession, "Maximum active series per session (100-500000)")
 	fs.IntVar(&cfg.MaxSeriesGlobal, "max-series-global", DefaultMaxSeriesGlobal, "Maximum active series across all sessions (max-series-per-session..1000000)")
 	fs.DurationVar(&cfg.ActiveWindow, "active-window", DefaultActiveWindow, "Rolling active series window (1m-2h)")
-	fs.BoolVar(&cfg.LockRedaction, "lock-redaction", false, "Disable raw-mode toggle process-wide")
 	fs.IntVar(&cfg.MaxSessions, "max-sessions", DefaultMaxSessions, "Maximum concurrent sessions (1-128)")
 	fs.DurationVar(&cfg.DefaultSessionTTL, "default-session-ttl", DefaultSessionTTL, "Default TTL for created sessions (15m-24h)")
 	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (not yet enabled in M1)")
@@ -240,11 +238,6 @@ func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, ge
 	}
 	if !setFlags["active-window"] {
 		if err := envDuration(getenv, "CARDISCOPE_ACTIVE_WINDOW", &cfg.ActiveWindow); err != nil {
-			return err
-		}
-	}
-	if !setFlags["lock-redaction"] {
-		if err := envBool(getenv, "CARDISCOPE_LOCK_REDACTION", &cfg.LockRedaction); err != nil {
 			return err
 		}
 	}

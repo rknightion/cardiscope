@@ -27,10 +27,6 @@ const (
 	PRW2ModeStatelessST
 )
 
-// SecretScrubber scrubs recognised credential patterns from metadata strings
-// (help and unit) before UTF-8-safe byte truncation.
-type SecretScrubber func(string) string
-
 // DecodeResult contains the valid portion of a decoded batch together with a
 // content-free summary of any skipped invalid individual series.
 type DecodeResult struct {
@@ -46,7 +42,7 @@ type DecodeResult struct {
 // Whole-batch structural or wire errors return a non-nil error (zero items
 // written). Per-series validation failures are skipped and counted in
 // DecodeResult.InvalidSeries.
-func DecodePRW2(data []byte, mode PRW2Mode, scrubber SecretScrubber) (DecodeResult, error) {
+func DecodePRW2(data []byte, mode PRW2Mode) (DecodeResult, error) {
 	// Pass 1: collect symbols (field 4) and count timeseries (field 5) while
 	// validating top-level wire framing and caps without allocating TimeSeries.
 	var (
@@ -146,7 +142,7 @@ func DecodePRW2(data []byte, mode PRW2Mode, scrubber SecretScrubber) (DecodeResu
 		}
 		b = b[m:]
 
-		rec, valid, reason, err := decodePRW2TimeSeries(tsRaw, symbols, mode, scrubber, &totals)
+		rec, valid, reason, err := decodePRW2TimeSeries(tsRaw, symbols, mode, &totals)
 		if err != nil {
 			return DecodeResult{}, err
 		}
@@ -175,7 +171,6 @@ func decodePRW2TimeSeries(
 	tsRaw []byte,
 	symbols []string,
 	mode PRW2Mode,
-	scrubber SecretScrubber,
 	totals *batchTotals,
 ) (pipeline.SeriesRecord, bool, string, error) {
 	var (
@@ -424,8 +419,8 @@ func decodePRW2TimeSeries(
 		rec.Metadata = &pipeline.MetricMetadata{
 			FamilyName: metricName,
 			Type:       metaType,
-			Help:       scrubAndTruncate(help, scrubber, config.MaxHelpBytes),
-			Unit:       scrubAndTruncate(unit, scrubber, config.MaxUnitBytes),
+			Help:       truncateUTF8(help, config.MaxHelpBytes),
+			Unit:       truncateUTF8(unit, config.MaxUnitBytes),
 		}
 	}
 	return rec, true, "", nil
@@ -744,16 +739,6 @@ func varintToInt64(v uint64) int64 {
 		return -int64(inv) - 1
 	}
 	return 0
-}
-
-func scrubAndTruncate(s string, scrubber SecretScrubber, maxBytes int) string {
-	if s == "" {
-		return ""
-	}
-	if scrubber != nil {
-		s = scrubber(s)
-	}
-	return truncateUTF8(s, maxBytes)
 }
 
 func truncateUTF8(s string, maxBytes int) string {

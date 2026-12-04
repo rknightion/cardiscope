@@ -82,14 +82,13 @@ func (s StaticSessionResolver) ResolveIngest(_ *http.Request) (SessionTarget, er
 
 // Options configures a remote-write Handler.
 type Options struct {
-	Readiness      *selfobs.Readiness
-	Observer       selfobs.Observer
-	Pipeline       *pipeline.Pipeline
-	Resolver       SessionResolver
-	Limiter        *Limiter
-	SecretScrubber SecretScrubber
-	Logger         *slog.Logger
-	Now            func() time.Time
+	Readiness *selfobs.Readiness
+	Observer  selfobs.Observer
+	Pipeline  *pipeline.Pipeline
+	Resolver  SessionResolver
+	Limiter   *Limiter
+	Logger    *slog.Logger
+	Now       func() time.Time
 }
 
 // Handler serves POST /api/v1/write for Prometheus Remote-Write 2.0 and 1.0.
@@ -99,7 +98,6 @@ type Handler struct {
 	pipeline  *pipeline.Pipeline
 	resolver  SessionResolver
 	limiter   *Limiter
-	scrubber  SecretScrubber
 	logger    *slog.Logger
 	now       func() time.Time
 }
@@ -141,7 +139,6 @@ func NewHandler(opts Options) *Handler {
 		pipeline:  pipe,
 		resolver:  resolver,
 		limiter:   limiter,
-		scrubber:  opts.SecretScrubber,
 		logger:    logger,
 		now:       nowFn,
 	}
@@ -286,9 +283,9 @@ func (h *Handler) admitAndDecode(r *http.Request, sessionID string, isPRW2 bool,
 		err error
 	)
 	if isPRW2 {
-		res, err = DecodePRW2(decoded, prw2Mode, h.scrubber)
+		res, err = DecodePRW2(decoded, prw2Mode)
 	} else {
-		res, err = DecodePRW1(decoded, h.scrubber)
+		res, err = DecodePRW1(decoded)
 	}
 	if err != nil {
 		return DecodeResult{}, http.StatusBadRequest, fmt.Sprintf("invalid request: %s\n", err.Error())

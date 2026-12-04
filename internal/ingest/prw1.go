@@ -15,7 +15,7 @@ import (
 // DecodePRW1 decodes an uncompressed prometheus.WriteRequest protobuf payload
 // incrementally using protowire, enforcing all structural and size caps before
 // allocating slices.
-func DecodePRW1(data []byte, scrubber SecretScrubber) (DecodeResult, error) {
+func DecodePRW1(data []byte) (DecodeResult, error) {
 	batch := &pipeline.Batch{
 		Protocol: pipeline.ProtocolPRW1,
 	}
@@ -75,7 +75,7 @@ func DecodePRW1(data []byte, scrubber SecretScrubber) (DecodeResult, error) {
 				return DecodeResult{}, errors.New("metadata limit exceeded")
 			}
 
-			meta, err := decodePRW1Metadata(mb, scrubber)
+			meta, err := decodePRW1Metadata(mb)
 			if err != nil {
 				return DecodeResult{}, err
 			}
@@ -293,7 +293,7 @@ func decodePRW1Label(lb []byte) (name, val []byte, err error) {
 	return name, val, nil
 }
 
-func decodePRW1Metadata(mb []byte, scrubber SecretScrubber) (pipeline.MetricMetadata, error) {
+func decodePRW1Metadata(mb []byte) (pipeline.MetricMetadata, error) {
 	var (
 		meta    pipeline.MetricMetadata
 		rawHelp []byte
@@ -365,19 +365,16 @@ func decodePRW1Metadata(mb []byte, scrubber SecretScrubber) (pipeline.MetricMeta
 		}
 	}
 
-	meta.Help = scrubAndTruncateBytes(rawHelp, scrubber, config.MaxHelpBytes)
-	meta.Unit = scrubAndTruncateBytes(rawUnit, scrubber, config.MaxUnitBytes)
+	meta.Help = truncateUTF8Bytes(rawHelp, config.MaxHelpBytes)
+	meta.Unit = truncateUTF8Bytes(rawUnit, config.MaxUnitBytes)
 	return meta, nil
 }
 
-func scrubAndTruncateBytes(raw []byte, scrubber SecretScrubber, maxBytes int) string {
+func truncateUTF8Bytes(raw []byte, maxBytes int) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	if scrubber != nil {
-		return truncateUTF8(scrubber(string(raw)), maxBytes)
-	}
-	// When no scrubber is configured, bound the string copy before allocating.
+	// Bound the string copy before allocating.
 	if len(raw) <= maxBytes {
 		return string(raw)
 	}
