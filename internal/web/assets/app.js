@@ -64,6 +64,151 @@
     return Number(n).toFixed(1);
   }
 
+  function formatDurationSeconds(sec) {
+    var n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) {
+      return "0s";
+    }
+    var total = Math.floor(n);
+    if (total < 60) {
+      return total + "s";
+    }
+    if (total < 3600) {
+      var mins = Math.floor(total / 60);
+      var remSecs = total % 60;
+      return remSecs === 0 ? mins + "m" : mins + "m " + remSecs + "s";
+    }
+    var hrs = Math.floor(total / 3600);
+    var remMins = Math.floor((total % 3600) / 60);
+    var secs = total % 60;
+    if (remMins === 0 && secs === 0) {
+      return hrs + "h";
+    }
+    if (secs === 0) {
+      return hrs + "h " + remMins + "m";
+    }
+    return hrs + "h " + remMins + "m " + secs + "s";
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) {
+      return "0 B";
+    }
+    if (n < 1024) {
+      return Math.round(n) + " B";
+    }
+    if (n < 1024 * 1024) {
+      return (n / 1024).toFixed(1) + " KiB";
+    }
+    if (n < 1024 * 1024 * 1024) {
+      return (n / (1024 * 1024)).toFixed(1) + " MiB";
+    }
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+  }
+
+  function describeHistoryDiskError(errCode, enabled, diskSummary) {
+    var usage = diskSummary ? " (" + diskSummary + ")" : "";
+    if (errCode === "dir_unwritable") {
+      if (!enabled) {
+        return "Sample history disabled (dir_unwritable): scratch directory is not writable or lacks required free space. Live catalogue and rule preview continue unaffected.";
+      }
+      return "Sample history degraded (dir_unwritable): scratch directory is not writable" + usage + ". Live catalogue and rule preview continue unaffected.";
+    }
+    if (errCode === "disk_full") {
+      return "Sample history degraded (disk_full): scratch filesystem is full" + usage + ". New samples are skipped while live catalogue and rule preview continue unaffected.";
+    }
+    if (errCode === "io_error") {
+      return "Sample history degraded (io_error): scratch disk I/O error" + usage + ". New samples are skipped while live catalogue and rule preview continue unaffected.";
+    }
+    return "Sample history degraded (" + errCode + "): scratch disk storage unavailable" + usage + ". Live catalogue and rule preview continue unaffected.";
+  }
+
+  function renderHistoryStatus(history) {
+    var banner = byId("history-status-banner");
+    var statVal = byId("stat-history");
+    var statSub = byId("stat-history-sub");
+    if (!banner || !statVal || !statSub) {
+      return;
+    }
+
+    var h = history || null;
+    var errCode = h && h.degraded_disk_error ? String(h.degraded_disk_error) : "";
+    if (!h || (!h.enabled && errCode === "")) {
+      statVal.textContent = "Off";
+      statSub.textContent = "Disabled";
+      banner.hidden = true;
+      banner.className = "banner banner-compact";
+      banner.setAttribute("role", "status");
+      banner.replaceChildren();
+      return;
+    }
+
+    var cfgDur = formatDurationSeconds(h.configured_retention_seconds);
+    var hasRetention = h.effective_retention_start_ms !== null && h.effective_retention_start_ms !== undefined;
+    var effDur = hasRetention ? formatDurationSeconds(h.effective_retention_seconds) : "0s";
+    var diskUsed = formatBytes(h.disk_used_bytes);
+    var diskCap = Number(h.disk_cap_bytes) > 0 ? formatBytes(h.disk_cap_bytes) : "";
+    var diskSummary = diskCap ? diskUsed + " / " + diskCap : diskUsed;
+
+    if (!h.enabled) {
+      statVal.textContent = "Degraded";
+      statSub.textContent = "Disabled (" + errCode + ")";
+    } else {
+      statVal.textContent = effDur + " / " + cfgDur;
+      statSub.textContent = diskSummary;
+    }
+
+    if (errCode !== "") {
+      banner.className = "banner banner-compact";
+      banner.classList.add("banner-fail");
+      banner.setAttribute("role", "alert");
+
+      var failBadge = el("span", "status-badge");
+      failBadge.classList.add("status-fail");
+      var failIcon = el("span", "", "\u25CF");
+      failIcon.setAttribute("aria-hidden", "true");
+      failBadge.append(failIcon, " DEGRADED");
+
+      var failText = el("span", "banner-text", describeHistoryDiskError(errCode, Boolean(h.enabled), diskSummary));
+      banner.replaceChildren(failBadge, failText);
+      banner.hidden = false;
+      return;
+    }
+
+    if (h.truncated_by_disk_cap) {
+      banner.className = "banner banner-compact";
+      banner.classList.add("banner-warn");
+      banner.setAttribute("role", "status");
+
+      var warnBadge = el("span", "status-badge");
+      warnBadge.classList.add("status-warn");
+      var warnIcon = el("span", "", "\u25B2");
+      warnIcon.setAttribute("aria-hidden", "true");
+      warnBadge.append(warnIcon, " TRUNCATED");
+
+      var warnText = el(
+        "span",
+        "banner-text",
+        "Sample history truncated by disk cap: retaining " +
+          effDur +
+          " of " +
+          cfgDur +
+          " configured (" +
+          diskSummary +
+          " used)."
+      );
+      banner.replaceChildren(warnBadge, warnText);
+      banner.hidden = false;
+      return;
+    }
+
+    banner.hidden = true;
+    banner.className = "banner banner-compact";
+    banner.setAttribute("role", "status");
+    banner.replaceChildren();
+  }
+
   function showToast(msg) {
     var toast = byId("toast");
     toast.textContent = msg;
@@ -481,6 +626,7 @@
     }
     renderCollisions([]);
     renderValidationErrors([]);
+    renderHistoryStatus(null);
   }
 
   function resetSessionContext(nextSessionId, nextIncarnation) {
@@ -612,6 +758,7 @@
       overflowBanner.hidden = true;
     }
 
+    renderHistoryStatus(data.history);
     renderRulesSummaryBadges();
     renderCollisions(pred.collision_warnings || []);
   }

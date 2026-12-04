@@ -70,7 +70,7 @@ tools-check:
 [group('check')]
 [no-exit-message]
 bench-load:
-    go test -tags=loadbudget -v -run TestBudget100k -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2' -benchmem ./internal/rules ./internal/ingest
+    go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/session
 
 # Run the three ingest fuzz targets sequentially (15s each)
 [group('check')]

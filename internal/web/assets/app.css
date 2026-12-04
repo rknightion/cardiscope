@@ -381,6 +381,17 @@ input.mono {
   color: var(--t2o-fg);
 }
 
+.banner-compact {
+  align-items: center;
+  flex-wrap: wrap;
+  padding: var(--t2o-space-2) var(--t2o-space-3);
+  font-size: var(--t2o-fs-xs);
+}
+
+.banner-text {
+  color: var(--t2o-fg);
+}
+
 /* Panels & filter toolbars */
 .panel {
   background: var(--t2o-surface);

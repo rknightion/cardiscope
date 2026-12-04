@@ -109,6 +109,9 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		`id="session-selector"`,
 		`id="create-session-form"`,
 		`id="session-tokens-modal"`,
+		`id="history-status-banner"`,
+		`id="stat-history"`,
+		`id="stat-history-sub"`,
 	} {
 		if !strings.Contains(body, tok) {
 			t.Errorf("index HTML missing expected element %q", tok)
@@ -144,8 +147,18 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 		if strings.HasPrefix(tc.path, "/assets/app.js") {
 			jsBody := assetRec.Body.String()
-			if strings.Contains(jsBody, "innerHTML") {
-				t.Error("app.js must not use innerHTML")
+			for _, banned := range []string{
+				"innerHTML",
+				"outerHTML",
+				`setAttribute("style"`,
+				`setAttribute('style'`,
+				"cssText",
+				"eval(",
+				"new Function",
+			} {
+				if strings.Contains(jsBody, banned) {
+					t.Errorf("app.js must not use CSP-unsafe pattern %q", banned)
+				}
 			}
 			for _, endpoint := range []string{
 				"/ingest/exposition",
@@ -2350,5 +2363,507 @@ function flush() {
 	wantInc3 := []string{"third_metric"}
 	if len(res.Incarnation3RulesAfterDrop) != len(wantInc3) || res.Incarnation3RulesAfterDrop[0] != wantInc3[0] {
 		t.Errorf("incarnation 3 rules after Drop = %v, want %v (putLog=%+v)", res.Incarnation3RulesAfterDrop, wantInc3, res.PutLog)
+	}
+}
+
+func TestAppJSHistoryStatusBannerAndOverviewStats(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+let styleAttrWrites = 0;
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) {
+      if (typeof ch === "string") out += ch;
+      else if (ch) out += ch.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    this.children = [];
+    this._ownText = v === null || v === undefined ? "" : String(v);
+  }
+  setAttribute(k, v) {
+    if (String(k).toLowerCase() === "style") styleAttrWrites++;
+    this.attrs[k] = String(v);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") {
+          this.children.push(this._ownText);
+          this._ownText = "";
+        }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._ownText = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === ".status-badge" && ch.className.split(/\s+/).includes("status-badge")) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const el = new FakeElement("div", id);
+    if (id === "history-status-banner") {
+      el.hidden = true;
+      el.className = "banner banner-compact";
+      el.setAttribute("role", "status");
+    }
+    byIdMap.set(id, el);
+  }
+  return byIdMap.get(id);
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: new FakeElement("body", "body"),
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+let currentHistory = null;
+let pollCallback = null;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction() {
+  return {
+    rules_revision: 0,
+    before_series: 10,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 10,
+    reduction_percent: 0,
+    before_billable_series_equiv: 10,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 10,
+    am_projected_series: null,
+    am_projected_dpm: null,
+    am_billable_series_equiv: null,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path) {
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T12:00:00Z", expires_at: null, captured_series: 10, metric_count: 2 }]
+    });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T12:00:00Z", expires_at: null, captured_series: 10, metric_count: 2 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 10, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(),
+      history: currentHistory
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  if (path === "/api/v1/sessions/default/rules") {
+    return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: (fn) => { pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  Date,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+function snapshot() {
+  const banner = getOrCreate("history-status-banner");
+  const badge = banner.querySelector(".status-badge");
+  return {
+    hidden: banner.hidden,
+    bannerClass: banner.className,
+    role: banner.getAttribute("role"),
+    badgeClass: badge ? badge.className : "",
+    badgeText: badge ? badge.textContent : "",
+    bannerText: banner.textContent,
+    statHistory: getOrCreate("stat-history").textContent,
+    statHistorySub: getOrCreate("stat-history-sub").textContent
+  };
+}
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function runScenario(hist) {
+  currentHistory = hist;
+  pollCallback();
+  for (let i = 0; i < 15; i++) await flush();
+  return snapshot();
+}
+
+(async () => {
+  // Initial load: cleanly disabled (-history-retention=0s).
+  currentHistory = {
+    enabled: false,
+    storage_mode: "disabled",
+    configured_retention_seconds: 0,
+    effective_retention_start_ms: null,
+    effective_retention_seconds: 0,
+    disk_used_bytes: 0,
+    disk_cap_bytes: 0,
+    disk_cap_evictions_total: 0,
+    truncated_by_disk_cap: false,
+    degraded_disk_error: "",
+    segment_count: 0
+  };
+  vm.runInContext(appCode, context);
+  for (let i = 0; i < 15; i++) await flush();
+  if (typeof pollCallback !== "function") throw new Error("expected poll interval callback");
+
+  const results = {};
+  results.disabledClean = snapshot();
+
+  results.disabledDirUnwritable = await runScenario({
+    enabled: false,
+    storage_mode: "disabled",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: null,
+    effective_retention_seconds: 0,
+    disk_used_bytes: 0,
+    disk_cap_bytes: 0,
+    disk_cap_evictions_total: 0,
+    truncated_by_disk_cap: false,
+    degraded_disk_error: "dir_unwritable",
+    segment_count: 0
+  });
+
+  results.healthyFull = await runScenario({
+    enabled: true,
+    storage_mode: "disk",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: 1733223600000,
+    effective_retention_seconds: 3600,
+    disk_used_bytes: 13107200,
+    disk_cap_bytes: 10737418240,
+    disk_cap_evictions_total: 0,
+    truncated_by_disk_cap: false,
+    degraded_disk_error: "",
+    segment_count: 4
+  });
+
+  results.truncatedDiskCap = await runScenario({
+    enabled: true,
+    storage_mode: "disk",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: 1733225700000,
+    effective_retention_seconds: 1500,
+    disk_used_bytes: 67108864,
+    disk_cap_bytes: 67108864,
+    disk_cap_evictions_total: 3,
+    truncated_by_disk_cap: true,
+    degraded_disk_error: "",
+    segment_count: 8
+  });
+
+  results.degradedDiskFull = await runScenario({
+    enabled: true,
+    storage_mode: "disk",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: 1733225400000,
+    effective_retention_seconds: 1800,
+    disk_used_bytes: 52428800,
+    disk_cap_bytes: 67108864,
+    disk_cap_evictions_total: 1,
+    truncated_by_disk_cap: true,
+    degraded_disk_error: "disk_full",
+    segment_count: 5
+  });
+
+  results.degradedIOError = await runScenario({
+    enabled: true,
+    storage_mode: "disk",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: 1733225400000,
+    effective_retention_seconds: 1800,
+    disk_used_bytes: 10485760,
+    disk_cap_bytes: 1073741824,
+    disk_cap_evictions_total: 0,
+    truncated_by_disk_cap: false,
+    degraded_disk_error: "io_error",
+    segment_count: 2
+  });
+
+  results.recoveredEmpty = await runScenario({
+    enabled: true,
+    storage_mode: "disk",
+    configured_retention_seconds: 3600,
+    effective_retention_start_ms: null,
+    effective_retention_seconds: 0,
+    disk_used_bytes: 0,
+    disk_cap_bytes: 1073741824,
+    disk_cap_evictions_total: 0,
+    truncated_by_disk_cap: false,
+    degraded_disk_error: "",
+    segment_count: 0
+  });
+
+  results.styleAttrWrites = styleAttrWrites;
+  process.stdout.write(JSON.stringify(results));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node history banner harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	type bannerState struct {
+		Hidden         bool   `json:"hidden"`
+		BannerClass    string `json:"bannerClass"`
+		Role           string `json:"role"`
+		BadgeClass     string `json:"badgeClass"`
+		BadgeText      string `json:"badgeText"`
+		BannerText     string `json:"bannerText"`
+		StatHistory    string `json:"statHistory"`
+		StatHistorySub string `json:"statHistorySub"`
+	}
+	var res struct {
+		DisabledClean         bannerState `json:"disabledClean"`
+		DisabledDirUnwritable bannerState `json:"disabledDirUnwritable"`
+		HealthyFull           bannerState `json:"healthyFull"`
+		TruncatedDiskCap      bannerState `json:"truncatedDiskCap"`
+		DegradedDiskFull      bannerState `json:"degradedDiskFull"`
+		DegradedIOError       bannerState `json:"degradedIOError"`
+		RecoveredEmpty        bannerState `json:"recoveredEmpty"`
+		StyleAttrWrites       int         `json:"styleAttrWrites"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.StyleAttrWrites != 0 {
+		t.Errorf("styleAttrWrites = %d, want 0 (strict CSP forbids inline style attributes)", res.StyleAttrWrites)
+	}
+
+	// 1. Cleanly disabled (-history-retention=0s): banner hidden, stat strip cleanly off without NaN.
+	if !res.DisabledClean.Hidden {
+		t.Errorf("disabledClean: banner hidden = false, want true (%+v)", res.DisabledClean)
+	}
+	if res.DisabledClean.StatHistory != "Off" || res.DisabledClean.StatHistorySub != "Disabled" {
+		t.Errorf("disabledClean: stat = (%q, %q), want (%q, %q)", res.DisabledClean.StatHistory, res.DisabledClean.StatHistorySub, "Off", "Disabled")
+	}
+
+	// 2. Startup degraded dir_unwritable (enabled: false): banner visible with fail class, shape, word, and error reason.
+	if res.DisabledDirUnwritable.Hidden {
+		t.Errorf("disabledDirUnwritable: banner hidden = true, want false (%+v)", res.DisabledDirUnwritable)
+	}
+	if !strings.Contains(res.DisabledDirUnwritable.BannerClass, "banner-fail") || strings.Contains(res.DisabledDirUnwritable.BannerClass, "banner-warn") {
+		t.Errorf("disabledDirUnwritable: bannerClass = %q, want banner-fail without banner-warn", res.DisabledDirUnwritable.BannerClass)
+	}
+	if !strings.Contains(res.DisabledDirUnwritable.BadgeClass, "status-fail") {
+		t.Errorf("disabledDirUnwritable: badgeClass = %q, want status-fail", res.DisabledDirUnwritable.BadgeClass)
+	}
+	if !strings.Contains(res.DisabledDirUnwritable.BadgeText, "\u25CF") || !strings.Contains(res.DisabledDirUnwritable.BadgeText, "DEGRADED") {
+		t.Errorf("disabledDirUnwritable: badgeText = %q, want shape+word DEGRADED", res.DisabledDirUnwritable.BadgeText)
+	}
+	if res.DisabledDirUnwritable.Role != "alert" {
+		t.Errorf("disabledDirUnwritable: role = %q, want alert", res.DisabledDirUnwritable.Role)
+	}
+	if !strings.Contains(res.DisabledDirUnwritable.BannerText, "dir_unwritable") {
+		t.Errorf("disabledDirUnwritable: bannerText = %q, want mention of dir_unwritable", res.DisabledDirUnwritable.BannerText)
+	}
+	if res.DisabledDirUnwritable.StatHistory != "Degraded" || !strings.Contains(res.DisabledDirUnwritable.StatHistorySub, "dir_unwritable") {
+		t.Errorf("disabledDirUnwritable: stat = (%q, %q), want Degraded + dir_unwritable", res.DisabledDirUnwritable.StatHistory, res.DisabledDirUnwritable.StatHistorySub)
+	}
+
+	// 3. Healthy at full window: banner hidden, stat strip surfaces effective retention & disk usage/cap.
+	if !res.HealthyFull.Hidden {
+		t.Errorf("healthyFull: banner hidden = false, want true (%+v)", res.HealthyFull)
+	}
+	if res.HealthyFull.StatHistory != "1h / 1h" {
+		t.Errorf("healthyFull: statHistory = %q, want %q", res.HealthyFull.StatHistory, "1h / 1h")
+	}
+	if res.HealthyFull.StatHistorySub != "12.5 MiB / 10.00 GiB" {
+		t.Errorf("healthyFull: statHistorySub = %q, want %q", res.HealthyFull.StatHistorySub, "12.5 MiB / 10.00 GiB")
+	}
+
+	// 4. Truncated by disk cap: banner visible with warn class, shape+word TRUNCATED, effective vs configured retention & disk usage.
+	if res.TruncatedDiskCap.Hidden {
+		t.Errorf("truncatedDiskCap: banner hidden = true, want false (%+v)", res.TruncatedDiskCap)
+	}
+	if !strings.Contains(res.TruncatedDiskCap.BannerClass, "banner-warn") || strings.Contains(res.TruncatedDiskCap.BannerClass, "banner-fail") {
+		t.Errorf("truncatedDiskCap: bannerClass = %q, want banner-warn without banner-fail", res.TruncatedDiskCap.BannerClass)
+	}
+	if !strings.Contains(res.TruncatedDiskCap.BadgeClass, "status-warn") {
+		t.Errorf("truncatedDiskCap: badgeClass = %q, want status-warn", res.TruncatedDiskCap.BadgeClass)
+	}
+	if !strings.Contains(res.TruncatedDiskCap.BadgeText, "\u25B2") || !strings.Contains(res.TruncatedDiskCap.BadgeText, "TRUNCATED") {
+		t.Errorf("truncatedDiskCap: badgeText = %q, want shape+word TRUNCATED", res.TruncatedDiskCap.BadgeText)
+	}
+	if res.TruncatedDiskCap.Role != "status" {
+		t.Errorf("truncatedDiskCap: role = %q, want status", res.TruncatedDiskCap.Role)
+	}
+	for _, wantTok := range []string{"25m", "1h", "64.0 MiB / 64.0 MiB"} {
+		if !strings.Contains(res.TruncatedDiskCap.BannerText, wantTok) {
+			t.Errorf("truncatedDiskCap: bannerText = %q, missing %q", res.TruncatedDiskCap.BannerText, wantTok)
+		}
+	}
+	if res.TruncatedDiskCap.StatHistory != "25m / 1h" || res.TruncatedDiskCap.StatHistorySub != "64.0 MiB / 64.0 MiB" {
+		t.Errorf("truncatedDiskCap: stat = (%q, %q), want (%q, %q)", res.TruncatedDiskCap.StatHistory, res.TruncatedDiskCap.StatHistorySub, "25m / 1h", "64.0 MiB / 64.0 MiB")
+	}
+
+	// 5. Runtime degraded (disk_full): fail class overrides warn even when truncated_by_disk_cap is also true.
+	if res.DegradedDiskFull.Hidden {
+		t.Errorf("degradedDiskFull: banner hidden = true, want false (%+v)", res.DegradedDiskFull)
+	}
+	if !strings.Contains(res.DegradedDiskFull.BannerClass, "banner-fail") || strings.Contains(res.DegradedDiskFull.BannerClass, "banner-warn") {
+		t.Errorf("degradedDiskFull: bannerClass = %q, want banner-fail without banner-warn", res.DegradedDiskFull.BannerClass)
+	}
+	if !strings.Contains(res.DegradedDiskFull.BadgeClass, "status-fail") {
+		t.Errorf("degradedDiskFull: badgeClass = %q, want status-fail", res.DegradedDiskFull.BadgeClass)
+	}
+	if !strings.Contains(res.DegradedDiskFull.BadgeText, "\u25CF") || !strings.Contains(res.DegradedDiskFull.BadgeText, "DEGRADED") {
+		t.Errorf("degradedDiskFull: badgeText = %q, want shape+word DEGRADED", res.DegradedDiskFull.BadgeText)
+	}
+	if res.DegradedDiskFull.Role != "alert" {
+		t.Errorf("degradedDiskFull: role = %q, want alert", res.DegradedDiskFull.Role)
+	}
+	if !strings.Contains(res.DegradedDiskFull.BannerText, "disk_full") {
+		t.Errorf("degradedDiskFull: bannerText = %q, want mention of disk_full", res.DegradedDiskFull.BannerText)
+	}
+
+	// 6. Runtime degraded (io_error): fail class, shape+word DEGRADED, mentions io_error.
+	if res.DegradedIOError.Hidden {
+		t.Errorf("degradedIOError: banner hidden = true, want false (%+v)", res.DegradedIOError)
+	}
+	if !strings.Contains(res.DegradedIOError.BannerClass, "banner-fail") || !strings.Contains(res.DegradedIOError.BadgeClass, "status-fail") {
+		t.Errorf("degradedIOError: classes = (%q, %q), want banner-fail + status-fail", res.DegradedIOError.BannerClass, res.DegradedIOError.BadgeClass)
+	}
+	if !strings.Contains(res.DegradedIOError.BadgeText, "\u25CF") || !strings.Contains(res.DegradedIOError.BadgeText, "DEGRADED") {
+		t.Errorf("degradedIOError: badgeText = %q, want shape+word DEGRADED", res.DegradedIOError.BadgeText)
+	}
+	if !strings.Contains(res.DegradedIOError.BannerText, "io_error") {
+		t.Errorf("degradedIOError: bannerText = %q, want mention of io_error", res.DegradedIOError.BannerText)
+	}
+
+	// 7. Recovery to healthy with zero retained samples (effective_retention_start_ms: null): banner hides cleanly without NaN.
+	if !res.RecoveredEmpty.Hidden {
+		t.Errorf("recoveredEmpty: banner hidden = false, want true (%+v)", res.RecoveredEmpty)
+	}
+	if res.RecoveredEmpty.StatHistory != "0s / 1h" || res.RecoveredEmpty.StatHistorySub != "0 B / 1.00 GiB" {
+		t.Errorf("recoveredEmpty: stat = (%q, %q), want (%q, %q)", res.RecoveredEmpty.StatHistory, res.RecoveredEmpty.StatHistorySub, "0s / 1h", "0 B / 1.00 GiB")
 	}
 }
