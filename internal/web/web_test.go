@@ -101,6 +101,12 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 	}
 
+	for _, tok := range []string{`id="exposition-modal"`, `id="subtab-adaptive"`, `id="subtab-summary"`} {
+		if !strings.Contains(body, tok) {
+			t.Errorf("index HTML missing M6 element %q", tok)
+		}
+	}
+
 	// 2. Static embedded /assets/app.css and /assets/app.js served with immutable cache headers.
 	assetCases := []struct {
 		path        string
@@ -127,6 +133,17 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 		if !strings.Contains(assetRec.Body.String(), tc.mustContain) {
 			t.Errorf("GET %s body missing expected token %q", tc.path, tc.mustContain)
+		}
+		if strings.HasPrefix(tc.path, "/assets/app.js") {
+			jsBody := assetRec.Body.String()
+			if strings.Contains(jsBody, "innerHTML") {
+				t.Error("app.js must not use innerHTML")
+			}
+			for _, endpoint := range []string{"/ingest/exposition", "/emit/adaptive-metrics", "/emit/summary"} {
+				if !strings.Contains(jsBody, endpoint) {
+					t.Errorf("app.js missing M6 endpoint %q", endpoint)
+				}
+			}
 		}
 	}
 
@@ -216,6 +233,14 @@ class FakeElement {
     this.children = [];
     this.textContent = "";
     this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
   }
   querySelectorAll(sel) {
     const out = [];
@@ -532,6 +557,371 @@ function flush() {
 	}
 }
 
+func TestAppJSAMAggregationDraftPreservedAcrossPolling(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === ".subtab-btn" && ch.className.split(" ").includes("subtab-btn")) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id === "tab-output") {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", "output");
+    } else if (id === "subtab-adaptive") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "adaptive");
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const tabOutput = getOrCreate("tab-output");
+const subtabAdaptive = getOrCreate("subtab-adaptive");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return [tabOutput];
+    if (sel === ".subtab-btn") return [subtabAdaptive];
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let serverRules = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "rule-summary-1",
+      kind: "drop_metric_label",
+      enabled: true,
+      metric: "rpc_duration",
+      match_type: "exact",
+      label: "pod"
+    }
+  ]
+};
+let serverRev = 1;
+let amPhase = 1;
+let putPayloads = [];
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 2,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 2,
+    reduction_percent: 0,
+    before_billable_series_equiv: 2,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 2,
+    am_projected_series: 2,
+    am_projected_dpm: null,
+    am_billable_series_equiv: 2,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    putPayloads.push(body);
+    serverRev++;
+    serverRules = body;
+    amPhase = 3;
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  if (path === "/api/v1/sessions/default/emit/adaptive-metrics") {
+    if (amPhase === 1) {
+      return jsonResp(200, {
+        rules: [],
+        expressibility: {
+          items: [
+            { rule_id: "rule-summary-1", status: "needs_aggregation_choice", reason: "summary_quantile_series", guidance: "Select aggregations." }
+          ]
+        }
+      });
+    }
+    if (amPhase === 2) {
+      return jsonResp(200, {
+        rules: [],
+        expressibility: {
+          items: [
+            { rule_id: "rule-summary-1", status: "needs_aggregation_choice", reason: "summary_quantile_series", guidance: "Updated guidance." },
+            { rule_id: "rule-other", status: "exact", reason: "exact" }
+          ]
+        }
+      });
+    }
+    return jsonResp(200, {
+      rules: [{ metric: "rpc_duration", drop_labels: ["pod"], aggregations: ["sum", "count"] }],
+      expressibility: {
+        items: [
+          { rule_id: "rule-summary-1", status: "exact", reason: "exact" }
+        ]
+      }
+    });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#output" },
+  addEventListener: () => {}
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+}));
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 10; i++) await flush();
+
+  tabOutput.dispatch("click");
+  subtabAdaptive.dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+
+  const tbody = byIdMap.get("am-expressibility-tbody");
+  const initialRow = tbody.children[0];
+  if (!initialRow) throw new Error("expected initial expressibility row");
+
+  const inputs = initialRow.querySelectorAll("input");
+  const sumBox = inputs.find((c) => c.value === "sum");
+  const countBox = inputs.find((c) => c.value === "count");
+  if (!sumBox || !countBox) throw new Error("missing sum/count checkboxes");
+
+  sumBox.checked = true;
+  sumBox.dispatch("change");
+  countBox.checked = true;
+  countBox.dispatch("change");
+  document.activeElement = countBox;
+
+  // 1. Identical-response poll: DOM node and focus must remain undisturbed.
+  byIdMap.get("btn-refresh").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  const identicalPollPreservedRow = tbody.children[0] === initialRow;
+  const identicalPollPreservedFocus = document.activeElement === countBox;
+  const identicalPollChecked = tbody.children[0].querySelectorAll("input").filter((c) => c.checked).map((c) => c.value);
+
+  // 2. Changed-response poll: table re-renders with new rows, draft checkboxes stay checked.
+  amPhase = 2;
+  byIdMap.get("btn-refresh").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  const changedPollRowCount = tbody.children.length;
+  const changedPollChecked = tbody.children[0].querySelectorAll("input").filter((c) => c.checked).map((c) => c.value);
+
+  // 3. Apply sends PUT /rules with ["sum", "count"], clears draft, and renders exact state.
+  const applyBtn = tbody.children[0].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  if (!applyBtn) throw new Error("missing Apply button");
+  applyBtn.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const finalInputCount = tbody.children[0].querySelectorAll("input").length;
+
+  process.stdout.write(JSON.stringify({
+    identicalPollPreservedRow,
+    identicalPollPreservedFocus,
+    identicalPollChecked,
+    changedPollRowCount,
+    changedPollChecked,
+    putPayloads,
+    finalRowCount: tbody.children.length,
+    finalInputCount
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		IdenticalPollPreservedRow   bool            `json:"identicalPollPreservedRow"`
+		IdenticalPollPreservedFocus bool            `json:"identicalPollPreservedFocus"`
+		IdenticalPollChecked        []string        `json:"identicalPollChecked"`
+		ChangedPollRowCount         int             `json:"changedPollRowCount"`
+		ChangedPollChecked          []string        `json:"changedPollChecked"`
+		PutPayloads                 []rules.RuleSet `json:"putPayloads"`
+		FinalRowCount               int             `json:"finalRowCount"`
+		FinalInputCount             int             `json:"finalInputCount"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if !res.IdenticalPollPreservedRow {
+		t.Error("identical-response poll replaced #am-expressibility-tbody row while user had draft/focus")
+	}
+	if !res.IdenticalPollPreservedFocus {
+		t.Error("identical-response poll lost focus on active checkbox")
+	}
+	if strings.Join(res.IdenticalPollChecked, ",") != "sum,count" {
+		t.Errorf("identical-response poll checked = %v, want [sum count]", res.IdenticalPollChecked)
+	}
+	if res.ChangedPollRowCount != 2 {
+		t.Errorf("changed-response poll row count = %d, want 2", res.ChangedPollRowCount)
+	}
+	if strings.Join(res.ChangedPollChecked, ",") != "sum,count" {
+		t.Errorf("changed-response poll checked = %v, want [sum count]", res.ChangedPollChecked)
+	}
+	if len(res.PutPayloads) != 1 || len(res.PutPayloads[0].Rules) != 1 {
+		t.Fatalf("expected 1 PUT /rules payload, got %+v", res.PutPayloads)
+	}
+	if got := strings.Join(res.PutPayloads[0].Rules[0].Aggregations, ","); got != "sum,count" {
+		t.Errorf("PUT aggregations = %q, want sum,count", got)
+	}
+	if res.FinalRowCount != 1 || res.FinalInputCount != 0 {
+		t.Errorf("after Apply: rows=%d inputs=%d, want 1 row with 0 picker inputs", res.FinalRowCount, res.FinalInputCount)
+	}
+}
+
 func TestAppJSRejectsStaleRulePolls(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -586,6 +976,14 @@ class FakeElement {
     this.children = [];
     this.textContent = "";
     this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
   }
   querySelectorAll(sel) {
     const out = [];

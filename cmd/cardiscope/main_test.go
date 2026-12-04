@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/rknightion/cardiscope/internal/api"
+	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/session"
@@ -503,6 +504,60 @@ func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
 	}
 	if !strings.Contains(string(alloyBytes), `prometheus.relabel "cardiscope_drop"`) || !strings.Contains(string(alloyBytes), `target_label  = "pod"`) {
 		t.Errorf("unexpected emitted Alloy config:\n%s", string(alloyBytes))
+	}
+
+	// 4b. M6 endpoints: /ingest/exposition, /emit/adaptive-metrics, /emit/summary, and /summary AM fields.
+	expPayload := "# TYPE exp_jobs_total counter\nexp_jobs_total{pod=\"j1\"} 5\n"
+	reqExp, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/ingest/exposition", strings.NewReader(expPayload))
+	reqExp.Header.Set("Content-Type", "text/plain; version=0.0.4")
+	reqExp.Header.Set(session.HeaderCSRF, "1")
+	respExp, err := client.Do(reqExp)
+	if err != nil {
+		t.Fatalf("POST /ingest/exposition error = %v", err)
+	}
+	var expOut api.ExpositionIngestResponse
+	if err := json.NewDecoder(respExp.Body).Decode(&expOut); err != nil {
+		t.Fatalf("decode exposition response: %v", err)
+	}
+	respExp.Body.Close()
+	if respExp.StatusCode != http.StatusOK || expOut.SeriesIngested != 1 || expOut.MetricsUpdated != 1 {
+		t.Fatalf("POST /ingest/exposition status=%d out=%+v", respExp.StatusCode, expOut)
+	}
+
+	amResp, err := client.Get(baseURL + "/api/v1/sessions/default/emit/adaptive-metrics?download=true")
+	if err != nil {
+		t.Fatalf("GET /emit/adaptive-metrics error = %v", err)
+	}
+	var amRules []emit.AggregationRule
+	if err := json.NewDecoder(amResp.Body).Decode(&amRules); err != nil {
+		t.Fatalf("decode AM rules: %v", err)
+	}
+	amResp.Body.Close()
+	if amResp.StatusCode != http.StatusOK || len(amRules) != 1 || !amRules[0].Drop || amRules[0].Metric != "http/slash?a#b%c" {
+		t.Fatalf("GET /emit/adaptive-metrics status=%d rules=%+v", amResp.StatusCode, amRules)
+	}
+
+	amWrappedResp, err := client.Get(baseURL + "/api/v1/sessions/default/emit/adaptive-metrics")
+	if err != nil {
+		t.Fatalf("GET /emit/adaptive-metrics wrapped error = %v", err)
+	}
+	var amWrapped api.AdaptiveMetricsEmitResponse
+	if err := json.NewDecoder(amWrappedResp.Body).Decode(&amWrapped); err != nil {
+		t.Fatalf("decode wrapped AM response: %v", err)
+	}
+	amWrappedResp.Body.Close()
+	if len(amWrapped.Expressibility.Items) != 2 || amWrapped.Expressibility.Items[1].Status != "needs_aggregation_choice" {
+		t.Fatalf("expected second rule needs_aggregation_choice for untyped PRW2 metric, got %+v", amWrapped.Expressibility.Items)
+	}
+
+	mdResp, err := client.Get(baseURL + "/api/v1/sessions/default/emit/summary?download=true")
+	if err != nil {
+		t.Fatalf("GET /emit/summary error = %v", err)
+	}
+	mdBytes, _ := io.ReadAll(mdResp.Body)
+	mdResp.Body.Close()
+	if mdResp.StatusCode != http.StatusOK || !strings.Contains(string(mdBytes), "# cardiscope Change Summary") {
+		t.Fatalf("GET /emit/summary status=%d body=%s", mdResp.StatusCode, string(mdBytes))
 	}
 
 	// 5. Purge clears catalogue while leaving server healthy.

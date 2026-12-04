@@ -14,8 +14,11 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
 )
 
@@ -209,22 +212,11 @@ func TestSummaryMetricsLabelsOpaqueUTF8AndRawValues(t *testing.T) {
 		},
 	})
 
-	// 1. Summary check including AM null fields in M5.
+	// 1. Summary check including M6 AM cost-shape fields.
 	recSum := httptest.NewRecorder()
 	h.ServeHTTP(recSum, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
 	if recSum.Code != http.StatusOK {
 		t.Fatalf("GET /summary status = %d, want 200 (%s)", recSum.Code, recSum.Body.String())
-	}
-	var sumRaw map[string]any
-	if err := json.Unmarshal(recSum.Body.Bytes(), &sumRaw); err != nil {
-		t.Fatalf("decode raw summary: %v", err)
-	}
-	predRaw := sumRaw["prediction"].(map[string]any)
-	for _, key := range []string{"am_projected_series", "am_projected_dpm", "am_billable_series_equiv"} {
-		val, exists := predRaw[key]
-		if !exists || val != nil {
-			t.Errorf("prediction.%s = %#v (exists=%v), want explicit JSON null in M5", key, val, exists)
-		}
 	}
 	var sum SummaryResponse
 	if err := json.Unmarshal(recSum.Body.Bytes(), &sum); err != nil {
@@ -235,6 +227,11 @@ func TestSummaryMetricsLabelsOpaqueUTF8AndRawValues(t *testing.T) {
 	}
 	if sum.Prediction.BeforeSeries != 3 || sum.Prediction.AfterSeries != 3 {
 		t.Errorf("Prediction summary = %+v", sum.Prediction)
+	}
+	if sum.Prediction.AMProjectedSeries == nil || *sum.Prediction.AMProjectedSeries != 3 ||
+		sum.Prediction.AMProjectedDPM == nil || *sum.Prediction.AMProjectedDPM != *sum.Ingest.EstimatedDPM ||
+		sum.Prediction.AMBillableEquiv == nil || *sum.Prediction.AMBillableEquiv != *sum.Ingest.EstimatedDPM {
+		t.Errorf("unexpected M6 AM baseline summary = %+v", sum.Prediction)
 	}
 
 	// 2. List metrics with sorting, filtering, pagination.
@@ -897,4 +894,223 @@ func TestRulesValidationResponsesAreContentFree(t *testing.T) {
 		}
 		checkErrors(t, rec.Body.String(), resp.FieldErrors)
 	})
+}
+
+func TestExpositionIngestEmitAdaptiveMetricsAndSummary(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	curNow := now
+	readiness := selfobs.NewReadiness()
+	limiter := ingest.NewLimiter()
+	store := session.NewStore(session.StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return curNow },
+	})
+	t.Cleanup(store.Close)
+	h := session.CSRF(NewHandler(Options{
+		Store:     store,
+		Limiter:   limiter,
+		Readiness: readiness,
+		Now:       func() time.Time { return curNow },
+	}))
+
+	// 1. CSRF enforced (403 without header).
+	reqNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader("up 1\n"))
+	reqNoCSRF.Header.Set("Content-Type", "text/plain")
+	recNoCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recNoCSRF, reqNoCSRF)
+	if recNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF status = %d, want 403", recNoCSRF.Code)
+	}
+
+	// 2. Wrong Content-Type -> 415 unsupported_media_type.
+	reqBadCT := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(`{}`))
+	reqBadCT.Header.Set("Content-Type", "application/json")
+	reqBadCT.Header.Set(session.HeaderCSRF, "1")
+	recBadCT := httptest.NewRecorder()
+	h.ServeHTTP(recBadCT, reqBadCT)
+	if recBadCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("wrong Content-Type status = %d, want 415", recBadCT.Code)
+	}
+
+	// 3. Oversized payload > 8 MiB -> 413 payload_too_large.
+	oversized := bytes.Repeat([]byte("a"), config.MaxRequestBytes+1)
+	req413 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", bytes.NewReader(oversized))
+	req413.Header.Set("Content-Type", "text/plain")
+	req413.Header.Set(session.HeaderCSRF, "1")
+	rec413 := httptest.NewRecorder()
+	h.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf(">8 MiB status = %d, want 413", rec413.Code)
+	}
+
+	// 4. Malformed payload -> 400 invalid_request without leaking raw label values.
+	const secretVal = "do-not-echo-this-secret-label-value"
+	badBody := fmt.Sprintf("demo_metric{k=%q} not_a_float\n", secretVal)
+	req400 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(badBody))
+	req400.Header.Set("Content-Type", "text/plain")
+	req400.Header.Set(session.HeaderCSRF, "1")
+	rec400 := httptest.NewRecorder()
+	h.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("malformed exposition status = %d, want 400", rec400.Code)
+	}
+	if strings.Contains(rec400.Body.String(), secretVal) {
+		t.Fatalf("400 error echoed raw label value: %s", rec400.Body.String())
+	}
+	var err400 ErrorResponse
+	if err := json.Unmarshal(rec400.Body.Bytes(), &err400); err != nil || err400.Error.Code != "invalid_request" || !strings.Contains(err400.Error.Message, "line 1") {
+		t.Fatalf("unexpected 400 envelope: %+v (%s)", err400, rec400.Body.String())
+	}
+
+	// 5. First exposition scrape (text/plain): single scrape -> estimated_dpm & am_projected_dpm are null.
+	firstPayload := strings.Join([]string{
+		"# HELP app_http_requests_total Total HTTP requests",
+		"# TYPE app_http_requests_total counter",
+		`app_http_requests_total{pod="p1",route="/a"} 10`,
+		`app_http_requests_total{pod="p2",route="/a"} 15`,
+		"# TYPE debug_events gauge",
+		`debug_events{pod="p1"} 1`,
+	}, "\n")
+	reqIngest1 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(firstPayload))
+	reqIngest1.Header.Set("Content-Type", "text/plain; version=0.0.4")
+	reqIngest1.Header.Set(session.HeaderCSRF, "1")
+	recIngest1 := httptest.NewRecorder()
+	h.ServeHTTP(recIngest1, reqIngest1)
+	if recIngest1.Code != http.StatusOK {
+		t.Fatalf("first exposition ingest status = %d (%s)", recIngest1.Code, recIngest1.Body.String())
+	}
+	var ingResp1 ExpositionIngestResponse
+	if err := json.Unmarshal(recIngest1.Body.Bytes(), &ingResp1); err != nil {
+		t.Fatalf("decode ExpositionIngestResponse: %v", err)
+	}
+	if ingResp1.SeriesIngested != 3 || ingResp1.MetricsUpdated != 2 {
+		t.Fatalf("first ingest resp = %+v, want {3 2}", ingResp1)
+	}
+	if got := limiter.PoolA.GlobalUsed(); got != 0 {
+		t.Fatalf("PoolA leaked %d bytes after exposition ingest", got)
+	}
+
+	// Apply rules: drop debug_events, drop pod on app_http_requests_total.
+	rulesBody := `{"schema_version":1,"rules":[{"kind":"drop_metric","enabled":true,"metric":"debug_events","match_type":"exact"},{"kind":"drop_metric_label","enabled":true,"metric":"app_http_requests_total","match_type":"exact","label":"pod"}]}`
+	reqRules := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(rulesBody))
+	reqRules.Header.Set("Content-Type", "application/json")
+	reqRules.Header.Set(session.HeaderCSRF, "1")
+	recRules := httptest.NewRecorder()
+	h.ServeHTTP(recRules, reqRules)
+	if recRules.Code != http.StatusOK {
+		t.Fatalf("PUT /rules status = %d (%s)", recRules.Code, recRules.Body.String())
+	}
+
+	recSum1 := httptest.NewRecorder()
+	h.ServeHTTP(recSum1, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+	var sum1 SummaryResponse
+	_ = json.Unmarshal(recSum1.Body.Bytes(), &sum1)
+	if sum1.Ingest.EstimatedDPM != nil || sum1.Prediction.AlloyProjectedDPM != nil || sum1.Prediction.AMProjectedDPM != nil {
+		t.Fatalf("single exposition scrape should have null DPMs, got ingest=%v alloy=%v am=%v",
+			sum1.Ingest.EstimatedDPM, sum1.Prediction.AlloyProjectedDPM, sum1.Prediction.AMProjectedDPM)
+	}
+	if sum1.Prediction.AMProjectedSeries == nil || *sum1.Prediction.AMProjectedSeries != 1 ||
+		sum1.Prediction.AMBillableEquiv == nil || *sum1.Prediction.AMBillableEquiv != 1.0 {
+		t.Fatalf("single scrape AM projection mismatch: %+v", sum1.Prediction)
+	}
+
+	// 6. Second exposition scrape 30s later (application/openmetrics-text) -> numeric DPM!
+	curNow = now.Add(30 * time.Second)
+	secondPayload := strings.Join([]string{
+		"# TYPE app_http_requests counter",
+		`app_http_requests_total{pod="p1",route="/a"} 20`,
+		`app_http_requests_total{pod="p2",route="/a"} 25`,
+		"# TYPE debug_events gauge",
+		`debug_events{pod="p1"} 2`,
+		"# EOF",
+	}, "\n")
+	reqIngest2 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(secondPayload))
+	reqIngest2.Header.Set("Content-Type", "application/openmetrics-text; version=1.0.0")
+	reqIngest2.Header.Set(session.HeaderCSRF, "1")
+	recIngest2 := httptest.NewRecorder()
+	h.ServeHTTP(recIngest2, reqIngest2)
+	if recIngest2.Code != http.StatusOK {
+		t.Fatalf("second exposition ingest status = %d (%s)", recIngest2.Code, recIngest2.Body.String())
+	}
+
+	recSum2 := httptest.NewRecorder()
+	h.ServeHTTP(recSum2, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/summary", nil))
+	var sum2 SummaryResponse
+	_ = json.Unmarshal(recSum2.Body.Bytes(), &sum2)
+	if sum2.Ingest.EstimatedDPM == nil || sum2.Prediction.AMProjectedDPM == nil || *sum2.Prediction.AMProjectedDPM != 1.0 {
+		t.Fatalf("second scrape expected numeric AMProjectedDPM=1.0, got ingest=%v am=%v",
+			sum2.Ingest.EstimatedDPM, sum2.Prediction.AMProjectedDPM)
+	}
+
+	// 7. GET /emit/adaptive-metrics (wrapped JSON and ?download=true unwrapped array).
+	recAM := httptest.NewRecorder()
+	h.ServeHTTP(recAM, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/adaptive-metrics", nil))
+	if recAM.Code != http.StatusOK {
+		t.Fatalf("GET /emit/adaptive-metrics status = %d (%s)", recAM.Code, recAM.Body.String())
+	}
+	var amResp AdaptiveMetricsEmitResponse
+	if err := json.Unmarshal(recAM.Body.Bytes(), &amResp); err != nil {
+		t.Fatalf("decode AdaptiveMetricsEmitResponse: %v", err)
+	}
+	if len(amResp.Rules) != 2 || len(amResp.Expressibility.Items) != 2 {
+		t.Fatalf("unexpected AM response: %+v", amResp)
+	}
+
+	recAMDown := httptest.NewRecorder()
+	h.ServeHTTP(recAMDown, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/adaptive-metrics?download=true", nil))
+	if recAMDown.Code != http.StatusOK {
+		t.Fatalf("GET /emit/adaptive-metrics?download=true status = %d", recAMDown.Code)
+	}
+	if got := recAMDown.Header().Get("Content-Disposition"); got != `attachment; filename="adaptive-metrics-rules.json"` {
+		t.Errorf("AM download Content-Disposition = %q", got)
+	}
+	var unwrappedAM []emit.AggregationRule
+	if err := json.Unmarshal(recAMDown.Body.Bytes(), &unwrappedAM); err != nil || len(unwrappedAM) != 2 {
+		t.Fatalf("unwrapped AM download mismatch: err=%v body=%s", err, recAMDown.Body.String())
+	}
+
+	// 8. GET /emit/summary (wrapped JSON and ?download=true text/markdown).
+	recMDSum := httptest.NewRecorder()
+	h.ServeHTTP(recMDSum, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/summary", nil))
+	if recMDSum.Code != http.StatusOK {
+		t.Fatalf("GET /emit/summary status = %d", recMDSum.Code)
+	}
+	var sumEmit SummaryEmitResponse
+	if err := json.Unmarshal(recMDSum.Body.Bytes(), &sumEmit); err != nil {
+		t.Fatalf("decode SummaryEmitResponse: %v", err)
+	}
+	if !strings.Contains(sumEmit.Markdown, "# cardiscope Change Summary") ||
+		!strings.Contains(sumEmit.Markdown, "app_http_requests_total") ||
+		strings.Contains(strings.ToLower(sumEmit.Markdown), "redaction") {
+		t.Fatalf("unexpected Markdown summary:\n%s", sumEmit.Markdown)
+	}
+
+	recMDSumDown := httptest.NewRecorder()
+	h.ServeHTTP(recMDSumDown, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/summary?download=true", nil))
+	if recMDSumDown.Code != http.StatusOK {
+		t.Fatalf("GET /emit/summary?download=true status = %d", recMDSumDown.Code)
+	}
+	if got := recMDSumDown.Header().Get("Content-Type"); got != "text/markdown; charset=utf-8" {
+		t.Errorf("summary download Content-Type = %q", got)
+	}
+	if got := recMDSumDown.Header().Get("Content-Disposition"); got != `attachment; filename="cardiscope-summary.md"` {
+		t.Errorf("summary download Content-Disposition = %q", got)
+	}
+	if got := recMDSumDown.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("summary download missing nosniff: %q", got)
+	}
+	if recMDSumDown.Body.String() != sumEmit.Markdown {
+		t.Errorf("summary download body mismatch against JSON markdown")
+	}
+
+	// 9. Drain check -> 503 draining.
+	readiness.SetDraining()
+	reqDrain := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader("up 1\n"))
+	reqDrain.Header.Set("Content-Type", "text/plain")
+	reqDrain.Header.Set(session.HeaderCSRF, "1")
+	recDrain := httptest.NewRecorder()
+	h.ServeHTTP(recDrain, reqDrain)
+	if recDrain.Code != http.StatusServiceUnavailable || recDrain.Header().Get("Retry-After") != "5" {
+		t.Fatalf("draining exposition status=%d retry=%q, want 503 Retry-After:5", recDrain.Code, recDrain.Header().Get("Retry-After"))
+	}
 }

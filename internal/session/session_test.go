@@ -568,6 +568,7 @@ func TestStoreConcurrentOperationsRaceFree(t *testing.T) {
 		defer wg.Done()
 		for range 30 {
 			_ = sess.Predict(now)
+			_, _, _ = sess.AdaptiveMetrics(now)
 			_, _ = sess.Rules()
 		}
 	}()
@@ -581,4 +582,254 @@ func TestStoreConcurrentOperationsRaceFree(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestSessionAdaptiveMetricsCacheAndDPMRecompute(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store := NewStore(StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return t0 },
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	pipe := &pipeline.Pipeline{}
+	ingestAt := func(at time.Time) {
+		batch := &pipeline.Batch{
+			SessionID:  sess.ID,
+			Protocol:   pipeline.ProtocolExposition,
+			ReceivedAt: at,
+			Series: []pipeline.SeriesRecord{
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "req_total"}, {Name: "pod", Value: "p1"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "req_total"}, {Name: "pod", Value: "p2"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "steady_gauge"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+			},
+		}
+		if _, err := pipe.ProcessWithRecorder(context.Background(), batch, sess.Catalogue); err != nil {
+			t.Fatalf("record error: %v", err)
+		}
+	}
+
+	// Single exposition scrape -> ProjectedDPM is nil.
+	ingestAt(t0)
+	_, _, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "req_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}, t0)
+	if err != nil {
+		t.Fatalf("SetRules failed: %v", err)
+	}
+
+	amRules, report, proj := sess.AdaptiveMetrics(t0)
+	if len(amRules) != 1 || len(report.Items) != 1 {
+		t.Fatalf("unexpected AM output: rules=%+v report=%+v", amRules, report)
+	}
+	if proj.ProjectedSeries != 2 || proj.ProjectedDPM != nil || proj.BillableEquiv != 2.0 {
+		t.Fatalf("single scrape projection = %+v, want series=2 dpm=nil billable=2", proj)
+	}
+
+	// Second exposition scrape for the SAME series (seriesSetGeneration unchanged!)
+	// must recompute DPM in O(metrics) so ProjectedDPM transitions from nil to numeric.
+	t1 := t0.Add(30 * time.Second)
+	ingestAt(t1)
+	_, _, proj2 := sess.AdaptiveMetrics(t1)
+	if proj2.ProjectedSeries != 2 || proj2.ProjectedDPM == nil || *proj2.ProjectedDPM <= 0 {
+		t.Fatalf("second scrape projection = %+v, want non-nil positive ProjectedDPM", proj2)
+	}
+
+	// Purge invalidates AM cache.
+	sess.Purge()
+	amAfterPurge, _, projAfterPurge := sess.AdaptiveMetrics(t1)
+	if len(amAfterPurge) != 0 || projAfterPurge.ProjectedSeries != 0 || projAfterPurge.ProjectedDPM != nil {
+		t.Fatalf("expected empty AM cache after Purge, got rules=%+v proj=%+v", amAfterPurge, projAfterPurge)
+	}
+}
+
+func TestSessionAdaptiveMetricsRecomputesOnMetadataBackfill(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store := NewStore(StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return t0 },
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	pipe := &pipeline.Pipeline{}
+	// 1. Ingest untyped series (MetricTypeUnknown) with two pods.
+	b1 := &pipeline.Batch{
+		SessionID:  sess.ID,
+		Protocol:   pipeline.ProtocolPRW1,
+		ReceivedAt: t0,
+		Series: []pipeline.SeriesRecord{
+			{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "http_requests_total"}, {Name: "pod", Value: "p1"}},
+				SampleCount: 1,
+				HasNonStale: true,
+			},
+			{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "http_requests_total"}, {Name: "pod", Value: "p2"}},
+				SampleCount: 1,
+				HasNonStale: true,
+			},
+		},
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), b1, sess.Catalogue); err != nil {
+		t.Fatalf("b1 record error: %v", err)
+	}
+
+	_, _, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID:        "r-dml",
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "http_requests_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}, t0)
+	if err != nil {
+		t.Fatalf("SetRules failed: %v", err)
+	}
+
+	// Before metadata backfill: needs_aggregation_choice, projected series = 2.
+	am1, rep1, proj1 := sess.AdaptiveMetrics(t0)
+	if len(am1) != 0 || len(rep1.Items) != 1 || rep1.Items[0].Status != "needs_aggregation_choice" || proj1.ProjectedSeries != 2 {
+		t.Fatalf("before metadata backfill: am=%+v rep=%+v proj=%+v", am1, rep1, proj1)
+	}
+
+	// 2. Backfill PRW 1.0 metadata (counter) WITHOUT changing the active series set (Catalogue.Generation unchanged).
+	t1 := t0.Add(20 * time.Second)
+	b2 := &pipeline.Batch{
+		SessionID:  sess.ID,
+		Protocol:   pipeline.ProtocolPRW1,
+		ReceivedAt: t1,
+		Metadata: []pipeline.MetricMetadata{{
+			FamilyName: "http_requests_total",
+			Type:       pipeline.MetricTypeCounter,
+		}},
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), b2, sess.Catalogue); err != nil {
+		t.Fatalf("b2 metadata record error: %v", err)
+	}
+
+	am2, rep2, proj2 := sess.AdaptiveMetrics(t1)
+	if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+		t.Fatalf("after metadata backfill: am=%+v rep=%+v proj=%+v, want sum:counter rule and ProjectedSeries=1", am2, rep2, proj2)
+	}
+}
+
+type scriptedAMCatalogue struct {
+	gen           uint64
+	mtype         pipeline.MetricType
+	onVisitSeries func(s *scriptedAMCatalogue)
+}
+
+func (s *scriptedAMCatalogue) Generation() uint64 { return s.gen }
+
+func (s *scriptedAMCatalogue) IngestDPM(_ time.Time) (int64, *float64) { return 2, nil }
+
+func (s *scriptedAMCatalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	fn(1, "http_requests_total", []pipeline.LabelPair{
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "pod", Value: "p1"},
+	}, nil)
+	fn(1, "http_requests_total", []pipeline.LabelPair{
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "pod", Value: "p2"},
+	}, nil)
+	if s.onVisitSeries != nil {
+		s.onVisitSeries(s)
+	}
+}
+
+func (s *scriptedAMCatalogue) VisitMetrics(_ time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool) {
+	fn(1, "http_requests_total", s.mtype, 2, nil)
+}
+
+func TestAMCacheDoesNotPoisonOnConcurrentMetadataBackfill(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID:        "r-dml",
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "http_requests_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}
+
+	t.Run("metadata backfill mid-evaluation with constant Generation", func(t *testing.T) {
+		var cache amCache
+		cat := &scriptedAMCatalogue{
+			gen:   1,
+			mtype: pipeline.MetricTypeUnknown,
+			onVisitSeries: func(s *scriptedAMCatalogue) {
+				// Concurrent metadata backfill arrives during EmitAdaptiveMetrics
+				// after its VisitMetrics snapshot already read Unknown.
+				s.mtype = pipeline.MetricTypeCounter
+			},
+		}
+
+		// Call 1 runs while metadata backfill flips Unknown -> Counter mid-evaluation.
+		am1, rep1, _ := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am1) != 0 || len(rep1.Items) != 1 || rep1.Items[0].Status != "needs_aggregation_choice" {
+			t.Fatalf("expected call 1 to observe pre-backfill snapshot, got am=%+v rep=%+v", am1, rep1)
+		}
+
+		// Call 2 must NOT serve stale needs_aggregation_choice cached under Counter typeFP.
+		am2, rep2, proj2 := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+			t.Fatalf("call 2 served poisoned cache: am=%+v rep=%+v proj=%+v, want sum:counter and ProjectedSeries=1", am2, rep2, proj2)
+		}
+	})
+
+	t.Run("series generation change mid-evaluation", func(t *testing.T) {
+		var cache amCache
+		cat := &scriptedAMCatalogue{
+			gen:   1,
+			mtype: pipeline.MetricTypeUnknown,
+			onVisitSeries: func(s *scriptedAMCatalogue) {
+				s.gen = 2
+				s.mtype = pipeline.MetricTypeCounter
+			},
+		}
+
+		_, _, _ = cache.getFromReader(cat, rs, 1, 1.0, now)
+		am2, rep2, proj2 := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+			t.Fatalf("call 2 after mid-eval gen change served stale cache: am=%+v rep=%+v proj=%+v", am2, rep2, proj2)
+		}
+	})
 }

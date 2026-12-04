@@ -21,7 +21,10 @@ import (
 	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
+	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
 )
 
@@ -229,19 +232,44 @@ type AlloyEmitResponse struct {
 	Content string `json:"content"`
 }
 
+// ExpositionIngestResponse is returned by POST /api/v1/sessions/{id}/ingest/exposition.
+type ExpositionIngestResponse struct {
+	SeriesIngested int `json:"series_ingested"`
+	MetricsUpdated int `json:"metrics_updated"`
+}
+
+// AdaptiveMetricsEmitResponse is returned by GET /api/v1/sessions/{id}/emit/adaptive-metrics.
+type AdaptiveMetricsEmitResponse struct {
+	Rules          []emit.AggregationRule    `json:"rules"`
+	Expressibility emit.ExpressibilityReport `json:"expressibility"`
+}
+
+// SummaryEmitResponse is returned by GET /api/v1/sessions/{id}/emit/summary.
+type SummaryEmitResponse struct {
+	Markdown string `json:"markdown"`
+}
+
 // Options configures the management JSON API Handler.
 type Options struct {
-	Store  *session.Store
-	Logger *slog.Logger
-	Now    func() time.Time
+	Store     *session.Store
+	Limiter   *ingest.Limiter
+	Pipeline  *pipeline.Pipeline
+	Readiness *selfobs.Readiness
+	Observer  selfobs.Observer
+	Logger    *slog.Logger
+	Now       func() time.Time
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
 type Handler struct {
-	store  *session.Store
-	logger *slog.Logger
-	now    func() time.Time
-	mux    *http.ServeMux
+	store     *session.Store
+	limiter   *ingest.Limiter
+	pipeline  *pipeline.Pipeline
+	readiness *selfobs.Readiness
+	observer  selfobs.Observer
+	logger    *slog.Logger
+	now       func() time.Time
+	mux       *http.ServeMux
 }
 
 // NewHandler constructs a Handler for the /api/v1/ management API.
@@ -254,17 +282,42 @@ func NewHandler(opts Options) *Handler {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	limiter := opts.Limiter
+	if limiter == nil {
+		limiter = ingest.NewLimiter()
+	}
+	pipe := opts.Pipeline
+	if pipe == nil {
+		pipe = &pipeline.Pipeline{
+			Mode:      pipeline.ModePredictOnly,
+			Evaluator: pipeline.NopEvaluator{},
+			Forwarder: pipeline.NopForwarder{},
+		}
+	}
+	readiness := opts.Readiness
+	if readiness == nil {
+		readiness = selfobs.NewReadiness()
+	}
+	observer := opts.Observer
+	if observer == nil {
+		observer = selfobs.NopObserver{}
+	}
 
 	h := &Handler{
-		store:  opts.Store,
-		logger: logger,
-		now:    nowFn,
-		mux:    http.NewServeMux(),
+		store:     opts.Store,
+		limiter:   limiter,
+		pipeline:  pipe,
+		readiness: readiness,
+		observer:  observer,
+		logger:    logger,
+		now:       nowFn,
+		mux:       http.NewServeMux(),
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
 	h.mux.HandleFunc("/api/v1/sessions", h.routeSessions)
 	h.mux.HandleFunc("/api/v1/sessions/{id}", h.routeSessionByID)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/ingest/exposition", h.routeIngestExposition)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/purge", h.routePurge)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/summary", h.routeSummary)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics", h.routeMetrics)
@@ -274,6 +327,8 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/sessions/{id}/rules", h.routeRules)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/rules/validate", h.routeRulesValidate)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/alloy", h.routeEmitAlloy)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/summary", h.routeEmitSummary)
 	h.mux.HandleFunc("/", h.routeNotFound)
 
 	return h
@@ -373,6 +428,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 	now := h.now()
 	catSnap := sess.Catalogue.Summary(now)
 	pred := sess.Predict(now)
+	_, _, amProj := sess.AdaptiveMetrics(now)
 
 	writeJSON(w, http.StatusOK, SummaryResponse{
 		Session: buildSessionSummary(sess, catSnap.CapturedSeries, catSnap.MetricCount),
@@ -387,7 +443,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			OutOfOrderSamples:         catSnap.OutOfOrderSamples,
 			DuplicateTimestampSamples: catSnap.DuplicateTimestampSamples,
 		},
-		Prediction: toPredictionSummary(pred),
+		Prediction: toPredictionSummary(pred, &amProj),
 	})
 }
 
@@ -675,7 +731,8 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stored, rev, pred, err := sess.SetRules(rs, h.now())
+	now := h.now()
+	stored, rev, pred, err := sess.SetRules(rs, now)
 	if err != nil {
 		var valErr *rules.ValidationError
 		if errors.As(err, &valErr) {
@@ -687,10 +744,11 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, _, amProj := sess.AdaptiveMetrics(now)
 	writeJSON(w, http.StatusOK, RulesPutResponse{
 		RuleSet:    stored,
 		Revision:   rev,
-		Prediction: toPredictionSummary(pred),
+		Prediction: toPredictionSummary(pred, &amProj),
 	})
 }
 
@@ -718,7 +776,8 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fieldErrs, pred := sess.ValidateRules(rs, h.now())
+	now := h.now()
+	fieldErrs, pred := sess.ValidateRules(rs, now)
 	if len(fieldErrs) > 0 {
 		writeJSON(w, http.StatusOK, RulesValidateResponse{
 			Valid:       false,
@@ -727,7 +786,8 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ps := toPredictionSummary(*pred)
+	_, _, amProj := emit.EmitAdaptiveMetrics(rs, sess.Catalogue, sess.IncludedDPM(), now)
+	ps := toPredictionSummary(*pred, &amProj)
 	writeJSON(w, http.StatusOK, RulesValidateResponse{
 		Valid:       true,
 		FieldErrors: []FieldError{},
@@ -785,6 +845,323 @@ func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, AlloyEmitResponse{Content: content})
+}
+
+func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) {
+	start := h.now()
+	observe := func(status int) {
+		h.observer.ObserveIngestRequest("exposition", status, h.now().Sub(start))
+	}
+
+	if !requireMethod(w, r, http.MethodPost) {
+		observe(http.StatusMethodNotAllowed)
+		return
+	}
+	if h.readiness.IsDraining() {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "draining", "service unavailable: shutting down")
+		observe(http.StatusServiceUnavailable)
+		return
+	}
+
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		observe(http.StatusNotFound)
+		return
+	}
+
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text")
+		observe(http.StatusUnsupportedMediaType)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || (mediaType != "text/plain" && mediaType != "application/openmetrics-text") {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text")
+		observe(http.StatusUnsupportedMediaType)
+		return
+	}
+
+	if r.ContentLength > config.MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit")
+		observe(http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	if err := h.limiter.Inflight.Acquire(r.Context(), h.limiter.WaitTimeout); err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+		observe(http.StatusTooManyRequests)
+		return
+	}
+	defer h.limiter.Inflight.Release()
+
+	now := h.now()
+	batch, status, errCode, errMsg := h.parseExpositionRequest(r, sess.ID, ct, now)
+	if status != 0 {
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		writeError(w, status, errCode, errMsg)
+		observe(status)
+		return
+	}
+
+	batch.SessionID = sess.ID
+	batch.ReceivedAt = now.UTC()
+
+	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, sess.Catalogue)
+	if procErr != nil {
+		h.logger.Error("exposition pipeline processing failed", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to record exposition batch")
+		observe(http.StatusInternalServerError)
+		return
+	}
+	h.observer.ObserveIngestCounts("exposition", recRes.SamplesRecorded, recRes.HistogramsRecorded)
+	observe(http.StatusOK)
+
+	writeJSON(w, http.StatusOK, ExpositionIngestResponse{
+		SeriesIngested: len(batch.Series),
+		MetricsUpdated: countDistinctBatchMetrics(batch),
+	})
+}
+
+func (h *Handler) parseExpositionRequest(
+	r *http.Request,
+	sessionID string,
+	contentType string,
+	now time.Time,
+) (*pipeline.Batch, int, string, string) {
+	rawBody, poolAHeld, status, errCode, errMsg := h.readExpositionBody(r, sessionID)
+	if status != 0 {
+		return nil, status, errCode, errMsg
+	}
+	if poolAHeld > 0 {
+		defer h.limiter.PoolA.Release(sessionID, poolAHeld)
+	}
+	batch, parseErr := ingest.ParseExposition(rawBody, contentType, now)
+	if parseErr != nil {
+		if errors.Is(parseErr, ingest.ErrUnsupportedMediaType) {
+			return nil, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text"
+		}
+		return nil, http.StatusBadRequest, "invalid_request", parseErr.Error()
+	}
+	return batch, 0, "", ""
+}
+
+func (h *Handler) readExpositionBody(r *http.Request, sessionID string) ([]byte, int64, int, string, string) {
+	if r.Body == nil {
+		return nil, 0, 0, "", ""
+	}
+
+	var (
+		raw       []byte
+		poolAHeld int64
+	)
+	if r.ContentLength > 0 && r.ContentLength <= config.MaxRequestBytes {
+		raw = make([]byte, 0, min(int(r.ContentLength), config.IngestReadChunkBytes))
+	}
+	releaseOnErr := func() {
+		if poolAHeld > 0 {
+			h.limiter.PoolA.Release(sessionID, poolAHeld)
+			poolAHeld = 0
+		}
+	}
+
+	chunk := make([]byte, config.IngestReadChunkBytes)
+	for {
+		remaining := config.MaxRequestBytes - len(raw)
+		if remaining == 0 {
+			var probe [1]byte
+			n, err := r.Body.Read(probe[:])
+			if n > 0 {
+				releaseOnErr()
+				return nil, 0, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit"
+			}
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				return raw, poolAHeld, 0, "", ""
+			}
+			releaseOnErr()
+			return nil, 0, http.StatusBadRequest, "invalid_request", "failed to read request body"
+		}
+
+		readBuf := chunk
+		if remaining < len(readBuf) {
+			readBuf = chunk[:remaining]
+		}
+		n, err := r.Body.Read(readBuf)
+		if n > 0 {
+			if acqErr := h.limiter.PoolA.Acquire(r.Context(), sessionID, int64(n), h.limiter.WaitTimeout); acqErr != nil {
+				releaseOnErr()
+				return nil, 0, http.StatusTooManyRequests, "rate_limited", "too many requests"
+			}
+			poolAHeld += int64(n)
+			raw = append(raw, readBuf[:n]...)
+		}
+		if errors.Is(err, io.EOF) {
+			return raw, poolAHeld, 0, "", ""
+		}
+		if err != nil {
+			releaseOnErr()
+			return nil, 0, http.StatusBadRequest, "invalid_request", "failed to read request body"
+		}
+	}
+}
+
+func countDistinctBatchMetrics(batch *pipeline.Batch) int {
+	if batch == nil {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	for i := range batch.Series {
+		for _, lp := range batch.Series[i].Labels {
+			if lp.Name == "__name__" && lp.Value != "" {
+				seen[lp.Value] = struct{}{}
+				break
+			}
+		}
+	}
+	if len(seen) == 0 {
+		for i := range batch.Metadata {
+			if batch.Metadata[i].FamilyName != "" {
+				seen[batch.Metadata[i].FamilyName] = struct{}{}
+			}
+		}
+	}
+	return len(seen)
+}
+
+func (h *Handler) routeEmitAdaptiveMetrics(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	download, ok := parseOptionalBool(w, r.URL.Query(), "download")
+	if !ok {
+		return
+	}
+
+	amRules, report, _ := sess.AdaptiveMetrics(h.now())
+	if amRules == nil {
+		amRules = []emit.AggregationRule{}
+	}
+	if report.Items == nil {
+		report.Items = []emit.RuleExpressibility{}
+	}
+
+	if download {
+		data, err := json.MarshalIndent(amRules, "", "  ")
+		if err != nil {
+			h.logger.Error("failed to marshal adaptive metrics download", "session_id", sess.ID)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode adaptive metrics rules")
+			return
+		}
+		data = append(data, '\n')
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="adaptive-metrics-rules.json"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, AdaptiveMetricsEmitResponse{
+		Rules:          amRules,
+		Expressibility: report,
+	})
+}
+
+func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+	download, ok := parseOptionalBool(w, r.URL.Query(), "download")
+	if !ok {
+		return
+	}
+
+	now := h.now()
+	catSnap := sess.Catalogue.Summary(now)
+	snaps := sess.Catalogue.Metrics(now)
+	pred := sess.Predict(now)
+	amRules, report, amProj := sess.AdaptiveMetrics(now)
+	rs, _ := sess.Rules()
+
+	alloy, err := emit.EmitAlloy(rs, emit.AlloyOptions{})
+	if err != nil {
+		h.logger.Error("failed to emit alloy for summary", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to render summary")
+		return
+	}
+
+	var totalSeries int64
+	for i := range snaps {
+		totalSeries += snaps[i].ActiveSeries
+	}
+	rows := make([]MetricRow, 0, len(snaps))
+	for i := range snaps {
+		rows = append(rows, buildMetricRow(snaps[i], totalSeries, pred.Metrics[snaps[i].MetricID].AfterSeries))
+	}
+	sortMetricRows(rows, "series_desc")
+	if len(rows) > 20 {
+		rows = rows[:20]
+	}
+
+	topRows := make([]emit.SummaryMetricRow, 0, len(rows))
+	for i := range rows {
+		topRows = append(topRows, emit.SummaryMetricRow{
+			Name:           rows[i].Name,
+			Type:           rows[i].Type,
+			ActiveSeries:   rows[i].ActiveSeries,
+			AfterSeries:    rows[i].AfterSeries,
+			PercentOfTotal: rows[i].PercentOfTotal,
+			EstimatedDPM:   rows[i].EstimatedDPM,
+		})
+	}
+
+	md := emit.EmitSummary(emit.SummaryInput{
+		SessionID:               sess.ID,
+		GeneratedAt:             now.UTC(),
+		ActiveWindow:            catSnap.ActiveWindow,
+		IncludedDPM:             sess.IncludedDPM(),
+		CapturedSeries:          catSnap.CapturedSeries,
+		OverflowEstimatedSeries: catSnap.OverflowEstimatedSeries,
+		CapReached:              catSnap.CapReached,
+		CapReason:               catSnap.CapReason,
+		MetricCount:             catSnap.MetricCount,
+		BaselineSeries:          pred.BeforeSeries,
+		BaselineDPM:             catSnap.EstimatedDPM,
+		BaselineBillableEquiv:   pred.BeforeBillableEquiv,
+		AlloyAfterSeries:        pred.AfterSeries,
+		AlloyReductionPercent:   pred.ReductionPercent,
+		AlloyProjectedDPM:       pred.AlloyProjectedDPM,
+		AlloyBillableEquiv:      pred.AlloyBillableEquiv,
+		AMProjection:            amProj,
+		TopMetrics:              topRows,
+		CollisionWarnings:       pred.CollisionWarnings,
+		Expressibility:          report,
+	}, rs, alloy, amRules)
+
+	if download {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="cardiscope-summary.md"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, "cardiscope-summary.md", time.Time{}, strings.NewReader(md))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, SummaryEmitResponse{Markdown: md})
 }
 
 func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
@@ -1053,7 +1430,7 @@ func convertFieldErrors(in []rules.FieldError) []FieldError {
 	return out
 }
 
-func toPredictionSummary(pred rules.Prediction) PredictionSummary {
+func toPredictionSummary(pred rules.Prediction, amProj *emit.AMProjection) PredictionSummary {
 	droppedByRule := pred.DroppedByRule
 	if droppedByRule == nil {
 		droppedByRule = map[string]int64{}
@@ -1075,6 +1452,22 @@ func toPredictionSummary(pred rules.Prediction) PredictionSummary {
 		})
 	}
 
+	var (
+		amSeries   *int64
+		amDPM      *float64
+		amBillable *float64
+	)
+	if amProj != nil {
+		s := amProj.ProjectedSeries
+		amSeries = &s
+		if amProj.ProjectedDPM != nil {
+			d := *amProj.ProjectedDPM
+			amDPM = &d
+		}
+		b := amProj.BillableEquiv
+		amBillable = &b
+	}
+
 	return PredictionSummary{
 		RulesRevision:       pred.RulesRevision,
 		BeforeSeries:        pred.BeforeSeries,
@@ -1085,9 +1478,9 @@ func toPredictionSummary(pred rules.Prediction) PredictionSummary {
 		BeforeBillableEquiv: pred.BeforeBillableEquiv,
 		AlloyProjectedDPM:   pred.AlloyProjectedDPM,
 		AlloyBillableEquiv:  pred.AlloyBillableEquiv,
-		AMProjectedSeries:   nil, // Populated in M6
-		AMProjectedDPM:      nil, // Populated in M6
-		AMBillableEquiv:     nil, // Populated in M6
+		AMProjectedSeries:   amSeries,
+		AMProjectedDPM:      amDPM,
+		AMBillableEquiv:     amBillable,
 		DroppedByRule:       droppedByRule,
 		CollapsedByRule:     collapsedByRule,
 		CollisionWarnings:   warnings,

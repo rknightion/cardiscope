@@ -1,0 +1,37 @@
+{
+  "rules": [
+    {
+      "metric": "debug_",
+      "match_type": "prefix",
+      "drop": true
+    },
+    {
+      "metric": "app_http_requests_total",
+      "drop_labels": [
+        "pod"
+      ],
+      "aggregations": [
+        "sum:counter"
+      ]
+    }
+  ],
+  "expressibility": {
+    "items": [
+      {
+        "rule_id": "r1",
+        "status": "exact",
+        "reason": "exact"
+      },
+      {
+        "rule_id": "r2",
+        "status": "exact",
+        "reason": "exact"
+      }
+    ]
+  },
+  "projection": {
+    "projected_series": 6,
+    "projected_dpm": 12,
+    "billable_series_equiv": 12
+  }
+}

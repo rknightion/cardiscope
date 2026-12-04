@@ -1,0 +1,82 @@
+# cardiscope Change Summary
+
+## Overview
+
+- **Session:** `default`
+- **Generated:** `2026-12-03T20:00:00Z`
+- **Active window:** `20m0s`
+- **Included DPM per active series:** `1.00`
+- **Captured series:** `4200` across `38` metrics
+
+## Cost-Shape Projections
+
+| Mode | Active Series | Reduction | Estimated / Projected DPM | Billable Series Equiv |
+| :--- | ---: | ---: | ---: | ---: |
+| Baseline | 4200 | 0.0% | 16800.0 | 16800.0 |
+| Alloy `prometheus.relabel` | 900 | 78.6% | 9600.0 | 9600.0 |
+| Grafana Cloud Adaptive Metrics | 900 | 78.6% | 2100.0 | 2100.0 |
+
+## Top Metrics
+
+| Metric | Type | Active Series | After Series | Share | Estimated DPM |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `app_http_requests_total` | counter | 2000 | 500 | 47.6% | 8000.0 |
+| `debug_trace_events` | gauge | 1800 | 0 | 42.9% | 7200.0 |
+
+## Series Identity Collisions
+
+| Metric | Dropped Labels | Collapsed Series |
+| :--- | :--- | ---: |
+| `app_http_requests_total` | `pod` | 1500 |
+
+## Active Rules
+
+| Rule ID | Kind | Target | Adaptive Metrics Status |
+| :--- | :--- | :--- | :--- |
+| `r1` | `drop_metric` | `prefix:debug_` | exact |
+| `r2` | `drop_metric_label` | `exact:app_http_requests_total label=pod` | exact |
+
+## Alloy `prometheus.relabel`
+
+```alloy
+prometheus.relabel "cardiscope_drop" {
+	forward_to = [prometheus.remote_write.default.receiver]
+
+	// Drop debug metrics
+	rule {
+		source_labels = ["__name__"]
+		regex         = "debug_.*"
+		action        = "drop"
+	}
+
+	// Collapse pod cardinality
+	rule {
+		source_labels = ["__name__"]
+		regex         = "app_http_requests_total"
+		target_label  = "pod"
+		replacement   = ""
+		action        = "replace"
+	}
+}
+```
+
+## Adaptive Metrics Rules (JSON)
+
+```json
+[
+  {
+    "metric": "debug_",
+    "match_type": "prefix",
+    "drop": true
+  },
+  {
+    "metric": "app_http_requests_total",
+    "drop_labels": [
+      "pod"
+    ],
+    "aggregations": [
+      "sum:counter"
+    ]
+  }
+]
+```

@@ -58,7 +58,7 @@
     <div class="stat-card">
       <p class="stat-label">Billable series equiv (Alloy)</p>
       <div class="stat-value" id="stat-billable">0.0 -&gt; 0.0</div>
-      <div class="stat-sub" id="stat-am-sub">Adaptive Metrics: M6</div>
+      <div class="stat-sub" id="stat-am-sub">Adaptive Metrics: &mdash;</div>
     </div>
     <div class="stat-card">
       <p class="stat-label">Active rules</p>
@@ -107,13 +107,14 @@
           </select>
         </div>
         <div class="toolbar-group">
+          <button class="btn btn-primary btn-sm" id="btn-open-exposition-modal" type="button">Paste exposition</button>
           <span class="meta" id="metrics-count-label">0 metrics</span>
         </div>
       </div>
 
       <div class="empty-state" id="metrics-empty" hidden>
         <h2>Waiting for remote-write traffic</h2>
-        <p>Point Grafana Alloy at this local receiver to populate the metric catalogue:</p>
+        <p>Point Grafana Alloy at this local receiver or paste Prometheus/OpenMetrics exposition text to populate the metric catalogue:</p>
         <pre class="code-block">prometheus.remote_write "cardiscope" {
 	endpoint {
 		url              = "http://{{.ListenAddr}}/api/v1/write"
@@ -311,44 +312,87 @@
   <!-- View 5: Output View -->
   <section id="view-output" role="tabpanel" aria-labelledby="tab-output" hidden>
     <div class="panel">
-      <div class="subtab-bar">
-        <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> Alloy prometheus.relabel</span>
-        <span class="meta">Adaptive Metrics JSON &amp; Markdown Summary land in M6</span>
+      <div class="subtab-bar" role="tablist" aria-label="Output formats">
+        <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-adaptive" data-output-tab="adaptive" aria-selected="false" aria-controls="output-panel-adaptive">Adaptive Metrics JSON</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-summary" data-output-tab="summary" aria-selected="false" aria-controls="output-panel-summary">Markdown Summary</button>
       </div>
 
-      <form id="alloy-options-form">
-        <div class="form-grid">
-          <div class="field">
-            <label for="alloy-component-label">Component label</label>
-            <input class="mono" id="alloy-component-label" type="text" value="cardiscope_drop">
+      <div id="output-panel-alloy" role="tabpanel" aria-labelledby="subtab-alloy">
+        <form id="alloy-options-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="alloy-component-label">Component label</label>
+              <input class="mono" id="alloy-component-label" type="text" value="cardiscope_drop">
+            </div>
+            <div class="field">
+              <label for="alloy-forward-to">Forward to receiver</label>
+              <input class="mono" id="alloy-forward-to" type="text" value="prometheus.remote_write.default.receiver">
+            </div>
+            <div class="field">
+              <label for="alloy-pipeline-name">Fleet pipeline name</label>
+              <input class="mono" id="alloy-pipeline-name" type="text" value="cardiscope-onboarding">
+            </div>
+            <div class="field">
+              <label for="alloy-matchers">Fleet matchers (one per line)</label>
+              <textarea class="mono" id="alloy-matchers" rows="2">collector.os="linux"</textarea>
+            </div>
           </div>
-          <div class="field">
-            <label for="alloy-forward-to">Forward to receiver</label>
-            <input class="mono" id="alloy-forward-to" type="text" value="prometheus.remote_write.default.receiver">
+          <div class="toolbar">
+            <label class="field-check">
+              <input id="alloy-fleet-pipeline" type="checkbox">
+              Wrap with Fleet Management header comment
+            </label>
+            <div class="toolbar-group">
+              <button class="btn" type="submit">Regenerate</button>
+              <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
+              <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
+            </div>
           </div>
-          <div class="field">
-            <label for="alloy-pipeline-name">Fleet pipeline name</label>
-            <input class="mono" id="alloy-pipeline-name" type="text" value="cardiscope-onboarding">
-          </div>
-          <div class="field">
-            <label for="alloy-matchers">Fleet matchers (one per line)</label>
-            <textarea class="mono" id="alloy-matchers" rows="2">collector.os="linux"</textarea>
-          </div>
-        </div>
-        <div class="toolbar">
-          <label class="field-check">
-            <input id="alloy-fleet-pipeline" type="checkbox">
-            Wrap with Fleet Management header comment
-          </label>
-          <div class="toolbar-group">
-            <button class="btn" type="submit">Regenerate</button>
-            <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
-            <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
-          </div>
-        </div>
-      </form>
+        </form>
 
-      <pre class="code-block" id="alloy-output"></pre>
+        <pre class="code-block" id="alloy-output"></pre>
+      </div>
+
+      <div id="output-panel-adaptive" role="tabpanel" aria-labelledby="subtab-adaptive" hidden>
+        <div class="toolbar">
+          <span class="meta">Grafana Cloud Adaptive Metrics rules and rule-by-rule expressibility report</span>
+          <div class="toolbar-group">
+            <button class="btn" id="btn-refresh-am" type="button">Refresh</button>
+            <button class="btn btn-primary" id="btn-copy-am" type="button">Copy JSON</button>
+            <a class="btn" id="btn-download-am" href="/api/v1/sessions/default/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Rule</th>
+                <th>Status</th>
+                <th>Details</th>
+                <th>Aggregation Choice</th>
+              </tr>
+            </thead>
+            <tbody id="am-expressibility-tbody"></tbody>
+          </table>
+        </div>
+
+        <pre class="code-block" id="am-output"></pre>
+      </div>
+
+      <div id="output-panel-summary" role="tabpanel" aria-labelledby="subtab-summary" hidden>
+        <div class="toolbar">
+          <span class="meta">Shareable Markdown change summary</span>
+          <div class="toolbar-group">
+            <button class="btn" id="btn-refresh-summary" type="button">Refresh</button>
+            <button class="btn btn-primary" id="btn-copy-summary" type="button">Copy Markdown</button>
+            <a class="btn" id="btn-download-summary" href="/api/v1/sessions/default/emit/summary?download=true">Download cardiscope-summary.md</a>
+          </div>
+        </div>
+
+        <pre class="code-block summary-block" id="summary-output"></pre>
+      </div>
     </div>
   </section>
 
@@ -393,6 +437,36 @@
     </div>
     <div id="label-drawer-body"></div>
   </aside>
+</div>
+
+<!-- Paste Exposition Modal -->
+<div class="modal-backdrop" id="exposition-modal-backdrop" hidden>
+  <section class="modal" id="exposition-modal" role="dialog" aria-modal="true" aria-labelledby="exposition-modal-title">
+    <div class="drawer-header">
+      <h2 class="drawer-title" id="exposition-modal-title">Paste Exposition Text</h2>
+      <button class="btn" id="btn-close-exposition-modal" type="button">Close</button>
+    </div>
+    <form id="exposition-form">
+      <div class="field">
+        <label for="exposition-content-type">Exposition format</label>
+        <select id="exposition-content-type">
+          <option value="text/plain">Prometheus text exposition (0.0.4)</option>
+          <option value="application/openmetrics-text">OpenMetrics text exposition (1.0.0)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="exposition-text">Metrics payload</label>
+        <textarea class="mono" id="exposition-text" rows="12" placeholder="# TYPE http_requests_total counter&#10;http_requests_total{method=&quot;GET&quot;} 42"></textarea>
+      </div>
+      <div class="banner banner-info" id="exposition-feedback" role="status" hidden></div>
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-primary" id="btn-submit-exposition" type="submit">Ingest exposition</button>
+          <button class="btn" id="btn-cancel-exposition" type="button">Cancel</button>
+        </div>
+      </div>
+    </form>
+  </section>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
