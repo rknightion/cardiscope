@@ -14,6 +14,8 @@ import (
 	"github.com/rknightion/cardiscope/internal/config"
 )
 
+var errSpoolSeqStrideExhausted = errors.New("history: spool sequence stride exhausted")
+
 type claimedSealJob struct {
 	sess     *SessionStore
 	entry    *pendingSpoolEntry
@@ -77,8 +79,9 @@ func (m *Manager) runWorker() {
 		didWork := false
 
 		if m.evictNeeded.Swap(false) || (m.budget != nil && m.budget.Cap() > 0 && m.budget.GlobalLiveTotal() > m.budget.Cap()) {
-			m.runEviction(m.budget.Cap())
-			didWork = true
+			if m.runEviction(m.budget.Cap()) {
+				didWork = true
+			}
 		}
 
 		if job, ok := m.claimPendingSpool(); ok {
@@ -92,9 +95,10 @@ func (m *Manager) runWorker() {
 
 		if job, ok := m.claimCoalesceRun(); ok {
 			m.notifyWorkers()
-			m.coalesceSessionRun(job)
-			didWork = true
-			continue
+			if m.coalesceSessionRun(job) {
+				didWork = true
+				continue
+			}
 		}
 
 		if didWork {
@@ -160,6 +164,8 @@ func (m *Manager) runMaintenancePass() {
 		m.evictor.retryFailedUnlinks()
 	}
 
+	m.pruneDrainingSessions()
+
 	if m.budget != nil && m.budget.Cap() > 0 && m.budget.GlobalLiveTotal() > m.budget.Cap() {
 		m.runEviction(m.budget.Cap())
 	}
@@ -188,20 +194,22 @@ func (m *Manager) snapshotSessions() []*SessionStore {
 	return out
 }
 
-func (m *Manager) runEviction(targetBytes int64) {
+func (m *Manager) runEviction(targetBytes int64) bool {
 	if m == nil || m.evictor == nil || m.budget == nil {
-		return
+		return false
 	}
+	m.evictionPasses.Add(1)
 	sessions := m.snapshotSessions()
 	if len(sessions) == 0 {
-		m.evictor.retryFailedUnlinks()
-		return
+		return m.evictor.retryFailedUnlinks() > 0
 	}
+	reclaimed := m.evictor.retryFailedUnlinks()
 	evictList := make([]evictableSession, len(sessions))
 	for i, s := range sessions {
 		evictList[i] = s
 	}
-	m.evictor.evictForDiskCap(evictList, m.budget, targetBytes, m.now().UnixMilli(), m.obs)
+	res := m.evictor.evictForDiskCap(evictList, m.budget, targetBytes, m.now().UnixMilli(), m.obs)
+	return res.evictedSegments > 0 || reclaimed > 0
 }
 
 func (m *Manager) nextRoundRobinStart(n int) int {
@@ -281,22 +289,34 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 		maxSegSeries = 2 * config.DefaultMaxSeriesPerSession
 	}
 
-	var spillOffset atomic.Uint64
-	allocSeq := func() uint64 {
-		off := spillOffset.Add(1)
-		if off < spoolSeqStride {
-			return sp.segmentSeq + off
-		}
-		return sess.allocExtraSeq()
-	}
-
 	neededBytes := max(sp.compressedBytes, sp.uncompressedBytes/2, 64<<10)
 
 	metas, err := sealWithENOSPCRetry(
 		job.ctx,
 		m.degrade,
 		func(ctx context.Context) ([]sealedSegmentMeta, error) {
-			return sealSpool(ctx, sealOptions{
+			attemptCtx, attemptCancel := context.WithCancel(ctx)
+			defer attemptCancel()
+
+			// Reset spillOffset per seal attempt so an ENOSPC retry starts at
+			// offset 1 instead of consuming extra offsets from spoolSeqStride,
+			// and fail cleanly rather than exceeding the stride and breaking
+			// cross-segment LWW monotonicity.
+			var (
+				spillOffset    atomic.Uint64
+				strideExceeded atomic.Bool
+			)
+			allocSeq := func() uint64 {
+				off := spillOffset.Add(1)
+				if off >= spoolSeqStride {
+					strideExceeded.Store(true)
+					attemptCancel()
+					return 0
+				}
+				return sp.segmentSeq + off
+			}
+
+			res, sealErr := sealSpool(attemptCtx, sealOptions{
 				Root:             sess.root,
 				SpoolRelPath:     sp.relPath,
 				PublishedOffset:  sp.publishedOffsetBytes(),
@@ -312,6 +332,10 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 				AllocSeq:         allocSeq,
 				Now:              m.now,
 			})
+			if strideExceeded.Load() {
+				return nil, errSpoolSeqStrideExhausted
+			}
+			return res, sealErr
 		},
 		func(reclaimBytes int64) {
 			target := m.budget.GlobalLiveTotal() - reclaimBytes
@@ -505,7 +529,7 @@ func (m *Manager) claimCoalesceRun() (claimedCoalesceJob, bool) {
 	return claimedCoalesceJob{}, false
 }
 
-func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) {
+func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 	sess := job.sess
 	defer m.releaseFileRefs(job.refs...)
 
@@ -552,23 +576,32 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) {
 			sess.metaMu.Unlock()
 
 			m.releaseFileRefs(corruptRef)
-			return
+			return true
 		}
 
-		// Preserve all L0 inputs intact on ENOSPC, EIO, or cancellation.
+		// Preserve all L0 inputs intact on ENOSPC, EIO, cancellation, or
+		// unexpected errors; return false on non-cancel failures so runWorker
+		// waits for the next trigger instead of tight-spinning.
 		sess.metaMu.Lock()
 		for _, seg := range job.run {
 			seg.coalescing = false
 		}
 		sess.metaMu.Unlock()
 
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+
 		if reason := classifyDiskError(err); reason != "" {
 			m.degrade.markDegraded(reason, "seal", m.now(), m.obs, m.logger)
 			if reason == degradedReasonDiskFull {
 				m.triggerEviction()
 			}
+		} else {
+			m.obs.ObserveDiskError("seal")
+			m.logger.Warn("coalescing pass failed; preserving L0 segments for retry")
 		}
-		return
+		return false
 	}
 
 	var toRelease []*fileRef
@@ -622,4 +655,5 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) {
 	if m.budget != nil && m.budget.Cap() > 0 && m.budget.GlobalLiveTotal() > m.budget.Cap() {
 		m.runEviction(m.budget.Cap())
 	}
+	return true
 }

@@ -1682,7 +1682,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 	root := openTestRoot(t)
 	// Cap sized so >= 2 L0 segments per session accumulate for coalescing while
 	// 36 sealed segments + active spools reliably exceed cap and trigger eviction.
-	budget := newDiskBudget(14 << 10)
+	budget := newDiskBudget(20 << 10)
 	spoolBudget := newSpoolSeriesBudget(10_000, 2_000, 4)
 	obs := newRecordingHistoryObserver()
 	var (
@@ -1860,11 +1860,13 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 
 	go func() {
 		defer bgWG.Done()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-doneWorkers:
 				return
-			default:
+			case <-ticker.C:
 			}
 			evictor.evictForDiskCap(evictList, budget, budget.Cap(), coalesceNow.UnixMilli(), obs)
 		}

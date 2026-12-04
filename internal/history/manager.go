@@ -137,6 +137,7 @@ type Manager struct {
 	workerCancel        context.CancelFunc
 	workNotify          chan struct{}
 	evictNeeded         atomic.Bool
+	evictionPasses      atomic.Int64
 	workerWg            sync.WaitGroup
 	maintenanceInterval time.Duration
 
@@ -998,11 +999,29 @@ func (m *Manager) unregisterSession(s *SessionStore) {
 		return
 	}
 	m.sessionsMu.Lock()
+	for ds := range m.draining {
+		if ds == nil || ds.liveRefs.Load() == 0 {
+			delete(m.draining, ds)
+		}
+	}
 	if cur, ok := m.sessions[s.uid]; ok && cur == s {
 		delete(m.sessions, s.uid)
 	}
 	if s.liveRefs.Load() > 0 {
 		m.draining[s] = struct{}{}
+	}
+	m.sessionsMu.Unlock()
+}
+
+func (m *Manager) pruneDrainingSessions() {
+	if m == nil {
+		return
+	}
+	m.sessionsMu.Lock()
+	for ds := range m.draining {
+		if ds == nil || ds.liveRefs.Load() == 0 {
+			delete(m.draining, ds)
+		}
 	}
 	m.sessionsMu.Unlock()
 }
@@ -1133,19 +1152,27 @@ func (m *Manager) Close() error {
 
 	// Wait cleanly (with a bounded grace timeout so a caller that forgot to
 	// release a ReadSnapshot cannot hang shutdown forever) for detached refs.
+	// Include both m.draining and openSessions so a concurrent SessionStore.Close()
+	// paused between s.metaMu.Unlock() and unregisterSession() is never skipped.
+	drainingSet := make(map[*SessionStore]struct{}, len(openSessions))
 	m.sessionsMu.Lock()
-	draining := make([]*SessionStore, 0, len(m.draining))
 	for sess := range m.draining {
-		if sess.liveRefs.Load() > 0 {
-			draining = append(draining, sess)
+		if sess != nil && sess.liveRefs.Load() > 0 {
+			drainingSet[sess] = struct{}{}
 		}
 	}
 	clear(m.draining)
 	m.sessionsMu.Unlock()
 
-	if len(draining) > 0 {
+	for _, sess := range openSessions {
+		if sess != nil && sess.liveRefs.Load() > 0 {
+			drainingSet[sess] = struct{}{}
+		}
+	}
+
+	if len(drainingSet) > 0 {
 		timer := time.NewTimer(closeDrainGraceTimeout)
-		for _, sess := range draining {
+		for sess := range drainingSet {
 			if sess.liveRefs.Load() == 0 {
 				continue
 			}

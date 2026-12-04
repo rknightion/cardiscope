@@ -1492,9 +1492,14 @@ func (s *ReadSnapshot) ReadChunks(
 			continue
 		}
 
-		// Charge an upfront working estimate before allocating encoded chunks,
-		// then settle to exact retained len(ec.data) per returned ChunkSlice.
+		// Charge an upfront working estimate (including native histogram
+		// payloads copied/encoded inside chunkenc) before allocating encoded
+		// chunks, acquire exact cap(ec.data) for every retained ChunkSlice,
+		// and release estWork strictly after retained bytes are accounted.
 		estWork := int64(len(spSrc.obs)) * 32
+		for i := range spSrc.obs {
+			estWork += obsPayloadHeapBytes(spSrc.obs[i])
+		}
 		if estWork < 256 {
 			estWork = 256
 		}
@@ -1505,10 +1510,10 @@ func (s *ReadSnapshot) ReadChunks(
 			}
 		}
 		encoded, _, _, encErr := encodeSeriesObservations(spSrc.obs)
-		if mem != nil {
-			mem.Release(sessionID, estWork)
-		}
 		if encErr != nil {
+			if mem != nil {
+				mem.Release(sessionID, estWork)
+			}
 			releaseAll()
 			return nil, encErr
 		}
@@ -1517,9 +1522,10 @@ func (s *ReadSnapshot) ReadChunks(
 			if ec.maxTS < s.mint || ec.minTS > s.maxt {
 				continue
 			}
-			nBytes := int64(len(ec.data))
+			nBytes := int64(cap(ec.data))
 			if mem != nil {
 				if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+					mem.Release(sessionID, estWork)
 					releaseAll()
 					return nil, err
 				}
@@ -1532,6 +1538,9 @@ func (s *ReadSnapshot) ReadChunks(
 				SegmentSeq: spSrc.segmentSeq,
 				Release:    makeMemRelease(mem, sessionID, nBytes),
 			})
+		}
+		if mem != nil {
+			mem.Release(sessionID, estWork)
 		}
 	}
 

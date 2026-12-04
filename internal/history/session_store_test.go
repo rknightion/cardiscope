@@ -1677,3 +1677,289 @@ func TestManagerMaintenanceRetentionEvictionAndFDBounds(t *testing.T) {
 		t.Fatalf("expected ObserveEviction(retention) > 0")
 	}
 }
+
+func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.OpenSession("sess-nospin")
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close()
+
+	// Record into active spool only (zero sealed segments), then push budget
+	// above Cap via a direct reservation so GlobalLiveTotal() > Cap() with
+	// zero evictable sealed segments.
+	b := makeTestFloatBatch("sess-nospin", now, []pipeline.LabelPair{{Name: "__name__", Value: "m"}}, []pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: 1}})
+	sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+
+	over := mgr.budget.Reserve("sess-nospin", mgr.budget.Cap()+4096)
+	defer mgr.budget.ReleaseReserved("sess-nospin", over)
+
+	before := mgr.evictionPasses.Load()
+	mgr.triggerEviction()
+	time.Sleep(60 * time.Millisecond)
+	after := mgr.evictionPasses.Load()
+	delta := after - before
+	if delta == 0 {
+		t.Fatalf("expected at least 1 eviction pass after triggerEviction, got 0")
+	}
+	if delta > 4 {
+		t.Fatalf("worker spun when over cap with zero evictable segments: evictionPasses delta = %d, want <= 4", delta)
+	}
+
+	// Verify draining session map is pruned once pinned snapshots release.
+	sess2, err := mgr.OpenSession("sess-drain-prune")
+	if err != nil {
+		t.Fatalf("OpenSession sess2: %v", err)
+	}
+	b2 := makeTestFloatBatch("sess-drain-prune", now, []pipeline.LabelPair{{Name: "__name__", Value: "m2"}}, []pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: 2}})
+	sess2.Record(context.Background(), pipeline.EvaluatedBatch{Input: b2}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+	snap, err := sess2.Snapshot(now.UnixMilli()-1000, now.UnixMilli()+1000)
+	if err != nil {
+		t.Fatalf("Snapshot sess2: %v", err)
+	}
+	sess2.Close()
+
+	mgr.sessionsMu.RLock()
+	drainingBefore := len(mgr.draining)
+	mgr.sessionsMu.RUnlock()
+	if drainingBefore != 1 {
+		snap.Release()
+		t.Fatalf("len(mgr.draining) while pinned = %d, want 1", drainingBefore)
+	}
+
+	snap.Release()
+	mgr.runMaintenancePass()
+
+	mgr.sessionsMu.RLock()
+	drainingAfter := len(mgr.draining)
+	mgr.sessionsMu.RUnlock()
+	if drainingAfter != 0 {
+		t.Fatalf("len(mgr.draining) after release + maintenance = %d, want 0", drainingAfter)
+	}
+}
+
+func TestConcurrentSessionCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+
+	for iter := range 10 {
+		cfg := config.Defaults()
+		cfg.DataDir = t.TempDir()
+		cfg.HistoryRetention = time.Hour
+		cfg.HistoryMaxDiskBytes = 64 << 20
+
+		mgr, err := NewManager(ManagerOptions{
+			Config: cfg,
+			Now:    func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("iter %d: NewManager: %v", iter, err)
+		}
+
+		sess, err := mgr.OpenSession(fmt.Sprintf("sess-conc-close-%d", iter))
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d: OpenSession: %v", iter, err)
+		}
+
+		b := makeTestFloatBatch(sess.uid, now, []pipeline.LabelPair{{Name: "__name__", Value: "m_close"}}, []pipeline.FloatSample{{TimestampMs: nowMs, Value: 7}})
+		sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+		if err := sess.ForceSeal(context.Background()); err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d: ForceSeal: %v", iter, err)
+		}
+
+		snap, err := sess.Snapshot(nowMs-1000, nowMs+1000)
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d: Snapshot: %v", iter, err)
+		}
+
+		var (
+			wg       sync.WaitGroup
+			closeErr error
+			readErr  error
+			readSeen atomic.Bool
+		)
+		start := make(chan struct{})
+
+		// Goroutine 1: read from pinned snapshot then release cleanly.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			names, err := snap.MetricNames(context.Background(), nil, nil, sess.uid)
+			if err != nil {
+				readErr = err
+			} else if len(names) == 1 && names[0] == "m_close" {
+				readSeen.Store(true)
+			}
+			time.Sleep(5 * time.Millisecond)
+			snap.Release()
+		}()
+
+		// Goroutine 2: concurrent SessionStore.Close().
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			sess.Close()
+		}()
+
+		// Goroutine 3: concurrent Manager.Close().
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			closeErr = mgr.Close()
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if readErr != nil {
+			t.Fatalf("iter %d: pinned snapshot read failed during concurrent Close: %v", iter, readErr)
+		}
+		if !readSeen.Load() {
+			t.Fatalf("iter %d: pinned snapshot did not see expected metric", iter)
+		}
+		if closeErr != nil {
+			t.Fatalf("iter %d: Manager.Close: %v", iter, closeErr)
+		}
+		if refs := sess.liveRefs.Load(); refs != 0 {
+			t.Fatalf("iter %d: leaked liveRefs = %d after concurrent Close", iter, refs)
+		}
+		if used := mgr.budget.GlobalTotal(); used != 0 {
+			t.Fatalf("iter %d: leaked diskBudget = %d after concurrent Close", iter, used)
+		}
+	}
+}
+
+func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.OpenSession("sess-hist-pool")
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close()
+
+	// Build a wide 200-bucket integer native histogram (> 1600 bytes payload).
+	buckets := make([]int64, 200)
+	buckets[0] = 5
+	for i := 1; i < len(buckets); i++ {
+		buckets[i] = 1
+	}
+	wideHist := &histogram.Histogram{
+		CounterResetHint: histogram.NotCounterReset,
+		Schema:           2,
+		ZeroThreshold:    0.001,
+		ZeroCount:        1,
+		Count:            205,
+		Sum:              42.0,
+		PositiveSpans:    []histogram.Span{{Offset: 0, Length: 200}},
+		PositiveBuckets:  buckets,
+	}
+
+	batch := &pipeline.Batch{
+		SessionID:  "sess-hist-pool",
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series: []pipeline.SeriesRecord{{
+			Labels:         []pipeline.LabelPair{{Name: "__name__", Value: "wide_native_hist"}},
+			HistogramCount: 1,
+			HistogramsOff:  0,
+			HistogramsLen:  1,
+		}},
+		Histograms: []pipeline.HistogramSample{{
+			TimestampMs: nowMs,
+			Int:         wideHist,
+		}},
+	}
+	sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: batch}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+
+	snap, err := sess.Snapshot(nowMs-1000, nowMs+1000)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Release()
+
+	scanPool := limit.NewBytePool(8<<20, 4<<20)
+	var histRef ChunkRef
+	var found bool
+	err = snap.ScanSeries(context.Background(), ScanRequest{
+		Metric:    "wide_native_hist",
+		Mem:       scanPool,
+		SessionID: "sess-hist-pool",
+	}, func(_ SeriesHeader, ref ChunkRef) error {
+		histRef = ref
+		found = true
+		return nil
+	})
+	if err != nil || !found {
+		t.Fatalf("ScanSeries = (%v, found=%v), want found", err, found)
+	}
+	if scanPool.GlobalUsed() != 0 {
+		t.Fatalf("scanPool leaked %d bytes", scanPool.GlobalUsed())
+	}
+
+	// Tight BytePool (512 B): larger than the old flat 256 B estimate, smaller
+	// than the 200-bucket histogram's ~1.7 KiB obsPayloadHeapBytes.
+	tightPool := limit.NewBytePool(512, 512)
+	if _, err := snap.ReadChunks(context.Background(), histRef, tightPool, "sess-hist-pool"); !errors.Is(err, limit.ErrPoolLimitExceeded) {
+		t.Fatalf("ReadChunks with 512 B BytePool err = %v, want %v", err, limit.ErrPoolLimitExceeded)
+	}
+	if tightPool.GlobalUsed() != 0 {
+		t.Fatalf("tightPool leaked %d bytes on error", tightPool.GlobalUsed())
+	}
+
+	// Sufficient BytePool: retained charge must equal exact sum of cap(c.Data),
+	// dropping to 0 once all ChunkSlice.Release callbacks run.
+	okPool := limit.NewBytePool(1<<20, 1<<20)
+	chunks, err := snap.ReadChunks(context.Background(), histRef, okPool, "sess-hist-pool")
+	if err != nil {
+		t.Fatalf("ReadChunks with okPool: %v", err)
+	}
+	if len(chunks) != 1 {
+		t.Fatalf("len(chunks) = %d, want 1", len(chunks))
+	}
+	wantHeld := int64(cap(chunks[0].Data))
+	if gotHeld := okPool.GlobalUsed(); gotHeld != wantHeld {
+		chunks[0].Release()
+		t.Fatalf("okPool.GlobalUsed() while chunk retained = %d, want exact cap(Data) = %d", gotHeld, wantHeld)
+	}
+	chunks[0].Release()
+	if got := okPool.GlobalUsed(); got != 0 {
+		t.Fatalf("okPool.GlobalUsed() after Release = %d, want 0", got)
+	}
+}

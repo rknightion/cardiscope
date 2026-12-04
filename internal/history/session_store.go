@@ -127,12 +127,6 @@ func (s *SessionStore) allocSpoolBaseSeqLocked() uint64 {
 	return s.nextSpoolBaseSeq
 }
 
-func (s *SessionStore) allocExtraSeq() uint64 {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	return s.allocSpoolBaseSeqLocked()
-}
-
 func (s *SessionStore) recomputeRetainedLocked() {
 	var (
 		has    bool
