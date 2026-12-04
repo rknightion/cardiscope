@@ -355,8 +355,11 @@ func NewHandler(opts Options) *Handler {
 	return h
 }
 
-// ServeHTTP dispatches /api/v1/ management API requests.
+// ServeHTTP dispatches /api/v1/ management API requests with Cache-Control:
+// no-store so one-time tokens, login cookies, and authenticated reads are never
+// cached by browsers or intermediate proxies.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	h.mux.ServeHTTP(w, r)
 }
 

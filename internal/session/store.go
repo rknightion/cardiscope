@@ -604,6 +604,7 @@ type Store struct {
 	logger               *slog.Logger
 	sweepInterval        time.Duration
 	now                  func() time.Time
+	authEnabled          bool
 	adminTokenHash       [32]byte
 	hasAdminToken        bool
 	cookies              *cookieStore
@@ -664,6 +665,22 @@ func NewStore(opts StoreOptions) *Store {
 	budgetCfg.MaxSeriesGlobal = cfg.MaxSeriesGlobal
 	budget := catalogue.NewGlobalBudget(budgetCfg)
 
+	authEnabled := cfg.AuthEnabled()
+	var (
+		adminTokenHash [32]byte
+		hasAdminToken  bool
+	)
+	if authEnabled {
+		if adminTok := cfg.EffectiveAdminToken(); adminTok != "" {
+			adminTokenHash = sha256.Sum256([]byte(adminTok))
+			hasAdminToken = true
+		}
+	}
+	// Clear plaintext admin token copies from the retained config struct once
+	// hashed so Store retains only the SHA-256 digest in memory.
+	cfg.AdminToken = ""
+	cfg.ResolvedAdminToken = ""
+
 	s := &Store{
 		cfg:                  cfg,
 		budget:               budget,
@@ -671,18 +688,16 @@ func NewStore(opts StoreOptions) *Store {
 		logger:               logger,
 		sweepInterval:        sweepInterval,
 		now:                  nowFn,
+		authEnabled:          authEnabled,
+		adminTokenHash:       adminTokenHash,
+		hasAdminToken:        hasAdminToken,
 		cookies:              newCookieStore(config.MaxAuthCookies, config.ReservedAdminCookies),
 		loginLimiter:         newTokenBucket(config.LoginRateLimit, config.LoginRateBurst, nowFn),
 		writeAuthFailLimiter: newTokenBucket(config.WriteAuthFailRateLimit, config.WriteAuthFailRateBurst, nowFn),
 		sessions:             make(map[string]*Session),
 	}
 
-	if cfg.AuthEnabled() {
-		if adminTok := cfg.EffectiveAdminToken(); adminTok != "" {
-			s.adminTokenHash = sha256.Sum256([]byte(adminTok))
-			s.hasAdminToken = true
-		}
-	} else {
+	if !authEnabled {
 		s.sessions[config.DefaultSessionID] = s.newSession(
 			config.DefaultSessionID,
 			s.now().UTC(),
@@ -797,7 +812,7 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 		accessHash   [32]byte
 		hasAccess    bool
 	)
-	if s.cfg.AuthEnabled() {
+	if s.authEnabled {
 		sessionToken, err = generateRandomToken(16)
 		if err != nil {
 			return CreatedSession{}, fmt.Errorf("session: generate session token: %w", err)
@@ -806,45 +821,51 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 		hasAccess = true
 	}
 
-	now := s.now().UTC()
-	var expired []*Session
+	// Evict and close any expired sessions BEFORE opening the new session's
+	// Catalogue so GlobalBudget floor reservations are released first and the
+	// replacement session receives its full dynamic floor under full budget.
+	for {
+		now := s.now().UTC()
+		var expired []*Session
 
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return CreatedSession{}, ErrStoreClosed
-	}
-
-	// Reap any already-expired sessions so they do not falsely trigger 409 or 429.
-	for id, existing := range s.sessions {
-		if existing.IsExpired(now) {
-			delete(s.sessions, id)
-			expired = append(expired, existing)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return CreatedSession{}, ErrStoreClosed
 		}
-	}
 
-	if _, exists := s.sessions[params.ID]; exists {
+		for id, existing := range s.sessions {
+			if existing.IsExpired(now) {
+				delete(s.sessions, id)
+				expired = append(expired, existing)
+			}
+		}
+		if len(expired) > 0 {
+			s.mu.Unlock()
+			s.cleanupRemoved(expired)
+			continue
+		}
+
+		if _, exists := s.sessions[params.ID]; exists {
+			s.mu.Unlock()
+			return CreatedSession{}, ErrSessionExists
+		}
+		if len(s.sessions) >= s.cfg.MaxSessions {
+			s.mu.Unlock()
+			return CreatedSession{}, ErrSessionLimitExceeded
+		}
+
+		exp := now.Add(ttl)
+		sess := s.newSession(params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess)
+		s.sessions[params.ID] = sess
 		s.mu.Unlock()
-		s.cleanupRemoved(expired)
-		return CreatedSession{}, ErrSessionExists
-	}
-	if len(s.sessions) >= s.cfg.MaxSessions {
-		s.mu.Unlock()
-		s.cleanupRemoved(expired)
-		return CreatedSession{}, ErrSessionLimitExceeded
-	}
 
-	exp := now.Add(ttl)
-	sess := s.newSession(params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess)
-	s.sessions[params.ID] = sess
-	s.mu.Unlock()
-
-	s.cleanupRemoved(expired)
-	return CreatedSession{
-		Session:      sess,
-		IngestToken:  ingestToken,
-		SessionToken: sessionToken,
-	}, nil
+		return CreatedSession{
+			Session:      sess,
+			IngestToken:  ingestToken,
+			SessionToken: sessionToken,
+		}, nil
+	}
 }
 
 // Delete removes session id, immediately revokes every login cookie bound to
@@ -852,7 +873,7 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 // GlobalBudget. Deleting the loopback "default" session returns
 // ErrCannotDeleteDefault.
 func (s *Store) Delete(id string) error {
-	if id == config.DefaultSessionID && !s.cfg.AuthEnabled() {
+	if id == config.DefaultSessionID && !s.authEnabled {
 		return ErrCannotDeleteDefault
 	}
 
@@ -1058,7 +1079,7 @@ func (s *Store) ActiveSeries() int64 {
 
 // AuthEnabled reports whether token authentication is active for this store.
 func (s *Store) AuthEnabled() bool {
-	return s.cfg.AuthEnabled()
+	return s.authEnabled
 }
 
 // BudgetStats returns a snapshot of the process-wide catalogue GlobalBudget.
@@ -1100,7 +1121,7 @@ func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
 		}, nil
 	}
 
-	if s.cfg.AuthEnabled() || len(r.Header.Values("Authorization")) > 0 {
+	if s.authEnabled || len(r.Header.Values("Authorization")) > 0 {
 		return failAuth()
 	}
 

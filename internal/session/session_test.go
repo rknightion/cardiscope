@@ -1323,3 +1323,86 @@ func TestMetricsGuardAdminBearerOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateReplacementAfterExpiryGetsFullDynamicFloor(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// MaxSessions=2, MaxSeriesGlobal=200, MaxSeriesPerSession=200 ->
+	// dynamic floor = min(4000, 200, 200/(2*2)) = 50 per session, maxBurst = 100.
+	store := newAuthTestStore(t, nowFn, func(cfg *config.Config) {
+		cfg.MaxSessions = 2
+		cfg.MaxSeriesPerSession = 200
+		cfg.MaxSeriesGlobal = 200
+	})
+
+	ttlLong := 4 * time.Hour
+	ttlShort := 15 * time.Minute
+	noisy, err := store.Create(CreateSessionParams{ID: "team-noisy", TTL: &ttlLong})
+	if err != nil {
+		t.Fatalf("Create team-noisy: %v", err)
+	}
+	if _, err := store.Create(CreateSessionParams{ID: "team-expiring", TTL: &ttlShort}); err != nil {
+		t.Fatalf("Create team-expiring: %v", err)
+	}
+
+	// team-noisy consumes its full floor (50) PLUS the entire shared burst pool (100) = 150 series.
+	series := make([]pipeline.SeriesRecord, 150)
+	for i := range series {
+		series[i] = pipeline.SeriesRecord{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "noisy_metric_total"},
+				{Name: "id", Value: fmt.Sprintf("s-%03d", i)},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+	}
+	pipe := &pipeline.Pipeline{}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), &pipeline.Batch{
+		SessionID:  noisy.Session.ID,
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series:     series,
+	}, noisy.Session.Catalogue); err != nil {
+		t.Fatalf("record noisy series: %v", err)
+	}
+	if got := noisy.Session.Catalogue.Summary(now).CapturedSeries; got != 150 {
+		t.Fatalf("noisy CapturedSeries = %d, want 150", got)
+	}
+
+	// Advance clock past team-expiring's 15m TTL WITHOUT running Sweep().
+	now = now.Add(ttlShort)
+
+	// Create replacement session before any periodic sweep runs.
+	replacement, err := store.Create(CreateSessionParams{ID: "team-replacement", TTL: &ttlLong})
+	if err != nil {
+		t.Fatalf("Create team-replacement error = %v", err)
+	}
+
+	// Replacement MUST receive its full 50-series dynamic floor even while team-noisy holds 100% of burst.
+	repSeries := make([]pipeline.SeriesRecord, 50)
+	for i := range repSeries {
+		repSeries[i] = pipeline.SeriesRecord{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "replacement_metric_total"},
+				{Name: "id", Value: fmt.Sprintf("r-%03d", i)},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		}
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), &pipeline.Batch{
+		SessionID:  replacement.Session.ID,
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series:     repSeries,
+	}, replacement.Session.Catalogue); err != nil {
+		t.Fatalf("record replacement series: %v", err)
+	}
+	snap := replacement.Session.Catalogue.Summary(now)
+	if snap.CapReached || snap.CapturedSeries != 50 {
+		t.Fatalf("replacement session starved of dynamic floor: captured=%d cap_reached=%v reason=%q, want 50/false",
+			snap.CapturedSeries, snap.CapReached, snap.CapReason)
+	}
+}

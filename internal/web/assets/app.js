@@ -7,6 +7,7 @@
 
   var state = {
     sessionId: "default",
+    sessionEpoch: 0,
     scope: "loopback",
     authEnabled: false,
     sessions: [],
@@ -392,9 +393,7 @@
           await apiFetch("/api/v1/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
           showToast("Deleted session " + s.id);
           if (state.sessionId === s.id) {
-            state.sessionId = "";
-            closeMetricDrawer();
-            closeLabelDrawer();
+            resetSessionContext("");
           }
           await loadSessions();
           await refreshAll();
@@ -408,14 +407,33 @@
     });
   }
 
-  async function selectSession(id, goOverview) {
-    state.sessionId = id;
+  function isCurrentSession(reqEpoch, reqSession) {
+    return state.sessionEpoch === reqEpoch && state.sessionId === reqSession;
+  }
+
+  function resetSessionContext(nextSessionId) {
+    state.sessionEpoch++;
+    rulesMutationSeq++;
+    state.sessionId = nextSessionId || "";
+    state.ruleset = { schema_version: 1, rules: [] };
+    state.rulesRevision = 0;
+    state.summary = null;
+    state.openMetricDetail = null;
+    state.openLabelDetail = null;
+    state.amDraftAggs = Object.create(null);
+    state.lastAMExpressibilityKey = "";
     state.metrics.page = 1;
     state.labels.page = 1;
+    needsPostEditRefresh = false;
     closeMetricDrawer();
     closeLabelDrawer();
     updateExportLinks();
     renderSessionSelector();
+    renderRulesList();
+  }
+
+  async function selectSession(id, goOverview) {
+    resetSessionContext(id);
     if (goOverview) {
       switchTab("overview", true);
     }
@@ -426,14 +444,21 @@
     if (!canManageSessions()) {
       return;
     }
+    var reqEpoch = state.sessionEpoch;
     var resp = await apiFetch("/api/v1/sessions");
     state.sessions = (resp && resp.sessions) || [];
+    if (state.sessionEpoch !== reqEpoch) {
+      renderSessionsTable();
+      return;
+    }
     var stillValid = state.sessions.some(function (s) {
       return s.id === state.sessionId;
     });
     if (!stillValid) {
-      state.sessionId = state.sessions.length > 0 ? state.sessions[0].id : "";
-      updateExportLinks();
+      var nextId = state.sessions.length > 0 ? state.sessions[0].id : "";
+      if (nextId !== state.sessionId) {
+        resetSessionContext(nextId);
+      }
     }
     renderSessionsTable();
   }
@@ -656,13 +681,23 @@
 
   /* Metric Detail Drawer */
   async function openMetricDetail(metricId) {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     try {
       var detail = await apiFetch(sessionBase() + "/metrics/" + metricId + "?top_k=20");
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       state.openMetricDetail = detail;
       renderMetricDrawer(detail);
       byId("metric-drawer-backdrop").hidden = false;
     } catch (err) {
-      showToast("Failed to load metric detail: " + err.message);
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        showToast("Failed to load metric detail: " + err.message);
+      }
     }
   }
 
@@ -794,13 +829,23 @@
   }
 
   async function openLabelDetail(labelId) {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     try {
       var detail = await apiFetch(sessionBase() + "/labels/" + labelId + "?top_k=20");
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       state.openLabelDetail = detail;
       renderLabelDrawer(detail);
       byId("label-drawer-backdrop").hidden = false;
     } catch (err) {
-      showToast("Failed to load label detail: " + err.message);
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        showToast("Failed to load label detail: " + err.message);
+      }
     }
   }
 
@@ -1052,26 +1097,41 @@
   }
 
   var ruleEditQueue = Promise.resolve();
-  var pendingRuleEdits = 0;
+  var pendingRuleEditsByEpoch = Object.create(null);
   var rulesMutationSeq = 0;
   var needsPostEditRefresh = false;
 
+  function epochPendingEdits(epoch) {
+    return pendingRuleEditsByEpoch[epoch] || 0;
+  }
+
   // Serialise every rule mutation so overlapping clicks wait for the previous
   // PUT /rules response, clone the latest state.ruleset, and never overwrite
-  // earlier edits. Queue errors are caught so a failed edit never poisons
-  // subsequent queued mutations.
+  // earlier edits. Captures sessionEpoch and sessionId at enqueue time so a
+  // queued edit is aborted if the operator switches sessions before it runs.
   function enqueueRuleEdit(mutatorFn) {
-    pendingRuleEdits++;
+    var editEpoch = state.sessionEpoch;
+    var editSession = state.sessionId;
+    if (!editSession) {
+      return Promise.resolve(false);
+    }
+    pendingRuleEditsByEpoch[editEpoch] = epochPendingEdits(editEpoch) + 1;
     rulesMutationSeq++;
     var run = ruleEditQueue.then(async function () {
       try {
+        if (!isCurrentSession(editEpoch, editSession)) {
+          return false;
+        }
         var current = cloneRules();
         var plan = mutatorFn(current);
         if (!plan || !plan.ruleset) {
           return false;
         }
-        var ok = await saveRules(plan.ruleset, plan.toast);
-        if (ok) {
+        if (!isCurrentSession(editEpoch, editSession)) {
+          return false;
+        }
+        var ok = await saveRules(plan.ruleset, plan.toast, editEpoch, editSession);
+        if (ok && isCurrentSession(editEpoch, editSession)) {
           if (typeof plan.onSuccess === "function") {
             plan.onSuccess();
           }
@@ -1079,14 +1139,21 @@
         }
         return ok;
       } catch (err) {
-        showToast("Failed to save rules: " + (err && err.message ? err.message : String(err)));
+        if (isCurrentSession(editEpoch, editSession)) {
+          showToast("Failed to save rules: " + (err && err.message ? err.message : String(err)));
+        }
         return false;
       } finally {
-        pendingRuleEdits = Math.max(0, pendingRuleEdits - 1);
-        if (pendingRuleEdits === 0 && needsPostEditRefresh) {
+        var remaining = Math.max(0, epochPendingEdits(editEpoch) - 1);
+        if (remaining === 0) {
+          delete pendingRuleEditsByEpoch[editEpoch];
+        } else {
+          pendingRuleEditsByEpoch[editEpoch] = remaining;
+        }
+        if (remaining === 0 && needsPostEditRefresh && isCurrentSession(editEpoch, editSession)) {
           needsPostEditRefresh = false;
           await refreshAll();
-          if (state.openMetricDetail) {
+          if (state.openMetricDetail && isCurrentSession(editEpoch, editSession)) {
             await openMetricDetail(state.openMetricDetail.metric.metric_id);
           }
         }
@@ -1099,13 +1166,21 @@
     return run;
   }
 
-  async function saveRules(ruleset, toastMsg) {
+  async function saveRules(ruleset, toastMsg, editEpoch, editSession) {
+    var targetEpoch = editEpoch === undefined ? state.sessionEpoch : editEpoch;
+    var targetSession = editSession === undefined ? state.sessionId : editSession;
+    if (!targetSession || !isCurrentSession(targetEpoch, targetSession)) {
+      return false;
+    }
     renderValidationErrors([]);
     try {
-      var resp = await apiFetch(sessionBase() + "/rules", {
+      var resp = await apiFetch("/api/v1/sessions/" + encodeURIComponent(targetSession) + "/rules", {
         method: "PUT",
         json: ruleset
       });
+      if (!isCurrentSession(targetEpoch, targetSession)) {
+        return false;
+      }
       state.ruleset = resp.ruleset;
       state.rulesRevision = Number(resp.revision || 0);
       rulesMutationSeq++;
@@ -1119,6 +1194,9 @@
       }
       return true;
     } catch (err) {
+      if (!isCurrentSession(targetEpoch, targetSession)) {
+        return false;
+      }
       if (err.status === 422 && err.payload && err.payload.field_errors) {
         renderValidationErrors(err.payload.field_errors);
         showToast("Rule validation failed");
@@ -1450,13 +1528,23 @@
   }
 
   async function loadAlloyOutput() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     updateExportLinks();
     var out = byId("alloy-output");
     try {
       var resp = await apiFetch(buildAlloyURL(false));
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       out.textContent = resp.content || "";
     } catch (err) {
-      out.textContent = "// Error generating Alloy configuration: " + err.message;
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        out.textContent = "// Error generating Alloy configuration: " + err.message;
+      }
     }
   }
 
@@ -1641,24 +1729,44 @@
   }
 
   async function loadAdaptiveMetricsOutput() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     updateExportLinks();
     var out = byId("am-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/adaptive-metrics");
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       renderAdaptiveMetricsOutput(resp);
     } catch (err) {
-      out.textContent = "// Error generating Adaptive Metrics JSON: " + err.message;
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        out.textContent = "// Error generating Adaptive Metrics JSON: " + err.message;
+      }
     }
   }
 
   async function loadSummaryOutput() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     updateExportLinks();
     var out = byId("summary-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/summary");
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       out.textContent = (resp && resp.markdown) || "";
     } catch (err) {
-      out.textContent = "# Error generating summary\n\n" + err.message;
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        out.textContent = "# Error generating summary\n\n" + err.message;
+      }
     }
   }
 
@@ -1716,6 +1824,12 @@
 
   async function submitExpositionPayload(ev) {
     ev.preventDefault();
+    if (!state.sessionId) {
+      setExpositionFeedback("No active session selected.", true);
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
     var ct = byId("exposition-content-type").value || "text/plain";
     var body = byId("exposition-text").value;
     if (!body || !body.trim()) {
@@ -1730,6 +1844,9 @@
         headers: { "Content-Type": ct },
         body: body
       });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       setExpositionFeedback(
         "Ingested " +
           formatInt(resp.series_ingested) +
@@ -1741,7 +1858,9 @@
       showToast("Exposition ingested (" + formatInt(resp.series_ingested) + " series)");
       await refreshAll();
     } catch (err) {
-      setExpositionFeedback("Exposition ingest failed: " + err.message, true);
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setExpositionFeedback("Exposition ingest failed: " + err.message, true);
+      }
     } finally {
       submitBtn.disabled = false;
     }
@@ -1763,19 +1882,31 @@
 
   /* Data fetching & polling */
   async function loadSummary() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     var data = await apiFetch(sessionBase() + "/summary");
+    if (!isCurrentSession(reqEpoch, reqSession)) {
+      return;
+    }
     renderSummary(data);
   }
 
   async function loadRules() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
     var reqSeq = rulesMutationSeq;
-    var reqSessionId = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     var data = await apiFetch(sessionBase() + "/rules");
     var incomingRev = Number(data.revision || 0);
     if (
-      pendingRuleEdits > 0 ||
+      !isCurrentSession(reqEpoch, reqSession) ||
+      epochPendingEdits(reqEpoch) > 0 ||
       reqSeq !== rulesMutationSeq ||
-      reqSessionId !== state.sessionId ||
       incomingRev < state.rulesRevision
     ) {
       return;
@@ -1786,6 +1917,11 @@
   }
 
   async function loadMetrics() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     var p = new URLSearchParams();
     if (state.metrics.q) {
       p.set("q", state.metrics.q);
@@ -1797,10 +1933,18 @@
     p.set("page", String(state.metrics.page));
     p.set("limit", String(state.metrics.limit));
     var resp = await apiFetch(sessionBase() + "/metrics?" + p.toString());
+    if (!isCurrentSession(reqEpoch, reqSession)) {
+      return;
+    }
     renderMetricsTable(resp);
   }
 
   async function loadLabels() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
     var p = new URLSearchParams();
     if (state.labels.q) {
       p.set("q", state.labels.q);
@@ -1809,16 +1953,21 @@
     p.set("page", String(state.labels.page));
     p.set("limit", String(state.labels.limit));
     var resp = await apiFetch(sessionBase() + "/labels?" + p.toString());
+    if (!isCurrentSession(reqEpoch, reqSession)) {
+      return;
+    }
     renderLabelsTable(resp);
   }
 
   async function refreshActiveTab() {
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
     try {
       if (state.activeTab === "sessions") {
         await loadSessions();
         return;
       }
-      if (!state.sessionId) {
+      if (!reqSession) {
         return;
       }
       if (state.activeTab === "overview") {
@@ -1831,14 +1980,16 @@
         await refreshOutputSubTab();
       }
     } catch (err) {
-      setErrorBanner("Refresh failed: " + err.message);
-      setPollStatus("error");
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setErrorBanner("Refresh failed: " + err.message);
+        setPollStatus("error");
+      }
     }
   }
 
   async function refreshAll() {
     try {
-      if (canManageSessions()) {
+      if (state.scope === "admin") {
         await loadSessions();
       }
       if (!state.sessionId) {
@@ -1846,8 +1997,16 @@
         setPollStatus(state.paused ? "paused" : "live");
         return;
       }
+      var reqEpoch = state.sessionEpoch;
+      var reqSession = state.sessionId;
       await Promise.all([loadSummary(), loadRules()]);
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       await refreshActiveTab();
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
       setErrorBanner("");
       setPollStatus(state.paused ? "paused" : "live");
     } catch (err) {
@@ -1960,8 +2119,7 @@
           json: payload
         });
         byId("create-session-id").value = "";
-        state.sessionId = created.session.id;
-        updateExportLinks();
+        resetSessionContext(created.session.id);
         openSessionTokensModal(created);
         await loadSessions();
         await refreshAll();
@@ -1994,16 +2152,27 @@
 
     byId("included-dpm-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
+      if (!state.sessionId) {
+        showToast("No active session selected");
+        return;
+      }
+      var reqEpoch = state.sessionEpoch;
+      var reqSession = state.sessionId;
       var val = Number(byId("included-dpm-input").value);
       try {
         await apiFetch(sessionBase(), {
           method: "PATCH",
           json: { included_dpm: val }
         });
+        if (!isCurrentSession(reqEpoch, reqSession)) {
+          return;
+        }
         showToast("Updated included_dpm to " + val);
         await refreshAll();
       } catch (err) {
-        showToast("Update failed: " + err.message);
+        if (isCurrentSession(reqEpoch, reqSession)) {
+          showToast("Update failed: " + err.message);
+        }
       }
     });
 
@@ -2214,7 +2383,7 @@
   /* Bootstrap */
   async function bootstrap() {
     initTheme();
-    if (document.body.getAttribute("data-page") === "login") {
+    if (document.body && document.body.getAttribute("data-page") === "login") {
       initLoginPage();
       return;
     }
@@ -2231,6 +2400,8 @@
       }
       if (canManageSessions()) {
         byId("tab-sessions").hidden = false;
+      }
+      if (state.scope === "admin") {
         await loadSessions();
       }
     } catch (err) {

@@ -1461,3 +1461,79 @@ func TestAuthEndpointsMultiSessionIsolationAndRateLimits(t *testing.T) {
 		t.Fatalf("41st login status=%d retry=%q, want 429 Retry-After:1", recLogin429.Code, recLogin429.Header().Get("Retry-After"))
 	}
 }
+
+func TestAPICacheControlNoStoreHeader(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	adminTok := strings.Repeat("c", config.MinAdminTokenBytes)
+	cfg := config.Defaults()
+	cfg.AdminToken = adminTok
+	cfg.ResolvedAdminToken = adminTok
+	store := session.NewStore(session.StoreOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	t.Cleanup(store.Close)
+	h := session.CSRF(NewHandler(Options{
+		Store: store,
+		Now:   func() time.Time { return now },
+	}))
+
+	assertNoStore := func(name string, rec *httptest.ResponseRecorder, wantStatus int) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Errorf("%s: status = %d, want %d (body=%s)", name, rec.Code, wantStatus, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want %q", name, got, "no-store")
+		}
+	}
+
+	// 1. CSRF 403 error response carries Cache-Control: no-store.
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"token":"x"}`))
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	recCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recCSRF, reqCSRF)
+	assertNoStore("CSRF 403", recCSRF, http.StatusForbidden)
+
+	// 2. POST /api/v1/auth/login carries Cache-Control: no-store.
+	loginBody, _ := json.Marshal(LoginRequest{Token: adminTok})
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody))
+	reqLogin.Header.Set("Content-Type", "application/json")
+	reqLogin.Header.Set(session.HeaderCSRF, "1")
+	recLogin := httptest.NewRecorder()
+	h.ServeHTTP(recLogin, reqLogin)
+	assertNoStore("POST /api/v1/auth/login", recLogin, http.StatusOK)
+
+	var adminCookie *http.Cookie
+	for _, c := range recLogin.Result().Cookies() {
+		if c.Name == session.CookieName {
+			adminCookie = c
+		}
+	}
+	if adminCookie == nil {
+		t.Fatal("missing admin cookie from login")
+	}
+
+	// 3. GET /api/v1/auth/me carries Cache-Control: no-store.
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqMe.AddCookie(adminCookie)
+	recMe := httptest.NewRecorder()
+	h.ServeHTTP(recMe, reqMe)
+	assertNoStore("GET /api/v1/auth/me", recMe, http.StatusOK)
+
+	// 4. POST /api/v1/sessions (one-time plaintext tokens) carries Cache-Control: no-store.
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(`{"id":"team-cache-test"}`))
+	reqCreate.Header.Set("Content-Type", "application/json")
+	reqCreate.Header.Set(session.HeaderCSRF, "1")
+	reqCreate.AddCookie(adminCookie)
+	recCreate := httptest.NewRecorder()
+	h.ServeHTTP(recCreate, reqCreate)
+	assertNoStore("POST /api/v1/sessions", recCreate, http.StatusCreated)
+
+	// 5. GET /api/v1/sessions/{id}/summary carries Cache-Control: no-store.
+	reqSum := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-cache-test/summary", nil)
+	reqSum.AddCookie(adminCookie)
+	recSum := httptest.NewRecorder()
+	h.ServeHTTP(recSum, reqSum)
+	assertNoStore("GET /api/v1/sessions/{id}/summary", recSum, http.StatusOK)
+}

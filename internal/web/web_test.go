@@ -1324,3 +1324,324 @@ function flush() {
 		t.Errorf("final rules after out-of-order poll + gamma edit = %v, want [metric_alpha metric_beta metric_external metric_gamma]", finalMetrics)
 	}
 }
+
+func TestAppJSSessionSwitchEpochAndQueueIsolation(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js session isolation test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+const sessionsData = {
+  "team-alpha": {
+    rules: {
+      schema_version: 1,
+      rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "alpha_secret_metric", match_type: "exact" }]
+    },
+    rev: 5,
+    metrics: [
+      { metric_id: 1, name: "alpha_m1", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+      { metric_id: 2, name: "alpha_m2", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  },
+  "team-beta": {
+    rules: {
+      schema_version: 1,
+      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "beta_existing_metric", match_type: "exact" }]
+    },
+    rev: 1,
+    metrics: [
+      { metric_id: 10, name: "beta_new_metric", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 100, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  }
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 1, dropped_series: 0, collapsed_series: 0, after_series: 1,
+    reduction_percent: 0, before_billable_series_equiv: 1, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 1, am_projected_series: 1, am_projected_dpm: null,
+    am_billable_series_equiv: 1, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+let delayNextAlphaRulesGet = false;
+let releaseAlphaRulesGet = null;
+let delayNextAlphaPut = false;
+let releaseAlphaPut = null;
+const putLog = [];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "admin" });
+  }
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [
+        { id: "team-alpha", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 2, metric_count: 2 },
+        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 1, metric_count: 1 }
+      ]
+    });
+  }
+  const m = path.match(/^\/api\/v1\/sessions\/([^/?]+)\/(.+)$/);
+  if (!m) return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+  const sid = decodeURIComponent(m[1]);
+  const rest = m[2];
+  const s = sessionsData[sid];
+  if (!s) return jsonResp(404, { error: { code: "not_found", message: "session not found" } });
+
+  if (rest === "summary") {
+    return jsonResp(200, {
+      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: s.metrics.length, metric_count: s.metrics.length },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: s.metrics.length, overflow_estimated_series: 0, metric_count: s.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(s.rev)
+    });
+  }
+  if (rest.startsWith("metrics?")) {
+    return jsonResp(200, { total: s.metrics.length, page: 1, limit: 50, items: s.metrics });
+  }
+  if (rest === "rules" && method === "GET") {
+    if (sid === "team-alpha" && delayNextAlphaRulesGet) {
+      delayNextAlphaRulesGet = false;
+      await new Promise((r) => { releaseAlphaRulesGet = r; });
+    }
+    return jsonResp(200, { ruleset: s.rules, revision: s.rev });
+  }
+  if (rest === "rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    putLog.push({ session: sid, rules: body.rules });
+    if (sid === "team-alpha" && delayNextAlphaPut) {
+      delayNextAlphaPut = false;
+      await new Promise((r) => { releaseAlphaPut = r; });
+    }
+    s.rev++;
+    s.rules = {
+      schema_version: 1,
+      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(s.rev * 100 + i).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: s.rules, revision: s.rev, prediction: emptyPrediction(s.rev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", reload: () => {}, assign: () => {} },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // Scenario 1: Trigger a delayed GET /team-alpha/rules via Refresh, switch to team-beta,
+  // let team-beta finish loading, then resolve stale team-alpha GET, then click Drop on team-beta.
+  delayNextAlphaRulesGet = true;
+  byIdMap.get("btn-refresh").dispatch("click");
+  await flush();
+  if (!releaseAlphaRulesGet) throw new Error("expected delayed GET /team-alpha/rules");
+
+  const selector = byIdMap.get("session-selector");
+  selector.value = "team-beta";
+  selector.dispatch("change", { target: selector });
+  for (let i = 0; i < 15; i++) await flush();
+
+  // Now resolve the stale team-alpha GET /rules AFTER team-beta has loaded!
+  releaseAlphaRulesGet();
+  for (let i = 0; i < 15; i++) await flush();
+
+  // Click Drop on beta_new_metric in team-beta.
+  const betaRows = byIdMap.get("metrics-tbody").children;
+  if (betaRows.length !== 1) throw new Error("expected 1 beta metric row, got " + betaRows.length);
+  const dropBeta = betaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropBeta.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const betaRulesAfterDrop = sessionsData["team-beta"].rules.rules.map((r) => r.metric);
+
+  // Scenario 2: Switch back to team-alpha, start a slow PUT on alpha_m1, queue a second edit on alpha_m2,
+  // then switch to team-beta before the first PUT finishes. The queued alpha_m2 edit MUST NOT be PUT to team-beta!
+  selector.value = "team-alpha";
+  selector.dispatch("change", { target: selector });
+  for (let i = 0; i < 15; i++) await flush();
+
+  delayNextAlphaPut = true;
+  const alphaRows = byIdMap.get("metrics-tbody").children;
+  alphaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop").dispatch("click");
+  await flush();
+  alphaRows[1].querySelectorAll("button").find((b) => b.textContent === "Drop").dispatch("click");
+  await flush();
+
+  selector.value = "team-beta";
+  selector.dispatch("change", { target: selector });
+  await flush();
+  if (releaseAlphaPut) releaseAlphaPut();
+  for (let i = 0; i < 25; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    betaRulesAfterDrop,
+    finalBetaMetrics: sessionsData["team-beta"].rules.rules.map((r) => r.metric),
+    putLog
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node session isolation harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		BetaRulesAfterDrop []string `json:"betaRulesAfterDrop"`
+		FinalBetaMetrics   []string `json:"finalBetaMetrics"`
+		PutLog             []struct {
+			Session string       `json:"session"`
+			Rules   []rules.Rule `json:"rules"`
+		} `json:"putLog"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	wantBeta := []string{"beta_existing_metric", "beta_new_metric"}
+	if len(res.BetaRulesAfterDrop) != len(wantBeta) ||
+		res.BetaRulesAfterDrop[0] != wantBeta[0] ||
+		res.BetaRulesAfterDrop[1] != wantBeta[1] {
+		t.Errorf("team-beta rules after stale alpha response + Drop = %v, want %v", res.BetaRulesAfterDrop, wantBeta)
+	}
+	if len(res.FinalBetaMetrics) != len(wantBeta) ||
+		res.FinalBetaMetrics[0] != wantBeta[0] ||
+		res.FinalBetaMetrics[1] != wantBeta[1] {
+		t.Errorf("queued alpha edit leaked into team-beta: finalBetaMetrics = %v, want %v (putLog=%+v)",
+			res.FinalBetaMetrics, wantBeta, res.PutLog)
+	}
+	for _, entry := range res.PutLog {
+		if entry.Session == "team-beta" {
+			for _, r := range entry.Rules {
+				if strings.HasPrefix(r.Metric, "alpha_") {
+					t.Errorf("PUT to team-beta contained team-alpha rule %q", r.Metric)
+				}
+			}
+		}
+	}
+}

@@ -145,9 +145,12 @@ func (cs *cookieStore) insert(scope AuthScope, sessionID, sessionUID string, now
 	if scope == ScopeSession {
 		for cs.countScopeLocked(ScopeSession) >= maxSessionSlots || len(cs.entries) >= cs.maxTotal {
 			if !cs.evictOldestLocked(ScopeSession) {
-				if !cs.evictOldestLocked(ScopeAdmin) {
-					break
+				if cs.countScopeLocked(ScopeAdmin) > cs.reservedAdmin {
+					if cs.evictOldestLocked(ScopeAdmin) {
+						continue
+					}
 				}
+				break
 			}
 		}
 	} else {
@@ -290,7 +293,7 @@ func (s *Store) AllowLogin() bool {
 // Ingest), creates an HttpOnly SameSite=Strict opaque cookie bound to the
 // principal's sessionUID, and returns the Principal and Set-Cookie value.
 func (s *Store) Login(rawToken string) (Principal, *http.Cookie, error) {
-	if !s.cfg.AuthEnabled() {
+	if !s.authEnabled {
 		return Principal{}, nil, ErrAuthDisabled
 	}
 	if rawToken == "" {
@@ -380,7 +383,7 @@ func (s *Store) ClearAuthCookie() *http.Cookie {
 // When authentication is disabled it returns ScopeLoopback. If an Authorization
 // header is present it is evaluated exclusively without falling back to cookies.
 func (s *Store) AuthenticateRequest(r *http.Request) (Principal, bool) {
-	if !s.cfg.AuthEnabled() {
+	if !s.authEnabled {
 		return Principal{
 			Scope:     ScopeLoopback,
 			SessionID: config.DefaultSessionID,
@@ -439,7 +442,7 @@ func (s *Store) AuthenticateRequest(r *http.Request) (Principal, bool) {
 // IsUIAuthenticated reports whether r carries valid Admin or Session Access
 // credentials for rendering the embedded web workbench (or auth is disabled).
 func (s *Store) IsUIAuthenticated(r *http.Request) bool {
-	if !s.cfg.AuthEnabled() {
+	if !s.authEnabled {
 		return true
 	}
 	p, ok := s.AuthenticateRequest(r)
@@ -451,7 +454,7 @@ func (s *Store) IsUIAuthenticated(r *http.Request) bool {
 // non-admin tokens). When authentication is disabled, requests pass through.
 func (s *Store) MetricsGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.cfg.AuthEnabled() {
+		if !s.authEnabled {
 			next.ServeHTTP(w, r)
 			return
 		}
