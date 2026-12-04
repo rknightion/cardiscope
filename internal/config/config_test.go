@@ -61,6 +61,18 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.CookieSecure {
 		t.Error("CookieSecure = true, want false")
 	}
+	if cfg.DataDir != "" {
+		t.Errorf("DataDir = %q, want empty", cfg.DataDir)
+	}
+	if cfg.HistoryRetention != 0 {
+		t.Errorf("HistoryRetention = %v, want 0", cfg.HistoryRetention)
+	}
+	if cfg.HistoryMaxDiskBytes != 10<<30 {
+		t.Errorf("HistoryMaxDiskBytes = %d, want %d", cfg.HistoryMaxDiskBytes, int64(10<<30))
+	}
+	if cfg.HistoryMaxDiskSet {
+		t.Error("HistoryMaxDiskSet = true, want false")
+	}
 	if cfg.AuthEnabled() {
 		t.Error("AuthEnabled() = true, want false when no admin token is configured")
 	}
@@ -326,4 +338,81 @@ func TestParseValidationErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateHistoryConfig(t *testing.T) {
+	t.Run("history retention boundaries", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			withDir   bool
+			retention time.Duration
+			wantErr   bool
+		}{
+			{"negative rejected", false, -1 * time.Second, true},
+			{"zero allowed without data dir", false, 0, false},
+			{"zero allowed with data dir", true, 0, false},
+			{"below minimum rejected", false, 4*time.Minute + 59*time.Second, true},
+			{"minimum accepted", false, 5 * time.Minute, false},
+			{"default history retention constant accepted", false, DefaultHistoryRetention, false},
+			{"maximum accepted", false, 24 * time.Hour, false},
+			{"above maximum rejected", false, 24*time.Hour + time.Second, true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Defaults()
+				if tc.withDir {
+					cfg.DataDir = t.TempDir()
+				}
+				cfg.HistoryRetention = tc.retention
+				err := cfg.Validate()
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("Validate() with HistoryRetention=%v succeeded, want error", tc.retention)
+					}
+					if !strings.Contains(err.Error(), "-history-retention") {
+						t.Errorf("error = %q, want it to name -history-retention", err.Error())
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Validate() with HistoryRetention=%v error = %v, want nil", tc.retention, err)
+				}
+			})
+		}
+	})
+
+	t.Run("history max disk bytes boundaries", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			bytes   int64
+			wantErr bool
+		}{
+			{"zero rejected", 0, true},
+			{"negative rejected", -1, true},
+			{"below minimum rejected", (64 << 20) - 1, true},
+			{"minimum 64 MiB accepted", 64 << 20, false},
+			{"default 10 GiB accepted", 10 << 30, false},
+			{"maximum 100 GiB accepted", 100 << 30, false},
+			{"above maximum rejected", (100 << 30) + 1, true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Defaults()
+				cfg.HistoryMaxDiskBytes = tc.bytes
+				err := cfg.Validate()
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("Validate() with HistoryMaxDiskBytes=%d succeeded, want error", tc.bytes)
+					}
+					if !strings.Contains(err.Error(), "-history-max-disk-bytes") {
+						t.Errorf("error = %q, want it to name -history-max-disk-bytes", err.Error())
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Validate() with HistoryMaxDiskBytes=%d error = %v, want nil", tc.bytes, err)
+				}
+			})
+		}
+	})
 }
