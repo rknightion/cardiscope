@@ -2359,6 +2359,112 @@
     container.append(wrap);
   }
 
+  function setMetricDetailActionsEnabled(enabled) {
+    [
+      "btn-metric-explore",
+      "btn-metric-toggle-drop",
+      "btn-metric-drop-top-label",
+      "btn-keep-selected-labels",
+      "btn-metric-labels-dryrun"
+    ].forEach(function (id) {
+      var btn = byId(id);
+      if (btn) {
+        btn.disabled = !enabled;
+      }
+    });
+    document.querySelectorAll(".metric-mode-btn").forEach(function (btn) {
+      btn.disabled = !enabled;
+    });
+    if (!enabled) {
+      document.querySelectorAll(".metric-range-btn").forEach(function (btn) {
+        btn.disabled = true;
+      });
+      ["btn-metric-reset-zoom", "metric-series-prev", "metric-series-next"].forEach(function (id) {
+        var btn = byId(id);
+        if (btn) {
+          btn.disabled = true;
+        }
+      });
+    }
+    var filterForm = byId("metric-series-filter-form");
+    if (filterForm) {
+      var filterBtn = filterForm.querySelector("button");
+      if (filterBtn) {
+        filterBtn.disabled = !enabled;
+      }
+    }
+  }
+
+  function resetMetricDetailView(titleText, crumbText, messageText) {
+    state.metricDetail.data = null;
+    state.metricDetail.zoomed = false;
+    state.metricDetail.seriesTotal = 0;
+    state.metricDetail.seriesItems = [];
+    state.metricDetail.histogramItems = [];
+    metricChartSeq++;
+    state.metricDetail.seriesSeq++;
+    destroyMetricChart();
+
+    var titleEl = byId("metric-detail-title");
+    if (titleEl) {
+      titleEl.textContent = titleText || "";
+    }
+    var crumbEl = byId("metric-detail-crumb");
+    if (crumbEl) {
+      crumbEl.textContent = crumbText || "";
+    }
+    ["md-stat-active", "md-stat-after", "md-stat-dpm", "md-stat-fourth-val"].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.textContent = "-";
+      }
+    });
+    [
+      "md-stat-active-sub",
+      "md-stat-after-sub",
+      "md-stat-dpm-sub",
+      "md-stat-fourth-sub",
+      "metric-chart-query",
+      "metric-chart-caption",
+      "metric-labels-dryrun-out",
+      "metric-series-info",
+      "metric-exemplar-body",
+      "metric-histogram-meta"
+    ].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.textContent = "";
+      }
+    });
+    [
+      "metric-chart-warning",
+      "metric-chart-stats-wrap",
+      "metric-histogram-section",
+      "metric-exemplar-section",
+      "btn-metric-drop-top-label"
+    ].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.hidden = true;
+      }
+    });
+    ["metric-series-tbody", "metric-histogram-tbody", "metric-chart-stats-tbody"].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.replaceChildren();
+      }
+    });
+    var chartBox = byId("metric-chart-container");
+    if (chartBox) {
+      chartBox.replaceChildren(el("div", "chart-empty-note", messageText || ""));
+    }
+    var labelsBox = byId("metric-detail-labels");
+    if (labelsBox) {
+      labelsBox.replaceChildren(el("p", "meta", messageText || ""));
+    }
+    setMetricDetailActionsEnabled(false);
+  }
+
   function renderMetricDetail(detail) {
     var m = detail.metric;
     byId("metric-detail-title").textContent = m.name;
@@ -2410,6 +2516,7 @@
       topLabelBtn.hidden = true;
     }
 
+    setMetricDetailActionsEnabled(true);
     updateMetricModeButtons();
     updateMetricRangeButtons();
     renderMetricDetailLabels(detail);
@@ -2421,11 +2528,23 @@
     if (!reqSession) {
       return;
     }
+    var isSameMetric = Boolean(
+      state.metricDetail.data &&
+      state.metricDetail.data.metric &&
+      state.metricDetail.data.metric.metric_id === metricId
+    );
     state.metricDetail.metricId = metricId;
-    state.metricDetail.seriesPage = 1;
-    state.metricDetail.expandedLabels = Object.create(null);
-    state.metricDetail.uncheckedLabels = new Set();
-    byId("metric-labels-dryrun-out").textContent = "";
+    if (!isSameMetric) {
+      state.metricDetail.seriesPage = 1;
+      state.metricDetail.seriesMatcher = "";
+      var matcherInput = byId("metric-series-matcher");
+      if (matcherInput) {
+        matcherInput.value = "";
+      }
+      state.metricDetail.expandedLabels = Object.create(null);
+      state.metricDetail.uncheckedLabels = new Set();
+      resetMetricDetailView("Loading metric...", "", "Loading metric details...");
+    }
     switchTab("metric", false);
     if (updateHash) {
       window.location.hash = "#metric/" + metricId;
@@ -2433,15 +2552,24 @@
 
     try {
       var detail = await apiFetch(sessionBase() + "/metrics/" + metricId + "?top_k=20");
-      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== metricId) {
+      if (
+        !isCurrentSession(reqEpoch, reqSession) ||
+        state.metricDetail.metricId !== metricId ||
+        state.activeTab !== "metric"
+      ) {
         return;
       }
       state.metricDetail.data = detail;
       renderMetricDetail(detail);
       await Promise.all([loadMetricDetailChart(), loadMetricDetailSeries()]);
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
-        showToast("Failed to load metric detail: " + err.message);
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== metricId) {
+        return;
+      }
+      var errMsg = err && err.message ? err.message : "Failed to load metric detail";
+      showToast("Failed to load metric detail: " + errMsg);
+      if (!state.metricDetail.data) {
+        resetMetricDetailView("Metric unavailable", errMsg, "Failed to load metric detail: " + errMsg);
       }
     }
   }
@@ -4615,6 +4743,9 @@
     });
     document.querySelectorAll(".metric-mode-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
+        if (!state.metricDetail.data) {
+          return;
+        }
         var nextMode = btn.getAttribute("data-rule-mode") || "before";
         if (nextMode === state.metricDetail.ruleMode) {
           return;
@@ -4628,6 +4759,9 @@
     });
     document.querySelectorAll(".metric-range-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
+        if (!state.metricDetail.data) {
+          return;
+        }
         state.metricDetail.rangeSec = Number(btn.getAttribute("data-range") || 3600);
         updateMetricRangeButtons();
         loadMetricDetailChart();
@@ -4657,17 +4791,26 @@
     byId("btn-metric-labels-dryrun").addEventListener("click", actionDryRunMetricLabels);
     byId("metric-series-filter-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
+      if (!state.metricDetail.data) {
+        return;
+      }
       state.metricDetail.seriesMatcher = byId("metric-series-matcher").value || "";
       state.metricDetail.seriesPage = 1;
       loadMetricDetailSeries();
     });
     byId("metric-series-prev").addEventListener("click", function () {
+      if (!state.metricDetail.data) {
+        return;
+      }
       if (state.metricDetail.seriesPage > 1) {
         state.metricDetail.seriesPage--;
         loadMetricDetailSeries();
       }
     });
     byId("metric-series-next").addEventListener("click", function () {
+      if (!state.metricDetail.data) {
+        return;
+      }
       state.metricDetail.seriesPage++;
       loadMetricDetailSeries();
     });

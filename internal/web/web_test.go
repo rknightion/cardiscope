@@ -5610,3 +5610,454 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		t.Errorf("restoring cached Explore chart triggered extra query_range fetch: before=%d after=%d", res.FetchesBeforeTabRoundTrip, res.FetchesAfterTabRoundTrip)
 	}
 }
+
+func TestAppJSM12DecisionD7OpenMetricDetail(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Decision D7 test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let rulesPutCount = 0;
+let rulesValidateCount = 0;
+let metricAActiveSeries = 10;
+let deferNextMetricA = false;
+let releaseMetricA = null;
+let releaseMetricB = null;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 15, dropped_series: 0, collapsed_series: 0, after_series: 15,
+    reduction_percent: 0, before_billable_series_equiv: 15, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 15, am_projected_series: 15, am_projected_dpm: null,
+    am_billable_series_equiv: 15, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricsItems = [
+  { metric_id: 1, name: "metric_alpha", type: "counter", help: "Alpha metric", unit: "", active_series: 10, percent_of_total: 66.7, estimated_dpm: null, after_series: 10, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "metric_beta", type: "counter", help: "Beta metric", unit: "", active_series: 5, percent_of_total: 33.3, estimated_dpm: null, after_series: 5, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 15, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(0)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 2, page: 1, limit: 50, items: metricsItems });
+  if (path.includes("/metrics/1?")) {
+    const buildA = () => jsonResp(200, {
+      metric: Object.assign({}, metricsItems[0], { active_series: metricAActiveSeries, after_series: metricAActiveSeries }),
+      labels: [{ label_id: 10, name: "alpha_lbl", distinct_values: 2, top_values: [{ value: "v1", series_count: 5 }, { value: "v2", series_count: 5 }] }]
+    });
+    if (deferNextMetricA) {
+      deferNextMetricA = false;
+      return await new Promise((resolve) => { releaseMetricA = () => resolve(buildA()); });
+    }
+    return buildA();
+  }
+  if (path.includes("/metrics/2?")) {
+    return await new Promise((resolve) => {
+      releaseMetricB = () => resolve(jsonResp(404, { error: { code: "not_found", message: "metric not found" } }));
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path.endsWith("/rules") && method === "PUT") {
+    rulesPutCount++;
+    return jsonResp(200, { ruleset: JSON.parse(opts.body), revision: rulesPutCount, prediction: emptyPred(rulesPutCount) });
+  }
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    rulesValidateCount++;
+    return jsonResp(200, { valid: true, prediction: emptyPred(0) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const winListeners = Object.create(null);
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: (ev, fn) => {
+    if (!winListeners[ev]) winListeners[ev] = [];
+    winListeners[ev].push(fn);
+  },
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+function snapshotBtns() {
+  return {
+    toggleDrop: getOrCreate("btn-metric-toggle-drop").disabled,
+    dropTopLabel: getOrCreate("btn-metric-drop-top-label").disabled,
+    keepLabels: getOrCreate("btn-keep-selected-labels").disabled,
+    dryrunLabels: getOrCreate("btn-metric-labels-dryrun").disabled,
+    explore: getOrCreate("btn-metric-explore").disabled
+  };
+}
+function clickAllActionBtns() {
+  getOrCreate("btn-metric-toggle-drop").dispatch("click");
+  getOrCreate("btn-metric-drop-top-label").dispatch("click");
+  getOrCreate("btn-keep-selected-labels").dispatch("click");
+  getOrCreate("btn-metric-labels-dryrun").dispatch("click");
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Open metric A (succeeds).
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterOpenA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+
+  // 2. Return to overview, then start opening metric B (deferred fetch).
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("metrics-tbody").querySelectorAll("a")[1].dispatch("click");
+  await flush();
+  if (!releaseMetricB) throw new Error("expected metric B fetch to be pending");
+
+  const whileBInFlight = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+  clickAllActionBtns();
+  for (let i = 0; i < 10; i++) await flush();
+  const mutationsWhileBInFlight = { puts: rulesPutCount, validates: rulesValidateCount };
+
+  // 3. Reject B with 404.
+  releaseMetricB();
+  for (let i = 0; i < 15; i++) await flush();
+  const afterBFailed = {
+    title: getOrCreate("metric-detail-title").textContent,
+    crumb: getOrCreate("metric-detail-crumb").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+  clickAllActionBtns();
+  for (let i = 0; i < 10; i++) await flush();
+  const mutationsAfterBFailed = { puts: rulesPutCount, validates: rulesValidateCount };
+
+  // 4. Open metric A again -> succeeds, then trigger same-metric refresh with deferred fetch.
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterReopenA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    btns: snapshotBtns()
+  };
+
+  metricAActiveSeries = 25;
+  deferNextMetricA = true;
+  windowObj.location.hash = "#metric/1";
+  for (const fn of (winListeners["hashchange"] || [])) fn();
+  await flush();
+  if (!releaseMetricA) throw new Error("expected deferred refresh of metric A");
+
+  const whileRefreshingSameA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+
+  releaseMetricA();
+  for (let i = 0; i < 15; i++) await flush();
+  const afterRefreshSameA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    btns: snapshotBtns()
+  };
+
+  process.stdout.write(JSON.stringify({
+    afterOpenA,
+    whileBInFlight,
+    mutationsWhileBInFlight,
+    afterBFailed,
+    mutationsAfterBFailed,
+    afterReopenA,
+    whileRefreshingSameA,
+    afterRefreshSameA
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Decision D7 harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	type btnSnap struct {
+		ToggleDrop   bool `json:"toggleDrop"`
+		DropTopLabel bool `json:"dropTopLabel"`
+		KeepLabels   bool `json:"keepLabels"`
+		DryrunLabels bool `json:"dryrunLabels"`
+		Explore      bool `json:"explore"`
+	}
+	var res struct {
+		AfterOpenA struct {
+			Title      string  `json:"title"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterOpenA"`
+		WhileBInFlight struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"whileBInFlight"`
+		MutationsWhileBInFlight struct {
+			Puts      int `json:"puts"`
+			Validates int `json:"validates"`
+		} `json:"mutationsWhileBInFlight"`
+		AfterBFailed struct {
+			Title      string  `json:"title"`
+			Crumb      string  `json:"crumb"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterBFailed"`
+		MutationsAfterBFailed struct {
+			Puts      int `json:"puts"`
+			Validates int `json:"validates"`
+		} `json:"mutationsAfterBFailed"`
+		AfterReopenA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterReopenA"`
+		WhileRefreshingSameA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"whileRefreshingSameA"`
+		AfterRefreshSameA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterRefreshSameA"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Decision D7 output %q: %v", outBuf.String(), err)
+	}
+
+	if res.AfterOpenA.Title != "metric_alpha" || !strings.Contains(res.AfterOpenA.LabelsText, "alpha_lbl") {
+		t.Errorf("afterOpenA unexpected: %+v", res.AfterOpenA)
+	}
+	if res.AfterOpenA.Btns.ToggleDrop || res.AfterOpenA.Btns.DropTopLabel || res.AfterOpenA.Btns.KeepLabels || res.AfterOpenA.Btns.DryrunLabels {
+		t.Errorf("afterOpenA buttons should be enabled, got %+v", res.AfterOpenA.Btns)
+	}
+
+	// Step 2: while B is in flight, A's content must be cleared and action buttons disabled.
+	if strings.Contains(res.WhileBInFlight.Title, "metric_alpha") || strings.Contains(res.WhileBInFlight.LabelsText, "alpha_lbl") {
+		t.Errorf("whileBInFlight still showed stale metric A content: %+v", res.WhileBInFlight)
+	}
+	if !res.WhileBInFlight.Btns.ToggleDrop || !res.WhileBInFlight.Btns.DropTopLabel || !res.WhileBInFlight.Btns.KeepLabels || !res.WhileBInFlight.Btns.DryrunLabels || !res.WhileBInFlight.Btns.Explore {
+		t.Errorf("whileBInFlight action buttons must be disabled, got %+v", res.WhileBInFlight.Btns)
+	}
+	if res.MutationsWhileBInFlight.Puts != 0 || res.MutationsWhileBInFlight.Validates != 0 {
+		t.Errorf("clicking disabled buttons while B in flight fired mutations: %+v", res.MutationsWhileBInFlight)
+	}
+
+	// Step 3: after B fails 404, stale A must NOT be shown, in-place error must be shown, buttons stay disabled.
+	if res.AfterBFailed.Title != "Metric unavailable" || strings.Contains(res.AfterBFailed.LabelsText, "alpha_lbl") {
+		t.Errorf("afterBFailed did not show unavailable state without stale A: %+v", res.AfterBFailed)
+	}
+	if !strings.Contains(res.AfterBFailed.LabelsText, "metric not found") && !strings.Contains(res.AfterBFailed.Crumb, "metric not found") {
+		t.Errorf("afterBFailed missing in-place error message: %+v", res.AfterBFailed)
+	}
+	if !res.AfterBFailed.Btns.ToggleDrop || !res.AfterBFailed.Btns.DropTopLabel || !res.AfterBFailed.Btns.KeepLabels || !res.AfterBFailed.Btns.DryrunLabels || !res.AfterBFailed.Btns.Explore {
+		t.Errorf("afterBFailed action buttons must remain disabled, got %+v", res.AfterBFailed.Btns)
+	}
+	if res.MutationsAfterBFailed.Puts != 0 || res.MutationsAfterBFailed.Validates != 0 {
+		t.Errorf("clicking buttons after B failed fired mutations: %+v", res.MutationsAfterBFailed)
+	}
+
+	// Step 4: reopen A -> buttons re-enabled; same-metric refresh does NOT flash empty.
+	if res.AfterReopenA.Title != "metric_alpha" || res.AfterReopenA.Btns.ToggleDrop || res.AfterReopenA.Btns.KeepLabels || res.AfterReopenA.Btns.DryrunLabels {
+		t.Errorf("afterReopenA did not re-enable cleanly: %+v", res.AfterReopenA)
+	}
+	if res.WhileRefreshingSameA.Title != "metric_alpha" || res.WhileRefreshingSameA.StatActive != "10" || !strings.Contains(res.WhileRefreshingSameA.LabelsText, "alpha_lbl") || res.WhileRefreshingSameA.Btns.ToggleDrop {
+		t.Errorf("same-metric refresh flashed empty or disabled controls: %+v", res.WhileRefreshingSameA)
+	}
+	if res.AfterRefreshSameA.Title != "metric_alpha" || res.AfterRefreshSameA.StatActive != "25" {
+		t.Errorf("afterRefreshSameA did not render updated stats: %+v", res.AfterRefreshSameA)
+	}
+}
