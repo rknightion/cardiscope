@@ -1209,27 +1209,43 @@ func (sr *segmentReader) readEnvelope(src csgSegmentSource) (csgEnvelope, error)
 }
 
 func (sr *segmentReader) readTOC(src csgSegmentSource) (*csgTOC, func(), error) {
+	return sr.readTOCWithMem(src, sr.mem, sr.sessionID)
+}
+
+func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePool, sessionID string) (*csgTOC, func(), error) {
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, sr.zstdPool, sr.mem, sr.sessionID)
+	}, src.env, sr.zstdPool, mem, sessionID)
 }
 
 func (sr *segmentReader) readPostings(src csgSegmentSource, metricCount int) (*csgPostings, func(), error) {
+	return sr.readPostingsWithMem(src, metricCount, sr.mem, sr.sessionID)
+}
+
+func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool, sessionID string) (*csgPostings, func(), error) {
 	return readPostingsWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, metricCount, sr.zstdPool, sr.mem, sr.sessionID)
+	}, src.env, metricCount, sr.zstdPool, mem, sessionID)
 }
 
 func (sr *segmentReader) readSubIndex(src csgSegmentSource, ref csgSubBlockRef) (*csgSubIndex, func(), error) {
+	return sr.readSubIndexWithMem(src, ref, sr.mem, sr.sessionID)
+}
+
+func (sr *segmentReader) readSubIndexWithMem(src csgSegmentSource, ref csgSubBlockRef, mem *limit.BytePool, sessionID string) (*csgSubIndex, func(), error) {
 	return readSubIndexWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, ref, sr.zstdPool, sr.mem, sr.sessionID)
+	}, src.env, ref, sr.zstdPool, mem, sessionID)
 }
 
 func (sr *segmentReader) readChunkBytes(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc) ([]byte, func(), error) {
+	return sr.readChunkBytesWithMem(src, ref, desc, sr.mem, sr.sessionID)
+}
+
+func (sr *segmentReader) readChunkBytesWithMem(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
 	return readChunkBytesWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, ref, desc, sr.mem, sr.sessionID)
+	}, src.env, ref, desc, mem, sessionID)
 }
 
 func (sr *segmentReader) openFDCount() int {
