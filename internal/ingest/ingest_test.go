@@ -1825,3 +1825,296 @@ func TestM9MaxBatchBytes413AndReserveExtra429(t *testing.T) {
 		}
 	})
 }
+
+func TestM9InvalidSeriesRollbackRestoresBudget(t *testing.T) {
+	// Helper for a valid 10-bucket integer histogram (1 span of 10, sum 10 == CountInt 10).
+	makeValid10BucketHist := func() []byte {
+		var hSpan []byte
+		hSpan = protowire.AppendTag(hSpan, 1, protowire.VarintType)
+		hSpan = protowire.AppendVarint(hSpan, protowire.EncodeZigZag(0))
+		hSpan = protowire.AppendTag(hSpan, 2, protowire.VarintType)
+		hSpan = protowire.AppendVarint(hSpan, 10)
+		var packedDeltas []byte
+		packedDeltas = protowire.AppendVarint(packedDeltas, protowire.EncodeZigZag(1))
+		for range 9 {
+			packedDeltas = protowire.AppendVarint(packedDeltas, 0)
+		}
+		var hb []byte
+		hb = protowire.AppendTag(hb, 1, protowire.VarintType)
+		hb = protowire.AppendVarint(hb, 10)
+		hb = protowire.AppendTag(hb, 3, protowire.Fixed64Type)
+		hb = protowire.AppendFixed64(hb, math.Float64bits(5.0))
+		hb = protowire.AppendTag(hb, 11, protowire.BytesType)
+		hb = protowire.AppendBytes(hb, hSpan)
+		hb = protowire.AppendTag(hb, 12, protowire.BytesType)
+		hb = protowire.AppendBytes(hb, packedDeltas)
+		hb = protowire.AppendTag(hb, 15, protowire.VarintType)
+		hb = appendSignedVarint(hb, 1000)
+		return hb
+	}
+
+	t.Run("PRW 2.0 discarded invalid series roll back budget, symbol charges, and survive partial-write HTTP 400", func(t *testing.T) {
+		// 19,998 invalid series (missing __name__, each charging 16 labels + 10-bucket hist + 25-label exemplar
+		// = 1,704 B each => ~34.08 MB > 32 MiB MaxBatchBytes cumulatively) bracketed by 2 valid series.
+		syms := []string{"", "__name__", "surviving_a", "surviving_b"}
+		var badLabelRefs []byte
+		for i := range 16 {
+			nIdx := uint64(len(syms))
+			syms = append(syms, fmt.Sprintf("a%02d", i))
+			vIdx := uint64(len(syms))
+			syms = append(syms, "1")
+			badLabelRefs = protowire.AppendVarint(badLabelRefs, nIdx)
+			badLabelRefs = protowire.AppendVarint(badLabelRefs, vIdx)
+		}
+		var exLabelRefs []byte
+		for i := range 25 {
+			nIdx := uint64(len(syms))
+			syms = append(syms, string(rune('a'+i)))
+			vIdx := uint64(len(syms))
+			syms = append(syms, "x")
+			exLabelRefs = protowire.AppendVarint(exLabelRefs, nIdx)
+			exLabelRefs = protowire.AppendVarint(exLabelRefs, vIdx)
+		}
+
+		hb := makeValid10BucketHist()
+		var eb []byte
+		eb = protowire.AppendTag(eb, 1, protowire.BytesType)
+		eb = protowire.AppendBytes(eb, exLabelRefs)
+		eb = protowire.AppendTag(eb, 2, protowire.Fixed64Type)
+		eb = protowire.AppendFixed64(eb, math.Float64bits(1.0))
+		eb = protowire.AppendTag(eb, 3, protowire.VarintType)
+		eb = appendSignedVarint(eb, 1000)
+
+		var badTS []byte
+		badTS = protowire.AppendTag(badTS, 1, protowire.BytesType)
+		badTS = protowire.AppendBytes(badTS, badLabelRefs)
+		badTS = protowire.AppendTag(badTS, 3, protowire.BytesType)
+		badTS = protowire.AppendBytes(badTS, hb)
+		badTS = protowire.AppendTag(badTS, 4, protowire.BytesType)
+		badTS = protowire.AppendBytes(badTS, eb)
+		var badTSField []byte
+		badTSField = protowire.AppendTag(badTSField, 5, protowire.BytesType)
+		badTSField = protowire.AppendBytes(badTSField, badTS)
+
+		validA := encodePRW2Series(testPRW2Series{
+			labelRefs: []uint32{1, 2},
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(11), timestamp: 1000}},
+		})
+		validB := encodePRW2Series(testPRW2Series{
+			labelRefs: []uint32{1, 3},
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(22), timestamp: 2000}},
+		})
+
+		var raw []byte
+		for _, sym := range syms {
+			raw = protowire.AppendTag(raw, 4, protowire.BytesType)
+			raw = protowire.AppendString(raw, sym)
+		}
+		raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, validA)
+		const invalidCount = config.MaxTimeSeriesPerRequest - 2
+		for range invalidCount {
+			raw = append(raw, badTSField...)
+		}
+		raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, validB)
+
+		lim := NewLimiter()
+		capRec := &captureRecorder{}
+		h := NewHandler(Options{
+			Limiter:       lim,
+			Pipeline:      &pipeline.Pipeline{Recorder: capRec},
+			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRec),
+			RetainSamples: true,
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, raw)))
+		req.Header.Set("Content-Type", ContentTypePRW2)
+		req.Header.Set("Content-Encoding", "snappy")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d body=%q, want 400 (partial write, not 413)", rec.Code, rec.Body.String())
+		}
+		assertWrittenHeaders(t, rec.Header(), "2", "0", "0")
+		if len(capRec.batches) != 1 || len(capRec.batches[0].Series) != 2 {
+			t.Fatalf("expected 1 batch with 2 surviving series, got %d batches", len(capRec.batches))
+		}
+		b := capRec.batches[0]
+		if len(b.FloatSamples) != 2 || b.FloatSamples[0].Value != 11 || b.FloatSamples[1].Value != 22 {
+			t.Fatalf("surviving float samples = %+v, want [11, 22]", b.FloatSamples)
+		}
+		if len(b.Histograms) != 0 || len(b.Exemplars) != 0 || len(b.ExemplarLabels) != 0 {
+			t.Fatalf("leaked rolled-back payloads: hists=%d ex=%d exL=%d", len(b.Histograms), len(b.Exemplars), len(b.ExemplarLabels))
+		}
+		if lim.PoolA.GlobalUsed() != 0 || lim.PoolB.GlobalUsed() != 0 {
+			t.Fatalf("permits leaked: PoolA=%d PoolB=%d", lim.PoolA.GlobalUsed(), lim.PoolB.GlobalUsed())
+		}
+
+		// Verify symbolCharged rollback: a 2 KiB symbol first touched by an invalid series
+		// MUST still be charged when referenced by a later valid series.
+		bigSym := strings.Repeat("z", 2048)
+		symRollbackRaw := encodePRW2Request(
+			[]string{"", "__name__", "ok_metric", "k", bigSym},
+			[]testPRW2Series{
+				{
+					// Missing __name__ -> invalid after charging bigSym.
+					labelRefs: []uint32{3, 4},
+					samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+				},
+				{
+					// Valid series referencing the same bigSym.
+					labelRefs: []uint32{1, 2, 3, 4},
+					samples:   []testPRW2Sample{{valueBits: math.Float64bits(2), timestamp: 2000}},
+				},
+			},
+			false,
+		)
+		resSym, err := DecodePRW2WithOptions(symRollbackRaw, PRW2ModeNone, DecodeOptions{
+			RetainSamples: true,
+			MaxBatchBytes: 16 << 10,
+		})
+		if err != nil {
+			t.Fatalf("symbol rollback decode: %v", err)
+		}
+		if resSym.InvalidSeries != 1 || len(resSym.Batch.Series) != 1 {
+			t.Fatalf("got invalid=%d valid=%d, want 1/1", resSym.InvalidSeries, len(resSym.Batch.Series))
+		}
+		if resSym.EstBatchBytes < int64(len(bigSym)) {
+			t.Fatalf("EstBatchBytes = %d, want >= %d (bigSym must be charged to surviving series)", resSym.EstBatchBytes, len(bigSym))
+		}
+	})
+
+	t.Run("PRW 1.0 discarded invalid series roll back budget and survive partial-write HTTP 400", func(t *testing.T) {
+		hb := makeValid10BucketHist()
+
+		var badTS []byte
+		for i := range 16 {
+			var lb []byte
+			lb = protowire.AppendTag(lb, 1, protowire.BytesType)
+			lb = protowire.AppendString(lb, fmt.Sprintf("a%02d", i))
+			lb = protowire.AppendTag(lb, 2, protowire.BytesType)
+			lb = protowire.AppendString(lb, "1")
+			badTS = protowire.AppendTag(badTS, 1, protowire.BytesType)
+			badTS = protowire.AppendBytes(badTS, lb)
+		}
+		var eb []byte
+		for i := range 25 {
+			var elb []byte
+			elb = protowire.AppendTag(elb, 1, protowire.BytesType)
+			elb = protowire.AppendString(elb, string(rune('a'+i)))
+			elb = protowire.AppendTag(elb, 2, protowire.BytesType)
+			elb = protowire.AppendString(elb, "x")
+			eb = protowire.AppendTag(eb, 1, protowire.BytesType)
+			eb = protowire.AppendBytes(eb, elb)
+		}
+		eb = protowire.AppendTag(eb, 2, protowire.Fixed64Type)
+		eb = protowire.AppendFixed64(eb, math.Float64bits(1.0))
+		eb = protowire.AppendTag(eb, 3, protowire.VarintType)
+		eb = appendSignedVarint(eb, 1000)
+
+		badTS = protowire.AppendTag(badTS, 3, protowire.BytesType)
+		badTS = protowire.AppendBytes(badTS, eb)
+		badTS = protowire.AppendTag(badTS, 4, protowire.BytesType)
+		badTS = protowire.AppendBytes(badTS, hb)
+
+		var badTSField []byte
+		badTSField = protowire.AppendTag(badTSField, 1, protowire.BytesType)
+		badTSField = protowire.AppendBytes(badTSField, badTS)
+
+		validReqA := encodePRW1Request([]testPRW1Series{{
+			labels:  []pipeline.LabelPair{{Name: "__name__", Value: "prw1_surviving_a"}},
+			samples: []testPRW2Sample{{valueBits: math.Float64bits(33), timestamp: 1000}},
+		}}, nil)
+		validReqB := encodePRW1Request([]testPRW1Series{{
+			labels:  []pipeline.LabelPair{{Name: "__name__", Value: "prw1_surviving_b"}},
+			samples: []testPRW2Sample{{valueBits: math.Float64bits(44), timestamp: 2000}},
+		}}, nil)
+
+		var raw []byte
+		raw = append(raw, validReqA...)
+		const invalidCount = config.MaxTimeSeriesPerRequest - 2
+		for range invalidCount {
+			raw = append(raw, badTSField...)
+		}
+		raw = append(raw, validReqB...)
+		if len(raw) >= config.MaxDecodedBytes {
+			t.Fatalf("test setup error: PRW1 raw len %d >= MaxDecodedBytes %d", len(raw), config.MaxDecodedBytes)
+		}
+
+		lim := NewLimiter()
+		capRec := &captureRecorder{}
+		h := NewHandler(Options{
+			Limiter:       lim,
+			Pipeline:      &pipeline.Pipeline{Recorder: capRec},
+			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRec),
+			RetainSamples: true,
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, raw)))
+		req.Header.Set("Content-Type", ContentTypePRW1)
+		req.Header.Set("Content-Encoding", "snappy")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PRW1 status = %d body=%q, want 400 (partial write, not 413)", rec.Code, rec.Body.String())
+		}
+		assertNoWrittenHeaders(t, rec.Header())
+		if len(capRec.batches) != 1 || len(capRec.batches[0].Series) != 2 {
+			t.Fatalf("expected 1 PRW1 batch with 2 surviving series, got %d batches", len(capRec.batches))
+		}
+		b := capRec.batches[0]
+		if len(b.FloatSamples) != 2 || b.FloatSamples[0].Value != 33 || b.FloatSamples[1].Value != 44 {
+			t.Fatalf("surviving PRW1 float samples = %+v, want [33, 44]", b.FloatSamples)
+		}
+		if len(b.Histograms) != 0 || len(b.Exemplars) != 0 || len(b.ExemplarLabels) != 0 {
+			t.Fatalf("leaked PRW1 rolled-back payloads: hists=%d ex=%d exL=%d", len(b.Histograms), len(b.Exemplars), len(b.ExemplarLabels))
+		}
+		if lim.PoolA.GlobalUsed() != 0 || lim.PoolB.GlobalUsed() != 0 {
+			t.Fatalf("PRW1 permits leaked: PoolA=%d PoolB=%d", lim.PoolA.GlobalUsed(), lim.PoolB.GlobalUsed())
+		}
+	})
+
+	t.Run("EstBatchBytes accounts for unused retained backing-slice capacity after rollback", func(t *testing.T) {
+		manySamples := make([]testPRW2Sample, 500)
+		for i := range manySamples {
+			manySamples[i] = testPRW2Sample{valueBits: math.Float64bits(float64(i)), timestamp: int64(1000 + i)}
+		}
+		raw := encodePRW2Request(
+			[]string{"", "__name__", "surviving", "k", "v"},
+			[]testPRW2Series{
+				{
+					labelRefs: []uint32{1, 2},
+					samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+				},
+				{
+					// Missing __name__: appends 500 FloatSamples (growing cap >= 501) then rolls back to len 1.
+					labelRefs: []uint32{3, 4},
+					samples:   manySamples,
+				},
+			},
+			false,
+		)
+		res, err := DecodePRW2WithOptions(raw, PRW2ModeNone, DecodeOptions{
+			RetainSamples: true,
+			MaxBatchBytes: config.MaxBatchBytes,
+		})
+		if err != nil {
+			t.Fatalf("DecodePRW2WithOptions: %v", err)
+		}
+		if res.InvalidSeries != 1 || len(res.Batch.Series) != 1 || len(res.Batch.FloatSamples) != 1 {
+			t.Fatalf("unexpected counts: invalid=%d series=%d samples=%d",
+				res.InvalidSeries, len(res.Batch.Series), len(res.Batch.FloatSamples))
+		}
+		unusedCap := cap(res.Batch.FloatSamples) - len(res.Batch.FloatSamples)
+		if unusedCap < 500 {
+			t.Fatalf("expected unused FloatSamples cap >= 500, got %d", unusedCap)
+		}
+		wantMinBytes := int64(unusedCap) * estBytesPerFloatSample
+		if res.EstBatchBytes < wantMinBytes {
+			t.Fatalf("EstBatchBytes = %d, want >= %d to cover unused FloatSamples backing capacity", res.EstBatchBytes, wantMinBytes)
+		}
+	})
+}

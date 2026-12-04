@@ -35,8 +35,10 @@ const (
 	estBytesPerHistogramBase   int64 = 160
 	estBytesPerHistogramBucket int64 = 16
 	estBytesPerHistogramSpan   int64 = 8
+	estBytesPerHistogramSlot   int64 = 32
 	estBytesPerCustomValue     int64 = 8
 	estBytesPerExemplar        int64 = 64
+	estBytesPerExemplarSlot    int64 = 24
 )
 
 type batchBudget struct {
@@ -122,6 +124,39 @@ func rollbackBatchPayloads(batch *pipeline.Batch, snapSamples, snapHistograms, s
 		clear(batch.ExemplarLabels[snapExLabels:])
 		batch.ExemplarLabels = batch.ExemplarLabels[:snapExLabels]
 	}
+}
+
+// finalizeBatchRetainedSlices drops references to empty slice backing arrays
+// (making discarded allocations GC-eligible immediately) and returns the
+// estimated bytes of unused backing capacity remaining on non-empty slices.
+func finalizeBatchRetainedSlices(batch *pipeline.Batch) int64 {
+	if len(batch.Series) == 0 {
+		batch.Series = nil
+	}
+	if len(batch.Metadata) == 0 {
+		batch.Metadata = nil
+	}
+	if len(batch.FloatSamples) == 0 {
+		batch.FloatSamples = nil
+	}
+	if len(batch.Histograms) == 0 {
+		batch.Histograms = nil
+	}
+	if len(batch.Exemplars) == 0 {
+		batch.Exemplars = nil
+	}
+	if len(batch.ExemplarLabels) == 0 {
+		batch.ExemplarLabels = nil
+	}
+
+	var unused int64
+	unused += int64(cap(batch.Series)-len(batch.Series)) * estBytesPerSeriesRecord
+	unused += int64(cap(batch.Metadata)-len(batch.Metadata)) * estBytesPerMetadata
+	unused += int64(cap(batch.FloatSamples)-len(batch.FloatSamples)) * estBytesPerFloatSample
+	unused += int64(cap(batch.Histograms)-len(batch.Histograms)) * estBytesPerHistogramSlot
+	unused += int64(cap(batch.Exemplars)-len(batch.Exemplars)) * estBytesPerExemplarSlot
+	unused += int64(cap(batch.ExemplarLabels)-len(batch.ExemplarLabels)) * estBytesPerLabelPair
+	return unused
 }
 
 type decodedHistogram struct {
@@ -772,7 +807,7 @@ func allFiniteNonNegative(xs []float64) bool {
 func decodePRW2Exemplar(
 	eb []byte,
 	symbols []string,
-	symbolCharged []bool,
+	chargeSymbol func(int) int64,
 	totals *batchTotals,
 	retain bool,
 	batch *pipeline.Batch,
@@ -912,10 +947,7 @@ func decodePRW2Exemplar(
 	if retain {
 		cost := estBytesPerExemplar + int64(len(pairs))*estBytesPerLabelPair
 		for _, idx := range symRefs {
-			if !symbolCharged[idx] {
-				symbolCharged[idx] = true
-				cost += int64(len(symbols[idx]))
-			}
+			cost += chargeSymbol(idx)
 		}
 		if err := budget.charge(cost); err != nil {
 			return "", err

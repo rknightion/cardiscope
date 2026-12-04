@@ -176,7 +176,7 @@ func DecodePRW2WithOptions(data []byte, mode PRW2Mode, opts DecodeOptions) (Deco
 		batch.Series = append(batch.Series, rec)
 	}
 
-	res.EstBatchBytes = budget.estBytes
+	res.EstBatchBytes = budget.estBytes + finalizeBatchRetainedSlices(batch)
 	return res, nil
 }
 
@@ -194,10 +194,12 @@ func decodePRW2TimeSeries(
 	snapHistograms := len(batch.Histograms)
 	snapExemplars := len(batch.Exemplars)
 	snapExLabels := len(batch.ExemplarLabels)
+	startEstBytes := budget.estBytes
 
 	var (
 		rec                        pipeline.SeriesRecord
 		labels                     []pipeline.LabelPair
+		newlyChargedSyms           []int
 		pendingRef                 int
 		hasPendingRef              bool
 		seriesPairs                int
@@ -227,9 +229,18 @@ func decodePRW2TimeSeries(
 	chargeSymbol := func(idx int) int64 {
 		if !symbolCharged[idx] {
 			symbolCharged[idx] = true
+			newlyChargedSyms = append(newlyChargedSyms, idx)
 			return int64(len(symbols[idx]))
 		}
 		return 0
+	}
+
+	rollbackSeries := func() {
+		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		for _, idx := range newlyChargedSyms {
+			symbolCharged[idx] = false
+		}
+		budget.estBytes = startEstBytes
 	}
 
 	consumeRef := func(v uint64) error {
@@ -397,7 +408,7 @@ func decodePRW2TimeSeries(
 			if totals.exemplars > config.MaxExemplarsPerRequest {
 				return pipeline.SeriesRecord{}, false, "", errors.New("exemplars limit exceeded")
 			}
-			exInvalid, err := decodePRW2Exemplar(eb, symbols, symbolCharged, totals, retain && invalidReason == "", batch, budget)
+			exInvalid, err := decodePRW2Exemplar(eb, symbols, chargeSymbol, totals, retain && invalidReason == "", batch, budget)
 			if err != nil {
 				return pipeline.SeriesRecord{}, false, "", err
 			}
@@ -463,7 +474,7 @@ func decodePRW2TimeSeries(
 	}
 
 	if invalidReason != "" {
-		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		rollbackSeries()
 		return pipeline.SeriesRecord{}, false, invalidReason, nil
 	}
 
@@ -478,7 +489,7 @@ func decodePRW2TimeSeries(
 		}
 	}
 	if err := budget.charge(seriesCost); err != nil {
-		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		rollbackSeries()
 		return pipeline.SeriesRecord{}, false, "", err
 	}
 

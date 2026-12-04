@@ -103,7 +103,7 @@ func DecodePRW1WithOptions(data []byte, opts DecodeOptions) (DecodeResult, error
 		}
 	}
 
-	res.EstBatchBytes = budget.estBytes
+	res.EstBatchBytes = budget.estBytes + finalizeBatchRetainedSlices(batch)
 	return res, nil
 }
 
@@ -118,6 +118,7 @@ func decodePRW1TimeSeries(
 	snapHistograms := len(batch.Histograms)
 	snapExemplars := len(batch.Exemplars)
 	snapExLabels := len(batch.ExemplarLabels)
+	startEstBytes := budget.estBytes
 
 	var (
 		rec           pipeline.SeriesRecord
@@ -296,10 +297,12 @@ func decodePRW1TimeSeries(
 	}
 	if invalidReason != "" {
 		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		budget.estBytes = startEstBytes
 		return pipeline.SeriesRecord{}, false, invalidReason, nil
 	}
 	if err := budget.charge(estBytesPerSeriesRecord); err != nil {
 		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		budget.estBytes = startEstBytes
 		return pipeline.SeriesRecord{}, false, "", err
 	}
 
