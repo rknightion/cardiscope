@@ -29,7 +29,7 @@ func peekOldestEvictableLocked(segments []*sealedSegment) (idx int, maxTS int64,
 	idx = -1
 	var bestSeq uint64
 	for i, seg := range segments {
-		if seg == nil || seg.deleted || seg.coalescing {
+		if seg == nil || seg.isDeleted() || seg.coalescing {
 			continue
 		}
 		if !ok || seg.maxTS < maxTS || (seg.maxTS == maxTS && seg.segmentSeq < bestSeq) {
@@ -63,7 +63,7 @@ func detachOldestEvictableLocked(
 	}
 
 	seg := s[idx]
-	seg.deleted = true
+	seg.markDeleted()
 	copy(s[idx:], s[idx+1:])
 	s[len(s)-1] = nil
 	*segments = s[:len(s)-1]
@@ -91,11 +91,11 @@ func detachExpiredSegmentsLocked(segments *[]*sealedSegment, cutoffMs int64) []*
 	var detached []*sealedSegment
 	kept := 0
 	for _, seg := range s {
-		if seg == nil || seg.deleted {
+		if seg == nil || seg.isDeleted() {
 			continue
 		}
 		if !seg.coalescing && seg.maxTS < cutoffMs {
-			seg.deleted = true
+			seg.markDeleted()
 			detached = append(detached, seg)
 			continue
 		}

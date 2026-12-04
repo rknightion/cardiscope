@@ -542,14 +542,17 @@ func TestSelectCoalesceRunRules(t *testing.T) {
 	beforeClose := closeTime.Add(-time.Millisecond)
 
 	mkSeg := func(seq uint64, ep int64, level uint8, coalescing, deleted bool) *sealedSegment {
-		return &sealedSegment{
+		seg := &sealedSegment{
 			relPath:       fmt.Sprintf("seg-%d.csg", seq),
 			segmentSeq:    seq,
 			ingestEpochID: ep,
 			level:         level,
 			coalescing:    coalescing,
-			deleted:       deleted,
 		}
+		if deleted {
+			seg.markDeleted()
+		}
+		return seg
 	}
 
 	t.Run("unclosed by wall clock returns nil", func(t *testing.T) {
@@ -1952,7 +1955,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 					for _, seg := range run {
 						mergedSet[seg] = struct{}{}
 						seg.coalescing = false
-						seg.deleted = true
+						seg.markDeleted()
 						detachOld = append(detachOld, seg.file)
 					}
 					kept := s.segments[:0]
@@ -2395,4 +2398,32 @@ func TestDiskDegradationProbeRecoveryAndSingleFlight(t *testing.T) {
 			t.Fatalf("concurrent 30s backoff was clobbered: isDegraded(+15s) = (%q, %v), want (%q, true)", r, active, degradedReasonIOError)
 		}
 	})
+}
+
+func TestCoalesceSegmentsRejectsDeletedInput(t *testing.T) {
+	root := openTestRoot(t)
+	seg1 := &sealedSegment{
+		relPath:       "seg-1.csg",
+		segmentSeq:    1,
+		ingestEpochID: 100,
+		level:         segmentLevelL0,
+	}
+	seg2 := &sealedSegment{
+		relPath:       "seg-2.csg",
+		segmentSeq:    2,
+		ingestEpochID: 100,
+		level:         segmentLevelL0,
+	}
+	seg2.markDeleted()
+
+	_, err := coalesceSegments(context.Background(), coalesceOptions{
+		Root:   root,
+		Inputs: []*sealedSegment{seg1, seg2},
+	})
+	if err == nil {
+		t.Fatal("expected error when coalescing a deleted segment with an active context")
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("expected invalid input error, got context.Canceled: %v", err)
+	}
 }

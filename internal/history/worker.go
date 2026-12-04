@@ -401,7 +401,7 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 	sess.metaMu.Lock()
 	if sess.closed || sess.purgeGen != job.purgeGen {
 		for _, seg := range newSegs {
-			seg.deleted = true
+			seg.markDeleted()
 			if seg.file != nil {
 				_ = seg.file.MarkDeleted()
 				toRelease = append(toRelease, seg.file)
@@ -562,7 +562,7 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 				seg.coalescing = false
 				if i == corruptErr.inputIndex && !sess.closed && sess.purgeGen == job.purgeGen {
 					if sess.removeSealedSegmentLocked(seg) {
-						seg.deleted = true
+						seg.markDeleted()
 						if seg.file != nil {
 							_ = seg.file.MarkDeleted()
 							corruptRef = seg.file
@@ -613,7 +613,7 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 			seg.coalescing = false
 		}
 		for _, seg := range l1Segs {
-			seg.deleted = true
+			seg.markDeleted()
 			if seg.file != nil {
 				_ = seg.file.MarkDeleted()
 				toRelease = append(toRelease, seg.file)
@@ -625,7 +625,7 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 		for _, seg := range job.run {
 			runSet[seg] = struct{}{}
 			seg.coalescing = false
-			seg.deleted = true
+			seg.markDeleted()
 			if seg.file != nil {
 				_ = seg.file.MarkDeleted()
 				toRelease = append(toRelease, seg.file)

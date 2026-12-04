@@ -2130,3 +2130,122 @@ func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
+	const epochID int64 = 3100
+	epochStart := time.UnixMilli(epochID * config.HistoryCoalesceSpan.Milliseconds()).UTC()
+
+	for _, op := range []string{"purge", "close"} {
+		t.Run(op, func(t *testing.T) {
+			var clockNs atomic.Int64
+			clockNs.Store(epochStart.Add(10 * time.Second).UnixNano())
+
+			obs := newRecordingHistoryObserver()
+			cfg := config.Defaults()
+			cfg.DataDir = t.TempDir()
+			cfg.HistoryRetention = 2 * time.Hour
+			cfg.HistoryMaxDiskBytes = 64 << 20
+
+			mgr, err := NewManager(ManagerOptions{
+				Config:   cfg,
+				Observer: obs,
+				Now:      func() time.Time { return time.Unix(0, clockNs.Load()).UTC() },
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer func() { _ = mgr.Close() }()
+
+			var sess *SessionStore
+			if op == "purge" {
+				sess, err = mgr.OpenSession("sess-race-purge")
+				if err != nil {
+					t.Fatalf("OpenSession: %v", err)
+				}
+				defer sess.Close()
+			}
+
+			const rounds = 20
+			claimedCount := 0
+			for round := range rounds {
+				if op == "close" {
+					sess, err = mgr.OpenSession(fmt.Sprintf("sess-race-close-%d", round))
+					if err != nil {
+						t.Fatalf("OpenSession round %d: %v", round, err)
+					}
+				}
+
+				// Record and ForceSeal two L0 segments in the same ingest epoch
+				// while the clock is still inside the epoch.
+				for i := range 2 {
+					cur := epochStart.Add(time.Duration(i+1) * 15 * time.Second)
+					clockNs.Store(cur.UnixNano())
+					b := makeTestFloatBatch(
+						sess.uid,
+						cur,
+						[]pipeline.LabelPair{{Name: "__name__", Value: "race_metric"}},
+						[]pipeline.FloatSample{{TimestampMs: cur.UnixMilli(), Value: float64(round*10 + i + 1)}},
+					)
+					sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+					if err := sess.ForceSeal(context.Background()); err != nil {
+						t.Fatalf("ForceSeal round %d/%d: %v", round, i, err)
+					}
+				}
+
+				// Advance past epoch close and try to claim the coalesce job
+				// directly so we can barrier-race coalesceSessionRun against
+				// Purge/Close. If a background worker already claimed the run
+				// after ForceSeal woke it, Purge/Close races directly against
+				// that live worker goroutine too.
+				clockNs.Store(time.UnixMilli(epochCloseTimeMs(epochID) + 5_000).UnixNano())
+				job, ok := mgr.claimCoalesceRun()
+				if ok {
+					claimedCount++
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						<-start
+						mgr.coalesceSessionRun(job)
+					}()
+					go func() {
+						defer wg.Done()
+						<-start
+						if op == "purge" {
+							sess.Purge()
+						} else {
+							sess.Close()
+						}
+					}()
+					close(start)
+					wg.Wait()
+				} else {
+					if op == "purge" {
+						sess.Purge()
+					} else {
+						sess.Close()
+					}
+				}
+
+				if op == "close" {
+					select {
+					case <-sess.zeroLiveCh:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("round %d: timed out waiting for closed session to drain (liveRefs=%d)", round, sess.liveRefs.Load())
+					}
+					if refs := sess.liveRefs.Load(); refs != 0 {
+						t.Fatalf("round %d: liveRefs after Close + coalesce = %d, want 0", round, refs)
+					}
+				}
+			}
+
+			if claimedCount == 0 {
+				t.Fatalf("expected at least 1 explicit barrier-raced coalesce claim during %s test", op)
+			}
+			if got := obs.diskErrorCount("seal"); got != 0 {
+				t.Fatalf("unexpected seal disk errors during concurrent %s: got %d, want 0", op, got)
+			}
+		})
+	}
+}

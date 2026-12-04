@@ -152,7 +152,7 @@ func (s *SessionStore) recomputeRetainedLocked() {
 		}
 	}
 	for _, seg := range s.sealedSegments {
-		if seg != nil && !seg.deleted && seg.envelope.hasTS {
+		if seg != nil && !seg.isDeleted() && seg.envelope.hasTS {
 			consider(seg.minTS)
 		}
 	}
@@ -827,7 +827,7 @@ func (s *SessionStore) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 	)
 
 	for _, seg := range s.sealedSegments {
-		if seg == nil || seg.deleted || !seg.envelope.hasTS {
+		if seg == nil || seg.isDeleted() || !seg.envelope.hasTS {
 			continue
 		}
 		if seg.maxTS < effMint || seg.minTS > maxt {
@@ -944,7 +944,7 @@ func (s *SessionStore) Purge() {
 
 	for _, seg := range s.sealedSegments {
 		if seg != nil {
-			seg.deleted = true
+			seg.markDeleted()
 			if seg.file != nil {
 				_ = seg.file.MarkDeleted()
 				toRelease = append(toRelease, seg.file)
@@ -1011,7 +1011,7 @@ func (s *SessionStore) Close() {
 
 	for _, seg := range s.sealedSegments {
 		if seg != nil {
-			seg.deleted = true
+			seg.markDeleted()
 			if seg.file != nil {
 				_ = seg.file.MarkDeleted()
 				toRelease = append(toRelease, seg.file)
