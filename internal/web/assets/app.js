@@ -8,6 +8,7 @@
   var state = {
     sessionId: "default",
     sessionEpoch: 0,
+    sessionIncarnation: "",
     scope: "loopback",
     authEnabled: false,
     sessions: [],
@@ -378,8 +379,8 @@
         try {
           await apiFetch("/api/v1/sessions/" + encodeURIComponent(s.id) + "/purge", { method: "POST" });
           showToast("Purged session " + s.id);
-          await loadSessions();
-          if (state.sessionId === s.id) {
+          var changed = await loadSessions();
+          if (changed || state.sessionId === s.id) {
             await refreshAll();
           }
         } catch (err) {
@@ -410,6 +411,38 @@
 
   function isCurrentSession(reqEpoch, reqSession) {
     return state.sessionEpoch === reqEpoch && state.sessionId === reqSession;
+  }
+
+  function sessionIncarnationKey(s) {
+    if (!s) {
+      return "";
+    }
+    var uid = s.uid ? String(s.uid) : "";
+    var created = s.created_at ? String(s.created_at) : "";
+    var expires = s.expires_at ? String(s.expires_at) : "";
+    if (!uid && !created && !expires) {
+      return "";
+    }
+    return uid + "|" + created + "|" + expires;
+  }
+
+  function reconcileSessionIncarnation(sessionMeta) {
+    if (!sessionMeta || !state.sessionId || sessionMeta.id !== state.sessionId) {
+      return false;
+    }
+    var nextInc = sessionIncarnationKey(sessionMeta);
+    if (!nextInc) {
+      return false;
+    }
+    if (!state.sessionIncarnation) {
+      state.sessionIncarnation = nextInc;
+      return false;
+    }
+    if (state.sessionIncarnation !== nextInc) {
+      resetSessionContext(state.sessionId, nextInc);
+      return true;
+    }
+    return false;
   }
 
   function clearSessionViews() {
@@ -450,10 +483,11 @@
     renderValidationErrors([]);
   }
 
-  function resetSessionContext(nextSessionId) {
+  function resetSessionContext(nextSessionId, nextIncarnation) {
     state.sessionEpoch++;
     rulesMutationSeq++;
     state.sessionId = nextSessionId || "";
+    state.sessionIncarnation = nextIncarnation || "";
     state.ruleset = { schema_version: 1, rules: [] };
     state.rulesRevision = 0;
     state.rulesLoaded = false;
@@ -478,7 +512,14 @@
   }
 
   async function selectSession(id, goOverview) {
-    resetSessionContext(id);
+    var matched = null;
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.sessions[i].id === id) {
+        matched = state.sessions[i];
+        break;
+      }
+    }
+    resetSessionContext(id, sessionIncarnationKey(matched));
     if (goOverview) {
       switchTab("overview", true);
     }
@@ -487,25 +528,35 @@
 
   async function loadSessions() {
     if (!canManageSessions()) {
-      return;
+      return false;
     }
     var reqEpoch = state.sessionEpoch;
     var resp = await apiFetch("/api/v1/sessions");
     state.sessions = (resp && resp.sessions) || [];
     if (state.sessionEpoch !== reqEpoch) {
       renderSessionsTable();
-      return;
+      return false;
     }
-    var stillValid = state.sessions.some(function (s) {
-      return s.id === state.sessionId;
-    });
-    if (!stillValid) {
-      var nextId = state.sessions.length > 0 ? state.sessions[0].id : "";
-      if (nextId !== state.sessionId) {
-        resetSessionContext(nextId);
+    var matched = null;
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.sessions[i].id === state.sessionId) {
+        matched = state.sessions[i];
+        break;
       }
     }
+    var changed = false;
+    if (!matched) {
+      var nextSess = state.sessions.length > 0 ? state.sessions[0] : null;
+      var nextId = nextSess ? nextSess.id : "";
+      if (nextId !== state.sessionId || state.sessionIncarnation !== "") {
+        resetSessionContext(nextId, sessionIncarnationKey(nextSess));
+        changed = true;
+      }
+    } else if (reconcileSessionIncarnation(matched)) {
+      changed = true;
+    }
     renderSessionsTable();
+    return changed;
   }
 
   /* Render summary stat strip */
@@ -1942,6 +1993,10 @@
     if (!isCurrentSession(reqEpoch, reqSession)) {
       return;
     }
+    if (reconcileSessionIncarnation(data && data.session)) {
+      await refreshAll();
+      return;
+    }
     renderSummary(data);
   }
 
@@ -2016,7 +2071,10 @@
     var reqSession = state.sessionId;
     try {
       if (state.activeTab === "sessions") {
-        await loadSessions();
+        var changed = await loadSessions();
+        if (changed && state.sessionId) {
+          await refreshAll();
+        }
         return;
       }
       if (!reqSession) {
@@ -2144,10 +2202,15 @@
       }
     });
 
-    byId("btn-refresh-sessions").addEventListener("click", function () {
-      loadSessions().catch(function (err) {
+    byId("btn-refresh-sessions").addEventListener("click", async function () {
+      try {
+        var changed = await loadSessions();
+        if (changed && state.sessionId) {
+          await refreshAll();
+        }
+      } catch (err) {
         showToast("Failed to refresh sessions: " + err.message);
-      });
+      }
     });
 
     byId("create-session-form").addEventListener("submit", async function (ev) {
@@ -2171,7 +2234,7 @@
           json: payload
         });
         byId("create-session-id").value = "";
-        resetSessionContext(created.session.id);
+        resetSessionContext(created.session.id, sessionIncarnationKey(created.session));
         openSessionTokensModal(created);
         await loadSessions();
         await refreshAll();

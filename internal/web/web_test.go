@@ -1987,3 +1987,368 @@ function flush() {
 		t.Errorf("final team-beta rules = %v, want %v (putLog=%+v)", res.FinalBetaRules, wantBeta, res.PutLog)
 	}
 }
+
+func TestAppJSResetsWorkbenchOnRecreatedSessionSlug(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js recreated-slug test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+// Incarnation 1 of "team-alpha": revision 5 with old_metric.
+let currentSession = {
+  id: "team-alpha",
+  created_at: "2026-12-03T20:00:00Z",
+  expires_at: "2026-12-04T00:00:00Z",
+  rev: 5,
+  rules: {
+    schema_version: 1,
+    rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "old_metric", match_type: "exact" }]
+  },
+  metrics: [
+    { metric_id: 1, name: "old_m1", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+  ]
+};
+
+let staleSessionsListOnce = null;
+let delayNextRulesGet = false;
+let releaseNextRulesGet = null;
+let pollCallback = null;
+const putLog = [];
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2,
+    reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null,
+    am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "admin" });
+  }
+  if (path === "/api/v1/sessions") {
+    if (staleSessionsListOnce) {
+      const snap = staleSessionsListOnce;
+      staleSessionsListOnce = null;
+      return jsonResp(200, { sessions: [snap] });
+    }
+    return jsonResp(200, {
+      sessions: [{
+        id: currentSession.id,
+        included_dpm: 1.0,
+        created_at: currentSession.created_at,
+        expires_at: currentSession.expires_at,
+        captured_series: currentSession.metrics.length,
+        metric_count: currentSession.metrics.length
+      }]
+    });
+  }
+  if (path === "/api/v1/sessions/team-alpha/summary") {
+    return jsonResp(200, {
+      session: {
+        id: currentSession.id,
+        included_dpm: 1.0,
+        created_at: currentSession.created_at,
+        expires_at: currentSession.expires_at,
+        captured_series: currentSession.metrics.length,
+        metric_count: currentSession.metrics.length
+      },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: currentSession.metrics.length, overflow_estimated_series: 0, metric_count: currentSession.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(currentSession.rev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/team-alpha/metrics?")) {
+    return jsonResp(200, { total: currentSession.metrics.length, page: 1, limit: 50, items: currentSession.metrics });
+  }
+  if (path === "/api/v1/sessions/team-alpha/rules" && method === "GET") {
+    if (delayNextRulesGet) {
+      delayNextRulesGet = false;
+      await new Promise((r) => { releaseNextRulesGet = r; });
+    }
+    return jsonResp(200, { ruleset: currentSession.rules, revision: currentSession.rev });
+  }
+  if (path === "/api/v1/sessions/team-alpha/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    putLog.push({ created_at: currentSession.created_at, rules: body.rules });
+    currentSession.rev++;
+    currentSession.rules = {
+      schema_version: 1,
+      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(currentSession.rev * 100 + i).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: currentSession.rules, revision: currentSession.rev, prediction: emptyPrediction(currentSession.rev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: (fn) => { pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", reload: () => {}, assign: () => {} },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+  if (typeof pollCallback !== "function") throw new Error("expected setInterval poll callback");
+
+  const revBeforeRecreate = getOrCreate("rules-rev-label").textContent;
+  const staleOldDropBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  if (!staleOldDropBtn) throw new Error("missing initial Drop button");
+
+  // Scenario 1: Another admin deletes and recreates "team-alpha" with lower revision (1 < 5)
+  // and different rules ([drop replacement_metric]), detected via loadSessions() on poll.
+  currentSession = {
+    id: "team-alpha",
+    created_at: "2026-12-03T20:05:00Z",
+    expires_at: "2026-12-04T00:05:00Z",
+    rev: 1,
+    rules: {
+      schema_version: 1,
+      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "replacement_metric", match_type: "exact" }]
+    },
+    metrics: [
+      { metric_id: 2, name: "new_metric", type: "counter", help: "", unit: "", active_series: 3, percent_of_total: 100, estimated_dpm: null, after_series: 3, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  };
+  delayNextRulesGet = true;
+
+  pollCallback();
+  for (let i = 0; i < 6; i++) await flush();
+  if (!releaseNextRulesGet) throw new Error("expected delayed GET /rules for recreated session");
+
+  // While replacement rules are still loading: stale DOM rows must be cleared and edits blocked.
+  const metricsRowsWhileReloading = getOrCreate("metrics-tbody").children.length;
+  staleOldDropBtn.dispatch("click");
+  getOrCreate("btn-clear-rules").dispatch("click");
+  for (let i = 0; i < 8; i++) await flush();
+  const putsWhileReloading = putLog.length;
+
+  // Release replacement GET /rules (revision 1).
+  releaseNextRulesGet();
+  releaseNextRulesGet = null;
+  for (let i = 0; i < 20; i++) await flush();
+
+  const revAfterRecreate = getOrCreate("rules-rev-label").textContent;
+
+  // Click Drop on new_metric in the recreated session.
+  const dropNewBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  if (!dropNewBtn) throw new Error("missing Drop button for new_metric");
+  dropNewBtn.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const incarnation2RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
+
+  // Scenario 2: Slug recreated between GET /api/v1/sessions and GET /summary (incarnation 3, rev 0).
+  staleSessionsListOnce = {
+    id: "team-alpha",
+    included_dpm: 1.0,
+    created_at: currentSession.created_at,
+    expires_at: currentSession.expires_at,
+    captured_series: 1,
+    metric_count: 1
+  };
+  currentSession = {
+    id: "team-alpha",
+    created_at: "2026-12-03T20:10:00Z",
+    expires_at: "2026-12-04T00:10:00Z",
+    rev: 0,
+    rules: { schema_version: 1, rules: [] },
+    metrics: [
+      { metric_id: 3, name: "third_metric", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 100, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  };
+
+  pollCallback();
+  for (let i = 0; i < 25; i++) await flush();
+
+  const revAfterSummaryRecreate = getOrCreate("rules-rev-label").textContent;
+  const dropThirdBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  if (!dropThirdBtn) throw new Error("missing Drop button for third_metric");
+  dropThirdBtn.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const incarnation3RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
+
+  process.stdout.write(JSON.stringify({
+    revBeforeRecreate,
+    metricsRowsWhileReloading,
+    putsWhileReloading,
+    revAfterRecreate,
+    incarnation2RulesAfterDrop,
+    revAfterSummaryRecreate,
+    incarnation3RulesAfterDrop,
+    putLog
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node recreated-slug harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RevBeforeRecreate          string   `json:"revBeforeRecreate"`
+		MetricsRowsWhileReloading  int      `json:"metricsRowsWhileReloading"`
+		PutsWhileReloading         int      `json:"putsWhileReloading"`
+		RevAfterRecreate           string   `json:"revAfterRecreate"`
+		Incarnation2RulesAfterDrop []string `json:"incarnation2RulesAfterDrop"`
+		RevAfterSummaryRecreate    string   `json:"revAfterSummaryRecreate"`
+		Incarnation3RulesAfterDrop []string `json:"incarnation3RulesAfterDrop"`
+		PutLog                     []struct {
+			CreatedAt string       `json:"created_at"`
+			Rules     []rules.Rule `json:"rules"`
+		} `json:"putLog"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.RevBeforeRecreate != "Revision 5" {
+		t.Errorf("revBeforeRecreate = %q, want %q", res.RevBeforeRecreate, "Revision 5")
+	}
+	if res.MetricsRowsWhileReloading != 0 {
+		t.Errorf("metricsRowsWhileReloading = %d, want 0 (stale rows not cleared on slug recreation)", res.MetricsRowsWhileReloading)
+	}
+	if res.PutsWhileReloading != 0 {
+		t.Errorf("putsWhileReloading = %d, want 0 (edits allowed before recreated rules loaded; putLog=%+v)", res.PutsWhileReloading, res.PutLog)
+	}
+	if res.RevAfterRecreate != "Revision 1" {
+		t.Errorf("revAfterRecreate = %q, want %q (recreated session rev 1 rejected as < 5)", res.RevAfterRecreate, "Revision 1")
+	}
+	wantInc2 := []string{"replacement_metric", "new_metric"}
+	if len(res.Incarnation2RulesAfterDrop) != len(wantInc2) ||
+		res.Incarnation2RulesAfterDrop[0] != wantInc2[0] ||
+		res.Incarnation2RulesAfterDrop[1] != wantInc2[1] {
+		t.Errorf("incarnation 2 rules after Drop = %v, want %v (putLog=%+v)", res.Incarnation2RulesAfterDrop, wantInc2, res.PutLog)
+	}
+	if res.RevAfterSummaryRecreate != "Revision 0" {
+		t.Errorf("revAfterSummaryRecreate = %q, want %q (summary-detected recreation did not reset revision)", res.RevAfterSummaryRecreate, "Revision 0")
+	}
+	wantInc3 := []string{"third_metric"}
+	if len(res.Incarnation3RulesAfterDrop) != len(wantInc3) || res.Incarnation3RulesAfterDrop[0] != wantInc3[0] {
+		t.Errorf("incarnation 3 rules after Drop = %v, want %v (putLog=%+v)", res.Incarnation3RulesAfterDrop, wantInc3, res.PutLog)
+	}
+}
