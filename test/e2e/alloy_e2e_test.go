@@ -9,18 +9,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -669,4 +674,745 @@ func TestAlloyE2E(t *testing.T) {
 	t.Run("PRW_1_0", func(t *testing.T) {
 		runAlloyProtocolE2E(t, alloyBin, cardiscopeBin, "prometheus.WriteRequest", "prw1", nil)
 	})
+}
+
+func appendProtoString(b []byte, num protowire.Number, s string) []byte {
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	return protowire.AppendString(b, s)
+}
+
+func appendProtoBytes(b []byte, num protowire.Number, msg []byte) []byte {
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	return protowire.AppendBytes(b, msg)
+}
+
+func appendProtoVarint(b []byte, num protowire.Number, v uint64) []byte {
+	b = protowire.AppendTag(b, num, protowire.VarintType)
+	return protowire.AppendVarint(b, v)
+}
+
+func appendProtoZigZag(b []byte, num protowire.Number, v int64) []byte {
+	b = protowire.AppendTag(b, num, protowire.VarintType)
+	return protowire.AppendVarint(b, protowire.EncodeZigZag(v))
+}
+
+func appendProtoDouble(b []byte, num protowire.Number, v float64) []byte {
+	b = protowire.AppendTag(b, num, protowire.Fixed64Type)
+	return protowire.AppendFixed64(b, math.Float64bits(v))
+}
+
+func encodeProtoTimestamp(t time.Time) []byte {
+	var b []byte
+	b = appendProtoVarint(b, 1, uint64(t.Unix())) //nolint:gosec // Unix timestamp after 1970 is non-negative
+	if nanos := t.Nanosecond(); nanos != 0 {
+		b = appendProtoVarint(b, 2, uint64(nanos)) //nolint:gosec // Nanosecond() is in [0, 999999999]
+	}
+	return b
+}
+
+func encodeProtoLabelPair(name, value string) []byte {
+	var b []byte
+	b = appendProtoString(b, 1, name)
+	b = appendProtoString(b, 2, value)
+	return b
+}
+
+func encodeProtoExemplar(labels [][2]string, value float64, ts time.Time) []byte {
+	var b []byte
+	for _, lp := range labels {
+		b = appendProtoBytes(b, 1, encodeProtoLabelPair(lp[0], lp[1]))
+	}
+	b = appendProtoDouble(b, 2, value)
+	b = appendProtoBytes(b, 3, encodeProtoTimestamp(ts))
+	return b
+}
+
+func encodeProtoBucketSpan(offset int32, length uint32) []byte {
+	var b []byte
+	b = appendProtoZigZag(b, 1, int64(offset))
+	b = appendProtoVarint(b, 2, uint64(length))
+	return b
+}
+
+func encodeProtoNativeHistogram(tick uint64, exLabel, exTraceID string, exValue float64, exTs, createdAt time.Time) []byte {
+	// Schema 0 spans [-2, 0] -> buckets (0.125, 0.25], (0.25, 0.5], (0.5, 1.0].
+	// Counts increase cleanly each scrape: zero=2*tick, b[-2]=10*tick, b[-1]=20*tick, b[0]=5*tick.
+	b0 := int64(10 * tick) //nolint:gosec // bounded small E2E tick
+	b1 := int64(20 * tick) //nolint:gosec // bounded small E2E tick
+	b2 := int64(5 * tick)  //nolint:gosec // bounded small E2E tick
+	zeroCount := 2 * tick
+	sampleCount := zeroCount + 35*tick
+	sampleSum := 13.0 * float64(tick)
+
+	var b []byte
+	b = appendProtoVarint(b, 1, sampleCount)
+	b = appendProtoDouble(b, 2, sampleSum)
+	b = appendProtoZigZag(b, 5, 0) // schema 0
+	b = appendProtoDouble(b, 6, 0.001)
+	b = appendProtoVarint(b, 7, zeroCount)
+	b = appendProtoBytes(b, 12, encodeProtoBucketSpan(-2, 3))
+	b = appendProtoZigZag(b, 13, b0)
+	b = appendProtoZigZag(b, 13, b1-b0)
+	b = appendProtoZigZag(b, 13, b2-b1)
+	b = appendProtoBytes(b, 15, encodeProtoTimestamp(createdAt))
+	b = appendProtoBytes(b, 16, encodeProtoExemplar([][2]string{{exLabel, exTraceID}}, exValue, exTs))
+	return b
+}
+
+func encodeProtoCounterMetric(labels [][2]string, value float64, ex *[2]string, exVal float64, exTs, createdAt time.Time) []byte {
+	var counter []byte
+	counter = appendProtoDouble(counter, 1, value)
+	if ex != nil {
+		counter = appendProtoBytes(counter, 2, encodeProtoExemplar([][2]string{{ex[0], ex[1]}}, exVal, exTs))
+	}
+	counter = appendProtoBytes(counter, 3, encodeProtoTimestamp(createdAt))
+
+	var m []byte
+	for _, lp := range labels {
+		m = appendProtoBytes(m, 1, encodeProtoLabelPair(lp[0], lp[1]))
+	}
+	m = appendProtoBytes(m, 3, counter)
+	return m
+}
+
+func encodeProtoHistogramMetric(labels [][2]string, hist []byte) []byte {
+	var m []byte
+	for _, lp := range labels {
+		m = appendProtoBytes(m, 1, encodeProtoLabelPair(lp[0], lp[1]))
+	}
+	m = appendProtoBytes(m, 7, hist)
+	return m
+}
+
+func encodeProtoMetricFamily(name, help string, metricType uint64, metrics ...[]byte) []byte {
+	var b []byte
+	b = appendProtoString(b, 1, name)
+	b = appendProtoString(b, 2, help)
+	b = appendProtoVarint(b, 3, metricType)
+	for _, m := range metrics {
+		b = appendProtoBytes(b, 4, m)
+	}
+	return b
+}
+
+func appendDelimitedMessage(dst, msg []byte) []byte {
+	dst = protowire.AppendVarint(dst, uint64(len(msg)))
+	return append(dst, msg...)
+}
+
+func deterministicPrometheusProtoPayload(tick uint64, createdAt, now time.Time) []byte {
+	exTs := now.Add(-50 * time.Millisecond)
+
+	histFamily := encodeProtoMetricFamily(
+		"cardiscope_e2e_request_duration_seconds",
+		"Synthetic E2E native histogram request duration",
+		4, // HISTOGRAM
+		encodeProtoHistogramMetric(
+			[][2]string{{"env", "prod"}, {"method", "GET"}, {"route", "/items"}, {"debug_shard", "a"}},
+			encodeProtoNativeHistogram(tick, "trace_id", "e2e-trace-1", 0.82, exTs, createdAt),
+		),
+		encodeProtoHistogramMetric(
+			[][2]string{{"env", "prod"}, {"method", "POST"}, {"route", "/items"}, {"debug_shard", "b"}},
+			encodeProtoNativeHistogram(tick, "trace_id", "e2e-trace-2", 0.41, exTs, createdAt),
+		),
+	)
+
+	exRef := [2]string{"trace_id", "e2e-counter-1"}
+	counterFamily := encodeProtoMetricFamily(
+		"cardiscope_e2e_requests_total",
+		"Synthetic E2E request counter with exemplar",
+		0, // COUNTER
+		encodeProtoCounterMetric(
+			[][2]string{{"env", "prod"}, {"method", "GET"}, {"route", "/items"}},
+			float64(10*tick),
+			&exRef,
+			1.0,
+			exTs,
+			createdAt,
+		),
+	)
+
+	debugFamily := encodeProtoMetricFamily(
+		"cardiscope_e2e_debug_counter_total",
+		"Synthetic E2E debug counter dropped by rules",
+		0, // COUNTER
+		encodeProtoCounterMetric(
+			[][2]string{{"env", "prod"}},
+			float64(tick),
+			nil,
+			0,
+			exTs,
+			createdAt,
+		),
+	)
+
+	var out []byte
+	out = appendDelimitedMessage(out, histFamily)
+	out = appendDelimitedMessage(out, counterFamily)
+	out = appendDelimitedMessage(out, debugFamily)
+	return out
+}
+
+func renderAlloyNativeHistogramConfig(scrapeAddr, cardiscopeAddr string) string {
+	return fmt.Sprintf(`prometheus.scrape "nh_target" {
+	targets = [{
+		__address__ = %q,
+		job         = "cardiscope_e2e_nh",
+	}]
+	scrape_interval          = "1s"
+	scrape_timeout           = "900ms"
+	scrape_protocols         = ["PrometheusProto"]
+	scrape_native_histograms = true
+	forward_to               = [prometheus.remote_write.target.receiver]
+}
+
+prometheus.remote_write "target" {
+	endpoint {
+		url                    = "http://%s/api/v1/write"
+		protobuf_message       = "io.prometheus.write.v2.Request"
+		send_native_histograms = true
+		send_exemplars         = true
+
+		queue_config {
+			max_shards          = 1
+			batch_send_deadline = "200ms"
+			min_backoff         = "100ms"
+			max_backoff         = "500ms"
+		}
+	}
+}
+`, scrapeAddr, cardiscopeAddr)
+}
+
+func mustDoPromForm(t *testing.T, client *http.Client, endpoint string, form url.Values, dst any) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("new prom form request %s: %v", endpoint, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Cardiscope-CSRF", "1")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s failed: %v", endpoint, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response %s: %v", endpoint, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.Fatalf("POST %s returned status %d: %s", endpoint, resp.StatusCode, string(raw))
+	}
+	if dst != nil {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("decode JSON from %s: %v\nbody:\n%s", endpoint, err, string(raw))
+		}
+	}
+}
+
+type promMatrixEnvelope struct {
+	Status string `json:"status"`
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []struct {
+			Metric     map[string]string `json:"metric"`
+			Values     [][]any           `json:"values"`
+			Histograms [][]any           `json:"histograms"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+type promVectorEnvelope struct {
+	Status string `json:"status"`
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []struct {
+			Metric map[string]string `json:"metric"`
+			Value  []any             `json:"value"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+type promExemplarsEnvelope struct {
+	Status string `json:"status"`
+	Data   []struct {
+		SeriesLabels map[string]string `json:"seriesLabels"`
+		Exemplars    []struct {
+			Labels    map[string]string `json:"labels"`
+			Value     string            `json:"value"`
+			Timestamp float64           `json:"timestamp"`
+		} `json:"exemplars"`
+	} `json:"data"`
+}
+
+type historySeriesEnvelope struct {
+	Total int `json:"total"`
+	Items []struct {
+		Labels            map[string]string `json:"labels"`
+		ActiveInCatalogue bool              `json:"active_in_catalogue"`
+		RuleOutcome       string            `json:"rule_outcome"`
+		LatestHistogram   *struct {
+			TimestampMs int64    `json:"timestamp_ms"`
+			Schema      int32    `json:"schema"`
+			Count       string   `json:"count"`
+			Sum         string   `json:"sum"`
+			Buckets     [][4]any `json:"buckets"`
+		} `json:"latest_histogram"`
+		LatestExemplar *struct {
+			Labels      map[string]string `json:"labels"`
+			Value       string            `json:"value"`
+			TimestampMs int64             `json:"timestamp_ms"`
+		} `json:"latest_exemplar"`
+	} `json:"items"`
+}
+
+func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
+	alloyBin := requireAlloyBinary(t)
+	root := repoRootDir(t)
+	cardiscopeBin := buildCardiscopeBinary(t, root)
+
+	createdAt := time.Now().Add(-10 * time.Second)
+	var scrapeCount atomic.Uint64
+	scrapeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tick := scrapeCount.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited")
+		_, _ = w.Write(deterministicPrometheusProtoPayload(tick, createdAt, time.Now()))
+	}))
+	t.Cleanup(scrapeSrv.Close)
+	scrapeAddr := strings.TrimPrefix(scrapeSrv.URL, "http://")
+
+	scratchParent := t.TempDir()
+	cardiscopeAddr := freeLoopbackAddr(t)
+	cardiscopeURL := "http://" + cardiscopeAddr
+	cardiscopeCmd := exec.Command(cardiscopeBin, "-listen", cardiscopeAddr, "-log-level", "warn")
+	cardiscopeCmd.Env = append(os.Environ(), "TMPDIR="+scratchParent)
+	cardiscopeLogs := &syncBuffer{}
+	cardiscopeCmd.Stdout = cardiscopeLogs
+	cardiscopeCmd.Stderr = cardiscopeLogs
+	if err := cardiscopeCmd.Start(); err != nil {
+		t.Fatalf("start cardiscope: %v", err)
+	}
+	cardiscopeDone := make(chan error, 1)
+	go func() {
+		cardiscopeDone <- cardiscopeCmd.Wait()
+	}()
+	var cardiscopeStopped atomic.Bool
+	t.Cleanup(func() {
+		if cardiscopeStopped.Load() || cardiscopeCmd.Process == nil {
+			return
+		}
+		_ = cardiscopeCmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-cardiscopeDone:
+		case <-time.After(5 * time.Second):
+			_ = cardiscopeCmd.Process.Kill()
+			<-cardiscopeDone
+		}
+	})
+
+	dumpLogs := func() string {
+		return fmt.Sprintf("=== cardiscope logs ===\n%s", cardiscopeLogs.String())
+	}
+	waitHTTP200(t, cardiscopeURL+"/healthz", 10*time.Second, dumpLogs)
+
+	alloyAddr := freeLoopbackAddr(t)
+	alloyURL := "http://" + alloyAddr
+	workDir := t.TempDir()
+	cfgPath := filepath.Join(workDir, "nh.alloy")
+	storageDir := filepath.Join(workDir, "alloy-data")
+	alloyCfg := renderAlloyNativeHistogramConfig(scrapeAddr, cardiscopeAddr)
+	assertAlloyFmtZeroDiff(t, alloyBin, alloyCfg)
+	assertAlloyValidate(t, alloyBin, alloyCfg, "--stability.level=experimental")
+	if err := os.WriteFile(cfgPath, []byte(alloyCfg), 0o600); err != nil {
+		t.Fatalf("write alloy config: %v", err)
+	}
+
+	alloyCmd := exec.Command(alloyBin,
+		"run",
+		"--stability.level=experimental",
+		"--disable-reporting",
+		"--server.http.listen-addr="+alloyAddr,
+		"--server.http.memory-addr=alloy.internal:0",
+		"--storage.path="+storageDir,
+		cfgPath,
+	)
+	alloyLogs := &syncBuffer{}
+	alloyCmd.Stdout = alloyLogs
+	alloyCmd.Stderr = alloyLogs
+	if err := alloyCmd.Start(); err != nil {
+		t.Fatalf("start alloy: %v", err)
+	}
+	alloyDone := make(chan error, 1)
+	go func() {
+		alloyDone <- alloyCmd.Wait()
+	}()
+	var alloyStopped atomic.Bool
+	stopAlloy := func() {
+		if alloyStopped.Swap(true) || alloyCmd.Process == nil {
+			return
+		}
+		_ = alloyCmd.Process.Signal(syscall.SIGINT)
+		select {
+		case <-alloyDone:
+		case <-time.After(5 * time.Second):
+			_ = alloyCmd.Process.Kill()
+			<-alloyDone
+		}
+	}
+	t.Cleanup(stopAlloy)
+
+	dumpAllLogs := func() string {
+		return fmt.Sprintf("=== cardiscope logs ===\n%s\n=== alloy logs ===\n%s", cardiscopeLogs.String(), alloyLogs.String())
+	}
+	waitHTTP200(t, alloyURL+"/-/ready", 15*time.Second, dumpAllLogs)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Wait deterministically for >= 2 scrapes and both native histogram rate/quantile
+	// evaluation and exemplar round-trip into cardiscope.
+	waitUntilCondition(t, 25*time.Second, "native histograms and exemplars ingested from Alloy", func() (bool, string) {
+		if sc := scrapeCount.Load(); sc < 3 {
+			return false, fmt.Sprintf("scrapes=%d", sc)
+		}
+		now := time.Now().UTC()
+		var qResp promVectorEnvelope
+		form := url.Values{
+			"query": {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
+			"time":  {strconv.FormatInt(now.Unix(), 10)},
+		}
+		req, err := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query", strings.NewReader(form.Encode()))
+		if err != nil {
+			return false, err.Error()
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := client.Do(req)
+		if err != nil {
+			return false, err.Error()
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &qResp) != nil {
+			return false, fmt.Sprintf("query status=%d body=%s", resp.StatusCode, string(raw))
+		}
+		if len(qResp.Data.Result) != 2 {
+			return false, fmt.Sprintf("quantile result len=%d", len(qResp.Data.Result))
+		}
+
+		var exResp promExemplarsEnvelope
+		exForm := url.Values{
+			"query": {`{__name__=~"cardiscope_e2e_request_duration_seconds|cardiscope_e2e_requests_total"}`},
+			"start": {strconv.FormatInt(now.Add(-5*time.Minute).Unix(), 10)},
+			"end":   {strconv.FormatInt(now.Add(5*time.Second).Unix(), 10)},
+		}
+		exReq, _ := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", strings.NewReader(exForm.Encode()))
+		exReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		exHTTP, err := client.Do(exReq)
+		if err != nil {
+			return false, err.Error()
+		}
+		exRaw, _ := io.ReadAll(exHTTP.Body)
+		_ = exHTTP.Body.Close()
+		if exHTTP.StatusCode != http.StatusOK || json.Unmarshal(exRaw, &exResp) != nil {
+			return false, fmt.Sprintf("exemplars status=%d", exHTTP.StatusCode)
+		}
+		var foundHistEx, foundCounterEx bool
+		for _, s := range exResp.Data {
+			for _, ex := range s.Exemplars {
+				switch ex.Labels["trace_id"] {
+				case "e2e-trace-1":
+					foundHistEx = true
+				case "e2e-counter-1":
+					foundCounterEx = true
+				}
+			}
+		}
+		if foundHistEx && foundCounterEx {
+			return true, "ok"
+		}
+		return false, fmt.Sprintf("waiting for exemplars (series=%d hist=%v counter=%v)", len(exResp.Data), foundHistEx, foundCounterEx)
+	}, dumpAllLogs)
+
+	// Configure relabel rules via PUT /rules to exercise rule_mode=before vs rule_mode=after.
+	rulesPayload := map[string]any{
+		"schema_version": 1,
+		"rules": []map[string]any{
+			{
+				"id":         "r-drop-nh-debug-shard",
+				"kind":       "drop_metric_label",
+				"enabled":    true,
+				"comment":    "Drop debug_shard label on native histogram",
+				"metric":     "cardiscope_e2e_request_duration_seconds",
+				"match_type": "exact",
+				"label":      "debug_shard",
+			},
+			{
+				"id":         "r-drop-debug-counter",
+				"kind":       "drop_metric",
+				"enabled":    true,
+				"comment":    "Drop debug counter",
+				"metric":     "cardiscope_e2e_debug_counter_total",
+				"match_type": "exact",
+			},
+		},
+	}
+	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", rulesPayload, nil)
+
+	queryNow := time.Now().UTC()
+	startParam := strconv.FormatInt(queryNow.Add(-2*time.Minute).Unix(), 10)
+	endParam := strconv.FormatInt(queryNow.Add(5*time.Second).Unix(), 10)
+
+	// 1. POST /prom/api/v1/query_range with rule_mode=before and rule_mode=after.
+	for _, tc := range []struct {
+		mode           string
+		wantDebugShard bool
+		wantDebugCount int
+	}{
+		{mode: "before", wantDebugShard: true, wantDebugCount: 1},
+		{mode: "after", wantDebugShard: false, wantDebugCount: 0},
+	} {
+		var nhMat promMatrixEnvelope
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+			"query":     {"cardiscope_e2e_request_duration_seconds"},
+			"start":     {startParam},
+			"end":       {endParam},
+			"step":      {"5s"},
+			"rule_mode": {tc.mode},
+		}, &nhMat)
+		if nhMat.Status != "success" || nhMat.Data.ResultType != "matrix" {
+			t.Fatalf("query_range(%s) header = %s/%s", tc.mode, nhMat.Status, nhMat.Data.ResultType)
+		}
+		if len(nhMat.Data.Result) != 2 {
+			t.Fatalf("query_range(%s) histogram result len = %d, want 2", tc.mode, len(nhMat.Data.Result))
+		}
+		for _, s := range nhMat.Data.Result {
+			_, hasShard := s.Metric["debug_shard"]
+			if hasShard != tc.wantDebugShard {
+				t.Fatalf("query_range(%s) debug_shard present=%v want=%v (metric=%v)", tc.mode, hasShard, tc.wantDebugShard, s.Metric)
+			}
+			if len(s.Histograms) == 0 {
+				t.Fatalf("query_range(%s) expected native histogram points, got 0 (metric=%v)", tc.mode, s.Metric)
+			}
+		}
+
+		var dbgMat promMatrixEnvelope
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+			"query":     {"cardiscope_e2e_debug_counter_total"},
+			"start":     {startParam},
+			"end":       {endParam},
+			"step":      {"5s"},
+			"rule_mode": {tc.mode},
+		}, &dbgMat)
+		if len(dbgMat.Data.Result) != tc.wantDebugCount {
+			t.Fatalf("query_range(%s) debug counter series len = %d, want %d", tc.mode, len(dbgMat.Data.Result), tc.wantDebugCount)
+		}
+	}
+
+	// 2. histogram_quantile(0.95, rate(...[5m])) on both /query and /query_range.
+	for _, tc := range []struct {
+		mode           string
+		wantDebugShard bool
+	}{
+		{mode: "before", wantDebugShard: true},
+		{mode: "after", wantDebugShard: false},
+	} {
+		var qVec promVectorEnvelope
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query", url.Values{
+			"query":     {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
+			"time":      {strconv.FormatInt(queryNow.Unix(), 10)},
+			"rule_mode": {tc.mode},
+		}, &qVec)
+		if qVec.Status != "success" || qVec.Data.ResultType != "vector" || len(qVec.Data.Result) != 2 {
+			t.Fatalf("histogram_quantile query(%s) unexpected: status=%s type=%s len=%d", tc.mode, qVec.Status, qVec.Data.ResultType, len(qVec.Data.Result))
+		}
+		for _, item := range qVec.Data.Result {
+			_, hasShard := item.Metric["debug_shard"]
+			if hasShard != tc.wantDebugShard {
+				t.Fatalf("histogram_quantile query(%s) debug_shard present=%v want=%v (metric=%v)", tc.mode, hasShard, tc.wantDebugShard, item.Metric)
+			}
+			if len(item.Value) != 2 {
+				t.Fatalf("histogram_quantile(%s) value len=%d, want 2", tc.mode, len(item.Value))
+			}
+			valStr, ok := item.Value[1].(string)
+			if !ok {
+				t.Fatalf("histogram_quantile(%s) value[1] not string: %T", tc.mode, item.Value[1])
+			}
+			val, err := strconv.ParseFloat(valStr, 64)
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0.5 || val > 1.0 {
+				t.Fatalf("histogram_quantile(%s) = %q (parsed=%v err=%v), want finite in [0.5, 1.0]", tc.mode, valStr, val, err)
+			}
+		}
+
+		var qMat promMatrixEnvelope
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+			"query":     {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
+			"start":     {startParam},
+			"end":       {endParam},
+			"step":      {"5s"},
+			"rule_mode": {tc.mode},
+		}, &qMat)
+		if qMat.Status != "success" || qMat.Data.ResultType != "matrix" || len(qMat.Data.Result) != 2 {
+			t.Fatalf("histogram_quantile query_range(%s) unexpected: status=%s type=%s len=%d", tc.mode, qMat.Status, qMat.Data.ResultType, len(qMat.Data.Result))
+		}
+		for _, s := range qMat.Data.Result {
+			if len(s.Values) == 0 {
+				t.Fatalf("histogram_quantile query_range(%s) expected float samples, got 0", tc.mode)
+			}
+		}
+	}
+
+	// 3. POST /prom/api/v1/query_exemplars verifies trace_id="e2e-trace-1" and counter exemplar.
+	for _, tc := range []struct {
+		mode           string
+		wantDebugShard bool
+	}{
+		{mode: "before", wantDebugShard: true},
+		{mode: "after", wantDebugShard: false},
+	} {
+		var exResp promExemplarsEnvelope
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", url.Values{
+			"query":     {"cardiscope_e2e_request_duration_seconds"},
+			"start":     {startParam},
+			"end":       {endParam},
+			"rule_mode": {tc.mode},
+		}, &exResp)
+		foundTrace1 := false
+		for _, s := range exResp.Data {
+			_, hasShard := s.SeriesLabels["debug_shard"]
+			if hasShard != tc.wantDebugShard {
+				t.Fatalf("query_exemplars(%s) debug_shard present=%v want=%v (labels=%v)", tc.mode, hasShard, tc.wantDebugShard, s.SeriesLabels)
+			}
+			for _, ex := range s.Exemplars {
+				if ex.Labels["trace_id"] == "e2e-trace-1" {
+					foundTrace1 = true
+				}
+			}
+		}
+		if !foundTrace1 {
+			t.Fatalf("query_exemplars(%s) missing trace_id=e2e-trace-1 in %+v", tc.mode, exResp.Data)
+		}
+	}
+
+	var ctrExResp promExemplarsEnvelope
+	mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", url.Values{
+		"query": {"cardiscope_e2e_requests_total"},
+		"start": {startParam},
+		"end":   {endParam},
+	}, &ctrExResp)
+	foundCounterEx := false
+	for _, s := range ctrExResp.Data {
+		for _, ex := range s.Exemplars {
+			if ex.Labels["trace_id"] == "e2e-counter-1" {
+				foundCounterEx = true
+			}
+		}
+	}
+	if !foundCounterEx {
+		t.Fatalf("query_exemplars missing counter exemplar trace_id=e2e-counter-1 in %+v", ctrExResp.Data)
+	}
+
+	// 4. POST /api/v1/sessions/default/history/series verifies latest_histogram, latest_exemplar, active_in_catalogue.
+	for _, tc := range []struct {
+		mode           string
+		wantDebugShard bool
+	}{
+		{mode: "before", wantDebugShard: true},
+		{mode: "after", wantDebugShard: false},
+	} {
+		var hsResp historySeriesEnvelope
+		mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/history/series", map[string]any{
+			"metric":    "cardiscope_e2e_request_duration_seconds",
+			"rule_mode": tc.mode,
+			"page":      1,
+			"limit":     50,
+		}, &hsResp)
+		if hsResp.Total != 2 || len(hsResp.Items) != 2 {
+			t.Fatalf("history/series(%s) total=%d items=%d, want 2/2", tc.mode, hsResp.Total, len(hsResp.Items))
+		}
+		foundHistExemplar := false
+		for _, item := range hsResp.Items {
+			_, hasShard := item.Labels["debug_shard"]
+			if hasShard != tc.wantDebugShard {
+				t.Fatalf("history/series(%s) debug_shard present=%v want=%v (labels=%v)", tc.mode, hasShard, tc.wantDebugShard, item.Labels)
+			}
+			if !item.ActiveInCatalogue {
+				t.Fatalf("history/series(%s) expected active_in_catalogue=true, got false for %v", tc.mode, item.Labels)
+			}
+			if item.RuleOutcome != "mutated" {
+				t.Fatalf("history/series(%s) expected rule_outcome=mutated, got %q for %v", tc.mode, item.RuleOutcome, item.Labels)
+			}
+			if item.LatestHistogram == nil || item.LatestHistogram.Schema != 0 || len(item.LatestHistogram.Buckets) == 0 {
+				t.Fatalf("history/series(%s) expected populated latest_histogram with schema=0 and buckets, got %+v", tc.mode, item.LatestHistogram)
+			}
+			// Upstream Prometheus ProtobufParser (v0.316.0, vendored by Alloy v1.22.0)
+			// resets exemplarPos at MetricFamily boundaries, so the first native
+			// histogram series in the family (method="GET") carries the scraped exemplar.
+			if item.Labels["method"] == "GET" {
+				if item.LatestExemplar == nil || item.LatestExemplar.Labels["trace_id"] != "e2e-trace-1" {
+					t.Fatalf("history/series(%s) expected latest_exemplar trace_id=e2e-trace-1 on GET series, got %+v", tc.mode, item.LatestExemplar)
+				}
+				foundHistExemplar = true
+			}
+		}
+		if !foundHistExemplar {
+			t.Fatalf("history/series(%s) missing GET series with latest_exemplar", tc.mode)
+		}
+	}
+
+	var ctrHS historySeriesEnvelope
+	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/history/series", map[string]any{
+		"metric":    "cardiscope_e2e_requests_total",
+		"rule_mode": "before",
+		"page":      1,
+		"limit":     50,
+	}, &ctrHS)
+	if ctrHS.Total != 1 || len(ctrHS.Items) != 1 || ctrHS.Items[0].LatestExemplar == nil || ctrHS.Items[0].LatestExemplar.Labels["trace_id"] != "e2e-counter-1" {
+		t.Fatalf("history/series counter expected latest_exemplar trace_id=e2e-counter-1, got %+v", ctrHS.Items)
+	}
+
+	// Confirm scratch run-* directory exists while cardiscope is running.
+	uidDir := filepath.Join(scratchParent, fmt.Sprintf("cardiscope-uid-%d", os.Geteuid()))
+	entriesBefore, err := os.ReadDir(uidDir)
+	if err != nil {
+		t.Fatalf("read scratch dir %s while running: %v", uidDir, err)
+	}
+	runDirCountBefore := 0
+	for _, e := range entriesBefore {
+		if strings.HasPrefix(e.Name(), "run-") {
+			runDirCountBefore++
+		}
+	}
+	if runDirCountBefore == 0 {
+		t.Fatalf("expected at least one run-* scratch directory in %s while running, found %v", uidDir, entriesBefore)
+	}
+
+	// Stop Alloy cleanly before shutting down cardiscope with SIGTERM.
+	stopAlloy()
+
+	if err := cardiscopeCmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM to cardiscope: %v", err)
+	}
+	select {
+	case waitErr := <-cardiscopeDone:
+		cardiscopeStopped.Store(true)
+		if waitErr != nil {
+			t.Fatalf("cardiscope clean SIGTERM exit failed: %v\n%s", waitErr, dumpLogs())
+		}
+	case <-time.After(10 * time.Second):
+		_ = cardiscopeCmd.Process.Kill()
+		<-cardiscopeDone
+		cardiscopeStopped.Store(true)
+		t.Fatalf("timed out waiting for cardiscope SIGTERM shutdown\n%s", dumpLogs())
+	}
+
+	// Verify clean SIGTERM shutdown wiped all run-* scratch directories.
+	entriesAfter, err := os.ReadDir(uidDir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read scratch dir %s after SIGTERM: %v", uidDir, err)
+	}
+	for _, e := range entriesAfter {
+		if strings.HasPrefix(e.Name(), "run-") {
+			t.Fatalf("expected scratch run-* directory to be wiped on SIGTERM, still found %s in %s", e.Name(), uidDir)
+		}
+	}
 }
