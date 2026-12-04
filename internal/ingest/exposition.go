@@ -147,6 +147,9 @@ func ParseExpositionWithOptions(
 		batch.Series = append(batch.Series, rec)
 	}
 
+	if err := budget.charge(finalizeBatchRetainedSlices(batch)); err != nil {
+		return nil, 0, err
+	}
 	return batch, budget.estBytes, nil
 }
 

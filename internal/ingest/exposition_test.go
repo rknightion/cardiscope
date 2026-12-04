@@ -512,5 +512,32 @@ func TestParseExpositionWithOptionsExemplarsAndBudget(t *testing.T) {
 		if calledDelta <= 0 {
 			t.Fatalf("ReserveExtra delta = %d, want > 0", calledDelta)
 		}
+
+		// Retained slice backing capacity: 3 lines ("m 1\nm 2\nm 3\n") charge 483 B
+		// during parsing, while 4-slot Series (1*96 B) + FloatSamples (1*24 B) retain
+		// an extra 120 B (603 B total > 500 B). Both MaxBatchBytes and ReserveExtra
+		// must enforce this final backing-capacity charge.
+		threeLines := []byte("m 1\nm 2\nm 3\n")
+		if _, _, err := ingest.ParseExpositionWithOptions(threeLines, "text/plain", receivedAt, ingest.DecodeOptions{
+			RetainSamples: true,
+			MaxBatchBytes: 500,
+		}); !errors.Is(err, ingest.ErrBatchTooLarge) {
+			t.Fatalf("exposition backing-cap MaxBatchBytes=500 err = %v, want ErrBatchTooLarge", err)
+		}
+
+		reserved := int64(len(threeLines))
+		if _, _, err := ingest.ParseExpositionWithOptions(threeLines, "text/plain", receivedAt, ingest.DecodeOptions{
+			RetainSamples: true,
+			ReserveExtra: func(delta int64) error {
+				// Allow mid-parse 483 B, reject final backing-capacity overage (> 500 B).
+				if reserved+delta > 500 {
+					return limit.ErrPoolExhausted
+				}
+				reserved += delta
+				return nil
+			},
+		}); !errors.Is(err, limit.ErrPoolExhausted) {
+			t.Fatalf("exposition backing-cap ReserveExtra err = %v, want limit.ErrPoolExhausted", err)
+		}
 	})
 }
