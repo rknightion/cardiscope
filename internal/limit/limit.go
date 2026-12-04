@@ -1,33 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package ingest implements the Prometheus Remote-Write 2.0 and 1.0 HTTP
-// receiver, two-pool byte-weighted ingress admission controls, and streaming
-// protowire decoders.
-package ingest
+// Package limit provides stdlib-only concurrency and byte-weighted admission
+// limiters shared across ingest, exposition, and query paths.
+package limit
 
 import (
 	"context"
 	"errors"
 	"sync"
 	"time"
-
-	"github.com/rknightion/cardiscope/internal/config"
 )
 
 // ErrPoolExhausted reports that an admission semaphore could not grant permits
-// within its configured wait timeout.
-var ErrPoolExhausted = errors.New("ingest: admission pool exhausted")
+// immediately or within its configured wait timeout.
+var ErrPoolExhausted = errors.New("limit: admission pool exhausted")
 
 // ErrPoolLimitExceeded reports that a single acquire request exceeds the pool's
 // global or per-session maximum capacity and can never succeed.
-var ErrPoolLimitExceeded = errors.New("ingest: request exceeds pool capacity")
+var ErrPoolLimitExceeded = errors.New("limit: request exceeds pool capacity")
 
-// CountSemaphore bounds the total number of concurrent in-flight ingest requests.
+// CountSemaphore bounds the total number of concurrent in-flight operations.
 type CountSemaphore struct {
 	ch chan struct{}
 }
 
-// NewCountSemaphore returns a CountSemaphore with capacity limit.
+// NewCountSemaphore returns a CountSemaphore with capacity limit (clamped to >= 1).
 func NewCountSemaphore(limit int) *CountSemaphore {
 	if limit < 1 {
 		limit = 1
@@ -69,8 +66,7 @@ func (s *CountSemaphore) Release() {
 }
 
 // BytePool is a byte-weighted admission semaphore enforcing both a global byte
-// cap and a per-session byte cap. Disjoint Pool A (compressed body) and Pool B
-// (decompressed decode buffer) instances prevent hold-and-wait deadlocks.
+// cap and a per-session byte cap.
 type BytePool struct {
 	mu           sync.Mutex
 	globalLimit  int64
@@ -136,6 +132,23 @@ func (p *BytePool) Acquire(ctx context.Context, sessionID string, n int64, timeo
 	}
 }
 
+// TryAcquire attempts a non-blocking reservation of n bytes for sessionID.
+// Zero or negative n is a no-op.
+func (p *BytePool) TryAcquire(sessionID string, n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n > p.globalLimit || n > p.sessionLimit {
+		return ErrPoolLimitExceeded
+	}
+	if p.tryAcquireLocked(sessionID, n) {
+		return nil
+	}
+	return ErrPoolExhausted
+}
+
 func (p *BytePool) tryAcquireLocked(sessionID string, n int64) bool {
 	if p.globalUsed+n > p.globalLimit {
 		return false
@@ -151,22 +164,36 @@ func (p *BytePool) tryAcquireLocked(sessionID string, n int64) bool {
 // Release returns n previously acquired bytes for sessionID and wakes waiting
 // callers.
 func (p *BytePool) Release(sessionID string, n int64) {
+	p.release(sessionID, n)
+}
+
+// ReleasePartial shrinks a held permit for sessionID by delta bytes and wakes
+// waiting callers. Zero or negative delta is a no-op.
+func (p *BytePool) ReleasePartial(sessionID string, delta int64) {
+	p.release(sessionID, delta)
+}
+
+func (p *BytePool) release(sessionID string, n int64) {
 	if n <= 0 {
 		return
 	}
 	p.mu.Lock()
-	p.globalUsed -= n
-	if p.globalUsed < 0 {
-		p.globalUsed = 0
+	cur := p.sessionUsed[sessionID]
+	released := min(n, cur)
+	if released > 0 {
+		p.globalUsed -= released
+		if p.globalUsed < 0 {
+			p.globalUsed = 0
+		}
+		rem := cur - released
+		if rem <= 0 {
+			delete(p.sessionUsed, sessionID)
+		} else {
+			p.sessionUsed[sessionID] = rem
+		}
+		close(p.notify)
+		p.notify = make(chan struct{})
 	}
-	rem := p.sessionUsed[sessionID] - n
-	if rem <= 0 {
-		delete(p.sessionUsed, sessionID)
-	} else {
-		p.sessionUsed[sessionID] = rem
-	}
-	close(p.notify)
-	p.notify = make(chan struct{})
 	p.mu.Unlock()
 }
 
@@ -182,25 +209,4 @@ func (p *BytePool) SessionUsed(sessionID string) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.sessionUsed[sessionID]
-}
-
-// Limiter bundles the global in-flight count semaphore and disjoint Pool A
-// (compressed body) and Pool B (decompressed decode) byte semaphores.
-// Pool A is exported so M6 exposition ingestion can share the same ingress
-// body budget.
-type Limiter struct {
-	Inflight    *CountSemaphore
-	PoolA       *BytePool
-	PoolB       *BytePool
-	WaitTimeout time.Duration
-}
-
-// NewLimiter constructs a Limiter using the standard internal/config caps.
-func NewLimiter() *Limiter {
-	return &Limiter{
-		Inflight:    NewCountSemaphore(config.MaxInflightWrites),
-		PoolA:       NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
-		PoolB:       NewBytePool(config.DecodedPoolGlobal, config.DecodedPoolPerSession),
-		WaitTimeout: config.SemaphoreWaitTimeout,
-	}
 }

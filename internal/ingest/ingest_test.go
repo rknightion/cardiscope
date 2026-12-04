@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
@@ -1259,9 +1260,9 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 
 	t.Run("global count semaphore exhaustion returns 429 pre-negotiation without Written headers", func(t *testing.T) {
 		lim := &Limiter{
-			Inflight:    NewCountSemaphore(1),
-			PoolA:       NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
-			PoolB:       NewBytePool(config.DecodedPoolGlobal, config.DecodedPoolPerSession),
+			Inflight:    limit.NewCountSemaphore(1),
+			PoolA:       limit.NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
+			PoolB:       limit.NewBytePool(config.DecodedPoolGlobal, config.DecodedPoolPerSession),
 			WaitTimeout: 20 * time.Millisecond,
 		}
 		if err := lim.Inflight.Acquire(context.Background(), time.Second); err != nil {
@@ -1284,7 +1285,7 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 }
 
 func TestBytePoolConcurrentAcquireRelease(t *testing.T) {
-	pool := NewBytePool(1024, 512)
+	pool := limit.NewBytePool(1024, 512)
 	const workers = 16
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
@@ -1312,7 +1313,7 @@ func TestBytePoolConcurrentAcquireRelease(t *testing.T) {
 	if used := pool.GlobalUsed(); used != 0 {
 		t.Errorf("GlobalUsed after all releases = %d, want 0", used)
 	}
-	if err := pool.Acquire(context.Background(), "s1", 513, time.Second); !errors.Is(err, ErrPoolLimitExceeded) {
+	if err := pool.Acquire(context.Background(), "s1", 513, time.Second); !errors.Is(err, limit.ErrPoolLimitExceeded) {
 		t.Errorf("Acquire(>sessionLimit) err = %v, want ErrPoolLimitExceeded", err)
 	}
 }
