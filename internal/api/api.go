@@ -1386,6 +1386,37 @@ func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p session.Principal, allowIngest bool) (*session.Session, int) {
+	if !allowIngest && p.Scope == session.ScopeIngest {
+		writeError(w, http.StatusForbidden, "forbidden", "ingest tokens are write-only")
+		return nil, http.StatusForbidden
+	}
+	if (p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest) && p.SessionID != id {
+		writeError(w, http.StatusForbidden, "forbidden", "session access denied")
+		return nil, http.StatusForbidden
+	}
+	if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession && p.Scope != session.ScopeIngest {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return nil, http.StatusUnauthorized
+	}
+	sess, ok := h.store.Get(id)
+	if p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest {
+		// Bind session-scoped and ingest credentials to the exact session
+		// incarnation UID so a deleted-and-recreated slug cannot inherit
+		// access from an earlier incarnation.
+		if !ok || p.SessionUID == "" || sess.UID != p.SessionUID {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return nil, http.StatusUnauthorized
+		}
+		return sess, 0
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return nil, http.StatusNotFound
+	}
+	return sess, 0
+}
+
 func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
 	if h.store == nil {
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
@@ -1398,14 +1429,8 @@ func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*sessio
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 			return nil, false
 		}
-		if p.Scope == session.ScopeIngest {
-			writeError(w, http.StatusForbidden, "forbidden", "ingest tokens are write-only")
-			return nil, false
-		}
-		if p.Scope == session.ScopeSession && p.SessionID != id {
-			writeError(w, http.StatusForbidden, "forbidden", "session access denied")
-			return nil, false
-		}
+		sess, status := h.resolveSessionForPrincipal(w, id, p, false)
+		return sess, status == 0
 	}
 	sess, ok := h.store.Get(id)
 	if !ok {
@@ -1421,21 +1446,25 @@ func (h *Handler) lookupSessionForExposition(w http.ResponseWriter, r *http.Requ
 		return nil, http.StatusNotFound
 	}
 	id := r.PathValue("id")
+	var sess *session.Session
 	if h.store.AuthEnabled() {
 		p, ok := h.store.AuthenticateRequest(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 			return nil, http.StatusUnauthorized
 		}
-		if (p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest) && p.SessionID != id {
-			writeError(w, http.StatusForbidden, "forbidden", "session access denied")
-			return nil, http.StatusForbidden
+		var status int
+		sess, status = h.resolveSessionForPrincipal(w, id, p, true)
+		if status != 0 {
+			return nil, status
 		}
-	}
-	sess, ok := h.store.Get(id)
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, http.StatusNotFound
+	} else {
+		var ok bool
+		sess, ok = h.store.Get(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return nil, http.StatusNotFound
+		}
 	}
 	if !sess.AllowIngest() {
 		w.Header().Set("Retry-After", "1")

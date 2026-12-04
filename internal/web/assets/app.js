@@ -18,6 +18,7 @@
     summary: null,
     ruleset: { schema_version: 1, rules: [] },
     rulesRevision: 0,
+    rulesLoaded: false,
     metrics: { q: "", type: "", sort: "series_desc", page: 1, limit: 50, total: 0, items: [] },
     labels: { q: "", sort: "values_desc", page: 1, limit: 50, total: 0, items: [] },
     openMetricDetail: null,
@@ -411,22 +412,66 @@
     return state.sessionEpoch === reqEpoch && state.sessionId === reqSession;
   }
 
+  function clearSessionViews() {
+    [
+      "metrics-tbody",
+      "labels-tbody",
+      "rules-list",
+      "am-expressibility-tbody",
+      "metric-drawer-labels",
+      "label-drawer-body"
+    ].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.replaceChildren();
+      }
+    });
+    [
+      "alloy-output",
+      "am-output",
+      "summary-output",
+      "rule-dryrun-summary",
+      "import-dryrun-summary"
+    ].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.textContent = "";
+      }
+    });
+    var metricsCount = byId("metrics-count-label");
+    if (metricsCount) {
+      metricsCount.textContent = "0 metrics";
+    }
+    var labelsCount = byId("labels-count-label");
+    if (labelsCount) {
+      labelsCount.textContent = "0 labels";
+    }
+    renderCollisions([]);
+    renderValidationErrors([]);
+  }
+
   function resetSessionContext(nextSessionId) {
     state.sessionEpoch++;
     rulesMutationSeq++;
     state.sessionId = nextSessionId || "";
     state.ruleset = { schema_version: 1, rules: [] };
     state.rulesRevision = 0;
+    state.rulesLoaded = false;
     state.summary = null;
     state.openMetricDetail = null;
     state.openLabelDetail = null;
     state.amDraftAggs = Object.create(null);
     state.lastAMExpressibilityKey = "";
     state.metrics.page = 1;
+    state.metrics.total = 0;
+    state.metrics.items = [];
     state.labels.page = 1;
+    state.labels.total = 0;
+    state.labels.items = [];
     needsPostEditRefresh = false;
     closeMetricDrawer();
     closeLabelDrawer();
+    clearSessionViews();
     updateExportLinks();
     renderSessionSelector();
     renderRulesList();
@@ -978,6 +1023,9 @@
     renderRulesSummaryBadges();
     var container = byId("rules-list");
     container.replaceChildren();
+    if (!state.rulesLoaded) {
+      return;
+    }
     var rules = (state.ruleset && state.ruleset.rules) || [];
     var pred = state.summary ? state.summary.prediction : null;
 
@@ -1112,14 +1160,17 @@
   function enqueueRuleEdit(mutatorFn) {
     var editEpoch = state.sessionEpoch;
     var editSession = state.sessionId;
-    if (!editSession) {
+    if (!editSession || !state.rulesLoaded) {
+      if (editSession && !state.rulesLoaded) {
+        showToast("Session rules are still loading");
+      }
       return Promise.resolve(false);
     }
     pendingRuleEditsByEpoch[editEpoch] = epochPendingEdits(editEpoch) + 1;
     rulesMutationSeq++;
     var run = ruleEditQueue.then(async function () {
       try {
-        if (!isCurrentSession(editEpoch, editSession)) {
+        if (!state.rulesLoaded || !isCurrentSession(editEpoch, editSession)) {
           return false;
         }
         var current = cloneRules();
@@ -1127,7 +1178,7 @@
         if (!plan || !plan.ruleset) {
           return false;
         }
-        if (!isCurrentSession(editEpoch, editSession)) {
+        if (!state.rulesLoaded || !isCurrentSession(editEpoch, editSession)) {
           return false;
         }
         var ok = await saveRules(plan.ruleset, plan.toast, editEpoch, editSession);
@@ -1913,6 +1964,7 @@
     }
     state.ruleset = data.ruleset || { schema_version: 1, rules: [] };
     state.rulesRevision = incomingRev;
+    state.rulesLoaded = true;
     renderRulesList();
   }
 
@@ -2286,6 +2338,10 @@
     });
 
     byId("btn-validate-rule").addEventListener("click", function () {
+      if (!state.sessionId || !state.rulesLoaded) {
+        showToast("Session rules are still loading");
+        return;
+      }
       var candidate = cloneRules();
       candidate.rules.push(buildRuleFromForm());
       dryRunValidate(candidate, "rule-dryrun-summary");

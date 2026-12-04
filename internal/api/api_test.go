@@ -1537,3 +1537,211 @@ func TestAPICacheControlNoStoreHeader(t *testing.T) {
 	h.ServeHTTP(recSum, reqSum)
 	assertNoStore("GET /api/v1/sessions/{id}/summary", recSum, http.StatusOK)
 }
+
+func TestResolveSessionRejectsStaleSessionUIDOnSlugReuse(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	adminTok := strings.Repeat("d", config.MinAdminTokenBytes)
+	cfg := config.Defaults()
+	cfg.AdminToken = adminTok
+	cfg.ResolvedAdminToken = adminTok
+	store := session.NewStore(session.StoreOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	t.Cleanup(store.Close)
+	handler := NewHandler(Options{
+		Store: store,
+		Now:   func() time.Time { return now },
+	})
+
+	// Create first incarnation of "team-alpha" (UID 1) and authenticate all three
+	// session-bound credential forms before deleting and recreating the slug.
+	alpha1, err := store.Create(session.CreateSessionParams{ID: "team-alpha"})
+	if err != nil {
+		t.Fatalf("create team-alpha (1): %v", err)
+	}
+	uid1 := alpha1.Session.UID
+
+	_, cookie1, err := store.Login(alpha1.SessionToken)
+	if err != nil {
+		t.Fatalf("login team-alpha (1): %v", err)
+	}
+
+	reqAccess1 := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-alpha/summary", nil)
+	reqAccess1.Header.Set("Authorization", "Bearer "+alpha1.SessionToken)
+	pAccess1, ok := store.AuthenticateRequest(reqAccess1)
+	if !ok || pAccess1.SessionUID != uid1 {
+		t.Fatalf("auth access1 = (%+v, %v), want SessionUID=%q", pAccess1, ok, uid1)
+	}
+
+	reqCookie1 := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-alpha/summary", nil)
+	reqCookie1.AddCookie(cookie1)
+	pCookie1, ok := store.AuthenticateRequest(reqCookie1)
+	if !ok || pCookie1.SessionUID != uid1 {
+		t.Fatalf("auth cookie1 = (%+v, %v), want SessionUID=%q", pCookie1, ok, uid1)
+	}
+
+	reqIngest1 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", nil)
+	reqIngest1.Header.Set("Authorization", "Bearer "+alpha1.IngestToken)
+	pIngest1, ok := store.AuthenticateRequest(reqIngest1)
+	if !ok || pIngest1.SessionUID != uid1 {
+		t.Fatalf("auth ingest1 = (%+v, %v), want SessionUID=%q", pIngest1, ok, uid1)
+	}
+
+	// Simulate an admin deleting and recreating "team-alpha" (UID 2) in the
+	// window between AuthenticateRequest and store.Get.
+	if err := store.Delete("team-alpha"); err != nil {
+		t.Fatalf("delete team-alpha (1): %v", err)
+	}
+	dpm2 := 42.0
+	alpha2, err := store.Create(session.CreateSessionParams{ID: "team-alpha", IncludedDPM: &dpm2})
+	if err != nil {
+		t.Fatalf("create team-alpha (2): %v", err)
+	}
+	uid2 := alpha2.Session.UID
+	if uid2 == "" || uid2 == uid1 {
+		t.Fatalf("recreated team-alpha UID = %q, want distinct non-empty UID from %q", uid2, uid1)
+	}
+
+	// Seed a metric into UID 2 so we can verify old credentials never observe or mutate it.
+	reqSeed := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", strings.NewReader("uid2_marker_total 1\n"))
+	reqSeed.Header.Set("Content-Type", "text/plain")
+	reqSeed.Header.Set("Authorization", "Bearer "+alpha2.IngestToken)
+	recSeed := httptest.NewRecorder()
+	handler.ServeHTTP(recSeed, reqSeed)
+	if recSeed.Code != http.StatusOK {
+		t.Fatalf("seed UID 2 status = %d body=%s, want 200", recSeed.Code, recSeed.Body.String())
+	}
+
+	assertRejected401 := func(label string, p session.Principal, allowIngest bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		sess, status := handler.resolveSessionForPrincipal(rec, "team-alpha", p, allowIngest)
+		if sess != nil {
+			t.Errorf("%s: resolved session UID=%q, want nil (must reject stale UID %q)", label, sess.UID, p.SessionUID)
+		}
+		if status != http.StatusUnauthorized || rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status=(%d, http %d), want 401 (body=%s)", label, status, rec.Code, rec.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "unauthenticated" {
+			t.Errorf("%s: error body = %q, want code=unauthenticated", label, rec.Body.String())
+		}
+	}
+
+	// Management path (lookupSession): stale access token and cookie must get 401.
+	assertRejected401("management/stale-access-token", pAccess1, false)
+	assertRejected401("management/stale-cookie", pCookie1, false)
+	assertRejected401("management/empty-uid", session.Principal{Scope: session.ScopeSession, SessionID: "team-alpha"}, false)
+
+	// Exposition path (lookupSessionForExposition): stale access token, cookie, and ingest token must get 401.
+	assertRejected401("exposition/stale-access-token", pAccess1, true)
+	assertRejected401("exposition/stale-cookie", pCookie1, true)
+	assertRejected401("exposition/stale-ingest-token", pIngest1, true)
+	assertRejected401("exposition/empty-uid-ingest", session.Principal{Scope: session.ScopeIngest, SessionID: "team-alpha"}, true)
+
+	// ScopeAdmin principal must still resolve the recreated UID 2 session cleanly.
+	recAdmin := httptest.NewRecorder()
+	adminSess, adminStatus := handler.resolveSessionForPrincipal(recAdmin, "team-alpha", session.Principal{Scope: session.ScopeAdmin}, false)
+	if adminStatus != 0 || adminSess == nil || adminSess.UID != uid2 {
+		t.Fatalf("admin resolve = (uid=%v, status=%d), want uid=%q status=0", adminSess, adminStatus, uid2)
+	}
+
+	// Cross-session and write-only guards must still return 403.
+	recCross := httptest.NewRecorder()
+	if _, status := handler.resolveSessionForPrincipal(recCross, "team-other", pAccess1, false); status != http.StatusForbidden {
+		t.Errorf("cross-session status = %d, want 403", status)
+	}
+	recIngestMgmt := httptest.NewRecorder()
+	if _, status := handler.resolveSessionForPrincipal(recIngestMgmt, "team-alpha", pIngest1, false); status != http.StatusForbidden {
+		t.Errorf("ingest-on-management status = %d, want 403", status)
+	}
+
+	// Deleted-without-recreate session-scoped principal returns 401 (consistent with revoked credentials).
+	beta1, err := store.Create(session.CreateSessionParams{ID: "team-beta"})
+	if err != nil {
+		t.Fatalf("create team-beta: %v", err)
+	}
+	pBeta := session.Principal{Scope: session.ScopeSession, SessionID: "team-beta", SessionUID: beta1.Session.UID}
+	if err := store.Delete("team-beta"); err != nil {
+		t.Fatalf("delete team-beta: %v", err)
+	}
+	recMissing := httptest.NewRecorder()
+	if sess, status := handler.resolveSessionForPrincipal(recMissing, "team-beta", pBeta, false); sess != nil || status != http.StatusUnauthorized {
+		t.Errorf("deleted session-scoped principal = (%v, %d), want (nil, 401)", sess, status)
+	}
+
+	// End-to-end HTTP verification: old cookie, access token, and ingest token all
+	// get 401 against recreated "team-alpha" across read, mutate, purge, and ingest.
+	httpHandler := session.CSRF(handler)
+	endpoints := []struct {
+		method      string
+		path        string
+		contentType string
+		body        string
+	}{
+		{http.MethodGet, "/api/v1/sessions/team-alpha/summary", "", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/rules", "", ""},
+		{http.MethodPut, "/api/v1/sessions/team-alpha/rules", "application/json", `{"schema_version":1,"rules":[]}`},
+		{http.MethodPatch, "/api/v1/sessions/team-alpha", "application/json", `{"included_dpm":99}`},
+		{http.MethodPost, "/api/v1/sessions/team-alpha/purge", "", ""},
+		{http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", "text/plain", "stale_injected_total 1\n"},
+		{http.MethodGet, "/api/v1/sessions", "", ""},
+	}
+	for _, ep := range endpoints {
+		for _, cred := range []struct {
+			name   string
+			bearer string
+			cookie *http.Cookie
+		}{
+			{"old-cookie", "", cookie1},
+			{"old-access-token", alpha1.SessionToken, nil},
+			{"old-ingest-token", alpha1.IngestToken, nil},
+		} {
+			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+			if ep.contentType != "" {
+				req.Header.Set("Content-Type", ep.contentType)
+			}
+			if ep.method != http.MethodGet {
+				req.Header.Set(session.HeaderCSRF, "1")
+			}
+			if cred.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+cred.bearer)
+			}
+			if cred.cookie != nil {
+				req.AddCookie(cred.cookie)
+			}
+			rec := httptest.NewRecorder()
+			httpHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s with %s: status = %d, want 401 (body=%s)", ep.method, ep.path, cred.name, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// Confirm GET /api/v1/sessions rejects valid UID 2 session token with 403 (Admin-only).
+	reqList2 := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
+	reqList2.Header.Set("Authorization", "Bearer "+alpha2.SessionToken)
+	recList2 := httptest.NewRecorder()
+	httpHandler.ServeHTTP(recList2, reqList2)
+	if recList2.Code != http.StatusForbidden {
+		t.Errorf("GET /api/v1/sessions with UID 2 session token: status = %d, want 403", recList2.Code)
+	}
+
+	// Confirm UID 2's state (included_dpm and seeded series) is completely untouched.
+	reqSum2 := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-alpha/summary", nil)
+	reqSum2.Header.Set("Authorization", "Bearer "+alpha2.SessionToken)
+	recSum2 := httptest.NewRecorder()
+	httpHandler.ServeHTTP(recSum2, reqSum2)
+	if recSum2.Code != http.StatusOK {
+		t.Fatalf("UID 2 summary status = %d, want 200", recSum2.Code)
+	}
+	var sum2 SummaryResponse
+	if err := json.Unmarshal(recSum2.Body.Bytes(), &sum2); err != nil {
+		t.Fatalf("decode UID 2 summary: %v", err)
+	}
+	if sum2.Session.IncludedDPM != 42.0 || sum2.Ingest.CapturedSeries != 1 {
+		t.Errorf("UID 2 mutated: included_dpm=%v captured_series=%d, want 42 and 1",
+			sum2.Session.IncludedDPM, sum2.Ingest.CapturedSeries)
+	}
+}

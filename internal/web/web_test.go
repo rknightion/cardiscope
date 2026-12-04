@@ -1645,3 +1645,345 @@ function flush() {
 		}
 	}
 }
+
+func TestAppJSClearsViewsAndBlocksEditsUntilRulesLoad(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js slow-rules guard test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+const sessionsData = {
+  "team-alpha": {
+    rules: {
+      schema_version: 1,
+      rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "alpha_existing_metric", match_type: "exact" }]
+    },
+    rev: 2,
+    metrics: [
+      { metric_id: 1, name: "alpha_m1", type: "counter", help: "", unit: "", active_series: 4, percent_of_total: 100, estimated_dpm: null, after_series: 4, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  },
+  "team-beta": {
+    rules: {
+      schema_version: 1,
+      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "beta_existing_metric", match_type: "exact" }]
+    },
+    rev: 3,
+    metrics: [
+      { metric_id: 10, name: "beta_m1", type: "counter", help: "", unit: "", active_series: 5, percent_of_total: 100, estimated_dpm: null, after_series: 5, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+    ]
+  }
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 5, dropped_series: 0, collapsed_series: 0, after_series: 5,
+    reduction_percent: 0, before_billable_series_equiv: 5, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 5, am_projected_series: 5, am_projected_dpm: null,
+    am_billable_series_equiv: 5, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+let delayNextBetaRulesGet = false;
+let releaseBetaRulesGet = null;
+const putLog = [];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "admin" });
+  }
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [
+        { id: "team-alpha", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 4, metric_count: 1 },
+        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 5, metric_count: 1 }
+      ]
+    });
+  }
+  const m = path.match(/^\/api\/v1\/sessions\/([^/?]+)\/(.+)$/);
+  if (!m) return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+  const sid = decodeURIComponent(m[1]);
+  const rest = m[2];
+  const s = sessionsData[sid];
+  if (!s) return jsonResp(404, { error: { code: "not_found", message: "session not found" } });
+
+  if (rest === "summary") {
+    return jsonResp(200, {
+      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 4, metric_count: s.metrics.length },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 4, overflow_estimated_series: 0, metric_count: s.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(s.rev)
+    });
+  }
+  if (rest.startsWith("metrics?")) {
+    return jsonResp(200, { total: s.metrics.length, page: 1, limit: 50, items: s.metrics });
+  }
+  if (rest === "rules" && method === "GET") {
+    if (sid === "team-beta" && delayNextBetaRulesGet) {
+      delayNextBetaRulesGet = false;
+      await new Promise((r) => { releaseBetaRulesGet = r; });
+    }
+    return jsonResp(200, { ruleset: s.rules, revision: s.rev });
+  }
+  if (rest === "rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    putLog.push({ session: sid, rules: body.rules });
+    s.rev++;
+    s.rules = {
+      schema_version: 1,
+      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(s.rev * 100 + i).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: s.rules, revision: s.rev, prediction: emptyPrediction(s.rev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", reload: () => {}, assign: () => {} },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // Populate stale views from team-alpha before switching.
+  getOrCreate("labels-tbody").append(new FakeElement("tr"));
+  getOrCreate("am-expressibility-tbody").append(new FakeElement("tr"));
+  getOrCreate("alloy-output").textContent = "// stale alpha alloy";
+  getOrCreate("am-output").textContent = "[{\"stale\":\"alpha\"}]";
+  getOrCreate("summary-output").textContent = "# stale alpha summary";
+
+  const alphaRows = getOrCreate("metrics-tbody").children;
+  if (alphaRows.length !== 1) throw new Error("expected 1 alpha metric row before switch, got " + alphaRows.length);
+  const staleAlphaDropBtn = alphaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  if (!staleAlphaDropBtn) throw new Error("missing alpha Drop button");
+
+  // Delay GET /api/v1/sessions/team-beta/rules while switching to team-beta.
+  delayNextBetaRulesGet = true;
+  const selector = getOrCreate("session-selector");
+  selector.value = "team-beta";
+  selector.dispatch("change", { target: selector });
+
+  // Immediately after resetSessionContext (before any network response), stale views MUST be empty.
+  const metricsRowsImmediatelyAfterSwitch = getOrCreate("metrics-tbody").children.length;
+  const labelsRowsImmediatelyAfterSwitch = getOrCreate("labels-tbody").children.length;
+  const rulesRowsImmediatelyAfterSwitch = getOrCreate("rules-list").children.length;
+  const amExpRowsImmediatelyAfterSwitch = getOrCreate("am-expressibility-tbody").children.length;
+  const alloyOutputImmediatelyAfterSwitch = getOrCreate("alloy-output").textContent;
+  const amOutputImmediatelyAfterSwitch = getOrCreate("am-output").textContent;
+  const summaryOutputImmediatelyAfterSwitch = getOrCreate("summary-output").textContent;
+
+  for (let i = 0; i < 5; i++) await flush();
+  if (!releaseBetaRulesGet) throw new Error("expected delayed GET /team-beta/rules");
+
+  // Trigger stale Drop button, Clear Rules, AND Add Rule while team-beta rules are still loading.
+  staleAlphaDropBtn.dispatch("click");
+  getOrCreate("btn-clear-rules").dispatch("click");
+  getOrCreate("rule-kind").value = "drop_metric";
+  getOrCreate("rule-metric").value = "premature_metric";
+  getOrCreate("rule-match-type").value = "exact";
+  getOrCreate("add-rule-form").dispatch("submit", { preventDefault() {} });
+  for (let i = 0; i < 10; i++) await flush();
+
+  const putsWhileBetaLoading = putLog.length;
+  const toastWhileBetaLoading = getOrCreate("toast").textContent;
+
+  // Now resolve GET /team-beta/rules and allow team-beta's overview metrics to load.
+  releaseBetaRulesGet();
+  for (let i = 0; i < 20; i++) await flush();
+
+  const betaRows = getOrCreate("metrics-tbody").children;
+  if (betaRows.length !== 1) throw new Error("expected 1 beta metric row after load, got " + betaRows.length);
+  const dropBetaBtn = betaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropBetaBtn.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    metricsRowsImmediatelyAfterSwitch,
+    labelsRowsImmediatelyAfterSwitch,
+    rulesRowsImmediatelyAfterSwitch,
+    amExpRowsImmediatelyAfterSwitch,
+    alloyOutputImmediatelyAfterSwitch,
+    amOutputImmediatelyAfterSwitch,
+    summaryOutputImmediatelyAfterSwitch,
+    putsWhileBetaLoading,
+    toastWhileBetaLoading,
+    putLog,
+    finalBetaRules: sessionsData["team-beta"].rules.rules.map((r) => r.metric)
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node slow-rules guard harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		MetricsRowsImmediatelyAfterSwitch   int    `json:"metricsRowsImmediatelyAfterSwitch"`
+		LabelsRowsImmediatelyAfterSwitch    int    `json:"labelsRowsImmediatelyAfterSwitch"`
+		RulesRowsImmediatelyAfterSwitch     int    `json:"rulesRowsImmediatelyAfterSwitch"`
+		AMExpRowsImmediatelyAfterSwitch     int    `json:"amExpRowsImmediatelyAfterSwitch"`
+		AlloyOutputImmediatelyAfterSwitch   string `json:"alloyOutputImmediatelyAfterSwitch"`
+		AMOutputImmediatelyAfterSwitch      string `json:"amOutputImmediatelyAfterSwitch"`
+		SummaryOutputImmediatelyAfterSwitch string `json:"summaryOutputImmediatelyAfterSwitch"`
+		PutsWhileBetaLoading                int    `json:"putsWhileBetaLoading"`
+		ToastWhileBetaLoading               string `json:"toastWhileBetaLoading"`
+		PutLog                              []struct {
+			Session string       `json:"session"`
+			Rules   []rules.Rule `json:"rules"`
+		} `json:"putLog"`
+		FinalBetaRules []string `json:"finalBetaRules"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.MetricsRowsImmediatelyAfterSwitch != 0 {
+		t.Errorf("metrics-tbody children immediately after switch = %d, want 0", res.MetricsRowsImmediatelyAfterSwitch)
+	}
+	if res.LabelsRowsImmediatelyAfterSwitch != 0 {
+		t.Errorf("labels-tbody children immediately after switch = %d, want 0", res.LabelsRowsImmediatelyAfterSwitch)
+	}
+	if res.RulesRowsImmediatelyAfterSwitch != 0 {
+		t.Errorf("rules-list children immediately after switch = %d, want 0", res.RulesRowsImmediatelyAfterSwitch)
+	}
+	if res.AMExpRowsImmediatelyAfterSwitch != 0 {
+		t.Errorf("am-expressibility-tbody children immediately after switch = %d, want 0", res.AMExpRowsImmediatelyAfterSwitch)
+	}
+	if res.AlloyOutputImmediatelyAfterSwitch != "" || res.AMOutputImmediatelyAfterSwitch != "" || res.SummaryOutputImmediatelyAfterSwitch != "" {
+		t.Errorf("stale output panes not cleared on switch: alloy=%q am=%q summary=%q",
+			res.AlloyOutputImmediatelyAfterSwitch, res.AMOutputImmediatelyAfterSwitch, res.SummaryOutputImmediatelyAfterSwitch)
+	}
+	if res.PutsWhileBetaLoading != 0 {
+		t.Errorf("PUT requests sent while team-beta rules were still loading = %d, want 0 (putLog=%+v)", res.PutsWhileBetaLoading, res.PutLog)
+	}
+	if res.ToastWhileBetaLoading != "Session rules are still loading" {
+		t.Errorf("toast while loading = %q, want %q", res.ToastWhileBetaLoading, "Session rules are still loading")
+	}
+	wantBeta := []string{"beta_existing_metric", "beta_m1"}
+	if len(res.FinalBetaRules) != len(wantBeta) || res.FinalBetaRules[0] != wantBeta[0] || res.FinalBetaRules[1] != wantBeta[1] {
+		t.Errorf("final team-beta rules = %v, want %v (putLog=%+v)", res.FinalBetaRules, wantBeta, res.PutLog)
+	}
+}

@@ -422,7 +422,7 @@ func (s *Store) AuthenticateRequest(r *http.Request) (Principal, bool) {
 		}, true
 	case ScopeSession:
 		sess, exists := s.Get(entry.sessionID)
-		if !exists || sess.UID != entry.sessionUID || sess.IsExpired(now) {
+		if !exists || entry.sessionUID == "" || sess.UID != entry.sessionUID || sess.IsExpired(now) {
 			s.cookies.delete(entry.id)
 			return Principal{}, false
 		}
