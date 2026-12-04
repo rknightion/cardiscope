@@ -81,17 +81,39 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 
 	cssLinkRe := regexp.MustCompile(`href="/assets/app\.css\?v=([0-9a-f]{8})"`)
+	uplotCSSRe := regexp.MustCompile(`href="/assets/vendor/uplot\.min\.css\?v=([0-9a-f]{8})"`)
+	uplotJSRe := regexp.MustCompile(`src="/assets/vendor/uplot\.iife\.min\.js\?v=([0-9a-f]{8})"`)
+	chartsJSRe := regexp.MustCompile(`src="/assets/charts\.js\?v=([0-9a-f]{8})"`)
 	jsLinkRe := regexp.MustCompile(`src="/assets/app\.js\?v=([0-9a-f]{8})"`)
 	cssMatch := cssLinkRe.FindStringSubmatch(body)
+	uplotCSSMatch := uplotCSSRe.FindStringSubmatch(body)
+	uplotJSMatch := uplotJSRe.FindStringSubmatch(body)
+	chartsJSMatch := chartsJSRe.FindStringSubmatch(body)
 	jsMatch := jsLinkRe.FindStringSubmatch(body)
 	if len(cssMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/app.css?v=<8-hex> link")
 	}
+	if len(uplotCSSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/vendor/uplot.min.css?v=<8-hex> link")
+	}
+	if len(uplotJSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/vendor/uplot.iife.min.js?v=<8-hex> script tag")
+	}
+	if len(chartsJSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/charts.js?v=<8-hex> script tag")
+	}
 	if len(jsMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/app.js?v=<8-hex> script tag")
 	}
-	if cssMatch[1] != jsMatch[1] {
-		t.Errorf("CSS hash %q != JS hash %q", cssMatch[1], jsMatch[1])
+	for name, hVal := range map[string]string{
+		"uplot.min.css":     uplotCSSMatch[1],
+		"uplot.iife.min.js": uplotJSMatch[1],
+		"charts.js":         chartsJSMatch[1],
+		"app.js":            jsMatch[1],
+	} {
+		if cssMatch[1] != hVal {
+			t.Errorf("CSS hash %q != %s hash %q", cssMatch[1], name, hVal)
+		}
 	}
 
 	// Ensure strict CSP compliance: zero inline <style>, zero inline <script>, zero on*= handlers.
@@ -103,10 +125,22 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		t.Error("index HTML must not contain inline on*= event handler attributes")
 	}
 	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	allowedScripts := []string{
+		`src="/assets/vendor/uplot.iife.min.js?v=`,
+		`src="/assets/charts.js?v=`,
+		`src="/assets/app.js?v=`,
+	}
 	for _, m := range scriptTagRe.FindAllStringSubmatch(body, -1) {
 		attrs := m[1]
 		inner := strings.TrimSpace(m[2])
-		if !strings.Contains(attrs, `src="/assets/app.js?v=`) || inner != "" {
+		allowed := false
+		for _, prefix := range allowedScripts {
+			if strings.Contains(attrs, prefix) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed || inner != "" {
 			t.Errorf("index HTML contains non-external or inline <script> tag: attrs=%q inner=%q", attrs, inner)
 		}
 	}
@@ -291,7 +325,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -328,6 +363,8 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
         else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
         else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
         walk(ch);
@@ -493,18 +530,25 @@ function flush() {
 (async () => {
   for (let i = 0; i < 10; i++) await flush();
 
-  // 1. Overlapping clicks on two Drop buttons while first PUT is pending.
+  // 1. Overlapping clicks on two bulk Drop actions while first PUT is pending.
   const rows = byIdMap.get("metrics-tbody").children;
   if (rows.length !== 2) throw new Error("expected 2 rendered metric rows, got " + rows.length);
-  const dropAlpha = rows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  const dropBeta = rows[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  const cbAlpha = rows[0].querySelectorAll("input")[0];
+  const cbBeta = rows[1].querySelectorAll("input")[0];
+  const bulkDropBtn = byIdMap.get("btn-bulk-drop");
 
   let releaseFirstPut;
   nextPutGate = new Promise((r) => { releaseFirstPut = r; });
 
-  dropAlpha.dispatch("click");
+  cbAlpha.checked = true;
+  cbAlpha.dispatch("change");
+  bulkDropBtn.dispatch("click");
   await flush();
-  dropBeta.dispatch("click");
+  cbAlpha.checked = false;
+  cbAlpha.dispatch("change");
+  cbBeta.checked = true;
+  cbBeta.dispatch("change");
+  bulkDropBtn.dispatch("click");
   await flush();
 
   const putsWhileFirstPending = putHistory.length;
@@ -526,15 +570,20 @@ function flush() {
   const rulesAfterRecovery = serverRules.rules.slice();
 
   // 3. Empty label value emits ^$ and non-empty escapes RE2 metacharacters.
-  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Inspect");
+  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("a")[0];
   inspectAlpha.dispatch("click");
   for (let i = 0; i < 15; i++) await flush();
 
-  const drawerButtons = byIdMap.get("metric-drawer-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
-  if (drawerButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + drawerButtons.length);
+  const showValuesBtn = byIdMap.get("metric-detail-labels").querySelectorAll("button").find((b) => b.textContent === "Show values");
+  if (!showValuesBtn) throw new Error("expected Show values button on compact Metric Detail label row");
+  showValuesBtn.dispatch("click");
+  await flush();
 
-  drawerButtons[0].dispatch("click"); // value === ""
-  drawerButtons[1].dispatch("click"); // value === "prod.eu+1"
+  const detailButtons = byIdMap.get("metric-detail-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
+  if (detailButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + detailButtons.length);
+
+  detailButtons[0].dispatch("click"); // value === ""
+  detailButtons[1].dispatch("click"); // value === "prod.eu+1"
   for (let i = 0; i < 25; i++) await flush();
 
   process.stdout.write(JSON.stringify({
@@ -669,7 +718,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -1034,7 +1084,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -1071,6 +1122,7 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
         walk(ch);
       }
     };
@@ -1224,8 +1276,14 @@ function flush() {
   pollCallback(); // starts delayed GET /rules (rev 0)
   await flush();
 
-  const dropAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  dropAlpha.dispatch("click"); // PUT -> rev 1 + post-save refresh (pendingRuleEdits returns to 0)
+  function dropRow(rowIdx) {
+    const cb = byIdMap.get("metrics-tbody").children[rowIdx].querySelectorAll("input")[0];
+    cb.checked = true;
+    cb.dispatch("change");
+    byIdMap.get("btn-bulk-drop").dispatch("click");
+  }
+
+  dropRow(0); // PUT -> rev 1 + post-save refresh (pendingRuleEdits returns to 0)
   for (let i = 0; i < 20; i++) await flush();
 
   const revLabelAfterAlpha = byIdMap.get("rules-rev-label").textContent;
@@ -1237,8 +1295,7 @@ function flush() {
   const revLabelAfterStaleRev0 = byIdMap.get("rules-rev-label").textContent;
 
   // Next edit (Drop metric_beta) must still include metric_alpha.
-  const dropBeta = byIdMap.get("metrics-tbody").children[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  dropBeta.dispatch("click");
+  dropRow(1);
   for (let i = 0; i < 20; i++) await flush();
 
   const rulesAfterBeta = JSON.parse(JSON.stringify(serverRules));
@@ -1278,8 +1335,7 @@ function flush() {
   const revLabelAfterStaleRev2 = byIdMap.get("rules-rev-label").textContent;
 
   // Next edit (Drop metric_gamma) must preserve metric_external from rev 5.
-  const dropGamma = byIdMap.get("metrics-tbody").children[2].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  dropGamma.dispatch("click");
+  dropRow(2);
   for (let i = 0; i < 20; i++) await flush();
 
   process.stdout.write(JSON.stringify({
@@ -1380,7 +1436,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -1409,6 +1466,8 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
         else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
         walk(ch);
       }
@@ -1586,11 +1645,13 @@ function flush() {
   releaseAlphaRulesGet();
   for (let i = 0; i < 15; i++) await flush();
 
-  // Click Drop on beta_new_metric in team-beta.
+  // Drop beta_new_metric in team-beta via bulk selection.
   const betaRows = byIdMap.get("metrics-tbody").children;
   if (betaRows.length !== 1) throw new Error("expected 1 beta metric row, got " + betaRows.length);
-  const dropBeta = betaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  dropBeta.dispatch("click");
+  const betaCb = betaRows[0].querySelectorAll("input")[0];
+  betaCb.checked = true;
+  betaCb.dispatch("change");
+  byIdMap.get("btn-bulk-drop").dispatch("click");
   for (let i = 0; i < 20; i++) await flush();
 
   const betaRulesAfterDrop = sessionsData["team-beta"].rules.rules.map((r) => r.metric);
@@ -1603,9 +1664,17 @@ function flush() {
 
   delayNextAlphaPut = true;
   const alphaRows = byIdMap.get("metrics-tbody").children;
-  alphaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop").dispatch("click");
+  const alphaCb0 = alphaRows[0].querySelectorAll("input")[0];
+  const alphaCb1 = alphaRows[1].querySelectorAll("input")[0];
+  alphaCb0.checked = true;
+  alphaCb0.dispatch("change");
+  byIdMap.get("btn-bulk-drop").dispatch("click");
   await flush();
-  alphaRows[1].querySelectorAll("button").find((b) => b.textContent === "Drop").dispatch("click");
+  alphaCb0.checked = false;
+  alphaCb0.dispatch("change");
+  alphaCb1.checked = true;
+  alphaCb1.dispatch("change");
+  byIdMap.get("btn-bulk-drop").dispatch("click");
   await flush();
 
   selector.value = "team-beta";
@@ -1701,7 +1770,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -1730,6 +1800,7 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
         walk(ch);
       }
     };
@@ -1892,8 +1963,8 @@ function flush() {
 
   const alphaRows = getOrCreate("metrics-tbody").children;
   if (alphaRows.length !== 1) throw new Error("expected 1 alpha metric row before switch, got " + alphaRows.length);
-  const staleAlphaDropBtn = alphaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  if (!staleAlphaDropBtn) throw new Error("missing alpha Drop button");
+  const staleAlphaCb = alphaRows[0].querySelectorAll("input")[0];
+  if (!staleAlphaCb) throw new Error("missing alpha selection checkbox");
 
   // Delay GET /api/v1/sessions/team-beta/rules while switching to team-beta.
   delayNextBetaRulesGet = true;
@@ -1913,8 +1984,10 @@ function flush() {
   for (let i = 0; i < 5; i++) await flush();
   if (!releaseBetaRulesGet) throw new Error("expected delayed GET /team-beta/rules");
 
-  // Trigger stale Drop button, Clear Rules, AND Add Rule while team-beta rules are still loading.
-  staleAlphaDropBtn.dispatch("click");
+  // Trigger stale selection + Bulk Drop, Clear Rules, AND Add Rule while team-beta rules are still loading.
+  staleAlphaCb.checked = true;
+  staleAlphaCb.dispatch("change");
+  getOrCreate("btn-bulk-drop").dispatch("click");
   getOrCreate("btn-clear-rules").dispatch("click");
   getOrCreate("rule-kind").value = "drop_metric";
   getOrCreate("rule-metric").value = "premature_metric";
@@ -1931,8 +2004,11 @@ function flush() {
 
   const betaRows = getOrCreate("metrics-tbody").children;
   if (betaRows.length !== 1) throw new Error("expected 1 beta metric row after load, got " + betaRows.length);
-  const dropBetaBtn = betaRows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  dropBetaBtn.dispatch("click");
+  getOrCreate("btn-bulk-clear").dispatch("click");
+  const betaCb = betaRows[0].querySelectorAll("input")[0];
+  betaCb.checked = true;
+  betaCb.dispatch("change");
+  getOrCreate("btn-bulk-drop").dispatch("click");
   for (let i = 0; i < 20; i++) await flush();
 
   process.stdout.write(JSON.stringify({
@@ -2043,7 +2119,8 @@ class FakeElement {
     this.children = [];
     this.listeners = Object.create(null);
     this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); }
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
     };
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -2072,6 +2149,7 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
         walk(ch);
       }
     };
@@ -2230,8 +2308,8 @@ function flush() {
   if (typeof pollCallback !== "function") throw new Error("expected setInterval poll callback");
 
   const revBeforeRecreate = getOrCreate("rules-rev-label").textContent;
-  const staleOldDropBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  if (!staleOldDropBtn) throw new Error("missing initial Drop button");
+  const staleOldCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
+  if (!staleOldCb) throw new Error("missing initial row checkbox");
 
   // Scenario 1: Another admin deletes and recreates "team-alpha" with lower revision (1 < 5)
   // and different rules ([drop replacement_metric]), detected via loadSessions() on poll.
@@ -2256,7 +2334,9 @@ function flush() {
 
   // While replacement rules are still loading: stale DOM rows must be cleared and edits blocked.
   const metricsRowsWhileReloading = getOrCreate("metrics-tbody").children.length;
-  staleOldDropBtn.dispatch("click");
+  staleOldCb.checked = true;
+  staleOldCb.dispatch("change");
+  getOrCreate("btn-bulk-drop").dispatch("click");
   getOrCreate("btn-clear-rules").dispatch("click");
   for (let i = 0; i < 8; i++) await flush();
   const putsWhileReloading = putLog.length;
@@ -2268,10 +2348,13 @@ function flush() {
 
   const revAfterRecreate = getOrCreate("rules-rev-label").textContent;
 
-  // Click Drop on new_metric in the recreated session.
-  const dropNewBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  if (!dropNewBtn) throw new Error("missing Drop button for new_metric");
-  dropNewBtn.dispatch("click");
+  // Drop new_metric in the recreated session via bulk selection.
+  getOrCreate("btn-bulk-clear").dispatch("click");
+  const newCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
+  if (!newCb) throw new Error("missing checkbox for new_metric");
+  newCb.checked = true;
+  newCb.dispatch("change");
+  getOrCreate("btn-bulk-drop").dispatch("click");
   for (let i = 0; i < 20; i++) await flush();
 
   const incarnation2RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
@@ -2300,9 +2383,11 @@ function flush() {
   for (let i = 0; i < 25; i++) await flush();
 
   const revAfterSummaryRecreate = getOrCreate("rules-rev-label").textContent;
-  const dropThirdBtn = getOrCreate("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
-  if (!dropThirdBtn) throw new Error("missing Drop button for third_metric");
-  dropThirdBtn.dispatch("click");
+  const thirdCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
+  if (!thirdCb) throw new Error("missing checkbox for third_metric");
+  thirdCb.checked = true;
+  thirdCb.dispatch("change");
+  getOrCreate("btn-bulk-drop").dispatch("click");
   for (let i = 0; i < 20; i++) await flush();
 
   const incarnation3RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
@@ -3103,6 +3188,8 @@ func scanJSForCSPViolations(src string) []string {
 		{name: `<style`, re: regexp.MustCompile(`(?i)<style\b`)},
 		{name: `innerHTML`, re: regexp.MustCompile(`\binnerHTML\b`)},
 		{name: `outerHTML`, re: regexp.MustCompile(`\bouterHTML\b`)},
+		{name: `insertAdjacentHTML`, re: regexp.MustCompile(`\binsertAdjacentHTML\b`)},
+		{name: `document.write`, re: regexp.MustCompile(`\bdocument\.write\b`)},
 		{name: `eval(`, re: regexp.MustCompile(`\beval\s*\(`)},
 		{name: `new Function`, re: regexp.MustCompile(`\bnew\s+Function\b`)},
 	}
@@ -3128,6 +3215,8 @@ func TestVendoredJSStaticCSPAudit(t *testing.T) {
 			{"style_tag", `const s = "<STYLE>.x{}</STYLE>"`, `<style`},
 			{"innerHTML", `el.innerHTML = "<p>x</p>"`, `innerHTML`},
 			{"outerHTML", `el.outerHTML = "<p>x</p>"`, `outerHTML`},
+			{"insertAdjacentHTML", `el.insertAdjacentHTML("beforeend", "<p>x</p>")`, `insertAdjacentHTML`},
+			{"document_write", `document.write("<p>x</p>")`, `document.write`},
 			{"eval", `eval("1+1")`, `eval(`},
 			{"new_Function", `new Function("return 1")`, `new Function`},
 		}
@@ -3140,7 +3229,7 @@ func TestVendoredJSStaticCSPAudit(t *testing.T) {
 	})
 
 	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:8080"}))
-	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js"} {
+	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js", "/assets/app.js"} {
 		t.Run(route, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
@@ -3179,7 +3268,7 @@ const fs = require("fs");
 const vm = require("vm");
 const code = fs.readFileSync(0, "utf8");
 const win = {};
-const ctx = vm.createContext({ window: win, Object });
+const ctx = vm.createContext({ window: win, Object, Array, Number, String, Boolean, Math, Date, Map, Set, Error });
 vm.runInContext(code, ctx);
 if (!win.CardiscopeCharts || typeof win.CardiscopeCharts !== "object") {
   throw new Error("expected window.CardiscopeCharts object");
@@ -3191,4 +3280,2784 @@ if (!win.CardiscopeCharts || typeof win.CardiscopeCharts !== "object") {
 			t.Fatalf("charts.js vm execution failed: %v\n%s", err, string(out))
 		}
 	})
+}
+
+func TestChartsJSModuleAndMatrixFormatting(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for charts.js test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	chartsBody := mustReadEmbedded("assets/charts.js")
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(0, "utf8");
+
+let styleAttrWrites = 0;
+let uplotInstances = [];
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.className = "";
+    this.textContent = "";
+    this.clientWidth = 720;
+    this.children = [];
+    this.attrs = Object.create(null);
+    this.style = {};
+  }
+  setAttribute(k, v) {
+    if (String(k).toLowerCase() === "style") styleAttrWrites++;
+    this.attrs[k] = String(v);
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
+}
+
+class FakeUPlot {
+  constructor(opts, data, container) {
+    this.opts = opts;
+    this.data = data;
+    this.container = container;
+    this.destroyed = false;
+    this.scaleCalls = [];
+    this.sizeCalls = [];
+    this.seriesHidden = {};
+    this.select = { left: 0, width: 0, top: 0, height: 0 };
+    this.cursor = { idx: null };
+    uplotInstances.push(this);
+  }
+  posToVal(px, scale) {
+    return 1000 + Math.round(px);
+  }
+  setSelect(v) { this.select = v; }
+  setScale(k, bounds) { this.scaleCalls.push({ k, bounds }); }
+  setSize(sz) { this.sizeCalls.push(sz); }
+  setSeries(idx, cfg) { this.seriesHidden[idx] = cfg.show; }
+  destroy() { this.destroyed = true; }
+}
+
+const cssVars = {
+  "--t2o-accent": "#1d6a8a",
+  "--t2o-ok": "#2f7d4f",
+  "--t2o-warn": "#8f6410",
+  "--t2o-fail": "#a83a2e",
+  "--t2o-fg": "#192124",
+  "--t2o-fg-muted": "#59666b",
+  "--t2o-line": "#d9dfe2",
+  "--t2o-line-strong": "#bec5c9",
+  "--t2o-surface": "#f6fafb",
+  "--t2o-mono": "JetBrains Mono"
+};
+
+let resizeObserverDisconnects = 0;
+const win = {
+  uPlot: FakeUPlot,
+  getComputedStyle: () => ({
+    getPropertyValue: (k) => cssVars[k] || ""
+  }),
+  ResizeObserver: class {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() { resizeObserverDisconnects++; }
+  }
+};
+const doc = {
+  documentElement: new FakeEl("html"),
+  createElement: (tag) => new FakeEl(tag)
+};
+win.document = doc;
+
+vm.runInContext(code, vm.createContext({
+  window: win, document: doc,
+  Object, Array, Number, String, Boolean, Math, Date, Map, Set, Error, isFinite, parseFloat
+}));
+
+const C = win.CardiscopeCharts;
+if (!C || typeof C.formatPromMatrixToUPlot !== "function" || typeof C.renderTimeSeries !== "function") {
+  throw new Error("CardiscopeCharts missing required API methods");
+}
+
+const matrix = [
+  { metric: { route: "/v1/orders", method: "GET" }, values: [[1000, "10.5"], [1015, "NaN"], [1030, "20.5"]] },
+  { metric: { route: "/v1/checkout", method: "POST" }, values: [[1000, "5"], [1015, "+Inf"], [1045, "15"]] }
+];
+
+const formatted = C.formatPromMatrixToUPlot(matrix);
+const container = new FakeEl("div");
+let zoomEvent = null;
+const handle = C.renderTimeSeries(container, formatted, {
+  height: 240,
+  onZoom: (z) => { zoomEvent = z; }
+});
+
+// Trigger brush zoom via uPlot setSelect hook.
+const u0 = uplotInstances[0];
+u0.select = { left: 10, width: 30, top: 0, height: 200 };
+u0.opts.hooks.setSelect[0](u0);
+
+// Isolate series 1 (0-based series index 0 -> uPlot series index 1).
+handle.isolateSeries(0);
+
+// Toggle dark theme token and applyTheme.
+cssVars["--t2o-accent"] = "#66aecb";
+C.applyTheme();
+const recreatedAfterTheme = uplotInstances.length === 2 && u0.destroyed === true;
+const darkStroke = uplotInstances[1].opts.series[1].stroke;
+
+// Reset zoom & destroy.
+handle.resetZoom();
+C.destroy(handle);
+const destroyedCleanly = uplotInstances[1].destroyed === true;
+const disconnectsAfterDestroy = resizeObserverDisconnects;
+
+// 5-series isolation readout (index 4 >= 4) + auto-destroy existing container handle + short-span ticks.
+const matrix5 = [0, 1, 2, 3, 4].map((idx) => ({
+  metric: { route: "/v1/s" + idx },
+  values: [[1700000000, String(idx + 1)], [1700000030, String(idx + 10)]]
+}));
+const fmt5 = C.formatPromMatrixToUPlot(matrix5);
+const c2 = new FakeEl("div");
+const hFirst = C.renderTimeSeries(c2, fmt5, { height: 240 });
+const uFirst = uplotInstances[uplotInstances.length - 1];
+const hSecond = C.renderTimeSeries(c2, fmt5, { height: 240 });
+const autoDestroyedPrevious = uFirst.destroyed === true && resizeObserverDisconnects === disconnectsAfterDestroy + 1;
+
+const u5 = uplotInstances[uplotInstances.length - 1];
+hSecond.isolateSeries(4);
+u5.cursor = { idx: 1 };
+u5.opts.hooks.setCursor[0](u5);
+const isolatedIdx4Readout = hSecond.readoutEl.textContent;
+const shortSpanTicks = u5.opts.axes[0].values(u5, [1700000000, 1700000030, 1700000060, 1700000090]);
+C.destroy(hSecond);
+const disconnectsAfterSecondDestroy = resizeObserverDisconnects;
+
+process.stdout.write(JSON.stringify({
+  timestamps: formatted.data[0],
+  series0: formatted.data[1],
+  series1: formatted.data[2],
+  labels: formatted.series.map((s) => s.label),
+  stats0: formatted.series[0].stats,
+  stats1: formatted.series[1].stats,
+  zoomEvent,
+  isolatedHidden: u0.seriesHidden,
+  recreatedAfterTheme,
+  darkStroke,
+  destroyedCleanly,
+  disconnectsAfterDestroy,
+  autoDestroyedPrevious,
+  isolatedIdx4Readout,
+  shortSpanTicks,
+  disconnectsAfterSecondDestroy,
+  styleAttrWrites
+}));
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(chartsBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("charts.js harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		Timestamps []float64  `json:"timestamps"`
+		Series0    []*float64 `json:"series0"`
+		Series1    []*float64 `json:"series1"`
+		Labels     []string   `json:"labels"`
+		Stats0     struct {
+			Min    *float64 `json:"min"`
+			Avg    *float64 `json:"avg"`
+			Max    *float64 `json:"max"`
+			Latest *float64 `json:"latest"`
+		} `json:"stats0"`
+		Stats1 struct {
+			Min    *float64 `json:"min"`
+			Avg    *float64 `json:"avg"`
+			Max    *float64 `json:"max"`
+			Latest *float64 `json:"latest"`
+		} `json:"stats1"`
+		ZoomEvent *struct {
+			StartSec float64 `json:"startSec"`
+			EndSec   float64 `json:"endSec"`
+		} `json:"zoomEvent"`
+		IsolatedHidden                map[string]bool `json:"isolatedHidden"`
+		RecreatedAfterTheme           bool            `json:"recreatedAfterTheme"`
+		DarkStroke                    string          `json:"darkStroke"`
+		DestroyedCleanly              bool            `json:"destroyedCleanly"`
+		DisconnectsAfterDestroy       int             `json:"disconnectsAfterDestroy"`
+		AutoDestroyedPrevious         bool            `json:"autoDestroyedPrevious"`
+		IsolatedIdx4Readout           string          `json:"isolatedIdx4Readout"`
+		ShortSpanTicks                []string        `json:"shortSpanTicks"`
+		DisconnectsAfterSecondDestroy int             `json:"disconnectsAfterSecondDestroy"`
+		StyleAttrWrites               int             `json:"styleAttrWrites"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode charts.js harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.StyleAttrWrites != 0 {
+		t.Errorf("styleAttrWrites = %d, want 0", res.StyleAttrWrites)
+	}
+	wantTS := []float64{1000, 1015, 1030, 1045}
+	if len(res.Timestamps) != len(wantTS) {
+		t.Fatalf("timestamps = %v, want %v", res.Timestamps, wantTS)
+	}
+	for i := range wantTS {
+		if res.Timestamps[i] != wantTS[i] {
+			t.Errorf("timestamps[%d] = %v, want %v", i, res.Timestamps[i], wantTS[i])
+		}
+	}
+	if res.Series0[1] != nil || res.Series0[3] != nil {
+		t.Errorf("series0 gaps/NaN must be null, got %+v", res.Series0)
+	}
+	if res.Series1[1] != nil || res.Series1[2] != nil {
+		t.Errorf("series1 +Inf/missing must be null, got %+v", res.Series1)
+	}
+	if res.Stats0.Min == nil || *res.Stats0.Min != 10.5 || res.Stats0.Max == nil || *res.Stats0.Max != 20.5 || res.Stats0.Avg == nil || *res.Stats0.Avg != 15.5 || res.Stats0.Latest == nil || *res.Stats0.Latest != 20.5 {
+		t.Errorf("stats0 = %+v, want min=10.5 avg=15.5 max=20.5 latest=20.5", res.Stats0)
+	}
+	if res.ZoomEvent == nil || res.ZoomEvent.StartSec != 1010 || res.ZoomEvent.EndSec != 1040 {
+		t.Errorf("zoomEvent = %+v, want {1010, 1040}", res.ZoomEvent)
+	}
+	if res.IsolatedHidden["1"] != true || res.IsolatedHidden["2"] != false {
+		t.Errorf("isolatedHidden = %+v, want series 1 shown and series 2 hidden", res.IsolatedHidden)
+	}
+	if !res.RecreatedAfterTheme || res.DarkStroke != "#66aecb" {
+		t.Errorf("theme redraw failed: recreated=%v darkStroke=%q", res.RecreatedAfterTheme, res.DarkStroke)
+	}
+	if !res.DestroyedCleanly {
+		t.Error("destroy() did not destroy active uPlot instance")
+	}
+	if res.DisconnectsAfterDestroy != 1 {
+		t.Errorf("disconnectsAfterDestroy = %d, want 1", res.DisconnectsAfterDestroy)
+	}
+	if !res.AutoDestroyedPrevious {
+		t.Error("renderTimeSeries() did not auto-destroy previous active handle bound to same container")
+	}
+	if !strings.Contains(res.IsolatedIdx4Readout, `route="/v1/s4"`) || !strings.Contains(res.IsolatedIdx4Readout, "14.00") {
+		t.Errorf("isolated series index 4 readout = %q, want route=/v1/s4 and 14.00", res.IsolatedIdx4Readout)
+	}
+	if len(res.ShortSpanTicks) != 4 {
+		t.Fatalf("shortSpanTicks = %v, want 4 labels", res.ShortSpanTicks)
+	}
+	seenTicks := map[string]bool{}
+	for _, tk := range res.ShortSpanTicks {
+		if strings.Count(tk, ":") != 2 {
+			t.Errorf("short-span tick %q must include seconds (HH:MM:SS)", tk)
+		}
+		if seenTicks[tk] {
+			t.Errorf("short-span ticks contain duplicate label %q in %v", tk, res.ShortSpanTicks)
+		}
+		seenTicks[tk] = true
+	}
+	if res.DisconnectsAfterSecondDestroy != 3 {
+		t.Errorf("disconnectsAfterSecondDestroy = %d, want 3", res.DisconnectsAfterSecondDestroy)
+	}
+}
+
+func TestAppJSM12WorkbenchFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js M12 flow test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+let styleAttrWrites = 0;
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter((p) => p !== c) : [];
+        this.className = parts.join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) {
+      if (typeof ch === "string") out += ch;
+      else if (ch) out += ch.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    this.children = [];
+    this._ownText = v === null || v === undefined ? "" : String(v);
+  }
+  setAttribute(k, v) {
+    if (String(k).toLowerCase() === "style") styleAttrWrites++;
+    this.attrs[k] = String(v);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of list) fn(e);
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") {
+          this.children.push(this._ownText);
+          this._ownText = "";
+        }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._ownText = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel.startsWith(".") && ch.className.split(/\s+/).includes(sel.slice(1))) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        else if (sel === "input[data-select-metric]" && ch.tagName === "INPUT" && ch.getAttribute("data-select-metric") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("outcome-btn-")) {
+      node.className = "seg-btn";
+      node.setAttribute("data-outcome", id.replace("outcome-btn-", ""));
+    }
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("subtab-")) {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", id.replace("subtab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    if (id.startsWith("explore-mode-")) {
+      node.className = "explore-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("explore-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const outcomeBtns = ["all", "kept", "collapsed", "dropped"].map((o) => getOrCreate("outcome-btn-" + o));
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const subtabBtns = ["alloy", "adaptive", "summary"].map((t) => getOrCreate("subtab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const exploreModeBtns = ["before", "after"].map((m) => getOrCreate("explore-mode-" + m));
+
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".subtab-btn") return subtabBtns;
+    if (sel === ".seg-btn[data-outcome]") return outcomeBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    if (sel === ".explore-mode-btn") return exploreModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+const fetchLog = [];
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    { id: "r1", kind: "drop_metric", enabled: true, metric: "debug_events_total", match_type: "exact", comment: "Drop debug" },
+    { id: "r2", kind: "drop_metric_label", enabled: true, metric: "app_http_requests_total", match_type: "exact", label: "request_id", comment: "Drop req id" }
+  ]
+};
+let rulesRev = 2;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+const allMetrics = [
+  {
+    metric_id: 1, name: "app_http_requests_total", type: "counter", help: "HTTP requests", unit: "",
+    active_series: 1000, percent_of_total: 70.0, estimated_dpm: null, after_series: 100,
+    rule_outcome: "collapsed", affecting_rules: [{ id: "r2", order: 2, kind: "drop_metric_label", action: "collapsed" }],
+    has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 3, overflow_samples: 2
+  },
+  {
+    metric_id: 2, name: "http_request_duration_seconds", type: "histogram", help: "Latency", unit: "seconds",
+    active_series: 300, percent_of_total: 20.0, estimated_dpm: 1200.0, after_series: 300,
+    rule_outcome: "kept", affecting_rules: [],
+    has_native_histogram: true, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0
+  },
+  {
+    metric_id: 3, name: "debug_events_total", type: "counter", help: "Debug", unit: "",
+    active_series: 150, percent_of_total: 10.0, estimated_dpm: 600.0, after_series: 0,
+    rule_outcome: "dropped", affecting_rules: [{ id: "r1", order: 1, kind: "drop_metric", action: "dropped" }],
+    has_native_histogram: false, out_of_order_samples: 4, duplicate_timestamp_samples: 0, overflow_samples: 0
+  }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  const csrf = opts && opts.headers ? opts.headers["X-Cardiscope-CSRF"] : "";
+  fetchLog.push({ method, path, csrf, body: opts && opts.body ? String(opts.body) : "" });
+
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "session", session_id: "team-s1" });
+  }
+  if (path === "/api/v1/sessions/team-s1" && method === "PATCH") {
+    const b = JSON.parse(opts.body);
+    return jsonResp(200, { id: "team-s1", included_dpm: b.included_dpm, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 });
+  }
+  if (path === "/api/v1/sessions/team-s1/summary") {
+    return jsonResp(200, {
+      session: { id: "team-s1", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: true, cap_reason: "session_series_cap", captured_series: 1450, overflow_estimated_series: 42, metric_count: 3, estimated_dpm: null, out_of_order_samples: 4, duplicate_timestamp_samples: 3 },
+      prediction: {
+        rules_revision: rulesRev, before_series: 1450, dropped_series: 150, collapsed_series: 900, after_series: 400,
+        reduction_percent: 72.4, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 400,
+        am_projected_series: 400, am_projected_dpm: null, am_billable_series_equiv: 400,
+        dropped_by_rule: { r1: 150 }, collapsed_by_rule: { r2: 900 },
+        collision_warnings: [{ metric: "app_http_requests_total", dropped_labels: ["request_id"], series_count: 900 }]
+      },
+      history: {
+        enabled: true, storage_mode: "disk", configured_retention_seconds: 3600,
+        effective_retention_start_ms: Date.now() - 3600000, effective_retention_seconds: 3600,
+        disk_used_bytes: 1048576, disk_cap_bytes: 1073741824, disk_cap_evictions_total: 0,
+        truncated_by_disk_cap: false, degraded_disk_error: "", segment_count: 2
+      }
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/metrics?")) {
+    const qs = new URLSearchParams(path.split("?")[1]);
+    const outcome = qs.get("outcome") || "all";
+    const items = outcome === "all" ? allMetrics : allMetrics.filter((m) => m.rule_outcome === outcome);
+    return jsonResp(200, { total: items.length, page: 1, limit: 50, items });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/metrics/2?")) {
+    return jsonResp(200, {
+      metric: allMetrics[1],
+      labels: [{ label_id: 21, name: "route", distinct_values: 2, top_values: [{ value: "/v1/orders", series_count: 200 }] }]
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/labels?")) {
+    return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ label_id: 21, name: "route", distinct_values: 2, metric_count: 2 }] });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/labels/21?")) {
+    return jsonResp(200, {
+      label: { label_id: 21, name: "route", distinct_values: 2, metric_count: 2 },
+      top_values: [{ value: "/v1/orders", series_count: 200 }],
+      metrics: ["app_http_requests_total", "http_request_duration_seconds"]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  }
+  if (path === "/api/v1/sessions/team-s1/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    rulesRev++;
+    rulesState = body;
+    return jsonResp(200, {
+      ruleset: rulesState, revision: rulesRev,
+      prediction: { rules_revision: rulesRev, before_series: 1450, dropped_series: 450, collapsed_series: 900, after_series: 100, reduction_percent: 93.1, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 100, am_projected_series: 100, am_projected_dpm: null, am_billable_series_equiv: 100, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_range" && method === "POST") {
+    return jsonResp(200, {
+      status: "success",
+      data: {
+        resultType: "matrix",
+        result: [{ metric: { route: "/v1/orders" }, values: [[1700000000, "0.042"], [1700000060, "0.055"]] }]
+      },
+      warnings: ["collapsed series warning"]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_exemplars" && method === "POST") {
+    return jsonResp(200, {
+      status: "success",
+      data: [{ seriesLabels: { route: "/v1/orders" }, exemplars: [{ labels: { trace_id: "trace-abc-1" }, value: "0.042", timestamp: 1700000060 }] }]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/history/series" && method === "POST") {
+    return jsonResp(200, {
+      total: 1, page: 1, limit: 50, rules_revision: rulesRev, collapsed_series_count: 0, cap_reached: false, overflow_estimated_series: 0,
+      history: { enabled: true, storage_mode: "disk", configured_retention_seconds: 3600, effective_retention_start_ms: Date.now() - 3600000, effective_retention_seconds: 3600, disk_used_bytes: 1024, disk_cap_bytes: 1073741824, disk_cap_evictions_total: 0, truncated_by_disk_cap: false, degraded_disk_error: "", segment_count: 1 },
+      items: [{
+        labels: { __name__: "http_request_duration_seconds", route: "/v1/orders" },
+        active_in_catalogue: true, rule_outcome: "kept", last_timestamp_ms: Date.now() - 5000,
+        latest_histogram: { timestamp_ms: Date.now() - 5000, schema: 2, count: "120", sum: "41.400000000000006", buckets: [[3, "0.01", "0.02", "80"], [3, "0.02", "0.04", "40"]] },
+        buckets_truncated: true,
+        latest_exemplar: { labels: { trace_id: "trace-hist-1" }, value: "0.031", timestamp_ms: Date.now() - 5000 }
+      }]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/ingest/exposition" && method === "POST") {
+    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: 2 });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+let chartRenderCalls = 0;
+let chartDestroyCalls = 0;
+let nextIntervalId = 1;
+const clearedIntervals = [];
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => nextIntervalId++,
+  clearInterval: (id) => { clearedIntervals.push(id); },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: (res) => ({
+      data: [[1700000000, 1700000060], [0.042, 0.055]],
+      series: [{ label: '{route="/v1/orders"}', colorToken: "--t2o-accent", dashGlyph: "━", stats: { min: 0.042, avg: 0.0485, max: 0.055, latest: 0.055 } }]
+    }),
+    renderTimeSeries: () => { chartRenderCalls++; return { destroy() { chartDestroyCalls++; }, resetZoom() {}, isolateSeries() {} }; },
+    destroy: (h) => { if (h && typeof h.destroy === "function") h.destroy(); },
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Session-access scope hides Sessions tab, preserves Included DPM PATCH.
+  const sessionsTabHidden = getOrCreate("tab-sessions").hidden;
+  getOrCreate("included-dpm-input").value = "2.5";
+  getOrCreate("included-dpm-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+
+  // 2. Overview rows show affecting rules, anomaly badges, null DPM N/A, overflow banner,
+  // no per-row Drop buttons, and inline Keep only on dropped rows.
+  const overviewButtons = getOrCreate("metrics-tbody").querySelectorAll("button");
+  const overviewDropBtnCount = overviewButtons.filter((b) => b.textContent === "Drop").length;
+  const overviewKeepBtnCount = overviewButtons.filter((b) => b.textContent === "Keep").length;
+  const overviewText = getOrCreate("metrics-tbody").textContent;
+  const overflowHidden = getOrCreate("banner-overflow").hidden;
+
+  // 3. Outcome segmented filter sends ?outcome=collapsed.
+  getOrCreate("outcome-btn-collapsed").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const collapsedFetch = fetchLog.find((f) => f.path.includes("outcome=collapsed"));
+
+  // Switch back to all, tick select-all + a row checkbox -> bulk drop resets select-all.
+  getOrCreate("outcome-btn-all").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const selectAllEl = getOrCreate("metrics-select-all");
+  selectAllEl.checked = true;
+  const rowChecks = getOrCreate("metrics-tbody").querySelectorAll("input[data-select-metric]");
+  rowChecks[1].checked = true;
+  rowChecks[1].dispatch("change");
+  const bulkBarHidden = getOrCreate("metrics-selection-bar").hidden;
+  getOrCreate("btn-bulk-drop").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const selectAllResetAfterBulk = selectAllEl.checked === false;
+
+  // 4. Open native histogram full-page Metric Detail (#metric/2).
+  const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+  links[1].dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+  const metricDetailHidden = getOrCreate("view-metric").hidden;
+  const histBucketText = getOrCreate("metric-histogram-tbody").textContent;
+  const histExemplarText = getOrCreate("metric-exemplar-body").textContent;
+  const seriesTableText = getOrCreate("metric-series-tbody").textContent;
+
+  // Toggle After rules on Metric Detail.
+  getOrCreate("metric-mode-after").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterQueryCall = fetchLog.find((f) => f.path.includes("/prom/api/v1/query_range") && f.body.includes("rule_mode=after"));
+
+  // 5. Explore view query execution + auto-refresh teardown on tab switch.
+  getOrCreate("tab-explore").dispatch("click");
+  getOrCreate("explore-autorefresh").checked = true;
+  getOrCreate("explore-autorefresh").dispatch("change");
+  getOrCreate("explore-query-input").value = "rate(app_http_requests_total[5m])";
+  getOrCreate("btn-explore-run").dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+  const exploreExemplarsText = getOrCreate("explore-exemplars-tbody").textContent;
+  const exploreWarningsHidden = getOrCreate("explore-warnings").hidden;
+  const destroyCountBeforeLeaveExplore = chartDestroyCalls;
+  const clearedCountBeforeLeaveExplore = clearedIntervals.length;
+
+  // 6. Labels split-pane sort, no per-row Drop globally button, and inline detail.
+  getOrCreate("tab-labels").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const exploreDestroyedOnTabSwitch = chartDestroyCalls > destroyCountBeforeLeaveExplore;
+  const exploreIntervalClearedOnTabSwitch = clearedIntervals.length > clearedCountBeforeLeaveExplore;
+  const labelsDropGlobalBtnCount = getOrCreate("labels-tbody").querySelectorAll("button").filter((b) => b.textContent === "Drop globally").length;
+  getOrCreate("labels-sort").value = "metrics_desc";
+  getOrCreate("labels-sort").dispatch("change");
+  for (let i = 0; i < 15; i++) await flush();
+  const labelsSortFetch = fetchLog.find((f) => f.path.includes("/labels?") && f.path.includes("sort=metrics_desc"));
+  const labelDetailText = getOrCreate("label-detail-body").textContent;
+
+  // 7. Paste exposition reports dropped OOW samples.
+  getOrCreate("exposition-text").value = "test_metric 1 1000";
+  getOrCreate("exposition-form").dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+  const expositionFeedback = getOrCreate("exposition-feedback").textContent;
+
+  process.stdout.write(JSON.stringify({
+    sessionsTabHidden,
+    dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/sessions/team-s1" && f.csrf === "1"),
+    overviewDropBtnCount,
+    overviewKeepBtnCount,
+    overviewText,
+    overflowHidden,
+    hasCollapsedFetch: Boolean(collapsedFetch),
+    bulkBarHidden,
+    selectAllResetAfterBulk,
+    bulkDroppedMetric: rulesState.rules.some((r) => r.kind === "drop_metric" && r.metric === "http_request_duration_seconds"),
+    metricDetailHidden,
+    histBucketText,
+    histExemplarText,
+    seriesTableText,
+    hasAfterQueryWithCSRF: Boolean(afterQueryCall && afterQueryCall.csrf === "1"),
+    chartRenderCalls,
+    exploreExemplarsText,
+    exploreWarningsHidden,
+    exploreDestroyedOnTabSwitch,
+    exploreIntervalClearedOnTabSwitch,
+    labelsDropGlobalBtnCount,
+    hasLabelsSortFetch: Boolean(labelsSortFetch),
+    labelDetailText,
+    expositionFeedback,
+    styleAttrWrites
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("M12 workbench flow harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		SessionsTabHidden                 bool   `json:"sessionsTabHidden"`
+		DPMPatched                        bool   `json:"dpmPatched"`
+		OverviewDropBtnCount              int    `json:"overviewDropBtnCount"`
+		OverviewKeepBtnCount              int    `json:"overviewKeepBtnCount"`
+		OverviewText                      string `json:"overviewText"`
+		OverflowHidden                    bool   `json:"overflowHidden"`
+		HasCollapsedFetch                 bool   `json:"hasCollapsedFetch"`
+		BulkBarHidden                     bool   `json:"bulkBarHidden"`
+		SelectAllResetAfterBulk           bool   `json:"selectAllResetAfterBulk"`
+		BulkDroppedMetric                 bool   `json:"bulkDroppedMetric"`
+		MetricDetailHidden                bool   `json:"metricDetailHidden"`
+		HistBucketText                    string `json:"histBucketText"`
+		HistExemplarText                  string `json:"histExemplarText"`
+		SeriesTableText                   string `json:"seriesTableText"`
+		HasAfterQueryWithCSRF             bool   `json:"hasAfterQueryWithCSRF"`
+		ChartRenderCalls                  int    `json:"chartRenderCalls"`
+		ExploreExemplarsText              string `json:"exploreExemplarsText"`
+		ExploreWarningsHidden             bool   `json:"exploreWarningsHidden"`
+		ExploreDestroyedOnTabSwitch       bool   `json:"exploreDestroyedOnTabSwitch"`
+		ExploreIntervalClearedOnTabSwitch bool   `json:"exploreIntervalClearedOnTabSwitch"`
+		LabelsDropGlobalBtnCount          int    `json:"labelsDropGlobalBtnCount"`
+		HasLabelsSortFetch                bool   `json:"hasLabelsSortFetch"`
+		LabelDetailText                   string `json:"labelDetailText"`
+		ExpositionFeedback                string `json:"expositionFeedback"`
+		StyleAttrWrites                   int    `json:"styleAttrWrites"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode M12 harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.StyleAttrWrites != 0 {
+		t.Errorf("styleAttrWrites = %d, want 0", res.StyleAttrWrites)
+	}
+	if !res.SessionsTabHidden {
+		t.Error("session scope must hide Sessions tab")
+	}
+	if !res.DPMPatched {
+		t.Error("session scope must be able to PATCH included_dpm with CSRF header")
+	}
+	if res.OverviewDropBtnCount != 0 {
+		t.Errorf("overviewDropBtnCount = %d, want 0 (Overview uses checkboxes + bulk bar)", res.OverviewDropBtnCount)
+	}
+	if res.OverviewKeepBtnCount != 1 {
+		t.Errorf("overviewKeepBtnCount = %d, want 1 (inline Keep only on dropped row)", res.OverviewKeepBtnCount)
+	}
+	for _, tok := range []string{"by rule 2", "by rule 1", "COLLAPSED", "DROPPED", "N/A", "DUP:3", "OVF:2"} {
+		if !strings.Contains(res.OverviewText, tok) {
+			t.Errorf("Overview table text missing %q in %q", tok, res.OverviewText)
+		}
+	}
+	if res.OverflowHidden {
+		t.Error("overflow banner must be visible when cap_reached is true")
+	}
+	if !res.HasCollapsedFetch {
+		t.Error("outcome segmented control did not request ?outcome=collapsed")
+	}
+	if res.BulkBarHidden || !res.BulkDroppedMetric || !res.SelectAllResetAfterBulk {
+		t.Errorf("bulk selection failed: bulkBarHidden=%v bulkDroppedMetric=%v selectAllReset=%v", res.BulkBarHidden, res.BulkDroppedMetric, res.SelectAllResetAfterBulk)
+	}
+	if res.MetricDetailHidden {
+		t.Error("clicking metric link did not show full-page #view-metric")
+	}
+	if !strings.Contains(res.HistBucketText, "0.01") || !strings.Contains(res.HistBucketText, "80") {
+		t.Errorf("native histogram bucket table missing bucket data: %q", res.HistBucketText)
+	}
+	if !strings.Contains(res.HistExemplarText, "trace-hist-1") {
+		t.Errorf("native histogram exemplar missing trace_id: %q", res.HistExemplarText)
+	}
+	if !strings.Contains(res.SeriesTableText, "/v1/orders") || !strings.Contains(res.SeriesTableText, "sum=41.4") || strings.Contains(res.SeriesTableText, "41.400000000000006") {
+		t.Errorf("Metric Detail series table unexpected text (expected clean sum=41.4): %q", res.SeriesTableText)
+	}
+	if !res.HasAfterQueryWithCSRF {
+		t.Error("Metric Detail After rules toggle did not POST query_range with rule_mode=after and CSRF header")
+	}
+	if res.ChartRenderCalls < 2 {
+		t.Errorf("chartRenderCalls = %d, want >= 2 (Metric Detail + Explore)", res.ChartRenderCalls)
+	}
+	if !strings.Contains(res.ExploreExemplarsText, "trace-abc-1") {
+		t.Errorf("Explore exemplars table missing trace-abc-1: %q", res.ExploreExemplarsText)
+	}
+	if res.ExploreWarningsHidden {
+		t.Error("Explore warnings banner must be visible when query returns warnings")
+	}
+	if !res.ExploreDestroyedOnTabSwitch {
+		t.Error("leaving Explore tab did not destroy active Explore chart")
+	}
+	if !res.ExploreIntervalClearedOnTabSwitch {
+		t.Error("leaving Explore tab did not clear 15s auto-refresh interval")
+	}
+	if res.LabelsDropGlobalBtnCount != 0 {
+		t.Errorf("labelsDropGlobalBtnCount = %d, want 0 (Labels left table omits per-row Actions column)", res.LabelsDropGlobalBtnCount)
+	}
+	if !res.HasLabelsSortFetch {
+		t.Error("Labels sort control did not request sort=metrics_desc")
+	}
+	if !strings.Contains(res.LabelDetailText, "app_http_requests_total") {
+		t.Errorf("Labels split-pane detail missing affected metric: %q", res.LabelDetailText)
+	}
+	if !strings.Contains(res.ExpositionFeedback, "2") {
+		t.Errorf("Exposition ingest feedback missing dropped OOW sample count: %q", res.ExpositionFeedback)
+	}
+}
+
+func TestAppJSM12ReviewRegressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for M12 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() { e._stopped = true; } };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => { e._stopped = true; };
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === ".tab-btn" ? tabBtns : []),
+  addEventListener: () => {}
+};
+
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "rule-agg-1",
+      kind: "drop_metric_label",
+      enabled: false,
+      metric: "app_http_requests_total",
+      match_type: "exact",
+      label: "request_id",
+      aggregations: ["sum", "count"],
+      comment: "Original comment"
+    }
+  ]
+};
+let rulesRev = 1;
+let releaseExploreQuery = null;
+let labelDetailFetches = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { items: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 }] });
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ metric_id: 1, name: "app_http_requests_total", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }] });
+  }
+  if (path.startsWith("/api/v1/sessions/default/labels?")) {
+    return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ label_id: 7, name: "request_id", distinct_values: 2, metric_count: 1 }] });
+  }
+  if (path.startsWith("/api/v1/sessions/default/labels/7?")) {
+    labelDetailFetches++;
+    return jsonResp(200, {
+      label: { label_id: 7, name: "request_id", distinct_values: 2, metric_count: 1 },
+      top_values: [{ value: "req-1", series_count: 1 }],
+      metrics: ["app_http_requests_total"]
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    rulesState = JSON.parse(opts.body);
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] } });
+  }
+  if (path === "/api/v1/sessions/default/prom/api/v1/query_range" && method === "POST") {
+    return await new Promise((resolve) => {
+      releaseExploreQuery = () => resolve(jsonResp(200, {
+        status: "success",
+        data: { resultType: "matrix", result: [{ metric: { route: "/v1/a" }, values: [[1700000000, "1"], [1700000060, "2"]] }] }
+      }));
+    });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+let renderCalls = 0;
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[1700000000, 1700000060], [1, 2]], series: [{ label: "a", stats: { min: 1, avg: 1.5, max: 2, latest: 2 } }] }),
+    renderTimeSeries: () => { renderCalls++; return { destroy() {}, resetZoom() {}, isolateSeries() {} }; },
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. In-flight Explore query resolving AFTER leaving Explore must NOT mount a leaked chart.
+  getOrCreate("tab-explore").dispatch("click");
+  getOrCreate("explore-query-input").value = "app_http_requests_total";
+  getOrCreate("btn-explore-run").dispatch("click");
+  await flush();
+  getOrCreate("tab-overview").dispatch("click");
+  if (!releaseExploreQuery) throw new Error("expected pending Explore query_range");
+  releaseExploreQuery();
+  for (let i = 0; i < 15; i++) await flush();
+  const renderCallsAfterStaleExplore = renderCalls;
+
+  // 2. Edit existing disabled drop_metric_label rule preserves enabled=false and aggregations.
+  getOrCreate("tab-rules").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const editBtn = getOrCreate("rules-list").querySelectorAll("button").find((b) => b.textContent === "Edit");
+  if (!editBtn) throw new Error("missing Edit button on rule");
+  editBtn.dispatch("click");
+  getOrCreate("rule-comment").value = "Updated comment";
+  getOrCreate("add-rule-form").dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+  const editedRule = rulesState.rules[0];
+
+  // 3. Labels singular grammar and stopPropagation on label link click.
+  getOrCreate("tab-labels").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const labelMetaText = getOrCreate("label-detail-meta").textContent;
+  const fetchesBeforeLinkClick = labelDetailFetches;
+  const labelRow = getOrCreate("labels-tbody").querySelectorAll("tr")[0];
+  const labelLink = labelRow.querySelectorAll("a")[0];
+  const clickEv = labelLink.dispatch("click");
+  if (!clickEv._stopped) {
+    labelRow.dispatch("click", { target: labelLink });
+  }
+  for (let i = 0; i < 10; i++) await flush();
+  const fetchesDeltaOnLinkClick = labelDetailFetches - fetchesBeforeLinkClick;
+
+  process.stdout.write(JSON.stringify({
+    renderCallsAfterStaleExplore,
+    editedRule,
+    labelMetaText,
+    fetchesDeltaOnLinkClick
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("M12 review regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RenderCallsAfterStaleExplore int        `json:"renderCallsAfterStaleExplore"`
+		EditedRule                   rules.Rule `json:"editedRule"`
+		LabelMetaText                string     `json:"labelMetaText"`
+		FetchesDeltaOnLinkClick      int        `json:"fetchesDeltaOnLinkClick"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode M12 review regression output %q: %v", outBuf.String(), err)
+	}
+
+	if res.RenderCallsAfterStaleExplore != 0 {
+		t.Errorf("stale Explore response mounted chart after leaving view: renderCalls=%d, want 0", res.RenderCallsAfterStaleExplore)
+	}
+	if res.EditedRule.Enabled {
+		t.Error("editing disabled rule silently re-enabled it")
+	}
+	if got := strings.Join(res.EditedRule.Aggregations, ","); got != "sum,count" {
+		t.Errorf("editing drop_metric_label dropped aggregations: got %q, want sum,count", got)
+	}
+	if res.EditedRule.Comment != "Updated comment" {
+		t.Errorf("edited rule comment = %q, want Updated comment", res.EditedRule.Comment)
+	}
+	if !strings.Contains(res.LabelMetaText, "across 1 metric.") {
+		t.Errorf("label detail grammar = %q, want singular 'across 1 metric.'", res.LabelMetaText)
+	}
+	if res.FetchesDeltaOnLinkClick != 1 {
+		t.Errorf("label link click triggered %d fetches, want 1", res.FetchesDeltaOnLinkClick)
+	}
+}
+
+func TestAppJSM12CodexP2Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Codex P2 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel === "input[data-select-metric]" && ch.tagName === "INPUT" && ch.getAttribute("data-select-metric") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "00000000-0000-4000-8000-000000000001",
+      kind: "keep_metrics",
+      enabled: true,
+      metrics: ["metric_alpha"],
+      comment: "Existing allowlist"
+    }
+  ]
+};
+let rulesRev = 1;
+let releaseStaleSeriesSuccess = null;
+let releaseStaleSeriesError = null;
+let seriesCallNum = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 3, dropped_series: 0, collapsed_series: 0, after_series: 3,
+    reduction_percent: 0, before_billable_series_equiv: 3, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 3, am_projected_series: 3, am_projected_dpm: null,
+    am_billable_series_equiv: 3, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricsList = [
+  { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 3, name: "metric_gamma", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [
+        { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-04T20:01:00Z", expires_at: null, captured_series: 1, metric_count: 1 }
+      ]
+    });
+  }
+  if (path.endsWith("/summary")) {
+    const sid = path.includes("team-beta") ? "team-beta" : "default";
+    return jsonResp(200, {
+      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) {
+    return jsonResp(200, { total: metricsList.length, page: 1, limit: 50, items: metricsList });
+  }
+  if (path.includes("/metrics/1?")) {
+    return jsonResp(200, {
+      metric: metricsList[0],
+      labels: [{ label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "prod", series_count: 1 }, { value: "staging", series_count: 1 }] }]
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") {
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    rulesState = JSON.parse(opts.body);
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    seriesCallNum++;
+    const n = seriesCallNum;
+    if (n === 1) {
+      return await new Promise((resolve) => {
+        releaseStaleSeriesSuccess = () => resolve(jsonResp(200, {
+          total: 1, page: 1, limit: 50,
+          items: [{ labels: { __name__: "metric_alpha", env: "stale-before" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 1, last_timestamp_ms: Date.now() }]
+        }));
+      });
+    }
+    if (n === 2) {
+      return jsonResp(200, {
+        total: 1, page: 1, limit: 50,
+        items: [{ labels: { __name__: "metric_alpha", env: "after-winner" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 2, last_timestamp_ms: Date.now() }]
+      });
+    }
+    if (n === 3) {
+      return await new Promise((resolve) => {
+        releaseStaleSeriesError = () => resolve(jsonResp(500, { error: { code: "internal", message: "stale boom" } }));
+      });
+    }
+    return jsonResp(200, {
+      total: 1, page: 1, limit: 50,
+      items: [{ labels: { __name__: "metric_alpha", env: "filter-winner" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 3, last_timestamp_ms: Date.now() }]
+    });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Bulk Keep only selected when an enabled keep_metrics rule already exists must update it in place.
+  const checks = getOrCreate("metrics-tbody").querySelectorAll("input[data-select-metric]");
+  checks[1].checked = true;
+  checks[1].dispatch("change");
+  checks[2].checked = true;
+  checks[2].dispatch("change");
+  getOrCreate("btn-bulk-keep-only").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const rulesAfterBulkKeepOnly = JSON.parse(JSON.stringify(rulesState));
+
+  // 2. Superseded POST /history/series responses (both success and error) must be ignored.
+  const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+  links[0].dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  if (!releaseStaleSeriesSuccess) throw new Error("expected first history/series call to be pending");
+
+  // Trigger newer rule_mode=after call (n=2, resolves immediately with after-winner).
+  getOrCreate("metric-mode-after").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  // Release older call (n=1, stale-before) and verify it does NOT overwrite after-winner.
+  releaseStaleSeriesSuccess();
+  for (let i = 0; i < 10; i++) await flush();
+  const seriesTextAfterStaleSuccess = getOrCreate("metric-series-tbody").textContent;
+
+  // Now trigger filter call n=3 (pending error) followed by n=4 (fast filter-winner).
+  getOrCreate("metric-series-matcher").value = 'env="a"';
+  getOrCreate("metric-series-filter-form").dispatch("submit");
+  await flush();
+  if (!releaseStaleSeriesError) throw new Error("expected third history/series call to be pending");
+  getOrCreate("metric-series-matcher").value = 'env="b"';
+  getOrCreate("metric-series-filter-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+  releaseStaleSeriesError();
+  for (let i = 0; i < 10; i++) await flush();
+  const seriesTextAfterStaleError = getOrCreate("metric-series-tbody").textContent;
+
+  // Verify Metric Detail labels cell does NOT repeat "Most common values: " prefix.
+  const labelsCellText = getOrCreate("metric-detail-labels").textContent;
+
+  // 3. Switching session via sidebar selector while on Metric Detail leaves Metric Detail cleanly.
+  const selector = getOrCreate("session-selector");
+  selector.value = "team-beta";
+  selector.dispatch("change", { target: selector });
+  for (let i = 0; i < 15; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    rulesAfterBulkKeepOnly,
+    seriesTextAfterStaleSuccess,
+    seriesTextAfterStaleError,
+    labelsCellText,
+    viewMetricHiddenAfterSessionSwitch: getOrCreate("view-metric").hidden,
+    viewOverviewHiddenAfterSessionSwitch: getOrCreate("view-overview").hidden,
+    hashAfterSessionSwitch: windowObj.location.hash,
+    metricDetailTitleAfterSwitch: getOrCreate("metric-detail-title").textContent
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Codex P2 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RulesAfterBulkKeepOnly               rules.RuleSet `json:"rulesAfterBulkKeepOnly"`
+		SeriesTextAfterStaleSuccess          string        `json:"seriesTextAfterStaleSuccess"`
+		SeriesTextAfterStaleError            string        `json:"seriesTextAfterStaleError"`
+		LabelsCellText                       string        `json:"labelsCellText"`
+		ViewMetricHiddenAfterSessionSwitch   bool          `json:"viewMetricHiddenAfterSessionSwitch"`
+		ViewOverviewHiddenAfterSessionSwitch bool          `json:"viewOverviewHiddenAfterSessionSwitch"`
+		HashAfterSessionSwitch               string        `json:"hashAfterSessionSwitch"`
+		MetricDetailTitleAfterSwitch         string        `json:"metricDetailTitleAfterSwitch"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Codex P2 regression output %q: %v", outBuf.String(), err)
+	}
+
+	if _, err := rules.Compile(res.RulesAfterBulkKeepOnly); err != nil {
+		t.Errorf("ruleset after bulk Keep only selected failed rules.Compile: %v (rules=%+v)", err, res.RulesAfterBulkKeepOnly.Rules)
+	}
+	if len(res.RulesAfterBulkKeepOnly.Rules) != 1 {
+		t.Errorf("expected 1 keep_metrics rule updated in place, got %d: %+v", len(res.RulesAfterBulkKeepOnly.Rules), res.RulesAfterBulkKeepOnly.Rules)
+	} else {
+		r0 := res.RulesAfterBulkKeepOnly.Rules[0]
+		if r0.ID != "00000000-0000-4000-8000-000000000001" || r0.Comment != "Existing allowlist" || strings.Join(r0.Metrics, ",") != "metric_beta,metric_gamma" {
+			t.Errorf("updated keep_metrics rule = %+v, want preserved ID/comment and metrics [metric_beta metric_gamma]", r0)
+		}
+	}
+
+	if !strings.Contains(res.SeriesTextAfterStaleSuccess, "after-winner") || strings.Contains(res.SeriesTextAfterStaleSuccess, "stale-before") {
+		t.Errorf("stale history/series success overwrote newer table: %q", res.SeriesTextAfterStaleSuccess)
+	}
+	if !strings.Contains(res.SeriesTextAfterStaleError, "filter-winner") || strings.Contains(res.SeriesTextAfterStaleError, "stale boom") {
+		t.Errorf("stale history/series error overwrote newer table: %q", res.SeriesTextAfterStaleError)
+	}
+
+	if strings.Contains(res.LabelsCellText, "Most common values:") {
+		t.Errorf("Metric Detail labels row should not repeat 'Most common values:' prefix: %q", res.LabelsCellText)
+	}
+
+	if !res.ViewMetricHiddenAfterSessionSwitch || res.ViewOverviewHiddenAfterSessionSwitch {
+		t.Errorf("switching session while on Metric Detail did not return to Overview: viewMetricHidden=%v viewOverviewHidden=%v", res.ViewMetricHiddenAfterSessionSwitch, res.ViewOverviewHiddenAfterSessionSwitch)
+	}
+	if res.HashAfterSessionSwitch != "#overview" {
+		t.Errorf("hash after session switch from Metric Detail = %q, want #overview", res.HashAfterSessionSwitch)
+	}
+	if res.MetricDetailTitleAfterSwitch != "" {
+		t.Errorf("metric-detail-title not cleared on session switch: %q", res.MetricDetailTitleAfterSwitch)
+	}
+}
+
+func TestAppJSM12CodexP2Round2Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Codex P2 round 2 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "option" && ch.tagName === "OPTION") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === ".tab-btn" ? tabBtns : []),
+  addEventListener: () => {}
+};
+
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "00000000-0000-4000-8000-0000000000a1",
+      kind: "replace",
+      enabled: true,
+      source_labels: ["env", "region"],
+      separator: "",
+      regex: "(.*)",
+      target_label: "cleared_label",
+      replacement: "",
+      comment: "Original empty replace"
+    }
+  ]
+};
+let rulesRev = 1;
+let savedRulesRaw = "";
+let dryRunRulesRaw = "";
+const queryRangeLog = [];
+
+const metricsList = [
+  { metric_id: 1, name: "http_native_duration_seconds", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: true, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "http_classic_duration_seconds_bucket", type: "histogram", help: "", unit: "seconds", active_series: 24, percent_of_total: 25, estimated_dpm: null, after_series: 24, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 3, name: "http_classic_duration_seconds_sum", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 4, name: "http_classic_duration_seconds_count", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+const metricLabels = {
+  1: [{ label_id: 1, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 2 }, { value: "/b", series_count: 2 }] }],
+  2: [
+    { label_id: 2, name: "le", distinct_values: 6, top_values: [{ value: "0.1", series_count: 4 }] },
+    { label_id: 3, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 12 }, { value: "/b", series_count: 12 }] }
+  ],
+  3: [{ label_id: 4, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 2 }] }],
+  4: []
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 36, dropped_series: 0, collapsed_series: 0, after_series: 36,
+    reduction_percent: 0, before_billable_series_equiv: 36, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 36, am_projected_series: 36, am_projected_dpm: null,
+    am_billable_series_equiv: 36, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 36, overflow_estimated_series: 0, metric_count: 4, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 4, page: 1, limit: 50, items: metricsList });
+  const mMatch = path.match(/\/metrics\/(\d+)\?/);
+  if (mMatch) {
+    const id = Number(mMatch[1]);
+    return jsonResp(200, { metric: metricsList[id - 1], labels: metricLabels[id] });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    dryRunRulesRaw = String(opts.body || "");
+    return jsonResp(200, { valid: true, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    savedRulesRaw = String(opts.body || "");
+    rulesState = JSON.parse(savedRulesRaw);
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    const params = new URLSearchParams(String(opts.body || ""));
+    queryRangeLog.push(params.get("query") || "");
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Edit only the comment on a replace rule with explicit separator:"" and replacement:"".
+  getOrCreate("tab-rules").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const editBtn = getOrCreate("rules-list").querySelectorAll("button").find((b) => b.textContent === "Edit");
+  if (!editBtn) throw new Error("missing Edit button for replace rule");
+  editBtn.dispatch("click");
+  getOrCreate("rule-comment").value = "Edited comment only";
+  getOrCreate("btn-validate-rule").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("add-rule-form").dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 2. Open Metric Detail for native histogram, classic _bucket, classic _sum, and classic _count.
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const captured = {};
+  for (let idx = 0; idx < 4; idx++) {
+    const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+    queryRangeLog.length = 0;
+    links[idx].dispatch("click");
+    for (let i = 0; i < 15; i++) await flush();
+    captured[metricsList[idx].name] = {
+      queries: queryRangeLog.slice(),
+      title: getOrCreate("metric-chart-title").textContent
+    };
+    getOrCreate("btn-metric-back").dispatch("click");
+    for (let i = 0; i < 10; i++) await flush();
+  }
+
+  // Also check Explore examples for classic histogram components.
+  getOrCreate("tab-explore").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const exploreExamples = getOrCreate("explore-examples").querySelectorAll("option").map((o) => ({ label: o.textContent, value: o.value }));
+
+  process.stdout.write(JSON.stringify({
+    dryRunRulesRaw,
+    savedRulesRaw,
+    captured,
+    exploreExamples
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Codex P2 round 2 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		DryRunRulesRaw string `json:"dryRunRulesRaw"`
+		SavedRulesRaw  string `json:"savedRulesRaw"`
+		Captured       map[string]struct {
+			Queries []string `json:"queries"`
+			Title   string   `json:"title"`
+		} `json:"captured"`
+		ExploreExamples []struct {
+			Label string `json:"label"`
+			Value string `json:"value"`
+		} `json:"exploreExamples"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Codex P2 round 2 output %q: %v", outBuf.String(), err)
+	}
+
+	// Check 1: explicit empty separator and replacement preserved in both dry-run and saved payloads.
+	for _, rawCase := range []struct {
+		name string
+		raw  string
+	}{
+		{"dry_run", res.DryRunRulesRaw},
+		{"saved", res.SavedRulesRaw},
+	} {
+		var rs rules.RuleSet
+		if err := json.Unmarshal([]byte(rawCase.raw), &rs); err != nil {
+			t.Fatalf("%s decode ruleset: %v", rawCase.name, err)
+		}
+		if _, err := rules.Compile(rs); err != nil {
+			t.Errorf("%s rules.Compile failed: %v", rawCase.name, err)
+		}
+		if len(rs.Rules) != 1 {
+			t.Fatalf("%s expected 1 rule, got %d", rawCase.name, len(rs.Rules))
+		}
+		r0 := rs.Rules[0]
+		if r0.Separator == nil || *r0.Separator != "" {
+			t.Errorf("%s replace rule lost explicit empty separator: got %v, want pointer to empty string", rawCase.name, r0.Separator)
+		}
+		if r0.Replacement == nil || *r0.Replacement != "" {
+			t.Errorf("%s replace rule lost explicit empty replacement: got %v, want pointer to empty string", rawCase.name, r0.Replacement)
+		}
+	}
+
+	// Check 2: distinct valid PromQL queries for native histogram vs classic _bucket, _sum, _count.
+	nativeQ := res.Captured["http_native_duration_seconds"]
+	if len(nativeQ.Queries) < 1 || nativeQ.Queries[0] != "histogram_quantile(0.95, sum by (route) (rate(http_native_duration_seconds[5m])))" {
+		t.Errorf("native histogram primary query = %v, want histogram_quantile with sum by (route)", nativeQ.Queries)
+	}
+
+	bucketQ := res.Captured["http_classic_duration_seconds_bucket"]
+	if len(bucketQ.Queries) < 2 ||
+		bucketQ.Queries[0] != "histogram_quantile(0.95, sum by (le, route) (rate(http_classic_duration_seconds_bucket[5m])))" ||
+		bucketQ.Queries[1] != "histogram_quantile(0.95, sum by (le, route) (http_classic_duration_seconds_bucket))" {
+		t.Errorf("classic _bucket queries = %v, want sum by (le, route) in primary and fallback", bucketQ.Queries)
+	}
+
+	sumQ := res.Captured["http_classic_duration_seconds_sum"]
+	if len(sumQ.Queries) < 2 ||
+		sumQ.Queries[0] != "sum by (route) (rate(http_classic_duration_seconds_sum[5m]))" ||
+		sumQ.Queries[1] != "sum by (route) (http_classic_duration_seconds_sum)" ||
+		sumQ.Title != "Rate over time" {
+		t.Errorf("classic _sum queries/title = %+v, want counter rate query and 'Rate over time'", sumQ)
+	}
+
+	countQ := res.Captured["http_classic_duration_seconds_count"]
+	if len(countQ.Queries) < 2 ||
+		countQ.Queries[0] != "rate(http_classic_duration_seconds_count[5m])" ||
+		countQ.Queries[1] != "http_classic_duration_seconds_count" ||
+		countQ.Title != "Rate over time" {
+		t.Errorf("classic _count queries/title = %+v, want ungrouped counter rate/raw query and 'Rate over time'", countQ)
+	}
+
+	// Verify Explore examples also keep le on classic _bucket and use rate() on classic _sum/_count.
+	exByLabel := map[string]string{}
+	for _, ex := range res.ExploreExamples {
+		exByLabel[ex.Label] = ex.Value
+	}
+	if got := exByLabel["p95 http_classic_duration_seconds_bucket"]; got != "histogram_quantile(0.95, sum by (le) (rate(http_classic_duration_seconds_bucket[5m])))" {
+		t.Errorf("Explore example for classic _bucket = %q, want sum by (le)", got)
+	}
+	if got := exByLabel["rate http_classic_duration_seconds_sum"]; got != "rate(http_classic_duration_seconds_sum[5m])" {
+		t.Errorf("Explore example for classic _sum = %q, want rate(...[5m])", got)
+	}
+	if got := exByLabel["rate http_classic_duration_seconds_count"]; got != "rate(http_classic_duration_seconds_count[5m])" {
+		t.Errorf("Explore example for classic _count = %q, want rate(...[5m])", got)
+	}
+}
+
+func TestAppJSM12DecisionD5Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Decision D5 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === ".tab-btn" ? tabBtns : []),
+  addEventListener: () => {}
+};
+
+let rulesState = { schema_version: 1, rules: [] };
+let rulesRev = 0;
+let dryRunRules = null;
+let savedRules = null;
+let exploreQueryRangeFetches = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 6, dropped_series: 0, collapsed_series: 0, after_series: 6,
+    reduction_percent: 0, before_billable_series_equiv: 6, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 6, am_projected_series: 6, am_projected_dpm: null,
+    am_billable_series_equiv: 6, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricObj = {
+  metric_id: 1, name: "app_http_requests_total", type: "counter", help: "", unit: "",
+  active_series: 6, percent_of_total: 100, estimated_dpm: null, after_series: 6,
+  rule_outcome: "kept", affecting_rules: [], has_native_histogram: false,
+  out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0
+};
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 6, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 1, page: 1, limit: 50, items: [metricObj] });
+  if (path.includes("/metrics/1?")) {
+    return jsonResp(200, {
+      metric: metricObj,
+      labels: [
+        { label_id: 1, name: "request_id", distinct_values: 6, top_values: [{ value: "req-1", series_count: 1 }, { value: "req-2", series_count: 1 }] },
+        { label_id: 2, name: "route", distinct_values: 2, top_values: [{ value: "/v1/orders", series_count: 3 }, { value: "/v1/checkout", series_count: 3 }] }
+      ]
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    dryRunRules = JSON.parse(opts.body);
+    return jsonResp(200, { valid: true, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    savedRules = JSON.parse(opts.body);
+    rulesState = savedRules;
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    const body = String(opts.body || "");
+    if (body.includes("explore_test_metric")) exploreQueryRangeFetches++;
+    return jsonResp(200, {
+      status: "success",
+      data: {
+        resultType: "matrix",
+        result: [
+          { metric: { route: "/v1/orders" }, values: [[1700000000, "1"], [1700000060, "2"]] },
+          { metric: { route: "/v1/checkout" }, values: [[1700000000, "3"], [1700000060, "4"]] }
+        ]
+      }
+    });
+  }
+  if (path.endsWith("/prom/api/v1/query_exemplars") && method === "POST") {
+    return jsonResp(200, { status: "success", data: [] });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const exploreHandles = [];
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: (res) => ({
+      data: [[1700000000, 1700000060], [1, 2], [3, 4]],
+      series: res.map((r, i) => ({
+        index: i,
+        label: '{route="' + r.metric.route + '"}',
+        swatchClass: "series-swatch-" + i,
+        dashGlyph: "━",
+        stats: { min: 1, avg: 2, max: 3, latest: 2 }
+      }))
+    }),
+    renderTimeSeries: (container, _fmt, opts) => {
+      const h = {
+        id: exploreHandles.length + 1,
+        containerId: container.id,
+        destroyed: false,
+        isolatedCalls: [],
+        initialBounds: opts && opts.initialBounds ? opts.initialBounds : null,
+        isolateSeries(idx) { this.isolatedCalls.push(idx); return idx; },
+        resetZoom() {},
+        destroy() { this.destroyed = true; }
+      };
+      if (container.id === "explore-chart-container") exploreHandles.push(h);
+      return h;
+    },
+    destroy: (h) => { if (h && typeof h.destroy === "function") h.destroy(); },
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Metric Detail: untick request_id -> Show values -> Hide values -> Dry run & Keep only ticked labels.
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  let labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCb = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id");
+  reqCb.checked = false;
+  reqCb.dispatch("change");
+
+  const showBtn = getOrCreate("metric-detail-labels").querySelectorAll("button").find((b) => b.textContent === "Show values");
+  if (!showBtn) throw new Error("missing Show values button");
+  showBtn.dispatch("click");
+  await flush();
+
+  labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCheckedAfterShow = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id").checked;
+  const routeCheckedAfterShow = labelChecks.find((c) => c.getAttribute("data-keep-label") === "route").checked;
+
+  const hideBtn = getOrCreate("metric-detail-labels").querySelectorAll("button").find((b) => b.textContent === "Hide values");
+  if (!hideBtn) throw new Error("missing Hide values button");
+  hideBtn.dispatch("click");
+  await flush();
+
+  labelChecks = getOrCreate("metric-detail-labels").querySelectorAll("input[data-keep-label]");
+  const reqCheckedAfterHide = labelChecks.find((c) => c.getAttribute("data-keep-label") === "request_id").checked;
+
+  getOrCreate("btn-metric-labels-dryrun").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("btn-keep-selected-labels").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 2. Explore: run query with auto-refresh OFF -> switch to Overview -> switch back to Explore -> isolate stats row.
+  getOrCreate("tab-explore").dispatch("click");
+  getOrCreate("explore-autorefresh").checked = false;
+  getOrCreate("explore-query-input").value = "rate(explore_test_metric[5m])";
+  getOrCreate("btn-explore-run").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const fetchesBeforeTabRoundTrip = exploreQueryRangeFetches;
+
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const firstHandleDestroyed = exploreHandles[0] ? exploreHandles[0].destroyed : false;
+
+  getOrCreate("tab-explore").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const fetchesAfterTabRoundTrip = exploreQueryRangeFetches;
+
+  const statsRows = getOrCreate("explore-stats-tbody").querySelectorAll("tr");
+  if (statsRows[0]) statsRows[0].dispatch("click");
+
+  process.stdout.write(JSON.stringify({
+    reqCheckedAfterShow,
+    routeCheckedAfterShow,
+    reqCheckedAfterHide,
+    dryRunLabels: dryRunRules ? dryRunRules.rules.map((r) => r.label) : [],
+    savedLabels: savedRules ? savedRules.rules.map((r) => r.label) : [],
+    exploreHandleCount: exploreHandles.length,
+    firstHandleDestroyed,
+    secondHandleDestroyed: exploreHandles[1] ? exploreHandles[1].destroyed : true,
+    firstHandleIsolations: exploreHandles[0] ? exploreHandles[0].isolatedCalls : [],
+    secondHandleIsolations: exploreHandles[1] ? exploreHandles[1].isolatedCalls : [],
+    fetchesBeforeTabRoundTrip,
+    fetchesAfterTabRoundTrip
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Decision D5 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		ReqCheckedAfterShow       bool     `json:"reqCheckedAfterShow"`
+		RouteCheckedAfterShow     bool     `json:"routeCheckedAfterShow"`
+		ReqCheckedAfterHide       bool     `json:"reqCheckedAfterHide"`
+		DryRunLabels              []string `json:"dryRunLabels"`
+		SavedLabels               []string `json:"savedLabels"`
+		ExploreHandleCount        int      `json:"exploreHandleCount"`
+		FirstHandleDestroyed      bool     `json:"firstHandleDestroyed"`
+		SecondHandleDestroyed     bool     `json:"secondHandleDestroyed"`
+		FirstHandleIsolations     []int    `json:"firstHandleIsolations"`
+		SecondHandleIsolations    []int    `json:"secondHandleIsolations"`
+		FetchesBeforeTabRoundTrip int      `json:"fetchesBeforeTabRoundTrip"`
+		FetchesAfterTabRoundTrip  int      `json:"fetchesAfterTabRoundTrip"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Decision D5 output %q: %v", outBuf.String(), err)
+	}
+
+	if res.ReqCheckedAfterShow || !res.RouteCheckedAfterShow || res.ReqCheckedAfterHide {
+		t.Errorf("label checkbox state lost across Show/Hide values: reqAfterShow=%v routeAfterShow=%v reqAfterHide=%v",
+			res.ReqCheckedAfterShow, res.RouteCheckedAfterShow, res.ReqCheckedAfterHide)
+	}
+	if strings.Join(res.DryRunLabels, ",") != "request_id" {
+		t.Errorf("dryRunLabels = %v, want [request_id]", res.DryRunLabels)
+	}
+	if strings.Join(res.SavedLabels, ",") != "request_id" {
+		t.Errorf("savedLabels = %v, want [request_id]", res.SavedLabels)
+	}
+	if !res.FirstHandleDestroyed {
+		t.Error("expected first Explore handle to be destroyed when leaving Explore tab")
+	}
+	if res.ExploreHandleCount != 2 || res.SecondHandleDestroyed {
+		t.Errorf("expected fresh Explore chart handle restored on return: count=%d secondDestroyed=%v", res.ExploreHandleCount, res.SecondHandleDestroyed)
+	}
+	if len(res.SecondHandleIsolations) != 1 || res.SecondHandleIsolations[0] != 0 || len(res.FirstHandleIsolations) != 0 {
+		t.Errorf("stats row isolation did not bind to restored Explore handle: first=%v second=%v", res.FirstHandleIsolations, res.SecondHandleIsolations)
+	}
+	if res.FetchesAfterTabRoundTrip != res.FetchesBeforeTabRoundTrip {
+		t.Errorf("restoring cached Explore chart triggered extra query_range fetch: before=%d after=%d", res.FetchesBeforeTabRoundTrip, res.FetchesAfterTabRoundTrip)
+	}
+}
+
+func TestAppJSM12DecisionD7OpenMetricDetail(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Decision D7 test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let rulesPutCount = 0;
+let rulesValidateCount = 0;
+let metricAActiveSeries = 10;
+let deferNextMetricA = false;
+let releaseMetricA = null;
+let releaseMetricB = null;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 15, dropped_series: 0, collapsed_series: 0, after_series: 15,
+    reduction_percent: 0, before_billable_series_equiv: 15, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 15, am_projected_series: 15, am_projected_dpm: null,
+    am_billable_series_equiv: 15, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricsItems = [
+  { metric_id: 1, name: "metric_alpha", type: "counter", help: "Alpha metric", unit: "", active_series: 10, percent_of_total: 66.7, estimated_dpm: null, after_series: 10, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "metric_beta", type: "counter", help: "Beta metric", unit: "", active_series: 5, percent_of_total: 33.3, estimated_dpm: null, after_series: 5, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 15, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(0)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 2, page: 1, limit: 50, items: metricsItems });
+  if (path.includes("/metrics/1?")) {
+    const buildA = () => jsonResp(200, {
+      metric: Object.assign({}, metricsItems[0], { active_series: metricAActiveSeries, after_series: metricAActiveSeries }),
+      labels: [{ label_id: 10, name: "alpha_lbl", distinct_values: 2, top_values: [{ value: "v1", series_count: 5 }, { value: "v2", series_count: 5 }] }]
+    });
+    if (deferNextMetricA) {
+      deferNextMetricA = false;
+      return await new Promise((resolve) => { releaseMetricA = () => resolve(buildA()); });
+    }
+    return buildA();
+  }
+  if (path.includes("/metrics/2?")) {
+    return await new Promise((resolve) => {
+      releaseMetricB = () => resolve(jsonResp(404, { error: { code: "not_found", message: "metric not found" } }));
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path.endsWith("/rules") && method === "PUT") {
+    rulesPutCount++;
+    return jsonResp(200, { ruleset: JSON.parse(opts.body), revision: rulesPutCount, prediction: emptyPred(rulesPutCount) });
+  }
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    rulesValidateCount++;
+    return jsonResp(200, { valid: true, prediction: emptyPred(0) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const winListeners = Object.create(null);
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: (ev, fn) => {
+    if (!winListeners[ev]) winListeners[ev] = [];
+    winListeners[ev].push(fn);
+  },
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+function snapshotBtns() {
+  return {
+    toggleDrop: getOrCreate("btn-metric-toggle-drop").disabled,
+    dropTopLabel: getOrCreate("btn-metric-drop-top-label").disabled,
+    keepLabels: getOrCreate("btn-keep-selected-labels").disabled,
+    dryrunLabels: getOrCreate("btn-metric-labels-dryrun").disabled,
+    explore: getOrCreate("btn-metric-explore").disabled
+  };
+}
+function clickAllActionBtns() {
+  getOrCreate("btn-metric-toggle-drop").dispatch("click");
+  getOrCreate("btn-metric-drop-top-label").dispatch("click");
+  getOrCreate("btn-keep-selected-labels").dispatch("click");
+  getOrCreate("btn-metric-labels-dryrun").dispatch("click");
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Open metric A (succeeds).
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterOpenA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+
+  // 2. Return to overview, then start opening metric B (deferred fetch).
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("metrics-tbody").querySelectorAll("a")[1].dispatch("click");
+  await flush();
+  if (!releaseMetricB) throw new Error("expected metric B fetch to be pending");
+
+  const whileBInFlight = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+  clickAllActionBtns();
+  for (let i = 0; i < 10; i++) await flush();
+  const mutationsWhileBInFlight = { puts: rulesPutCount, validates: rulesValidateCount };
+
+  // 3. Reject B with 404.
+  releaseMetricB();
+  for (let i = 0; i < 15; i++) await flush();
+  const afterBFailed = {
+    title: getOrCreate("metric-detail-title").textContent,
+    crumb: getOrCreate("metric-detail-crumb").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+  clickAllActionBtns();
+  for (let i = 0; i < 10; i++) await flush();
+  const mutationsAfterBFailed = { puts: rulesPutCount, validates: rulesValidateCount };
+
+  // 4. Open metric A again -> succeeds, then trigger same-metric refresh with deferred fetch.
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("metrics-tbody").querySelectorAll("a")[0].dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterReopenA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    btns: snapshotBtns()
+  };
+
+  metricAActiveSeries = 25;
+  deferNextMetricA = true;
+  windowObj.location.hash = "#metric/1";
+  for (const fn of (winListeners["hashchange"] || [])) fn();
+  await flush();
+  if (!releaseMetricA) throw new Error("expected deferred refresh of metric A");
+
+  const whileRefreshingSameA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    labelsText: getOrCreate("metric-detail-labels").textContent,
+    btns: snapshotBtns()
+  };
+
+  releaseMetricA();
+  for (let i = 0; i < 15; i++) await flush();
+  const afterRefreshSameA = {
+    title: getOrCreate("metric-detail-title").textContent,
+    statActive: getOrCreate("md-stat-active").textContent,
+    btns: snapshotBtns()
+  };
+
+  process.stdout.write(JSON.stringify({
+    afterOpenA,
+    whileBInFlight,
+    mutationsWhileBInFlight,
+    afterBFailed,
+    mutationsAfterBFailed,
+    afterReopenA,
+    whileRefreshingSameA,
+    afterRefreshSameA
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Decision D7 harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	type btnSnap struct {
+		ToggleDrop   bool `json:"toggleDrop"`
+		DropTopLabel bool `json:"dropTopLabel"`
+		KeepLabels   bool `json:"keepLabels"`
+		DryrunLabels bool `json:"dryrunLabels"`
+		Explore      bool `json:"explore"`
+	}
+	var res struct {
+		AfterOpenA struct {
+			Title      string  `json:"title"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterOpenA"`
+		WhileBInFlight struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"whileBInFlight"`
+		MutationsWhileBInFlight struct {
+			Puts      int `json:"puts"`
+			Validates int `json:"validates"`
+		} `json:"mutationsWhileBInFlight"`
+		AfterBFailed struct {
+			Title      string  `json:"title"`
+			Crumb      string  `json:"crumb"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterBFailed"`
+		MutationsAfterBFailed struct {
+			Puts      int `json:"puts"`
+			Validates int `json:"validates"`
+		} `json:"mutationsAfterBFailed"`
+		AfterReopenA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterReopenA"`
+		WhileRefreshingSameA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			LabelsText string  `json:"labelsText"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"whileRefreshingSameA"`
+		AfterRefreshSameA struct {
+			Title      string  `json:"title"`
+			StatActive string  `json:"statActive"`
+			Btns       btnSnap `json:"btns"`
+		} `json:"afterRefreshSameA"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Decision D7 output %q: %v", outBuf.String(), err)
+	}
+
+	if res.AfterOpenA.Title != "metric_alpha" || !strings.Contains(res.AfterOpenA.LabelsText, "alpha_lbl") {
+		t.Errorf("afterOpenA unexpected: %+v", res.AfterOpenA)
+	}
+	if res.AfterOpenA.Btns.ToggleDrop || res.AfterOpenA.Btns.DropTopLabel || res.AfterOpenA.Btns.KeepLabels || res.AfterOpenA.Btns.DryrunLabels {
+		t.Errorf("afterOpenA buttons should be enabled, got %+v", res.AfterOpenA.Btns)
+	}
+
+	// Step 2: while B is in flight, A's content must be cleared and action buttons disabled.
+	if strings.Contains(res.WhileBInFlight.Title, "metric_alpha") || strings.Contains(res.WhileBInFlight.LabelsText, "alpha_lbl") {
+		t.Errorf("whileBInFlight still showed stale metric A content: %+v", res.WhileBInFlight)
+	}
+	if !res.WhileBInFlight.Btns.ToggleDrop || !res.WhileBInFlight.Btns.DropTopLabel || !res.WhileBInFlight.Btns.KeepLabels || !res.WhileBInFlight.Btns.DryrunLabels || !res.WhileBInFlight.Btns.Explore {
+		t.Errorf("whileBInFlight action buttons must be disabled, got %+v", res.WhileBInFlight.Btns)
+	}
+	if res.MutationsWhileBInFlight.Puts != 0 || res.MutationsWhileBInFlight.Validates != 0 {
+		t.Errorf("clicking disabled buttons while B in flight fired mutations: %+v", res.MutationsWhileBInFlight)
+	}
+
+	// Step 3: after B fails 404, stale A must NOT be shown, in-place error must be shown, buttons stay disabled.
+	if res.AfterBFailed.Title != "Metric unavailable" || strings.Contains(res.AfterBFailed.LabelsText, "alpha_lbl") {
+		t.Errorf("afterBFailed did not show unavailable state without stale A: %+v", res.AfterBFailed)
+	}
+	if !strings.Contains(res.AfterBFailed.LabelsText, "metric not found") && !strings.Contains(res.AfterBFailed.Crumb, "metric not found") {
+		t.Errorf("afterBFailed missing in-place error message: %+v", res.AfterBFailed)
+	}
+	if !res.AfterBFailed.Btns.ToggleDrop || !res.AfterBFailed.Btns.DropTopLabel || !res.AfterBFailed.Btns.KeepLabels || !res.AfterBFailed.Btns.DryrunLabels || !res.AfterBFailed.Btns.Explore {
+		t.Errorf("afterBFailed action buttons must remain disabled, got %+v", res.AfterBFailed.Btns)
+	}
+	if res.MutationsAfterBFailed.Puts != 0 || res.MutationsAfterBFailed.Validates != 0 {
+		t.Errorf("clicking buttons after B failed fired mutations: %+v", res.MutationsAfterBFailed)
+	}
+
+	// Step 4: reopen A -> buttons re-enabled; same-metric refresh does NOT flash empty.
+	if res.AfterReopenA.Title != "metric_alpha" || res.AfterReopenA.Btns.ToggleDrop || res.AfterReopenA.Btns.KeepLabels || res.AfterReopenA.Btns.DryrunLabels {
+		t.Errorf("afterReopenA did not re-enable cleanly: %+v", res.AfterReopenA)
+	}
+	if res.WhileRefreshingSameA.Title != "metric_alpha" || res.WhileRefreshingSameA.StatActive != "10" || !strings.Contains(res.WhileRefreshingSameA.LabelsText, "alpha_lbl") || res.WhileRefreshingSameA.Btns.ToggleDrop {
+		t.Errorf("same-metric refresh flashed empty or disabled controls: %+v", res.WhileRefreshingSameA)
+	}
+	if res.AfterRefreshSameA.Title != "metric_alpha" || res.AfterRefreshSameA.StatActive != "25" {
+		t.Errorf("afterRefreshSameA did not render updated stats: %+v", res.AfterRefreshSameA)
+	}
 }
