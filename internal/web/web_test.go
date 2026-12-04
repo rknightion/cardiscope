@@ -531,3 +531,340 @@ function flush() {
 		t.Error("compiled ^$ rule unexpectedly dropped series with env=staging")
 	}
 }
+
+func TestAppJSRejectsStaleRulePolls(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+let serverRules = { schema_version: 1, rules: [] };
+let serverRev = 0;
+let pollCallback = null;
+let delayedGetRuleHandler = null;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 3,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 3,
+    reduction_percent: 0,
+    before_billable_series_equiv: 3,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 3,
+    am_projected_series: null,
+    am_projected_dpm: null,
+    am_billable_series_equiv: null,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, {
+      total: 3, page: 1, limit: 50,
+      items: [
+        { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 3, name: "metric_gamma", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+      ]
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    if (delayedGetRuleHandler) {
+      const handler = delayedGetRuleHandler;
+      delayedGetRuleHandler = null;
+      return await handler();
+    }
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    serverRev++;
+    serverRules = {
+      schema_version: 1,
+      rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: (fn) => { pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview" },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+  if (typeof pollCallback !== "function") throw new Error("expected setInterval poll callback");
+
+  // Scenario 1: Periodic GET /rules (rev 0) starts BEFORE edit, resolves AFTER edit + post-save refresh complete.
+  let releaseStaleRev0;
+  const staleRev0Gate = new Promise((r) => { releaseStaleRev0 = r; });
+  delayedGetRuleHandler = async () => {
+    const snap = { ruleset: { schema_version: 1, rules: [] }, revision: 0 };
+    await staleRev0Gate;
+    return jsonResp(200, snap);
+  };
+
+  pollCallback(); // starts delayed GET /rules (rev 0)
+  await flush();
+
+  const dropAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropAlpha.dispatch("click"); // PUT -> rev 1 + post-save refresh (pendingRuleEdits returns to 0)
+  for (let i = 0; i < 20; i++) await flush();
+
+  const revLabelAfterAlpha = byIdMap.get("rules-rev-label").textContent;
+
+  // Now release the stale pre-edit rev 0 GET /rules AFTER pendingRuleEdits is back to 0!
+  releaseStaleRev0();
+  for (let i = 0; i < 15; i++) await flush();
+
+  const revLabelAfterStaleRev0 = byIdMap.get("rules-rev-label").textContent;
+
+  // Next edit (Drop metric_beta) must still include metric_alpha.
+  const dropBeta = byIdMap.get("metrics-tbody").children[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropBeta.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const rulesAfterBeta = JSON.parse(JSON.stringify(serverRules));
+
+  // Scenario 2: Out-of-order GET /rules without any local edit (rev 2 delayed behind fast rev 5).
+  let releaseStaleRev2;
+  const staleRev2Gate = new Promise((r) => { releaseStaleRev2 = r; });
+  delayedGetRuleHandler = async () => {
+    const snap = { ruleset: JSON.parse(JSON.stringify(serverRules)), revision: 2 };
+    await staleRev2Gate;
+    return jsonResp(200, snap);
+  };
+
+  pollCallback(); // starts delayed GET /rules (rev 2)
+  await flush();
+
+  // External client advances server to rev 5 with metric_external.
+  serverRev = 5;
+  serverRules = {
+    schema_version: 1,
+    rules: serverRules.rules.concat([{
+      id: "00000000-0000-4000-8000-000000000501",
+      kind: "drop_metric",
+      enabled: true,
+      metric: "metric_external",
+      match_type: "exact"
+    }])
+  };
+
+  pollCallback(); // fast poll returns rev 5 immediately
+  for (let i = 0; i < 15; i++) await flush();
+  const revLabelAfterRev5 = byIdMap.get("rules-rev-label").textContent;
+
+  // Delayed rev 2 poll finishes late.
+  releaseStaleRev2();
+  for (let i = 0; i < 15; i++) await flush();
+  const revLabelAfterStaleRev2 = byIdMap.get("rules-rev-label").textContent;
+
+  // Next edit (Drop metric_gamma) must preserve metric_external from rev 5.
+  const dropGamma = byIdMap.get("metrics-tbody").children[2].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  dropGamma.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    revLabelAfterAlpha,
+    revLabelAfterStaleRev0,
+    rulesAfterBeta,
+    revLabelAfterRev5,
+    revLabelAfterStaleRev2,
+    finalRuleSet: serverRules
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RevLabelAfterAlpha     string        `json:"revLabelAfterAlpha"`
+		RevLabelAfterStaleRev0 string        `json:"revLabelAfterStaleRev0"`
+		RulesAfterBeta         rules.RuleSet `json:"rulesAfterBeta"`
+		RevLabelAfterRev5      string        `json:"revLabelAfterRev5"`
+		RevLabelAfterStaleRev2 string        `json:"revLabelAfterStaleRev2"`
+		FinalRuleSet           rules.RuleSet `json:"finalRuleSet"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.RevLabelAfterAlpha != "Revision 1" {
+		t.Errorf("revLabelAfterAlpha = %q, want %q", res.RevLabelAfterAlpha, "Revision 1")
+	}
+	if res.RevLabelAfterStaleRev0 != "Revision 1" {
+		t.Errorf("revLabelAfterStaleRev0 = %q, want %q (stale rev 0 poll regressed state)", res.RevLabelAfterStaleRev0, "Revision 1")
+	}
+
+	betaMetrics := make([]string, 0, len(res.RulesAfterBeta.Rules))
+	for _, r := range res.RulesAfterBeta.Rules {
+		betaMetrics = append(betaMetrics, r.Metric)
+	}
+	if len(betaMetrics) != 2 || betaMetrics[0] != "metric_alpha" || betaMetrics[1] != "metric_beta" {
+		t.Errorf("rules after beta edit = %v, want [metric_alpha metric_beta]", betaMetrics)
+	}
+
+	if res.RevLabelAfterRev5 != "Revision 5" {
+		t.Errorf("revLabelAfterRev5 = %q, want %q", res.RevLabelAfterRev5, "Revision 5")
+	}
+	if res.RevLabelAfterStaleRev2 != "Revision 5" {
+		t.Errorf("revLabelAfterStaleRev2 = %q, want %q (out-of-order rev 2 poll regressed state)", res.RevLabelAfterStaleRev2, "Revision 5")
+	}
+
+	finalMetrics := make([]string, 0, len(res.FinalRuleSet.Rules))
+	for _, r := range res.FinalRuleSet.Rules {
+		finalMetrics = append(finalMetrics, r.Metric)
+	}
+	if len(finalMetrics) != 4 || finalMetrics[0] != "metric_alpha" || finalMetrics[1] != "metric_beta" || finalMetrics[2] != "metric_external" || finalMetrics[3] != "metric_gamma" {
+		t.Errorf("final rules after out-of-order poll + gamma edit = %v, want [metric_alpha metric_beta metric_external metric_gamma]", finalMetrics)
+	}
+}

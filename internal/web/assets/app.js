@@ -799,6 +799,7 @@
 
   var ruleEditQueue = Promise.resolve();
   var pendingRuleEdits = 0;
+  var rulesMutationSeq = 0;
   var needsPostEditRefresh = false;
 
   // Serialise every rule mutation so overlapping clicks wait for the previous
@@ -807,6 +808,7 @@
   // subsequent queued mutations.
   function enqueueRuleEdit(mutatorFn) {
     pendingRuleEdits++;
+    rulesMutationSeq++;
     var run = ruleEditQueue.then(async function () {
       try {
         var current = cloneRules();
@@ -848,7 +850,8 @@
         json: ruleset
       });
       state.ruleset = resp.ruleset;
-      state.rulesRevision = resp.revision;
+      state.rulesRevision = Number(resp.revision || 0);
+      rulesMutationSeq++;
       if (state.summary) {
         state.summary.prediction = resp.prediction;
         renderSummary(state.summary);
@@ -1207,12 +1210,20 @@
   }
 
   async function loadRules() {
+    var reqSeq = rulesMutationSeq;
+    var reqSessionId = state.sessionId;
     var data = await apiFetch(sessionBase() + "/rules");
-    if (pendingRuleEdits > 0) {
+    var incomingRev = Number(data.revision || 0);
+    if (
+      pendingRuleEdits > 0 ||
+      reqSeq !== rulesMutationSeq ||
+      reqSessionId !== state.sessionId ||
+      incomingRev < state.rulesRevision
+    ) {
       return;
     }
     state.ruleset = data.ruleset || { schema_version: 1, rules: [] };
-    state.rulesRevision = data.revision || 0;
+    state.rulesRevision = incomingRev;
     renderRulesList();
   }
 
