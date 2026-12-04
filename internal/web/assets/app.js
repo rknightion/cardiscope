@@ -1600,7 +1600,17 @@
   }
 
   /* Full-Page Metric Detail */
-  function pickDefaultGroupLabel(metric, labels) {
+  function isClassicHistogramBucket(metric) {
+    return Boolean(
+      metric &&
+      !metric.has_native_histogram &&
+      metric.type === "histogram" &&
+      typeof metric.name === "string" &&
+      metric.name.endsWith("_bucket")
+    );
+  }
+
+  function pickDefaultGroupLabel(metric, labels, excludeLe) {
     if (!Array.isArray(labels) || labels.length === 0) {
       return "";
     }
@@ -1608,6 +1618,9 @@
     var best = null;
     for (var i = 0; i < labels.length; i++) {
       var l = labels[i];
+      if (excludeLe && l.name === "le") {
+        continue;
+      }
       if (active > 1 && l.distinct_values >= active) {
         continue;
       }
@@ -1622,6 +1635,9 @@
     }
     for (var j = labels.length - 1; j >= 0; j--) {
       var cand = labels[j];
+      if (excludeLe && cand.name === "le") {
+        continue;
+      }
       if (active > 1 && cand.distinct_values >= active) {
         continue;
       }
@@ -1634,19 +1650,32 @@
 
   function buildDefaultMetricQuery(metric, labels, useRawFallback) {
     var sel = formatMetricSelector(metric.name);
-    var groupLabel = pickDefaultGroupLabel(metric, labels);
-    var byClause = groupLabel && LEGACY_LABEL_RE.test(groupLabel) ? " by (" + groupLabel + ")" : "";
-    if (metric.has_native_histogram || metric.type === "histogram") {
+    if (metric.has_native_histogram) {
+      var nativeGroup = pickDefaultGroupLabel(metric, labels, false);
+      var nativeBy = nativeGroup && LEGACY_LABEL_RE.test(nativeGroup) ? " by (" + nativeGroup + ")" : "";
       if (useRawFallback) {
-        return "histogram_quantile(0.95, sum" + byClause + " (" + sel + "))";
+        return "histogram_quantile(0.95, sum" + nativeBy + " (" + sel + "))";
       }
-      return "histogram_quantile(0.95, sum" + byClause + " (rate(" + sel + "[5m])))";
+      return "histogram_quantile(0.95, sum" + nativeBy + " (rate(" + sel + "[5m])))";
     }
-    if (metric.type === "counter") {
+    if (isClassicHistogramBucket(metric)) {
+      var bucketGroup = pickDefaultGroupLabel(metric, labels, true);
+      var bucketBy =
+        bucketGroup && LEGACY_LABEL_RE.test(bucketGroup)
+          ? " by (le, " + bucketGroup + ")"
+          : " by (le)";
+      if (useRawFallback) {
+        return "histogram_quantile(0.95, sum" + bucketBy + " (" + sel + "))";
+      }
+      return "histogram_quantile(0.95, sum" + bucketBy + " (rate(" + sel + "[5m])))";
+    }
+    if (metric.type === "counter" || metric.type === "histogram") {
+      var groupLabel = pickDefaultGroupLabel(metric, labels, false);
+      var byClause = groupLabel && LEGACY_LABEL_RE.test(groupLabel) ? " by (" + groupLabel + ")" : "";
       if (useRawFallback) {
         return byClause ? "sum" + byClause + " (" + sel + ")" : sel;
       }
-      return "sum" + byClause + " (rate(" + sel + "[5m]))";
+      return byClause ? "sum" + byClause + " (rate(" + sel + "[5m]))" : "rate(" + sel + "[5m])";
     }
     return sel;
   }
@@ -1866,9 +1895,9 @@
     var queryStr = buildDefaultMetricQuery(m, detail.labels, false);
     byId("metric-chart-query").textContent = queryStr;
     byId("metric-chart-title").textContent =
-      m.has_native_histogram || m.type === "histogram"
+      m.has_native_histogram || isClassicHistogramBucket(m)
         ? "p95 latency over time"
-        : m.type === "counter"
+        : m.type === "counter" || m.type === "histogram"
           ? "Rate over time"
           : "Value over time";
     byId("metric-chart-caption").textContent =
@@ -2415,10 +2444,13 @@
       var m = items[i];
       var q;
       var label;
-      if (m.has_native_histogram || m.type === "histogram") {
+      if (m.has_native_histogram) {
         q = "histogram_quantile(0.95, rate(" + formatMetricSelector(m.name) + "[5m]))";
         label = "p95 " + m.name;
-      } else if (m.type === "counter") {
+      } else if (isClassicHistogramBucket(m)) {
+        q = "histogram_quantile(0.95, sum by (le) (rate(" + formatMetricSelector(m.name) + "[5m])))";
+        label = "p95 " + m.name;
+      } else if (m.type === "counter" || m.type === "histogram") {
         q = "rate(" + formatMetricSelector(m.name) + "[5m])";
         label = "rate " + m.name;
       } else {
@@ -2982,9 +3014,9 @@
     byId("rule-source-labels").value = Array.isArray(rule.source_labels)
       ? rule.source_labels.join(",")
       : "";
-    byId("rule-separator").value = rule.separator || "";
+    byId("rule-separator").value = typeof rule.separator === "string" ? rule.separator : "";
     byId("rule-target-label").value = rule.target_label || "";
-    byId("rule-replacement").value = rule.replacement || "";
+    byId("rule-replacement").value = typeof rule.replacement === "string" ? rule.replacement : "";
     byId("rule-comment").value = rule.comment || "";
     byId("rule-dryrun-summary").textContent = "";
     byId("rule-kind").focus();
@@ -3622,6 +3654,22 @@
       existing.aggregations.length > 0
     ) {
       draft.aggregations = existing.aggregations.slice();
+    }
+    if (existing.kind === "replace" && draft.kind === "replace") {
+      if (
+        !Object.prototype.hasOwnProperty.call(draft, "separator") &&
+        Object.prototype.hasOwnProperty.call(existing, "separator") &&
+        existing.separator === ""
+      ) {
+        draft.separator = "";
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(draft, "replacement") &&
+        Object.prototype.hasOwnProperty.call(existing, "replacement") &&
+        existing.replacement === ""
+      ) {
+        draft.replacement = "";
+      }
     }
     return draft;
   }

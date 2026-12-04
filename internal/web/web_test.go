@@ -4841,3 +4841,391 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		t.Errorf("metric-detail-title not cleared on session switch: %q", res.MetricDetailTitleAfterSwitch)
 	}
 }
+
+func TestAppJSM12CodexP2Round2Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Codex P2 round 2 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "option" && ch.tagName === "OPTION") out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => (sel === ".tab-btn" ? tabBtns : []),
+  addEventListener: () => {}
+};
+
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "00000000-0000-4000-8000-0000000000a1",
+      kind: "replace",
+      enabled: true,
+      source_labels: ["env", "region"],
+      separator: "",
+      regex: "(.*)",
+      target_label: "cleared_label",
+      replacement: "",
+      comment: "Original empty replace"
+    }
+  ]
+};
+let rulesRev = 1;
+let savedRulesRaw = "";
+let dryRunRulesRaw = "";
+const queryRangeLog = [];
+
+const metricsList = [
+  { metric_id: 1, name: "http_native_duration_seconds", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: true, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "http_classic_duration_seconds_bucket", type: "histogram", help: "", unit: "seconds", active_series: 24, percent_of_total: 25, estimated_dpm: null, after_series: 24, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 3, name: "http_classic_duration_seconds_sum", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 4, name: "http_classic_duration_seconds_count", type: "histogram", help: "", unit: "seconds", active_series: 4, percent_of_total: 25, estimated_dpm: null, after_series: 4, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+const metricLabels = {
+  1: [{ label_id: 1, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 2 }, { value: "/b", series_count: 2 }] }],
+  2: [
+    { label_id: 2, name: "le", distinct_values: 6, top_values: [{ value: "0.1", series_count: 4 }] },
+    { label_id: 3, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 12 }, { value: "/b", series_count: 12 }] }
+  ],
+  3: [{ label_id: 4, name: "route", distinct_values: 2, top_values: [{ value: "/a", series_count: 2 }] }],
+  4: []
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 36, dropped_series: 0, collapsed_series: 0, after_series: 36,
+    reduction_percent: 0, before_billable_series_equiv: 36, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 36, am_projected_series: 36, am_projected_dpm: null,
+    am_billable_series_equiv: 36, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 }] });
+  if (path.endsWith("/summary")) {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 36, overflow_estimated_series: 0, metric_count: 4, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) return jsonResp(200, { total: 4, page: 1, limit: 50, items: metricsList });
+  const mMatch = path.match(/\/metrics\/(\d+)\?/);
+  if (mMatch) {
+    const id = Number(mMatch[1]);
+    return jsonResp(200, { metric: metricsList[id - 1], labels: metricLabels[id] });
+  }
+  if (path.endsWith("/rules") && method === "GET") return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  if (path.endsWith("/rules/validate") && method === "POST") {
+    dryRunRulesRaw = String(opts.body || "");
+    return jsonResp(200, { valid: true, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    savedRulesRaw = String(opts.body || "");
+    rulesState = JSON.parse(savedRulesRaw);
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    const params = new URLSearchParams(String(opts.body || ""));
+    queryRangeLog.push(params.get("query") || "");
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Edit only the comment on a replace rule with explicit separator:"" and replacement:"".
+  getOrCreate("tab-rules").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const editBtn = getOrCreate("rules-list").querySelectorAll("button").find((b) => b.textContent === "Edit");
+  if (!editBtn) throw new Error("missing Edit button for replace rule");
+  editBtn.dispatch("click");
+  getOrCreate("rule-comment").value = "Edited comment only";
+  getOrCreate("btn-validate-rule").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("add-rule-form").dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 2. Open Metric Detail for native histogram, classic _bucket, classic _sum, and classic _count.
+  getOrCreate("tab-overview").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const captured = {};
+  for (let idx = 0; idx < 4; idx++) {
+    const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+    queryRangeLog.length = 0;
+    links[idx].dispatch("click");
+    for (let i = 0; i < 15; i++) await flush();
+    captured[metricsList[idx].name] = {
+      queries: queryRangeLog.slice(),
+      title: getOrCreate("metric-chart-title").textContent
+    };
+    getOrCreate("btn-metric-back").dispatch("click");
+    for (let i = 0; i < 10; i++) await flush();
+  }
+
+  // Also check Explore examples for classic histogram components.
+  getOrCreate("tab-explore").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const exploreExamples = getOrCreate("explore-examples").querySelectorAll("option").map((o) => ({ label: o.textContent, value: o.value }));
+
+  process.stdout.write(JSON.stringify({
+    dryRunRulesRaw,
+    savedRulesRaw,
+    captured,
+    exploreExamples
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Codex P2 round 2 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		DryRunRulesRaw string `json:"dryRunRulesRaw"`
+		SavedRulesRaw  string `json:"savedRulesRaw"`
+		Captured       map[string]struct {
+			Queries []string `json:"queries"`
+			Title   string   `json:"title"`
+		} `json:"captured"`
+		ExploreExamples []struct {
+			Label string `json:"label"`
+			Value string `json:"value"`
+		} `json:"exploreExamples"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Codex P2 round 2 output %q: %v", outBuf.String(), err)
+	}
+
+	// Check 1: explicit empty separator and replacement preserved in both dry-run and saved payloads.
+	for _, rawCase := range []struct {
+		name string
+		raw  string
+	}{
+		{"dry_run", res.DryRunRulesRaw},
+		{"saved", res.SavedRulesRaw},
+	} {
+		var rs rules.RuleSet
+		if err := json.Unmarshal([]byte(rawCase.raw), &rs); err != nil {
+			t.Fatalf("%s decode ruleset: %v", rawCase.name, err)
+		}
+		if _, err := rules.Compile(rs); err != nil {
+			t.Errorf("%s rules.Compile failed: %v", rawCase.name, err)
+		}
+		if len(rs.Rules) != 1 {
+			t.Fatalf("%s expected 1 rule, got %d", rawCase.name, len(rs.Rules))
+		}
+		r0 := rs.Rules[0]
+		if r0.Separator == nil || *r0.Separator != "" {
+			t.Errorf("%s replace rule lost explicit empty separator: got %v, want pointer to empty string", rawCase.name, r0.Separator)
+		}
+		if r0.Replacement == nil || *r0.Replacement != "" {
+			t.Errorf("%s replace rule lost explicit empty replacement: got %v, want pointer to empty string", rawCase.name, r0.Replacement)
+		}
+	}
+
+	// Check 2: distinct valid PromQL queries for native histogram vs classic _bucket, _sum, _count.
+	nativeQ := res.Captured["http_native_duration_seconds"]
+	if len(nativeQ.Queries) < 1 || nativeQ.Queries[0] != "histogram_quantile(0.95, sum by (route) (rate(http_native_duration_seconds[5m])))" {
+		t.Errorf("native histogram primary query = %v, want histogram_quantile with sum by (route)", nativeQ.Queries)
+	}
+
+	bucketQ := res.Captured["http_classic_duration_seconds_bucket"]
+	if len(bucketQ.Queries) < 2 ||
+		bucketQ.Queries[0] != "histogram_quantile(0.95, sum by (le, route) (rate(http_classic_duration_seconds_bucket[5m])))" ||
+		bucketQ.Queries[1] != "histogram_quantile(0.95, sum by (le, route) (http_classic_duration_seconds_bucket))" {
+		t.Errorf("classic _bucket queries = %v, want sum by (le, route) in primary and fallback", bucketQ.Queries)
+	}
+
+	sumQ := res.Captured["http_classic_duration_seconds_sum"]
+	if len(sumQ.Queries) < 2 ||
+		sumQ.Queries[0] != "sum by (route) (rate(http_classic_duration_seconds_sum[5m]))" ||
+		sumQ.Queries[1] != "sum by (route) (http_classic_duration_seconds_sum)" ||
+		sumQ.Title != "Rate over time" {
+		t.Errorf("classic _sum queries/title = %+v, want counter rate query and 'Rate over time'", sumQ)
+	}
+
+	countQ := res.Captured["http_classic_duration_seconds_count"]
+	if len(countQ.Queries) < 2 ||
+		countQ.Queries[0] != "rate(http_classic_duration_seconds_count[5m])" ||
+		countQ.Queries[1] != "http_classic_duration_seconds_count" ||
+		countQ.Title != "Rate over time" {
+		t.Errorf("classic _count queries/title = %+v, want ungrouped counter rate/raw query and 'Rate over time'", countQ)
+	}
+
+	// Verify Explore examples also keep le on classic _bucket and use rate() on classic _sum/_count.
+	exByLabel := map[string]string{}
+	for _, ex := range res.ExploreExamples {
+		exByLabel[ex.Label] = ex.Value
+	}
+	if got := exByLabel["p95 http_classic_duration_seconds_bucket"]; got != "histogram_quantile(0.95, sum by (le) (rate(http_classic_duration_seconds_bucket[5m])))" {
+		t.Errorf("Explore example for classic _bucket = %q, want sum by (le)", got)
+	}
+	if got := exByLabel["rate http_classic_duration_seconds_sum"]; got != "rate(http_classic_duration_seconds_sum[5m])" {
+		t.Errorf("Explore example for classic _sum = %q, want rate(...[5m])", got)
+	}
+	if got := exByLabel["rate http_classic_duration_seconds_count"]; got != "rate(http_classic_duration_seconds_count[5m])" {
+		t.Errorf("Explore example for classic _count = %q, want rate(...[5m])", got)
+	}
+}
