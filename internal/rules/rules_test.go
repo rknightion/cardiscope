@@ -2151,3 +2151,462 @@ func TestEvalWorkspace(t *testing.T) {
 		}
 	})
 }
+
+func TestRuleOutcomeAndAffectingRules(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+
+	t.Run("exact 3-way partition, rule orders with disabled leading rules, and JSON non-nil slice", func(t *testing.T) {
+		cat := &mockCatalogue{
+			series: []mockSeries{
+				// 1. Dropped by drop_metric (2 series)
+				{metricID: 1, metricName: "m_drop_metric", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_drop_metric"}, {Name: "job", Value: "a"}}},
+				{metricID: 1, metricName: "m_drop_metric", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_drop_metric"}, {Name: "job", Value: "b"}}},
+				// 2. Fully dropped by drop_series (2 series)
+				{metricID: 2, metricName: "m_drop_series_all", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_drop_series_all"}, {Name: "env", Value: "dev"}, {Name: "job", Value: "a"}}},
+				{metricID: 2, metricName: "m_drop_series_all", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_drop_series_all"}, {Name: "env", Value: "dev"}, {Name: "job", Value: "b"}}},
+				// 3. Partially dropped by drop_series -> collapsed (2 -> 1)
+				{metricID: 3, metricName: "m_partial_drop_series", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_partial_drop_series"}, {Name: "env", Value: "dev"}}},
+				{metricID: 3, metricName: "m_partial_drop_series", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_partial_drop_series"}, {Name: "env", Value: "prod"}}},
+				// 4. Collapsed by drop_metric_label (3 -> 1)
+				{metricID: 4, metricName: "m_dml_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_dml_collapse"}, {Name: "pod", Value: "p1"}}},
+				{metricID: 4, metricName: "m_dml_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_dml_collapse"}, {Name: "pod", Value: "p2"}}},
+				{metricID: 4, metricName: "m_dml_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_dml_collapse"}, {Name: "pod", Value: "p3"}}},
+				// 5. Collapsed by drop_label (2 -> 1)
+				{metricID: 5, metricName: "m_dl_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_dl_collapse"}, {Name: "tmp_id", Value: "1"}}},
+				{metricID: 5, metricName: "m_dl_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_dl_collapse"}, {Name: "tmp_id", Value: "2"}}},
+				// 6. Kept with 1-to-1 replace mutation (2 -> 2)
+				{metricID: 6, metricName: "m_replace_1to1", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_replace_1to1"}, {Name: "env", Value: "prod"}, {Name: "job", Value: "a"}}},
+				{metricID: 6, metricName: "m_replace_1to1", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_replace_1to1"}, {Name: "env", Value: "prod"}, {Name: "job", Value: "b"}}},
+				// 7. Collapsed by replace mutation (2 -> 1)
+				{metricID: 7, metricName: "m_replace_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_replace_collapse"}, {Name: "region", Value: "eu"}}},
+				{metricID: 7, metricName: "m_replace_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_replace_collapse"}, {Name: "region", Value: "us"}}},
+				// 8. Kept untouched (2 -> 2)
+				{metricID: 8, metricName: "m_untouched", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_untouched"}, {Name: "job", Value: "a"}}},
+				{metricID: 8, metricName: "m_untouched", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_untouched"}, {Name: "job", Value: "b"}}},
+			},
+			metrics: []mockMetric{
+				{metricID: 1, name: "m_drop_metric", activeSeries: 2},
+				{metricID: 2, name: "m_drop_series_all", activeSeries: 2},
+				{metricID: 3, name: "m_partial_drop_series", activeSeries: 2},
+				{metricID: 4, name: "m_dml_collapse", activeSeries: 3},
+				{metricID: 5, name: "m_dl_collapse", activeSeries: 2},
+				{metricID: 6, name: "m_replace_1to1", activeSeries: 2},
+				{metricID: 7, name: "m_replace_collapse", activeSeries: 2},
+				{metricID: 8, name: "m_untouched", activeSeries: 2},
+				// 9. Zero-series metric present only in VisitMetrics -> kept with []
+				{metricID: 9, name: "m_zero_series", activeSeries: 0},
+			},
+		}
+
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				// Order 1 (disabled)
+				{ID: "r-disabled-1", Kind: rules.KindDropMetric, Enabled: false, Metric: "m_untouched", MatchType: rules.MatchExact},
+				// Order 2 (disabled)
+				{ID: "r-disabled-2", Kind: rules.KindDropLabel, Enabled: false, Regex: "job"},
+				// Order 3 (enabled)
+				{ID: "r-drop-m", Kind: rules.KindDropMetric, Enabled: true, Metric: "m_drop_metric", MatchType: rules.MatchExact},
+				// Order 4 (enabled)
+				{ID: "r-drop-dev", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev"},
+				// Order 5 (disabled)
+				{ID: "r-disabled-3", Kind: rules.KindDropMetric, Enabled: false, Metric: "m_dml_collapse", MatchType: rules.MatchExact},
+				// Order 6 (enabled)
+				{ID: "r-dml-pod", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_dml_collapse", MatchType: rules.MatchExact, Label: "pod"},
+				// Order 7 (enabled)
+				{ID: "r-dl-tmp", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+				// Order 8 (enabled) - 1-to-1 replace on m_replace_1to1 only
+				{
+					ID:           "r-repl-1to1",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__", "env"},
+					Regex:        "m_replace_1to1;prod",
+					TargetLabel:  "tier",
+					Replacement:  strPtr("gold"),
+				},
+				// Order 9 (enabled) - collapsing replace on m_replace_collapse
+				{
+					ID:           "r-repl-collapse",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__", "region"},
+					Regex:        "m_replace_collapse;.*",
+					TargetLabel:  "region",
+					Replacement:  strPtr("global"),
+				},
+			},
+		}
+
+		compiled, err := rules.Compile(rs)
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		steps := compiled.Steps()
+		wantOrders := []int{3, 4, 6, 7, 8, 9}
+		if len(steps) != len(wantOrders) {
+			t.Fatalf("len(Steps) = %d, want %d", len(steps), len(wantOrders))
+		}
+		for i, wantOrder := range wantOrders {
+			if steps[i].RuleOrder != wantOrder {
+				t.Errorf("steps[%d].RuleOrder = %d, want %d", i, steps[i].RuleOrder, wantOrder)
+			}
+		}
+
+		pred := rules.PredictCompiled(cat, compiled, 1, config.DefaultIncludedDPM, now, nil)
+
+		want := map[uint32]struct {
+			outcome string
+			refs    []rules.AffectingRuleRef
+		}{
+			1: {outcome: "dropped", refs: []rules.AffectingRuleRef{{ID: "r-drop-m", Order: 3, Kind: rules.KindDropMetric, Action: "dropped"}}},
+			2: {outcome: "dropped", refs: []rules.AffectingRuleRef{{ID: "r-drop-dev", Order: 4, Kind: rules.KindDropSeries, Action: "dropped"}}},
+			3: {outcome: "collapsed", refs: []rules.AffectingRuleRef{{ID: "r-drop-dev", Order: 4, Kind: rules.KindDropSeries, Action: "dropped"}}},
+			4: {outcome: "collapsed", refs: []rules.AffectingRuleRef{{ID: "r-dml-pod", Order: 6, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}},
+			5: {outcome: "collapsed", refs: []rules.AffectingRuleRef{{ID: "r-dl-tmp", Order: 7, Kind: rules.KindDropLabel, Action: "collapsed"}}},
+			6: {outcome: "kept", refs: []rules.AffectingRuleRef{{ID: "r-repl-1to1", Order: 8, Kind: rules.KindReplace, Action: "mutated"}}},
+			7: {outcome: "collapsed", refs: []rules.AffectingRuleRef{{ID: "r-repl-collapse", Order: 9, Kind: rules.KindReplace, Action: "collapsed"}}},
+			8: {outcome: "kept", refs: []rules.AffectingRuleRef{}},
+			9: {outcome: "kept", refs: []rules.AffectingRuleRef{}},
+		}
+
+		var keptCount, collapsedCount, droppedCount int
+		for id, exp := range want {
+			mp, ok := pred.Metrics[id]
+			if !ok {
+				t.Fatalf("metric %d missing from pred.Metrics", id)
+			}
+			if mp.RuleOutcome != exp.outcome {
+				t.Errorf("metric %d (%s) RuleOutcome = %q, want %q", id, mp.MetricName, mp.RuleOutcome, exp.outcome)
+			}
+			if mp.AffectingRules == nil {
+				t.Errorf("metric %d (%s) AffectingRules is nil, want non-nil slice", id, mp.MetricName)
+			}
+			if !slices.Equal(mp.AffectingRules, exp.refs) {
+				t.Errorf("metric %d (%s) AffectingRules = %+v, want %+v", id, mp.MetricName, mp.AffectingRules, exp.refs)
+			}
+			switch mp.RuleOutcome {
+			case "kept":
+				keptCount++
+			case "collapsed":
+				collapsedCount++
+			case "dropped":
+				droppedCount++
+			default:
+				t.Errorf("metric %d unexpected RuleOutcome %q", id, mp.RuleOutcome)
+			}
+		}
+		if keptCount+collapsedCount+droppedCount != len(pred.Metrics) {
+			t.Fatalf("partition sum %d+%d+%d != total %d", keptCount, collapsedCount, droppedCount, len(pred.Metrics))
+		}
+		if keptCount != 3 || collapsedCount != 4 || droppedCount != 2 {
+			t.Errorf("partition counts = (kept=%d, collapsed=%d, dropped=%d), want (3, 4, 2)", keptCount, collapsedCount, droppedCount)
+		}
+
+		// Empty AffectingRules must marshal as [] (never null).
+		rawUntouched, err := json.Marshal(pred.Metrics[8])
+		if err != nil {
+			t.Fatalf("marshal MetricPrediction: %v", err)
+		}
+		if !strings.Contains(string(rawUntouched), `"affecting_rules":[]`) {
+			t.Errorf("untouched MetricPrediction JSON = %s, want \"affecting_rules\":[]", rawUntouched)
+		}
+	})
+
+	t.Run("keep_metrics omits allowed metrics and attributes dropped metrics", func(t *testing.T) {
+		cat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_allowed", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_allowed"}, {Name: "job", Value: "a"}}},
+				{metricID: 2, metricName: "m_blocked", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_blocked"}, {Name: "job", Value: "a"}}},
+			},
+			metrics: []mockMetric{
+				{metricID: 1, name: "m_allowed", activeSeries: 1},
+				{metricID: 2, name: "m_blocked", activeSeries: 1},
+			},
+		}
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "r-disabled", Kind: rules.KindDropMetric, Enabled: false, Metric: "m_allowed", MatchType: rules.MatchExact},
+				{ID: "r-keep-m", Kind: rules.KindKeepMetrics, Enabled: true, Metrics: []string{"m_allowed"}},
+			},
+		}
+		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict failed: %v", err)
+		}
+		if mp := pred.Metrics[1]; mp.RuleOutcome != "kept" || len(mp.AffectingRules) != 0 {
+			t.Errorf("m_allowed = (%q, %+v), want (kept, [])", mp.RuleOutcome, mp.AffectingRules)
+		}
+		wantBlocked := []rules.AffectingRuleRef{{ID: "r-keep-m", Order: 2, Kind: rules.KindKeepMetrics, Action: "dropped"}}
+		if mp := pred.Metrics[2]; mp.RuleOutcome != "dropped" || !slices.Equal(mp.AffectingRules, wantBlocked) {
+			t.Errorf("m_blocked = (%q, %+v), want (dropped, %+v)", mp.RuleOutcome, mp.AffectingRules, wantBlocked)
+		}
+	})
+
+	t.Run("dropped series do not attribute prior mutating rules", func(t *testing.T) {
+		cat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_discarded", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_discarded"}, {Name: "env", Value: "dev"}, {Name: "tmp_x", Value: "1"}}},
+				{metricID: 1, metricName: "m_discarded", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_discarded"}, {Name: "env", Value: "dev"}, {Name: "tmp_x", Value: "2"}}},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m_discarded", activeSeries: 2}},
+		}
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "r-mut", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+				{ID: "r-drop", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev"},
+			},
+		}
+		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict failed: %v", err)
+		}
+		wantRefs := []rules.AffectingRuleRef{{ID: "r-drop", Order: 2, Kind: rules.KindDropSeries, Action: "dropped"}}
+		if mp := pred.Metrics[1]; mp.RuleOutcome != "dropped" || !slices.Equal(mp.AffectingRules, wantRefs) {
+			t.Errorf("m_discarded = (%q, %+v), want (dropped, %+v)", mp.RuleOutcome, mp.AffectingRules, wantRefs)
+		}
+	})
+
+	t.Run("precedence dropped > collapsed > mutated and ascending order", func(t *testing.T) {
+		// Rule 1 (dynamic __name__ replace):
+		//  - series with target="" clears __name__ -> dropped by Rule 1
+		//  - series with target="m_new" survives and is mutated by Rule 1
+		//  - two surviving series with target="m_new" and same remaining labels collapse on Rule 1
+		// Rule 2 (replace): sets tier="v1" (1-to-1 mutation)
+		// Rule 3 (drop_label): drops pod (collapses surviving series)
+		cat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_mixed", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_mixed"}, {Name: "pod", Value: "p1"}, {Name: "target", Value: ""}}},
+				{metricID: 1, metricName: "m_mixed", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_mixed"}, {Name: "pod", Value: "p1"}, {Name: "target", Value: "m_new"}}},
+				{metricID: 1, metricName: "m_mixed", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_mixed"}, {Name: "pod", Value: "p2"}, {Name: "target", Value: "m_new"}}},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m_mixed", activeSeries: 3}},
+		}
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "r-dyn-name",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__", "target"},
+					Regex:        "m_mixed;(.*)",
+					TargetLabel:  "__name__",
+					Replacement:  strPtr("$1"),
+				},
+				{
+					ID:           "r-add-tier",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__"},
+					Regex:        "m_new",
+					TargetLabel:  "tier",
+					Replacement:  strPtr("v1"),
+				},
+				{
+					ID:      "r-drop-pod",
+					Kind:    rules.KindDropLabel,
+					Enabled: true,
+					Regex:   "pod",
+				},
+			},
+		}
+		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict failed: %v", err)
+		}
+		// Series 1 dropped by r-dyn-name (cleared __name__); Series 2 & 3 mutated by r-dyn-name and r-add-tier,
+		// then collapsed by r-drop-pod. r-dyn-name has both dropped and mutated -> precedence "dropped".
+		wantRefs := []rules.AffectingRuleRef{
+			{ID: "r-dyn-name", Order: 1, Kind: rules.KindReplace, Action: "dropped"},
+			{ID: "r-add-tier", Order: 2, Kind: rules.KindReplace, Action: "mutated"},
+			{ID: "r-drop-pod", Order: 3, Kind: rules.KindDropLabel, Action: "collapsed"},
+		}
+		mp := pred.Metrics[1]
+		if mp.RuleOutcome != "collapsed" || mp.ActiveSeries != 3 || mp.DroppedSeries != 1 || mp.AfterSeries != 1 {
+			t.Errorf("m_mixed counts/outcome = (%+v), want outcome=collapsed active=3 dropped=1 after=1", mp)
+		}
+		if !slices.Equal(mp.AffectingRules, wantRefs) {
+			t.Errorf("m_mixed AffectingRules = %+v, want %+v", mp.AffectingRules, wantRefs)
+		}
+
+		// Single rule simultaneously setting droppedSteps, collapsedSteps, and mutatedSteps on the same metric
+		// (metricID 70000 also exercises the metricOverflow path >= maxFlatMemoID):
+		//  - m_target{k="m_target"} survives untouched (inserted first into seenTable)
+		//  - m_tri{k=""} clears __name__ -> dropped by r-tri
+		//  - m_tri{k="m_target"} renames to m_target{k="m_target"} -> collides -> collapsed by r-tri
+		//  - m_tri{k="m_other"} renames to m_other{k="m_other"} -> survives -> mutated by r-tri
+		triCat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 10, metricName: "m_target", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_target"}, {Name: "k", Value: "m_target"}}},
+				{metricID: 70000, metricName: "m_tri", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_tri"}, {Name: "k", Value: ""}}},
+				{metricID: 70000, metricName: "m_tri", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_tri"}, {Name: "k", Value: "m_target"}}},
+				{metricID: 70000, metricName: "m_tri", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_tri"}, {Name: "k", Value: "m_other"}}},
+			},
+			metrics: []mockMetric{
+				{metricID: 10, name: "m_target", activeSeries: 1},
+				{metricID: 70000, name: "m_tri", activeSeries: 3},
+			},
+		}
+		triRS := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "r-tri",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__", "k"},
+					Regex:        "m_tri;(.*)",
+					TargetLabel:  "__name__",
+					Replacement:  strPtr("$1"),
+				},
+			},
+		}
+		triPred, err := rules.Predict(triCat, triRS, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict triRS failed: %v", err)
+		}
+		wantTri := []rules.AffectingRuleRef{{ID: "r-tri", Order: 1, Kind: rules.KindReplace, Action: "dropped"}}
+		if mp := triPred.Metrics[70000]; mp.RuleOutcome != "collapsed" || mp.ActiveSeries != 3 || mp.DroppedSeries != 1 || mp.AfterSeries != 1 || !slices.Equal(mp.AffectingRules, wantTri) {
+			t.Errorf("m_tri (overflow metricID 70000) = %+v, want outcome=collapsed active=3 dropped=1 after=1 refs=%+v", mp, wantTri)
+		}
+	})
+
+	t.Run("collapse attribution is visit-order independent when one colliding series is unmutated", func(t *testing.T) {
+		sUnmutated := mockSeries{metricID: 1, metricName: "m_ord", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_ord"}, {Name: "env", Value: "prod"}}}
+		sMutated := mockSeries{metricID: 1, metricName: "m_ord", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_ord"}, {Name: "env", Value: "prod"}, {Name: "pod", Value: "p1"}}}
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "r-drop-pod", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_ord", MatchType: rules.MatchExact, Label: "pod"},
+			},
+		}
+		wantRefs := []rules.AffectingRuleRef{{ID: "r-drop-pod", Order: 1, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}
+		for _, order := range [][]mockSeries{{sUnmutated, sMutated}, {sMutated, sUnmutated}} {
+			cat := &mockCatalogue{
+				series:  order,
+				metrics: []mockMetric{{metricID: 1, name: "m_ord", activeSeries: 2}},
+			}
+			pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+			if err != nil {
+				t.Fatalf("Predict failed: %v", err)
+			}
+			if mp := pred.Metrics[1]; mp.RuleOutcome != "collapsed" || mp.AfterSeries != 1 || !slices.Equal(mp.AffectingRules, wantRefs) {
+				t.Errorf("order-dependent result: got %+v, want collapsed after=1 refs=%+v", mp, wantRefs)
+			}
+		}
+	})
+
+	t.Run("high rule indices across all 4 bitset words up to max_rules_per_session", func(t *testing.T) {
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules:         make([]rules.Rule, config.MaxRulesPerSession),
+		}
+		for i := range rs.Rules {
+			rs.Rules[i] = rules.Rule{
+				ID:        fmt.Sprintf("r-noop-%03d", i+1),
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				Metric:    fmt.Sprintf("nonexistent_metric_%03d", i+1),
+				MatchType: rules.MatchExact,
+			}
+		}
+		// Word 1 (stepIdx=65, Order=66): 1-to-1 mutation
+		rs.Rules[65] = rules.Rule{
+			ID:           "r-word1-mut",
+			Kind:         rules.KindReplace,
+			Enabled:      true,
+			SourceLabels: []string{"__name__"},
+			Regex:        "m_hi_collapse",
+			TargetLabel:  "tier",
+			Replacement:  strPtr("w1"),
+		}
+		// Word 2 (stepIdx=130, Order=131): collapse pod
+		rs.Rules[130] = rules.Rule{
+			ID:        "r-word2-col",
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "m_hi_collapse",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}
+		// Word 3 (stepIdx=199, Order=200): drop metric
+		rs.Rules[199] = rules.Rule{
+			ID:        "r-word3-drop",
+			Kind:      rules.KindDropMetric,
+			Enabled:   true,
+			Metric:    "m_hi_drop",
+			MatchType: rules.MatchExact,
+		}
+
+		cat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_hi_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_hi_collapse"}, {Name: "pod", Value: "p1"}}},
+				{metricID: 1, metricName: "m_hi_collapse", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_hi_collapse"}, {Name: "pod", Value: "p2"}}},
+				{metricID: 2, metricName: "m_hi_drop", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_hi_drop"}}},
+			},
+			metrics: []mockMetric{
+				{metricID: 1, name: "m_hi_collapse", activeSeries: 2},
+				{metricID: 2, name: "m_hi_drop", activeSeries: 1},
+			},
+		}
+
+		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict 200-rule set failed: %v", err)
+		}
+		wantCollapse := []rules.AffectingRuleRef{
+			{ID: "r-word1-mut", Order: 66, Kind: rules.KindReplace, Action: "mutated"},
+			{ID: "r-word2-col", Order: 131, Kind: rules.KindDropMetricLabel, Action: "collapsed"},
+		}
+		if mp := pred.Metrics[1]; mp.RuleOutcome != "collapsed" || !slices.Equal(mp.AffectingRules, wantCollapse) {
+			t.Errorf("m_hi_collapse = (%q, %+v), want (collapsed, %+v)", mp.RuleOutcome, mp.AffectingRules, wantCollapse)
+		}
+		wantDrop := []rules.AffectingRuleRef{
+			{ID: "r-word3-drop", Order: 200, Kind: rules.KindDropMetric, Action: "dropped"},
+		}
+		if mp := pred.Metrics[2]; mp.RuleOutcome != "dropped" || !slices.Equal(mp.AffectingRules, wantDrop) {
+			t.Errorf("m_hi_drop = (%q, %+v), want (dropped, %+v)", mp.RuleOutcome, mp.AffectingRules, wantDrop)
+		}
+	})
+
+	t.Run("PredictionCache clonePrediction deep-copies AffectingRules", func(t *testing.T) {
+		cat := &mockCatalogue{
+			gen: 1,
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_cached", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_cached"}, {Name: "pod", Value: "p1"}}},
+				{metricID: 1, metricName: "m_cached", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_cached"}, {Name: "pod", Value: "p2"}}},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m_cached", activeSeries: 2}},
+		}
+		compiled, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "r-cache-1", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_cached", MatchType: rules.MatchExact, Label: "pod"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+
+		cache := rules.NewPredictionCache(nil)
+		pred1 := cache.Get(cat, compiled, 1, config.DefaultIncludedDPM, now)
+		if len(pred1.Metrics[1].AffectingRules) != 1 {
+			t.Fatalf("pred1 AffectingRules = %+v, want 1 entry", pred1.Metrics[1].AffectingRules)
+		}
+		// Mutate caller's returned slice in place.
+		pred1.Metrics[1].AffectingRules[0].ID = "tampered"
+		pred1.Metrics[1].AffectingRules[0].Action = "tampered"
+
+		pred2 := cache.Get(cat, compiled, 1, config.DefaultIncludedDPM, now)
+		if cat.visitSeriesCalls.Load() != 1 {
+			t.Fatalf("expected cache hit with visitSeriesCalls=1, got %d", cat.visitSeriesCalls.Load())
+		}
+		want := []rules.AffectingRuleRef{{ID: "r-cache-1", Order: 1, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}
+		if !slices.Equal(pred2.Metrics[1].AffectingRules, want) {
+			t.Fatalf("cached AffectingRules mutated by caller: got %+v, want %+v", pred2.Metrics[1].AffectingRules, want)
+		}
+	})
+}

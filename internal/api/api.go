@@ -138,19 +138,21 @@ type SummaryResponse struct {
 
 // MetricRow represents one metric in the paginated catalogue table.
 type MetricRow struct {
-	MetricID                  uint64   `json:"metric_id"`
-	Name                      string   `json:"name"`
-	Type                      string   `json:"type"`
-	Help                      string   `json:"help"`
-	Unit                      string   `json:"unit"`
-	ActiveSeries              int64    `json:"active_series"`
-	PercentOfTotal            float64  `json:"percent_of_total"`
-	EstimatedDPM              *float64 `json:"estimated_dpm"`
-	AfterSeries               int64    `json:"after_series"`
-	HasNativeHistogram        bool     `json:"has_native_histogram"`
-	OutOfOrderSamples         uint64   `json:"out_of_order_samples"`
-	DuplicateTimestampSamples uint64   `json:"duplicate_timestamp_samples"`
-	OverflowSamples           uint64   `json:"overflow_samples"`
+	MetricID                  uint64                   `json:"metric_id"`
+	Name                      string                   `json:"name"`
+	Type                      string                   `json:"type"`
+	Help                      string                   `json:"help"`
+	Unit                      string                   `json:"unit"`
+	ActiveSeries              int64                    `json:"active_series"`
+	PercentOfTotal            float64                  `json:"percent_of_total"`
+	EstimatedDPM              *float64                 `json:"estimated_dpm"`
+	AfterSeries               int64                    `json:"after_series"`
+	RuleOutcome               string                   `json:"rule_outcome"`
+	AffectingRules            []rules.AffectingRuleRef `json:"affecting_rules"`
+	HasNativeHistogram        bool                     `json:"has_native_histogram"`
+	OutOfOrderSamples         uint64                   `json:"out_of_order_samples"`
+	DuplicateTimestampSamples uint64                   `json:"duplicate_timestamp_samples"`
+	OverflowSamples           uint64                   `json:"overflow_samples"`
 }
 
 // MetricsResponse is returned by GET /api/v1/sessions/{id}/metrics.
@@ -701,6 +703,16 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	outcomeFilter := q.Get("outcome")
+	switch outcomeFilter {
+	case "", "all":
+		outcomeFilter = ""
+	case rules.RuleOutcomeKept, rules.RuleOutcomeCollapsed, rules.RuleOutcomeDropped:
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid outcome filter")
+		return
+	}
+
 	sortBy := q.Get("sort")
 	if sortBy == "" {
 		sortBy = "series_desc"
@@ -738,7 +750,12 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 		if querySubstr != "" && !strings.Contains(strings.ToLower(m.Name), querySubstr) {
 			continue
 		}
-		filtered = append(filtered, buildMetricRow(*m, totalSeries, pred.Metrics[m.MetricID].AfterSeries))
+		mp, hasPred := pred.Metrics[m.MetricID]
+		row := buildMetricRow(*m, totalSeries, mp, hasPred)
+		if outcomeFilter != "" && row.RuleOutcome != outcomeFilter {
+			continue
+		}
+		filtered = append(filtered, row)
 	}
 
 	sortMetricRows(filtered, sortBy)
@@ -794,8 +811,9 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	mp, hasPred := pred.Metrics[detail.Metric.MetricID]
 	writeJSON(w, http.StatusOK, MetricDetailResponse{
-		Metric: buildMetricRow(detail.Metric, denom, pred.Metrics[detail.Metric.MetricID].AfterSeries),
+		Metric: buildMetricRow(detail.Metric, denom, mp, hasPred),
 		Labels: labels,
 	})
 }
@@ -1389,7 +1407,8 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]MetricRow, 0, len(snaps))
 	for i := range snaps {
-		rows = append(rows, buildMetricRow(snaps[i], totalSeries, pred.Metrics[snaps[i].MetricID].AfterSeries))
+		mp, hasPred := pred.Metrics[snaps[i].MetricID]
+		rows = append(rows, buildMetricRow(snaps[i], totalSeries, mp, hasPred))
 	}
 	sortMetricRows(rows, "series_desc")
 	if len(rows) > 20 {
@@ -1682,10 +1701,22 @@ func buildSessionSummary(sess *session.Session, capturedSeries int64, metricCoun
 	}
 }
 
-func buildMetricRow(m catalogue.MetricSnapshot, totalSeries, afterSeries int64) MetricRow {
+func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.MetricPrediction, hasPred bool) MetricRow {
 	var pct float64
 	if totalSeries > 0 {
 		pct = float64(m.ActiveSeries) / float64(totalSeries) * 100.0
+	}
+	var afterSeries int64
+	ruleOutcome := rules.RuleOutcomeKept
+	affectingRules := []rules.AffectingRuleRef{}
+	if hasPred {
+		afterSeries = mp.AfterSeries
+		if mp.RuleOutcome != "" {
+			ruleOutcome = mp.RuleOutcome
+		}
+		if len(mp.AffectingRules) > 0 {
+			affectingRules = mp.AffectingRules
+		}
 	}
 	return MetricRow{
 		MetricID:                  uint64(m.MetricID),
@@ -1697,6 +1728,8 @@ func buildMetricRow(m catalogue.MetricSnapshot, totalSeries, afterSeries int64) 
 		PercentOfTotal:            pct,
 		EstimatedDPM:              m.EstimatedDPM,
 		AfterSeries:               afterSeries,
+		RuleOutcome:               ruleOutcome,
+		AffectingRules:            affectingRules,
 		HasNativeHistogram:        m.HasNativeHistogram,
 		OutOfOrderSamples:         m.OutOfOrderSamples,
 		DuplicateTimestampSamples: m.DuplicateTimestampSamples,

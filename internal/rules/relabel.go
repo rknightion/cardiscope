@@ -4,11 +4,13 @@ package rules
 
 import (
 	"cmp"
+	"math"
 	"math/bits"
 	"regexp"
 	"slices"
 	"unicode/utf8"
 
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
@@ -17,7 +19,19 @@ const (
 	maxValMemoEntries  = 4096
 	valMemoProbeWindow = 256
 	valMemoMinHits     = 16
+	stepBitsetWords    = 4
+	stepBitsetBits     = stepBitsetWords * 64
 )
+
+// Compile-time guarantee that [stepBitsetWords]uint64 covers MaxRulesPerSession.
+var _ [stepBitsetBits - config.MaxRulesPerSession]struct{}
+
+func setStepBit(bs *[stepBitsetWords]uint64, stepIdx int) {
+	if stepIdx < 0 || stepIdx >= stepBitsetBits {
+		return
+	}
+	bs[stepIdx/64] |= uint64(1) << (stepIdx % 64)
+}
 
 // EvalResult reports the outcome of evaluating a relabel step chain on a single
 // series.
@@ -130,8 +144,10 @@ type evalOutcome struct {
 	droppedMask        uint64
 	droppedFallback    bool
 	droppedByRuleID    string
+	droppedStep        uint16 // 0 = none, otherwise stepIdx+1
 	lastMutatingRuleID string
-	lastMutatingStep   uint32 // 0 = none (or empty RuleID), otherwise stepIdx+1
+	lastMutatingStep   uint32 // 0 = none, otherwise stepIdx+1
+	mutatedSteps       [stepBitsetWords]uint64
 	clearedMetricName  bool
 }
 
@@ -324,9 +340,14 @@ func (ws *evalWorkspace) eval(
 				mm.set(metricID, matched)
 			}
 			if (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched) {
+				var dropStep uint16
+				if startStep < math.MaxUint16 {
+					dropStep = uint16(startStep + 1) //nolint:gosec // startStep < math.MaxUint16
+				}
 				return evalOutcome{
 					keep:            false,
 					droppedByRuleID: step.RuleID,
+					droppedStep:     dropStep,
 				}
 			}
 			startStep++
@@ -341,17 +362,16 @@ func (ws *evalWorkspace) eval(
 		droppedFallback       bool
 		lastMutatingRuleID    string
 		lastMutatingStep      uint32
+		mutatedSteps          [stepBitsetWords]uint64
 		lastClearedNameRuleID string
+		lastClearedNameStep   uint16
 	)
 
 	recordMutate := func(stepIdx int, ruleID string) {
 		mutated = true
 		lastMutatingRuleID = ruleID
-		if ruleID != "" {
-			lastMutatingStep = uint32(stepIdx + 1) //nolint:gosec // stepIdx bounded by len(steps)
-		} else {
-			lastMutatingStep = 0
-		}
+		lastMutatingStep = uint32(stepIdx + 1) //nolint:gosec // stepIdx bounded by len(steps)
+		setStepBit(&mutatedSteps, stepIdx)
 	}
 
 	for stepIdx := startStep; stepIdx < len(steps); stepIdx++ {
@@ -419,14 +439,20 @@ func (ws *evalWorkspace) eval(
 			}
 
 			if (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched) {
+				var dropStep uint16
+				if stepIdx < math.MaxUint16 {
+					dropStep = uint16(stepIdx + 1) //nolint:gosec // stepIdx < math.MaxUint16
+				}
 				return evalOutcome{
 					keep:               false,
 					mutated:            mutated,
 					droppedMask:        droppedMask,
 					droppedFallback:    droppedFallback,
 					droppedByRuleID:    step.RuleID,
+					droppedStep:        dropStep,
 					lastMutatingRuleID: lastMutatingRuleID,
 					lastMutatingStep:   lastMutatingStep,
+					mutatedSteps:       mutatedSteps,
 				}
 			}
 
@@ -478,6 +504,9 @@ func (ws *evalWorkspace) eval(
 					}
 					if wl.name == MetricNameLabel {
 						lastClearedNameRuleID = step.RuleID
+						if stepIdx < math.MaxUint16 {
+							lastClearedNameStep = uint16(stepIdx + 1) //nolint:gosec // stepIdx < math.MaxUint16
+						}
 					}
 					continue
 				}
@@ -562,6 +591,9 @@ func (ws *evalWorkspace) eval(
 					}
 					if out.target == MetricNameLabel {
 						lastClearedNameRuleID = step.RuleID
+						if stepIdx < math.MaxUint16 {
+							lastClearedNameStep = uint16(stepIdx + 1) //nolint:gosec // stepIdx < math.MaxUint16
+						}
 					}
 				}
 				continue
@@ -571,6 +603,7 @@ func (ws *evalWorkspace) eval(
 				recordMutate(stepIdx, step.RuleID)
 				if out.target == MetricNameLabel {
 					lastClearedNameRuleID = ""
+					lastClearedNameStep = 0
 				}
 			}
 		}
@@ -580,8 +613,12 @@ func (ws *evalWorkspace) eval(
 	// dropped, matching Prometheus remote-write and Alloy prometheus.relabel.
 	if idx := ws.findLabel(MetricNameLabel); idx < 0 {
 		dropRuleID := lastClearedNameRuleID
-		if dropRuleID == "" {
+		dropStep := lastClearedNameStep
+		if dropStep == 0 {
 			dropRuleID = lastMutatingRuleID
+			if lastMutatingStep > 0 && lastMutatingStep <= math.MaxUint16 {
+				dropStep = uint16(lastMutatingStep) //nolint:gosec // bounded by math.MaxUint16
+			}
 		}
 		return evalOutcome{
 			keep:               false,
@@ -589,8 +626,10 @@ func (ws *evalWorkspace) eval(
 			droppedMask:        droppedMask,
 			droppedFallback:    droppedFallback,
 			droppedByRuleID:    dropRuleID,
+			droppedStep:        dropStep,
 			lastMutatingRuleID: lastMutatingRuleID,
 			lastMutatingStep:   lastMutatingStep,
+			mutatedSteps:       mutatedSteps,
 			clearedMetricName:  true,
 		}
 	}
@@ -602,6 +641,7 @@ func (ws *evalWorkspace) eval(
 		droppedFallback:    droppedFallback,
 		lastMutatingRuleID: lastMutatingRuleID,
 		lastMutatingStep:   lastMutatingStep,
+		mutatedSteps:       mutatedSteps,
 	}
 }
 

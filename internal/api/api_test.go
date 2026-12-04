@@ -1956,3 +1956,250 @@ func TestExpositionIngestBatchTooLarge413AndPoolBExhaustion429(t *testing.T) {
 		}
 	})
 }
+
+func TestMetricsOutcomeFilterAndAffectingRules(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	// Seed 5 metrics totalling 10 active series so percent_of_total is exact multiples of 10%.
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		// m_dropped (counter, 2 series -> 20%)
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_dropped"}, {Name: "job", Value: "a"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_dropped"}, {Name: "job", Value: "b"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		// m_collapsed_label (counter, 3 series -> 30%, collapsed to 1 by drop_metric_label)
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_collapsed_label"}, {Name: "pod", Value: "p1"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_collapsed_label"}, {Name: "pod", Value: "p2"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_collapsed_label"}, {Name: "pod", Value: "p3"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		// m_collapsed_partial_drop (gauge, 2 series -> 20%, partial drop_series 2 -> 1)
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_collapsed_partial_drop"}, {Name: "env", Value: "dev"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_collapsed_partial_drop"}, {Name: "env", Value: "prod"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+			SampleCount: 1, HasNonStale: true,
+		},
+		// m_kept_mutated (gauge, 2 series -> 20%, 1-to-1 drop_label keeps 2 -> 2)
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_kept_mutated"}, {Name: "job", Value: "a"}, {Name: "tmp_tag", Value: "x"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_kept_mutated"}, {Name: "job", Value: "b"}, {Name: "tmp_tag", Value: "x"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+			SampleCount: 1, HasNonStale: true,
+		},
+		// m_kept_untouched (gauge, 1 series -> 10%, untouched)
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_kept_untouched"}, {Name: "job", Value: "a"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+			SampleCount: 1, HasNonStale: true,
+		},
+	})
+
+	// Configure rules with a disabled leading rule so enabled rule orders start at 2.
+	putBody := `{
+		"schema_version": 1,
+		"rules": [
+			{"id": "r-disabled", "kind": "drop_metric", "enabled": false, "metric": "m_kept_untouched", "match_type": "exact"},
+			{"id": "r-drop-m", "kind": "drop_metric", "enabled": true, "metric": "m_dropped", "match_type": "exact"},
+			{"id": "r-dml-pod", "kind": "drop_metric_label", "enabled": true, "metric": "m_collapsed_label", "match_type": "exact", "label": "pod"},
+			{"id": "r-drop-dev", "kind": "drop_series", "enabled": true, "label": "env", "regex": "dev"},
+			{"id": "r-dl-tmp", "kind": "drop_label", "enabled": true, "regex": "tmp_.*"}
+		]
+	}`
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(putBody))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set(session.HeaderCSRF, "1")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /rules status = %d, want 200 (body=%s)", recPut.Code, recPut.Body.String())
+	}
+
+	getMetrics := func(query string) (MetricsResponse, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics"+query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics%s status = %d, want 200 (body=%s)", query, rec.Code, rec.Body.String())
+		}
+		var resp MetricsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode MetricsResponse for %s: %v", query, err)
+		}
+		return resp, rec.Body.String()
+	}
+
+	// 1. Omitted outcome and outcome=all return all 5 metrics with exact rule_outcome and affecting_rules.
+	allDefault, rawAll := getMetrics("?sort=name_asc")
+	allExplicit, _ := getMetrics("?outcome=all&sort=name_asc")
+	if allDefault.Total != 5 || len(allDefault.Items) != 5 || allExplicit.Total != 5 || len(allExplicit.Items) != 5 {
+		t.Fatalf("all totals = (%d, %d), want 5", allDefault.Total, allExplicit.Total)
+	}
+	if strings.Contains(rawAll, `"affecting_rules":null`) {
+		t.Fatalf("response contains null affecting_rules: %s", rawAll)
+	}
+	if !strings.Contains(rawAll, `"affecting_rules":[]`) {
+		t.Fatalf("expected non-nil empty affecting_rules [] for untouched metric: %s", rawAll)
+	}
+
+	byName := make(map[string]MetricRow, len(allDefault.Items))
+	for _, row := range allDefault.Items {
+		byName[row.Name] = row
+	}
+
+	checkRow := func(name, wantOutcome string, wantAfter int64, wantPct float64, wantRefs []rules.AffectingRuleRef) {
+		t.Helper()
+		row, ok := byName[name]
+		if !ok {
+			t.Fatalf("metric %q missing", name)
+		}
+		if row.RuleOutcome != wantOutcome || row.AfterSeries != wantAfter || row.PercentOfTotal != wantPct {
+			t.Errorf("%s = (outcome=%q after=%d pct=%.1f), want (%q, %d, %.1f)",
+				name, row.RuleOutcome, row.AfterSeries, row.PercentOfTotal, wantOutcome, wantAfter, wantPct)
+		}
+		if row.AffectingRules == nil {
+			t.Errorf("%s AffectingRules is nil, want non-nil", name)
+		}
+		if len(row.AffectingRules) != len(wantRefs) {
+			t.Fatalf("%s AffectingRules = %+v, want %+v", name, row.AffectingRules, wantRefs)
+		}
+		for i := range wantRefs {
+			if row.AffectingRules[i] != wantRefs[i] {
+				t.Errorf("%s AffectingRules[%d] = %+v, want %+v", name, i, row.AffectingRules[i], wantRefs[i])
+			}
+		}
+	}
+
+	checkRow("m_dropped", "dropped", 0, 20, []rules.AffectingRuleRef{
+		{ID: "r-drop-m", Order: 2, Kind: rules.KindDropMetric, Action: "dropped"},
+	})
+	checkRow("m_collapsed_label", "collapsed", 1, 30, []rules.AffectingRuleRef{
+		{ID: "r-dml-pod", Order: 3, Kind: rules.KindDropMetricLabel, Action: "collapsed"},
+	})
+	checkRow("m_collapsed_partial_drop", "collapsed", 1, 20, []rules.AffectingRuleRef{
+		{ID: "r-drop-dev", Order: 4, Kind: rules.KindDropSeries, Action: "dropped"},
+	})
+	checkRow("m_kept_mutated", "kept", 2, 20, []rules.AffectingRuleRef{
+		{ID: "r-dl-tmp", Order: 5, Kind: rules.KindDropLabel, Action: "mutated"},
+	})
+	checkRow("m_kept_untouched", "kept", 1, 10, []rules.AffectingRuleRef{})
+
+	// 2. Outcome filter partitions cleanly and keeps percent_of_total invariant.
+	keptResp, _ := getMetrics("?outcome=kept&sort=name_asc")
+	collapsedResp, _ := getMetrics("?outcome=collapsed&sort=name_asc")
+	droppedResp, _ := getMetrics("?outcome=dropped&sort=name_asc")
+	if keptResp.Total+collapsedResp.Total+droppedResp.Total != allDefault.Total {
+		t.Fatalf("partition sum %d+%d+%d != %d", keptResp.Total, collapsedResp.Total, droppedResp.Total, allDefault.Total)
+	}
+	if keptResp.Total != 2 || keptResp.Items[0].Name != "m_kept_mutated" || keptResp.Items[1].Name != "m_kept_untouched" {
+		t.Errorf("outcome=kept = %+v", keptResp)
+	}
+	if keptResp.Items[0].PercentOfTotal != 20 || keptResp.Items[1].PercentOfTotal != 10 {
+		t.Errorf("outcome=kept percent_of_total changed under filter: %.1f, %.1f (want 20, 10)",
+			keptResp.Items[0].PercentOfTotal, keptResp.Items[1].PercentOfTotal)
+	}
+	if collapsedResp.Total != 2 || collapsedResp.Items[0].Name != "m_collapsed_label" || collapsedResp.Items[1].Name != "m_collapsed_partial_drop" {
+		t.Errorf("outcome=collapsed = %+v", collapsedResp)
+	}
+	if droppedResp.Total != 1 || droppedResp.Items[0].Name != "m_dropped" || droppedResp.Items[0].PercentOfTotal != 20 {
+		t.Errorf("outcome=dropped = %+v", droppedResp)
+	}
+
+	// 3. Outcome filter applies before pagination.
+	page1, _ := getMetrics("?outcome=collapsed&sort=name_asc&page=1&limit=1")
+	page2, _ := getMetrics("?outcome=collapsed&sort=name_asc&page=2&limit=1")
+	if page1.Total != 2 || page1.Page != 1 || page1.Limit != 1 || len(page1.Items) != 1 || page1.Items[0].Name != "m_collapsed_label" {
+		t.Errorf("page 1 filtered = %+v", page1)
+	}
+	if page2.Total != 2 || page2.Page != 2 || page2.Limit != 1 || len(page2.Items) != 1 || page2.Items[0].Name != "m_collapsed_partial_drop" {
+		t.Errorf("page 2 filtered = %+v", page2)
+	}
+
+	// 4. Invalid outcome values return 400 invalid_request.
+	for _, bad := range []string{"invalid", "KEPT", "mutated", "none"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?outcome="+bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("outcome=%s status = %d, want 400", bad, rec.Code)
+			continue
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "invalid_request" {
+			t.Errorf("outcome=%s body = %s, want code=invalid_request", bad, rec.Body.String())
+		}
+	}
+
+	// 5. GET /metrics/{metric_id} exposes identical rule_outcome and affecting_rules.
+	for _, name := range []string{"m_dropped", "m_collapsed_label", "m_kept_mutated", "m_kept_untouched"} {
+		expected := byName[name]
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/metrics/%d", expected.MetricID), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics/%d (%s) status = %d, want 200", expected.MetricID, name, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), `"affecting_rules":null`) {
+			t.Errorf("GET /metrics/%d (%s) returned null affecting_rules: %s", expected.MetricID, name, rec.Body.String())
+		}
+		var detail MetricDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode MetricDetailResponse (%s): %v", name, err)
+		}
+		if detail.Metric.RuleOutcome != expected.RuleOutcome {
+			t.Errorf("detail %s RuleOutcome = %q, want %q", name, detail.Metric.RuleOutcome, expected.RuleOutcome)
+		}
+		if len(detail.Metric.AffectingRules) != len(expected.AffectingRules) {
+			t.Fatalf("detail %s AffectingRules = %+v, want %+v", name, detail.Metric.AffectingRules, expected.AffectingRules)
+		}
+		for i := range expected.AffectingRules {
+			if detail.Metric.AffectingRules[i] != expected.AffectingRules[i] {
+				t.Errorf("detail %s AffectingRules[%d] = %+v, want %+v", name, i, detail.Metric.AffectingRules[i], expected.AffectingRules[i])
+			}
+		}
+	}
+
+	// 6. Metric absent from pred.Metrics defaults to rule_outcome="kept" and non-nil [].
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+	snaps := sess.Catalogue.Metrics(now)
+	if len(snaps) == 0 {
+		t.Fatal("expected seeded metrics")
+	}
+	absentRow := buildMetricRow(snaps[0], 10, rules.MetricPrediction{}, false)
+	if absentRow.RuleOutcome != rules.RuleOutcomeKept || absentRow.AffectingRules == nil || len(absentRow.AffectingRules) != 0 {
+		t.Errorf("absent metric row = (%q, %#v), want (kept, [])", absentRow.RuleOutcome, absentRow.AffectingRules)
+	}
+	rawAbsent, err := json.Marshal(absentRow)
+	if err != nil {
+		t.Fatalf("marshal absentRow: %v", err)
+	}
+	if !strings.Contains(string(rawAbsent), `"affecting_rules":[]`) {
+		t.Errorf("absentRow JSON = %s, want \"affecting_rules\":[]", rawAbsent)
+	}
+}
