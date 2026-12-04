@@ -3,11 +3,18 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/rules"
 )
 
 const wantStrictCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -152,5 +159,375 @@ func TestAuthCheckerSeamKeepsAssetsUnauthenticated(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s with AuthChecker status = %d, want 200", asset, rec.Code)
 		}
+	}
+}
+
+func TestAppJSRuleMutationSerialisationAndEmptyValueRegex(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const docListeners = Object.create(null);
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: (ev, fn) => {
+    if (!docListeners[ev]) docListeners[ev] = [];
+    docListeners[ev].push(fn);
+  }
+};
+
+let serverRules = { schema_version: 1, rules: [] };
+let serverRev = 0;
+let putHistory = [];
+let inFlightPuts = 0;
+let maxConcurrentPuts = 0;
+let nextPutGate = null;
+let failNextPutStatus = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 2,
+    dropped_series: 0,
+    collapsed_series: 0,
+    after_series: 2,
+    reduction_percent: 0,
+    before_billable_series_equiv: 2,
+    alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 2,
+    am_projected_series: null,
+    am_projected_dpm: null,
+    am_billable_series_equiv: null,
+    dropped_by_rule: {},
+    collapsed_by_rule: {},
+    collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 2 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+    return jsonResp(200, {
+      total: 2, page: 1, limit: 50,
+      items: [
+        { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+        { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+      ]
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/default/metrics/1?")) {
+    return jsonResp(200, {
+      metric: { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+      labels: [
+        { label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "", series_count: 1 }, { value: "prod.eu+1", series_count: 1 }] }
+      ]
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+    inFlightPuts++;
+    if (inFlightPuts > maxConcurrentPuts) maxConcurrentPuts = inFlightPuts;
+    const body = JSON.parse(opts.body);
+    putHistory.push(body);
+    if (nextPutGate) {
+      const gate = nextPutGate;
+      nextPutGate = null;
+      await gate;
+    }
+    inFlightPuts--;
+    if (failNextPutStatus) {
+      const st = failNextPutStatus;
+      failNextPutStatus = 0;
+      return jsonResp(st, { error: { code: "validation_failed", message: "simulated failure" }, field_errors: [{ field: "rules", message: "bad" }] });
+    }
+    serverRev++;
+    serverRules = {
+      schema_version: 1,
+      rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
+    };
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview" },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+vm.runInContext(appCode, context);
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 10; i++) await flush();
+
+  // 1. Overlapping clicks on two Drop buttons while first PUT is pending.
+  const rows = byIdMap.get("metrics-tbody").children;
+  if (rows.length !== 2) throw new Error("expected 2 rendered metric rows, got " + rows.length);
+  const dropAlpha = rows[0].querySelectorAll("button").find((b) => b.textContent === "Drop");
+  const dropBeta = rows[1].querySelectorAll("button").find((b) => b.textContent === "Drop");
+
+  let releaseFirstPut;
+  nextPutGate = new Promise((r) => { releaseFirstPut = r; });
+
+  dropAlpha.dispatch("click");
+  await flush();
+  dropBeta.dispatch("click");
+  await flush();
+
+  const putsWhileFirstPending = putHistory.length;
+  releaseFirstPut();
+  for (let i = 0; i < 20; i++) await flush();
+
+  // 2. Failure recovery: first edit fails with 422, queued second edit still succeeds.
+  failNextPutStatus = 422;
+  const clearBtn = byIdMap.get("btn-clear-rules");
+  let releaseFailPut;
+  nextPutGate = new Promise((r) => { releaseFailPut = r; });
+  clearBtn.dispatch("click");
+  await flush();
+  const keepAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Keep");
+  keepAlpha.dispatch("click");
+  await flush();
+  releaseFailPut();
+  for (let i = 0; i < 20; i++) await flush();
+  const rulesAfterRecovery = serverRules.rules.slice();
+
+  // 3. Empty label value emits ^$ and non-empty escapes RE2 metacharacters.
+  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Inspect");
+  inspectAlpha.dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  const drawerButtons = byIdMap.get("metric-drawer-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
+  if (drawerButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + drawerButtons.length);
+
+  drawerButtons[0].dispatch("click"); // value === ""
+  drawerButtons[1].dispatch("click"); // value === "prod.eu+1"
+  for (let i = 0; i < 25; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    maxConcurrentPuts,
+    putsWhileFirstPending,
+    firstTwoPuts: putHistory.slice(0, 2),
+    rulesAfterRecovery,
+    finalRuleSet: serverRules
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		MaxConcurrentPuts     int             `json:"maxConcurrentPuts"`
+		PutsWhileFirstPending int             `json:"putsWhileFirstPending"`
+		FirstTwoPuts          []rules.RuleSet `json:"firstTwoPuts"`
+		RulesAfterRecovery    []rules.Rule    `json:"rulesAfterRecovery"`
+		FinalRuleSet          rules.RuleSet   `json:"finalRuleSet"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.MaxConcurrentPuts != 1 {
+		t.Errorf("maxConcurrentPuts = %d, want 1 (overlapping rule PUTs must be serialised)", res.MaxConcurrentPuts)
+	}
+	if res.PutsWhileFirstPending != 1 {
+		t.Errorf("putsWhileFirstPending = %d, want 1 (second edit must wait for first PUT)", res.PutsWhileFirstPending)
+	}
+	if len(res.FirstTwoPuts) < 2 {
+		t.Fatalf("expected at least 2 PUT payloads, got %d", len(res.FirstTwoPuts))
+	}
+	secondPutMetrics := make([]string, 0, len(res.FirstTwoPuts[1].Rules))
+	for _, r := range res.FirstTwoPuts[1].Rules {
+		if r.Kind == rules.KindDropMetric {
+			secondPutMetrics = append(secondPutMetrics, r.Metric)
+		}
+	}
+	if len(secondPutMetrics) != 2 || secondPutMetrics[0] != "metric_alpha" || secondPutMetrics[1] != "metric_beta" {
+		t.Errorf("second PUT drop_metric targets = %v, want [metric_alpha metric_beta]", secondPutMetrics)
+	}
+
+	// After failed Clear (422), the queued Keep on metric_alpha must still have removed metric_alpha's drop rule while keeping metric_beta.
+	if len(res.RulesAfterRecovery) != 1 || res.RulesAfterRecovery[0].Metric != "metric_beta" {
+		t.Errorf("rules after failed-edit recovery = %+v, want only metric_beta drop rule", res.RulesAfterRecovery)
+	}
+
+	// Verify the final ruleset validates cleanly with Go's internal/rules and uses ^$ for empty values.
+	if errs := rules.Validate(res.FinalRuleSet); len(errs) > 0 {
+		t.Fatalf("final ruleset from app.js failed Go rules.Validate: %+v", errs)
+	}
+
+	var sawEmptyMatcher, sawEscapedMatcher bool
+	for _, r := range res.FinalRuleSet.Rules {
+		if r.Kind == rules.KindDropSeries && r.Label == "env" {
+			if r.Regex == "^$" {
+				sawEmptyMatcher = true
+			}
+			if r.Regex == `prod\.eu\+1` {
+				sawEscapedMatcher = true
+			}
+		}
+	}
+	if !sawEmptyMatcher {
+		t.Errorf("missing drop_series rule with regex \"^$\" for empty label value in %+v", res.FinalRuleSet.Rules)
+	}
+	if !sawEscapedMatcher {
+		t.Errorf("missing drop_series rule with escaped regex for prod.eu+1 in %+v", res.FinalRuleSet.Rules)
+	}
+
+	// Verify compiled ^$ rule actually drops empty env="" and keeps non-empty env="staging".
+	compiled, err := rules.Compile(res.FinalRuleSet)
+	if err != nil {
+		t.Fatalf("Compile final ruleset error = %v", err)
+	}
+	dropEmpty := compiled.Eval([]pipeline.LabelPair{
+		{Name: "__name__", Value: "metric_alpha"},
+		{Name: "env", Value: ""},
+	})
+	if dropEmpty.Keep {
+		t.Error("compiled ^$ rule did not drop series with empty env value")
+	}
+	keepStaging := compiled.Eval([]pipeline.LabelPair{
+		{Name: "__name__", Value: "metric_alpha"},
+		{Name: "env", Value: "staging"},
+	})
+	if !keepStaging.Keep {
+		t.Error("compiled ^$ rule unexpectedly dropped series with env=staging")
 	}
 }

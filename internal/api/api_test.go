@@ -734,3 +734,47 @@ func TestSortingPaginationEmptyArraysAndAfterSeries(t *testing.T) {
 		t.Errorf("after rule MetricRow = %+v, want active=2 after=1", mResp.Items)
 	}
 }
+
+func TestPaginationOverflowDoesNotPanic(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+
+	paths := []string{
+		"/api/v1/sessions/default/metrics?page=184467440737095518",
+		"/api/v1/sessions/default/labels?page=184467440737095518",
+		"/api/v1/sessions/default/metrics?page=9223372036854775807&limit=200",
+		"/api/v1/sessions/default/labels?page=9223372036854775807&limit=200",
+	}
+
+	for _, populated := range []bool{false, true} {
+		name := "empty_catalogue"
+		if populated {
+			name = "populated_catalogue"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, h := newTestAPI(t, now)
+			if populated {
+				seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+					{
+						Labels: []pipeline.LabelPair{
+							{Name: "__name__", Value: "demo_overflow_total"},
+							{Name: "env", Value: "staging"},
+						},
+						SampleCount: 1,
+						HasNonStale: true,
+					},
+				})
+			}
+
+			for _, path := range paths {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("GET %s status = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), `"items":[]`) {
+					t.Errorf("GET %s body = %s, want empty items array", path, rec.Body.String())
+				}
+			}
+		})
+	}
+}

@@ -40,6 +40,11 @@
     return String(str).replace(/[\\.+*?()|[\]{}^$]/g, "\\$&");
   }
 
+  function exactValueRegex(str) {
+    var s = str === null || str === undefined ? "" : String(str);
+    return s === "" ? "^$" : escapeRE2(s);
+  }
+
   function formatInt(n) {
     return Number(n || 0).toLocaleString();
   }
@@ -683,6 +688,7 @@
     }
 
     rules.forEach(function (r, idx) {
+      var ruleId = r.id;
       var row = el("div", r.enabled ? "rule-item" : "rule-item rule-disabled");
       var main = el("div", "rule-main");
       var head = el("div", "rule-head");
@@ -692,9 +698,15 @@
       toggle.checked = Boolean(r.enabled);
       toggle.setAttribute("aria-label", "Toggle rule " + (idx + 1));
       toggle.addEventListener("change", function () {
-        var next = cloneRules();
-        next.rules[idx].enabled = toggle.checked;
-        saveRules(next, toggle.checked ? "Rule enabled" : "Rule disabled");
+        var desired = toggle.checked;
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx < 0) {
+            return null;
+          }
+          next.rules[targetIdx].enabled = desired;
+          return { ruleset: next, toast: desired ? "Rule enabled" : "Rule disabled" };
+        });
       });
 
       head.append(toggle, el("span", "type-badge", r.kind));
@@ -717,36 +729,63 @@
       upBtn.type = "button";
       upBtn.disabled = idx === 0;
       upBtn.addEventListener("click", function () {
-        var next = cloneRules();
-        var tmp = next.rules[idx - 1];
-        next.rules[idx - 1] = next.rules[idx];
-        next.rules[idx] = tmp;
-        saveRules(next, "Rule moved up");
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx <= 0) {
+            return null;
+          }
+          var tmp = next.rules[targetIdx - 1];
+          next.rules[targetIdx - 1] = next.rules[targetIdx];
+          next.rules[targetIdx] = tmp;
+          return { ruleset: next, toast: "Rule moved up" };
+        });
       });
 
       var downBtn = el("button", "btn btn-sm", "Down");
       downBtn.type = "button";
       downBtn.disabled = idx === rules.length - 1;
       downBtn.addEventListener("click", function () {
-        var next = cloneRules();
-        var tmp = next.rules[idx + 1];
-        next.rules[idx + 1] = next.rules[idx];
-        next.rules[idx] = tmp;
-        saveRules(next, "Rule moved down");
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx < 0 || targetIdx >= next.rules.length - 1) {
+            return null;
+          }
+          var tmp = next.rules[targetIdx + 1];
+          next.rules[targetIdx + 1] = next.rules[targetIdx];
+          next.rules[targetIdx] = tmp;
+          return { ruleset: next, toast: "Rule moved down" };
+        });
       });
 
       var delBtn = el("button", "btn btn-sm btn-danger", "Delete");
       delBtn.type = "button";
       delBtn.addEventListener("click", function () {
-        var next = cloneRules();
-        next.rules.splice(idx, 1);
-        saveRules(next, "Rule deleted");
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx < 0) {
+            return null;
+          }
+          next.rules.splice(targetIdx, 1);
+          return { ruleset: next, toast: "Rule deleted" };
+        });
       });
 
       controls.append(upBtn, downBtn, delBtn);
       row.append(main, controls);
       container.append(row);
     });
+  }
+
+  function findRuleIndex(list, ruleId, fallbackIdx) {
+    if (ruleId) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === ruleId) {
+          return i;
+        }
+      }
+      return -1;
+    }
+    return fallbackIdx >= 0 && fallbackIdx < list.length ? fallbackIdx : -1;
   }
 
   function cloneRules() {
@@ -756,6 +795,49 @@
       copy.rules = [];
     }
     return copy;
+  }
+
+  var ruleEditQueue = Promise.resolve();
+  var pendingRuleEdits = 0;
+  var needsPostEditRefresh = false;
+
+  // Serialise every rule mutation so overlapping clicks wait for the previous
+  // PUT /rules response, clone the latest state.ruleset, and never overwrite
+  // earlier edits. Queue errors are caught so a failed edit never poisons
+  // subsequent queued mutations.
+  function enqueueRuleEdit(mutatorFn) {
+    pendingRuleEdits++;
+    var run = ruleEditQueue.then(async function () {
+      try {
+        var current = cloneRules();
+        var plan = mutatorFn(current);
+        if (!plan || !plan.ruleset) {
+          return false;
+        }
+        var ok = await saveRules(plan.ruleset, plan.toast);
+        if (ok) {
+          needsPostEditRefresh = true;
+        }
+        return ok;
+      } catch (err) {
+        showToast("Failed to save rules: " + (err && err.message ? err.message : String(err)));
+        return false;
+      } finally {
+        pendingRuleEdits = Math.max(0, pendingRuleEdits - 1);
+        if (pendingRuleEdits === 0 && needsPostEditRefresh) {
+          needsPostEditRefresh = false;
+          await refreshAll();
+          if (state.openMetricDetail) {
+            await openMetricDetail(state.openMetricDetail.metric.metric_id);
+          }
+        }
+      }
+    });
+    ruleEditQueue = run.then(
+      function () {},
+      function () {}
+    );
+    return run;
   }
 
   async function saveRules(ruleset, toastMsg) {
@@ -775,10 +857,6 @@
       if (toastMsg) {
         showToast(toastMsg);
       }
-      await refreshAll();
-      if (state.openMetricDetail) {
-        await openMetricDetail(state.openMetricDetail.metric.metric_id);
-      }
       return true;
     } catch (err) {
       if (err.status === 422 && err.payload && err.payload.field_errors) {
@@ -793,93 +871,95 @@
 
   /* Interactive rule actions */
   function actionDropMetric(metricName) {
-    var next = cloneRules();
-    var already = next.rules.some(function (r) {
-      return r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName;
+    return enqueueRuleEdit(function (next) {
+      var already = next.rules.some(function (r) {
+        return r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName;
+      });
+      if (already) {
+        showToast("Drop rule already exists for " + metricName);
+        return null;
+      }
+      next.rules.push({
+        kind: "drop_metric",
+        enabled: true,
+        metric: metricName,
+        match_type: "exact",
+        comment: "Drop metric " + metricName
+      });
+      return { ruleset: next, toast: "Added drop rule for " + metricName };
     });
-    if (already) {
-      showToast("Drop rule already exists for " + metricName);
-      return;
-    }
-    next.rules.push({
-      kind: "drop_metric",
-      enabled: true,
-      metric: metricName,
-      match_type: "exact",
-      comment: "Drop metric " + metricName
-    });
-    saveRules(next, "Added drop rule for " + metricName);
   }
 
   function actionKeepMetric(metricName) {
-    var next = cloneRules();
-    // If an enabled exact drop_metric targets this metric, remove it first.
-    var removedDrop = false;
-    next.rules = next.rules.filter(function (r) {
-      if (r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
-        removedDrop = true;
-        return false;
-      }
-      return true;
-    });
-    if (removedDrop) {
-      saveRules(next, "Removed drop rule for " + metricName);
-      return;
-    }
-
-    // Otherwise create or append to the single enabled keep_metrics rule.
-    var keepRule = null;
-    for (var i = 0; i < next.rules.length; i++) {
-      if (next.rules[i].enabled && next.rules[i].kind === "keep_metrics") {
-        keepRule = next.rules[i];
-        break;
-      }
-    }
-    if (keepRule) {
-      if (!Array.isArray(keepRule.metrics)) {
-        keepRule.metrics = [];
-      }
-      if (keepRule.metrics.indexOf(metricName) === -1) {
-        keepRule.metrics.push(metricName);
-      } else {
-        showToast(metricName + " is already in keep_metrics allowlist");
-        return;
-      }
-    } else {
-      next.rules.push({
-        kind: "keep_metrics",
-        enabled: true,
-        metrics: [metricName],
-        comment: "Keep selected metrics"
+    return enqueueRuleEdit(function (next) {
+      // If an enabled exact drop_metric targets this metric, remove it first.
+      var removedDrop = false;
+      next.rules = next.rules.filter(function (r) {
+        if (r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
+          removedDrop = true;
+          return false;
+        }
+        return true;
       });
-    }
-    saveRules(next, "Added " + metricName + " to keep_metrics allowlist");
+      if (removedDrop) {
+        return { ruleset: next, toast: "Removed drop rule for " + metricName };
+      }
+
+      // Otherwise create or append to the single enabled keep_metrics rule.
+      var keepRule = null;
+      for (var i = 0; i < next.rules.length; i++) {
+        if (next.rules[i].enabled && next.rules[i].kind === "keep_metrics") {
+          keepRule = next.rules[i];
+          break;
+        }
+      }
+      if (keepRule) {
+        if (!Array.isArray(keepRule.metrics)) {
+          keepRule.metrics = [];
+        }
+        if (keepRule.metrics.indexOf(metricName) === -1) {
+          keepRule.metrics.push(metricName);
+        } else {
+          showToast(metricName + " is already in keep_metrics allowlist");
+          return null;
+        }
+      } else {
+        next.rules.push({
+          kind: "keep_metrics",
+          enabled: true,
+          metrics: [metricName],
+          comment: "Keep selected metrics"
+        });
+      }
+      return { ruleset: next, toast: "Added " + metricName + " to keep_metrics allowlist" };
+    });
   }
 
   function actionDropMetricLabel(metricName, labelName) {
-    var next = cloneRules();
-    var exists = next.rules.some(function (r) {
-      return (
-        r.enabled &&
-        r.kind === "drop_metric_label" &&
-        r.match_type === "exact" &&
-        r.metric === metricName &&
-        r.label === labelName
-      );
+    return enqueueRuleEdit(function (next) {
+      var exists = next.rules.some(function (r) {
+        return (
+          r.enabled &&
+          r.kind === "drop_metric_label" &&
+          r.match_type === "exact" &&
+          r.metric === metricName &&
+          r.label === labelName
+        );
+      });
+      if (exists) {
+        showToast("Label " + labelName + " is already dropped on " + metricName);
+        return null;
+      }
+      next.rules.push({
+        kind: "drop_metric_label",
+        enabled: true,
+        metric: metricName,
+        match_type: "exact",
+        label: labelName,
+        comment: "Drop label " + labelName + " on " + metricName
+      });
+      return { ruleset: next, toast: "Added drop_metric_label for " + labelName };
     });
-    if (exists) {
-      showToast("Label " + labelName + " is already dropped on " + metricName);
-      return;
-    }
-    next.rules.push({
-      kind: "drop_metric_label",
-      enabled: true,
-      metric: metricName,
-      match_type: "exact",
-      label: labelName,
-      comment: "Drop label " + labelName + " on " + metricName
-    });
-    saveRules(next, "Added drop_metric_label for " + labelName);
   }
 
   function actionKeepOnlySelectedLabels() {
@@ -901,51 +981,52 @@
       showToast("Uncheck at least one label to drop unselected labels");
       return;
     }
-    var next = cloneRules();
-    var added = 0;
-    unselected.forEach(function (labelName) {
-      var exists = next.rules.some(function (r) {
-        return (
-          r.enabled &&
-          r.kind === "drop_metric_label" &&
-          r.match_type === "exact" &&
-          r.metric === metricName &&
-          r.label === labelName
-        );
-      });
-      if (!exists) {
-        next.rules.push({
-          kind: "drop_metric_label",
-          enabled: true,
-          metric: metricName,
-          match_type: "exact",
-          label: labelName,
-          comment: "Keep only selected labels on " + metricName
+    return enqueueRuleEdit(function (next) {
+      var added = 0;
+      unselected.forEach(function (labelName) {
+        var exists = next.rules.some(function (r) {
+          return (
+            r.enabled &&
+            r.kind === "drop_metric_label" &&
+            r.match_type === "exact" &&
+            r.metric === metricName &&
+            r.label === labelName
+          );
         });
-        added++;
+        if (!exists) {
+          next.rules.push({
+            kind: "drop_metric_label",
+            enabled: true,
+            metric: metricName,
+            match_type: "exact",
+            label: labelName,
+            comment: "Keep only selected labels on " + metricName
+          });
+          added++;
+        }
+      });
+      if (added === 0) {
+        showToast("All unchecked labels already have drop rules");
+        return null;
       }
+      return {
+        ruleset: next,
+        toast: "Added " + added + " drop_metric_label rule(s). Future labels are not dropped automatically."
+      };
     });
-    if (added === 0) {
-      showToast("All unchecked labels already have drop rules");
-      return;
-    }
-    saveRules(
-      next,
-      "Added " + added + " drop_metric_label rule(s). Future labels are not dropped automatically."
-    );
   }
 
   function actionDropSeriesValue(labelName, value) {
-    var next = cloneRules();
-    var escaped = escapeRE2(value);
-    next.rules.push({
-      kind: "drop_series",
-      enabled: true,
-      label: labelName,
-      regex: escaped,
-      comment: "Drop series matching " + labelName + " value"
+    return enqueueRuleEdit(function (next) {
+      next.rules.push({
+        kind: "drop_series",
+        enabled: true,
+        label: labelName,
+        regex: exactValueRegex(value),
+        comment: "Drop series matching " + labelName + " value"
+      });
+      return { ruleset: next, toast: "Added drop_series rule for " + labelName };
     });
-    saveRules(next, "Added drop_series rule for " + labelName);
   }
 
   function actionDropLabelGlobally(labelName) {
@@ -953,14 +1034,15 @@
       showToast("Cannot drop __name__");
       return;
     }
-    var next = cloneRules();
-    next.rules.push({
-      kind: "drop_label",
-      enabled: true,
-      regex: escapeRE2(labelName),
-      comment: "Drop label " + labelName + " globally"
+    return enqueueRuleEdit(function (next) {
+      next.rules.push({
+        kind: "drop_label",
+        enabled: true,
+        regex: escapeRE2(labelName),
+        comment: "Drop label " + labelName + " globally"
+      });
+      return { ruleset: next, toast: "Added global drop_label rule for " + labelName };
     });
-    saveRules(next, "Added global drop_label rule for " + labelName);
   }
 
   /* Add-rule form helpers */
@@ -1126,6 +1208,9 @@
 
   async function loadRules() {
     var data = await apiFetch(sessionBase() + "/rules");
+    if (pendingRuleEdits > 0) {
+      return;
+    }
     state.ruleset = data.ruleset || { schema_version: 1, rules: [] };
     state.rulesRevision = data.revision || 0;
     renderRulesList();
@@ -1364,9 +1449,11 @@
 
     byId("add-rule-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
-      var candidate = cloneRules();
-      candidate.rules.push(buildRuleFromForm());
-      var ok = await saveRules(candidate, "Rule added");
+      var newRule = buildRuleFromForm();
+      var ok = await enqueueRuleEdit(function (next) {
+        next.rules.push(newRule);
+        return { ruleset: next, toast: "Rule added" };
+      });
       if (ok) {
         byId("add-rule-form").hidden = true;
         byId("rule-dryrun-summary").textContent = "";
@@ -1407,7 +1494,9 @@
     byId("btn-apply-import").addEventListener("click", async function () {
       try {
         var parsed = JSON.parse(byId("import-rules-text").value);
-        var ok = await saveRules(parsed, "Imported rules applied");
+        var ok = await enqueueRuleEdit(function () {
+          return { ruleset: parsed, toast: "Imported rules applied" };
+        });
         if (ok) {
           byId("import-rules-panel").hidden = true;
           byId("import-dryrun-summary").textContent = "";
@@ -1418,7 +1507,9 @@
     });
 
     byId("btn-clear-rules").addEventListener("click", function () {
-      saveRules({ schema_version: 1, rules: [] }, "All rules cleared");
+      enqueueRuleEdit(function () {
+        return { ruleset: { schema_version: 1, rules: [] }, toast: "All rules cleared" };
+      });
     });
 
     /* Alloy output form */

@@ -1018,11 +1018,15 @@ func sortLabelRows(rows []LabelRow, sortBy string) {
 }
 
 func paginateSlice[T any](items []T, page, limit int) []T {
-	start := (page - 1) * limit
-	if start >= len(items) {
+	if len(items) == 0 || page < 1 || limit < 1 {
 		return []T{}
 	}
-	end := min(start+limit, len(items))
+	// Guard (page-1)*limit against signed integer overflow before slicing.
+	if page-1 > (len(items)-1)/limit {
+		return []T{}
+	}
+	start := (page - 1) * limit
+	end := start + min(limit, len(items)-start)
 	return items[start:end]
 }
 
