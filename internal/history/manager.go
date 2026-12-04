@@ -1088,7 +1088,7 @@ func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
 	oldestRetained := s.oldestRetainedSampleMs
 	segCount := 0
 	for _, seg := range s.sealedSegments {
-		if seg != nil && !seg.deleted {
+		if seg != nil && !seg.isDeleted() {
 			segCount++
 		}
 	}

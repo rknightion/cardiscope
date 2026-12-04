@@ -38,6 +38,14 @@ var renameCoalescedSegmentFn = func(root *os.Root, oldPath, newPath string) erro
 
 // sealedSegment holds the fixed O(1) resident RAM metadata envelope for a
 // single immutable L0 or L1 .csg segment owned by a session.
+//
+// All fields except coalescing and deleted are immutable once constructed and
+// published under SessionStore.metaMu:
+//   - coalescing is read and written strictly while holding SessionStore.metaMu.
+//   - deleted is written under SessionStore.metaMu and uses atomic.Bool so
+//     background workers holding a pinned *fileRef (e.g. coalesceSegments) can
+//     safely observe concurrent deletion by SessionStore.Purge or
+//     SessionStore.Close without holding metaMu.
 type sealedSegment struct {
 	relPath        string
 	segmentSeq     uint64
@@ -49,7 +57,15 @@ type sealedSegment struct {
 	wallSealedAtMs int64
 	file           *fileRef
 	coalescing     bool
-	deleted        bool
+	deleted        atomic.Bool
+}
+
+func (s *sealedSegment) isDeleted() bool {
+	return s.deleted.Load()
+}
+
+func (s *sealedSegment) markDeleted() {
+	s.deleted.Store(true)
 }
 
 func newSealedSegmentFromMeta(meta sealedSegmentMeta, level uint8) *sealedSegment {
@@ -141,7 +157,7 @@ func selectCoalesceRun(
 
 	ordered := make([]*sealedSegment, 0, len(segments))
 	for _, seg := range segments {
-		if seg == nil || seg.deleted {
+		if seg == nil || seg.isDeleted() {
 			continue
 		}
 		ordered = append(ordered, seg)
@@ -259,7 +275,13 @@ func coalesceSegments(ctx context.Context, opts coalesceOptions) ([]*sealedSegme
 		maxWallSealedMs int64
 	)
 	for i, seg := range opts.Inputs {
-		if seg == nil || seg.deleted || seg.relPath == "" {
+		if seg == nil || seg.relPath == "" {
+			return nil, fmt.Errorf("history: invalid coalesce input at index %d", i)
+		}
+		if seg.isDeleted() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("history: invalid coalesce input at index %d", i)
 		}
 		if seg.level != segmentLevelL0 {
