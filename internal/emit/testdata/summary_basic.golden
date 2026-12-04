@@ -33,8 +33,8 @@
 
 | Rule ID | Kind | Target | Adaptive Metrics Status |
 | :--- | :--- | :--- | :--- |
-| `r1` | `drop_metric` | prefix:debug_ | exact |
-| `r2` | `drop_metric_label` | exact:app_http_requests_total label=pod | exact |
+| `r1` | `drop_metric` | `prefix:debug_` | exact |
+| `r2` | `drop_metric_label` | `exact:app_http_requests_total label=pod` | exact |
 
 ## Alloy `prometheus.relabel`
 

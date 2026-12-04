@@ -70,7 +70,7 @@ func EmitSummary(in SummaryInput, rs rules.RuleSet, alloy string, am []Aggregati
 func writeOverview(b *strings.Builder, in SummaryInput) {
 	b.WriteString("## Overview\n\n")
 	if in.SessionID != "" {
-		fmt.Fprintf(b, "- **Session:** `%s`\n", sanitiseInline(in.SessionID))
+		fmt.Fprintf(b, "- **Session:** %s\n", formatInlineCode(in.SessionID, false))
 	}
 	if !in.GeneratedAt.IsZero() {
 		fmt.Fprintf(b, "- **Generated:** `%s`\n", in.GeneratedAt.UTC().Format(time.RFC3339))
@@ -86,7 +86,7 @@ func writeOverview(b *strings.Builder, in SummaryInput) {
 		if reason == "" {
 			reason = "cap_reached"
 		}
-		fmt.Fprintf(b, "- **Overflow estimated series:** `%d` (`%s`)\n", in.OverflowEstimatedSeries, sanitiseInline(reason))
+		fmt.Fprintf(b, "- **Overflow estimated series:** `%d` (%s)\n", in.OverflowEstimatedSeries, formatInlineCode(reason, false))
 	}
 	b.WriteByte('\n')
 }
@@ -124,8 +124,8 @@ func writeTopMetrics(b *strings.Builder, rows []SummaryMetricRow) {
 		if mtype == "" {
 			mtype = "unknown"
 		}
-		fmt.Fprintf(b, "| `%s` | %s | %d | %d | %.1f%% | %s |\n",
-			escapeTableCell(r.Name), escapeTableCell(mtype),
+		fmt.Fprintf(b, "| %s | %s | %d | %d | %.1f%% | %s |\n",
+			formatInlineCode(r.Name, true), escapeTableCell(mtype),
 			r.ActiveSeries, r.AfterSeries, r.PercentOfTotal, formatDPM(r.EstimatedDPM))
 	}
 	b.WriteByte('\n')
@@ -139,9 +139,9 @@ func writeCollisions(b *strings.Builder, warnings []rules.CollisionWarning) {
 	b.WriteString("| Metric | Dropped Labels | Collapsed Series |\n")
 	b.WriteString("| :--- | :--- | ---: |\n")
 	for _, w := range warnings {
-		fmt.Fprintf(b, "| `%s` | `%s` | %d |\n",
-			escapeTableCell(w.Metric),
-			escapeTableCell(strings.Join(w.DroppedLabels, ", ")),
+		fmt.Fprintf(b, "| %s | %s | %d |\n",
+			formatInlineCode(w.Metric, true),
+			formatInlineCode(strings.Join(w.DroppedLabels, ", "), true),
 			w.SeriesCount)
 	}
 	b.WriteByte('\n')
@@ -178,10 +178,10 @@ func writeActiveRules(b *strings.Builder, rs rules.RuleSet, report Expressibilit
 				statusText = exp.Status
 			}
 		}
-		fmt.Fprintf(b, "| `%s` | `%s` | %s | %s |\n",
-			escapeTableCell(r.ID),
-			escapeTableCell(r.Kind),
-			escapeTableCell(describeRuleTarget(r)),
+		fmt.Fprintf(b, "| %s | %s | %s | %s |\n",
+			formatInlineCode(r.ID, true),
+			formatInlineCode(r.Kind, true),
+			formatInlineCode(describeRuleTarget(r), true),
 			escapeTableCell(statusText))
 	}
 	b.WriteByte('\n')
@@ -189,13 +189,14 @@ func writeActiveRules(b *strings.Builder, rs rules.RuleSet, report Expressibilit
 
 func writeAlloyBlock(b *strings.Builder, alloy string) {
 	b.WriteString("## Alloy `prometheus.relabel`\n\n")
-	b.WriteString("```alloy\n")
 	trimmed := strings.TrimRight(alloy, "\n")
+	fence := markdownCodeFence(trimmed)
+	fmt.Fprintf(b, "%salloy\n", fence)
 	if trimmed != "" {
 		b.WriteString(trimmed)
 		b.WriteByte('\n')
 	}
-	b.WriteString("```\n\n")
+	fmt.Fprintf(b, "%s\n\n", fence)
 }
 
 func writeAMBlock(b *strings.Builder, am []AggregationRule) {
@@ -208,9 +209,9 @@ func writeAMBlock(b *strings.Builder, am []AggregationRule) {
 	if err != nil {
 		raw = []byte("[]")
 	}
-	b.WriteString("```json\n")
-	b.Write(raw)
-	b.WriteString("\n```\n")
+	body := string(raw)
+	fence := markdownCodeFence(body)
+	fmt.Fprintf(b, "%sjson\n%s\n%s\n", fence, body, fence)
 }
 
 func describeRuleTarget(r rules.Rule) string {
@@ -241,11 +242,47 @@ func formatDPM(v *float64) string {
 
 func sanitiseInline(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.ReplaceAll(s, "`", "'")
+	return strings.ReplaceAll(s, "\n", " ")
 }
 
 func escapeTableCell(s string) string {
 	s = sanitiseInline(s)
 	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+func maxBacktickRun(s string) int {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return maxRun
+}
+
+func formatInlineCode(s string, inTable bool) string {
+	if inTable {
+		s = escapeTableCell(s)
+	} else {
+		s = sanitiseInline(s)
+	}
+	if s == "" {
+		return "``"
+	}
+	maxRun := maxBacktickRun(s)
+	fence := strings.Repeat("`", maxRun+1)
+	if maxRun > 0 || s[0] == '`' || s[len(s)-1] == '`' || s[0] == ' ' || s[len(s)-1] == ' ' {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
+}
+
+func markdownCodeFence(body string) string {
+	return strings.Repeat("`", max(3, maxBacktickRun(body)+1))
 }

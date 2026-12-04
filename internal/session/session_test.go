@@ -669,3 +669,81 @@ func TestSessionAdaptiveMetricsCacheAndDPMRecompute(t *testing.T) {
 		t.Fatalf("expected empty AM cache after Purge, got rules=%+v proj=%+v", amAfterPurge, projAfterPurge)
 	}
 }
+
+func TestSessionAdaptiveMetricsRecomputesOnMetadataBackfill(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store := NewStore(StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return t0 },
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	pipe := &pipeline.Pipeline{}
+	// 1. Ingest untyped series (MetricTypeUnknown) with two pods.
+	b1 := &pipeline.Batch{
+		SessionID:  sess.ID,
+		Protocol:   pipeline.ProtocolPRW1,
+		ReceivedAt: t0,
+		Series: []pipeline.SeriesRecord{
+			{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "http_requests_total"}, {Name: "pod", Value: "p1"}},
+				SampleCount: 1,
+				HasNonStale: true,
+			},
+			{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "http_requests_total"}, {Name: "pod", Value: "p2"}},
+				SampleCount: 1,
+				HasNonStale: true,
+			},
+		},
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), b1, sess.Catalogue); err != nil {
+		t.Fatalf("b1 record error: %v", err)
+	}
+
+	_, _, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID:        "r-dml",
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "http_requests_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}, t0)
+	if err != nil {
+		t.Fatalf("SetRules failed: %v", err)
+	}
+
+	// Before metadata backfill: needs_aggregation_choice, projected series = 2.
+	am1, rep1, proj1 := sess.AdaptiveMetrics(t0)
+	if len(am1) != 0 || len(rep1.Items) != 1 || rep1.Items[0].Status != "needs_aggregation_choice" || proj1.ProjectedSeries != 2 {
+		t.Fatalf("before metadata backfill: am=%+v rep=%+v proj=%+v", am1, rep1, proj1)
+	}
+
+	// 2. Backfill PRW 1.0 metadata (counter) WITHOUT changing the active series set (Catalogue.Generation unchanged).
+	t1 := t0.Add(20 * time.Second)
+	b2 := &pipeline.Batch{
+		SessionID:  sess.ID,
+		Protocol:   pipeline.ProtocolPRW1,
+		ReceivedAt: t1,
+		Metadata: []pipeline.MetricMetadata{{
+			FamilyName: "http_requests_total",
+			Type:       pipeline.MetricTypeCounter,
+		}},
+	}
+	if _, err := pipe.ProcessWithRecorder(context.Background(), b2, sess.Catalogue); err != nil {
+		t.Fatalf("b2 metadata record error: %v", err)
+	}
+
+	am2, rep2, proj2 := sess.AdaptiveMetrics(t1)
+	if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+		t.Fatalf("after metadata backfill: am=%+v rep=%+v proj=%+v, want sum:counter rule and ProjectedSeries=1", am2, rep2, proj2)
+	}
+}

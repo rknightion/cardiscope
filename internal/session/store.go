@@ -5,7 +5,9 @@ package session
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/maphash"
 	"log/slog"
 	"math"
 	"net/http"
@@ -194,9 +196,12 @@ func (s *Session) Purge() {
 
 type amCache struct {
 	mu              sync.Mutex
+	seedOnce        sync.Once
+	seed            maphash.Seed
 	valid           bool
 	rulesRev        uint64
 	gen             uint64
+	typeFP          uint64
 	rules           []emit.AggregationRule
 	report          emit.ExpressibilityReport
 	projectedSeries int64
@@ -204,9 +209,22 @@ type amCache struct {
 	unchangedIDs    map[uint32]struct{}
 }
 
+type metricTypeEntry struct {
+	id    uint32
+	mtype pipeline.MetricType
+}
+
+func (c *amCache) ensureSeed() maphash.Seed {
+	c.seedOnce.Do(func() {
+		c.seed = maphash.MakeSeed()
+	})
+	return c.seed
+}
+
 func (c *amCache) invalidate() {
 	c.mu.Lock()
 	c.valid = false
+	c.typeFP = 0
 	c.rules = nil
 	c.report = emit.ExpressibilityReport{}
 	c.unchangedIDs = nil
@@ -231,19 +249,24 @@ func (c *amCache) get(
 		return r, rep, proj
 	}
 
+	seed := c.ensureSeed()
 	gen := cat.Generation()
 	if c.valid && c.rulesRev == rulesRev && c.gen == gen {
-		proj := recomputeAMProjection(cat, c.projectedSeries, c.matchedDPM, c.unchangedIDs, incDPM, now)
-		return cloneAggregationRules(c.rules), cloneExpressibilityReport(c.report), proj
+		typeFP, metricCount, hasAnyDPM, unchangedDPM := scanMetricsForAMCache(cat, seed, c.unchangedIDs, now)
+		if typeFP == c.typeFP {
+			proj := buildRecomputedAMProjection(c.projectedSeries, c.matchedDPM, metricCount, hasAnyDPM, unchangedDPM, incDPM)
+			return cloneAggregationRules(c.rules), cloneExpressibilityReport(c.report), proj
+		}
 	}
 
 	amRules, report, proj := emit.EmitAdaptiveMetrics(rs, cat, incDPM, now)
-	unchangedIDs, unchangedSeries := collectUnchangedMetrics(cat, amRules, now)
+	unchangedIDs, unchangedSeries, typeFP := collectUnchangedAndTypeFP(cat, seed, amRules, now)
 
 	if !c.valid || rulesRev >= c.rulesRev {
 		c.valid = true
 		c.rulesRev = rulesRev
 		c.gen = gen
+		c.typeFP = typeFP
 		c.rules = amRules
 		c.report = report
 		c.projectedSeries = proj.ProjectedSeries
@@ -254,17 +277,67 @@ func (c *amCache) get(
 	return cloneAggregationRules(amRules), cloneExpressibilityReport(report), cloneAMProjection(proj)
 }
 
-func collectUnchangedMetrics(cat *catalogue.Catalogue, amRules []emit.AggregationRule, now time.Time) (map[uint32]struct{}, int64) {
+func scanMetricsForAMCache(
+	cat *catalogue.Catalogue,
+	seed maphash.Seed,
+	unchangedIDs map[uint32]struct{},
+	now time.Time,
+) (typeFP uint64, metricCount int, hasAnyDPM bool, unchangedDPM float64) {
+	_, catEstDPM := cat.IngestDPM(now)
+	hasAnyDPM = catEstDPM != nil
+
+	var entries []metricTypeEntry
+	cat.VisitMetrics(now, func(metricID uint32, _ string, mtype pipeline.MetricType, _ int64, estDPM *float64) bool {
+		metricCount++
+		entries = append(entries, metricTypeEntry{id: metricID, mtype: mtype})
+		if estDPM != nil {
+			hasAnyDPM = true
+			if _, ok := unchangedIDs[metricID]; ok {
+				unchangedDPM += *estDPM
+			}
+		}
+		return true
+	})
+
+	typeFP = hashMetricTypes(seed, entries)
+	return typeFP, metricCount, hasAnyDPM, unchangedDPM
+}
+
+func collectUnchangedAndTypeFP(
+	cat *catalogue.Catalogue,
+	seed maphash.Seed,
+	amRules []emit.AggregationRule,
+	now time.Time,
+) (map[uint32]struct{}, int64, uint64) {
 	unchanged := make(map[uint32]struct{})
 	var unchangedSeries int64
-	cat.VisitMetrics(now, func(metricID uint32, name string, _ pipeline.MetricType, activeSeries int64, _ *float64) bool {
+	var entries []metricTypeEntry
+	cat.VisitMetrics(now, func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, _ *float64) bool {
+		entries = append(entries, metricTypeEntry{id: metricID, mtype: mtype})
 		if !hasMatchingAMRule(name, amRules) {
 			unchanged[metricID] = struct{}{}
 			unchangedSeries += activeSeries
 		}
 		return true
 	})
-	return unchanged, unchangedSeries
+	return unchanged, unchangedSeries, hashMetricTypes(seed, entries)
+}
+
+func hashMetricTypes(seed maphash.Seed, entries []metricTypeEntry) uint64 {
+	slices.SortFunc(entries, func(a, b metricTypeEntry) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	var h maphash.Hash
+	h.SetSeed(seed)
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(entries)))
+	_, _ = h.Write(buf[:])
+	for _, e := range entries {
+		binary.LittleEndian.PutUint32(buf[:4], e.id)
+		buf[4] = byte(e.mtype)
+		_, _ = h.Write(buf[:5])
+	}
+	return h.Sum64()
 }
 
 func hasMatchingAMRule(metricName string, amRules []emit.AggregationRule) bool {
@@ -288,28 +361,17 @@ func hasMatchingAMRule(metricName string, amRules []emit.AggregationRule) bool {
 	return false
 }
 
-func recomputeAMProjection(
-	cat *catalogue.Catalogue,
+func buildRecomputedAMProjection(
 	projectedSeries int64,
 	matchedDPM float64,
-	unchangedIDs map[uint32]struct{},
+	metricCount int,
+	hasAnyDPM bool,
+	unchangedDPM float64,
 	incDPM float64,
-	now time.Time,
 ) emit.AMProjection {
-	_, catEstDPM := cat.IngestDPM(now)
-	hasAnyDPM := catEstDPM != nil
-	var unchangedDPM float64
-
-	cat.VisitMetrics(now, func(metricID uint32, _ string, _ pipeline.MetricType, _ int64, estDPM *float64) bool {
-		if estDPM != nil {
-			hasAnyDPM = true
-			if _, ok := unchangedIDs[metricID]; ok {
-				unchangedDPM += *estDPM
-			}
-		}
-		return true
-	})
-
+	if metricCount == 0 {
+		return emit.AMProjection{}
+	}
 	if !hasAnyDPM {
 		return emit.AMProjection{
 			ProjectedSeries: projectedSeries,

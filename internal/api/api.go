@@ -937,10 +937,10 @@ func (h *Handler) parseExpositionRequest(
 	if status != 0 {
 		return nil, status, errCode, errMsg
 	}
-	batch, parseErr := ingest.ParseExposition(rawBody, contentType, now)
 	if poolAHeld > 0 {
-		h.limiter.PoolA.Release(sessionID, poolAHeld)
+		defer h.limiter.PoolA.Release(sessionID, poolAHeld)
 	}
+	batch, parseErr := ingest.ParseExposition(rawBody, contentType, now)
 	if parseErr != nil {
 		if errors.Is(parseErr, ingest.ErrUnsupportedMediaType) {
 			return nil, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text"

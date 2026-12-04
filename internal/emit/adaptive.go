@@ -53,13 +53,15 @@ type amRuleKey struct {
 }
 
 type amRuleGroup struct {
-	key            amRuleKey
-	hasDrop        bool
-	dropIndices    []int
-	dmlIndices     []int
-	emittedIdx     int
-	hasEmitted     bool
-	orderDependent bool
+	key          amRuleKey
+	hasDrop      bool
+	dropIndices  []int
+	dmlIndices   []int
+	dropLabels   []string
+	explicitAggs []string
+	aggError     string
+	emittedIdx   int
+	hasEmitted   bool
 }
 
 type observedMetric struct {
@@ -68,8 +70,8 @@ type observedMetric struct {
 	mtype            pipeline.MetricType
 	activeSeries     int64
 	estimatedDPM     *float64
-	series           [][]pipeline.LabelPair
 	hasQuantileLabel bool
+	fromSeriesOnly   bool
 }
 
 type ruleDiag struct {
@@ -81,9 +83,7 @@ type ruleDiag struct {
 func (d *ruleDiag) addReason(status, reason, guide string) {
 	if status != "" {
 		switch d.status {
-		case "":
-			d.status = status
-		case "exact":
+		case "", "exact":
 			d.status = status
 		case "warning":
 			if status == "needs_aggregation_choice" || status == "unsupported" {
@@ -101,7 +101,8 @@ func (d *ruleDiag) addReason(status, reason, guide string) {
 
 // EmitAdaptiveMetrics translates enabled IR rules in rs into Grafana Cloud
 // Adaptive Metrics AggregationRules, produces a per-rule ExpressibilityReport,
-// and computes the AM cost-shape projection over cat.
+// and computes the AM cost-shape projection over cat without retaining series
+// label slices in memory.
 func EmitAdaptiveMetrics(
 	rs rules.RuleSet,
 	cat rules.CatalogueReader,
@@ -112,7 +113,7 @@ func EmitAdaptiveMetrics(
 		now = time.Now()
 	}
 
-	metrics, hasAnyDPM := snapshotCatalogue(cat, now)
+	metrics, metricByID, hasAnyDPM := snapshotMetrics(cat, now)
 
 	diags := make([]ruleDiag, len(rs.Rules))
 	groups := make(map[amRuleKey]*amRuleGroup)
@@ -140,7 +141,6 @@ func EmitAdaptiveMetrics(
 			g.hasDrop = true
 			g.dropIndices = append(g.dropIndices, i)
 			if priorOrderHazard {
-				g.orderDependent = true
 				diags[i].addReason(
 					"warning",
 					"order_dependent",
@@ -161,7 +161,6 @@ func EmitAdaptiveMetrics(
 			g := ensureGroup(groups, &groupOrder, key)
 			g.dmlIndices = append(g.dmlIndices, i)
 			if priorOrderHazard {
-				g.orderDependent = true
 				diags[i].addReason(
 					"warning",
 					"order_dependent",
@@ -196,6 +195,24 @@ func EmitAdaptiveMetrics(
 		}
 	}
 
+	var activeDMLGroups []*amRuleGroup
+	for _, key := range groupOrder {
+		g := groups[key]
+		if g.hasDrop || len(g.dmlIndices) == 0 {
+			continue
+		}
+		g.dropLabels = collectSortedDropLabels(g.dmlIndices, rs.Rules)
+		g.explicitAggs, g.aggError = resolveExplicitAggregations(g.dmlIndices, rs.Rules)
+		if g.aggError == "" {
+			activeDMLGroups = append(activeDMLGroups, g)
+		}
+	}
+
+	var collapsedByMetric map[uint32]map[*amRuleGroup]map[uint64]struct{}
+	if cat != nil && len(activeDMLGroups) > 0 {
+		collapsedByMetric = streamSeriesForDMLGroups(cat, activeDMLGroups, &metrics, metricByID)
+	}
+
 	emitted := make([]AggregationRule, 0, len(groupOrder))
 	emittedGroups := make([]*amRuleGroup, 0, len(groupOrder))
 
@@ -211,11 +228,6 @@ func EmitAdaptiveMetrics(
 			})
 			emittedGroups = append(emittedGroups, g)
 
-			for _, idx := range g.dropIndices {
-				if diags[idx].status == "" {
-					diags[idx].addReason("exact", "exact", "")
-				}
-			}
 			for _, idx := range g.dmlIndices {
 				diags[idx].addReason(
 					"warning",
@@ -284,13 +296,13 @@ func EmitAdaptiveMetrics(
 		})
 	}
 
-	proj := computeAMProjection(metrics, hasAnyDPM, emitted, includedDPM)
+	proj := computeAMProjection(metrics, hasAnyDPM, emitted, emittedGroups, collapsedByMetric, includedDPM)
 	return emitted, ExpressibilityReport{Items: items}, proj
 }
 
-func snapshotCatalogue(cat rules.CatalogueReader, now time.Time) ([]observedMetric, bool) {
+func snapshotMetrics(cat rules.CatalogueReader, now time.Time) ([]observedMetric, map[uint32]int, bool) {
 	if cat == nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	_, catEstDPM := cat.IngestDPM(now)
@@ -317,29 +329,80 @@ func snapshotCatalogue(cat rules.CatalogueReader, now time.Time) ([]observedMetr
 		return true
 	})
 
+	return metrics, byID, hasAnyDPM
+}
+
+func streamSeriesForDMLGroups(
+	cat rules.CatalogueReader,
+	activeDMLGroups []*amRuleGroup,
+	metrics *[]observedMetric,
+	metricByID map[uint32]int,
+) map[uint32]map[*amRuleGroup]map[uint64]struct{} {
+	if metricByID == nil {
+		metricByID = make(map[uint32]int)
+	}
+	seed := maphash.MakeSeed()
+	collapsed := make(map[uint32]map[*amRuleGroup]map[uint64]struct{})
+	var (
+		h       maphash.Hash
+		scratch []pipeline.LabelPair
+		matched []*amRuleGroup
+	)
+
 	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, _ []uint32) bool {
-		idx, ok := byID[metricID]
+		idx, ok := metricByID[metricID]
 		if !ok {
-			idx = len(metrics)
-			byID[metricID] = idx
-			metrics = append(metrics, observedMetric{
-				id:    metricID,
-				name:  metricName,
-				mtype: pipeline.MetricTypeUnknown,
+			idx = len(*metrics)
+			metricByID[metricID] = idx
+			*metrics = append(*metrics, observedMetric{
+				id:             metricID,
+				name:           metricName,
+				mtype:          pipeline.MetricTypeUnknown,
+				fromSeriesOnly: true,
 			})
 		}
-		m := &metrics[idx]
-		m.series = append(m.series, labels)
-		for _, lp := range labels {
-			if lp.Name == "quantile" {
-				m.hasQuantileLabel = true
-				break
+		m := &(*metrics)[idx]
+		if m.fromSeriesOnly {
+			m.activeSeries++
+		}
+
+		matched = matched[:0]
+		for _, g := range activeDMLGroups {
+			if matchMetricName(m.name, g.key.metric, wireMatchType(g.key.matchType)) {
+				matched = append(matched, g)
 			}
+		}
+		if len(matched) == 0 {
+			return true
+		}
+
+		if m.mtype == pipeline.MetricTypeSummary && !m.hasQuantileLabel {
+			for _, lp := range labels {
+				if lp.Name == "quantile" {
+					m.hasQuantileLabel = true
+					break
+				}
+			}
+		}
+
+		perGroup := collapsed[metricID]
+		if perGroup == nil {
+			perGroup = make(map[*amRuleGroup]map[uint64]struct{}, len(matched))
+			collapsed[metricID] = perGroup
+		}
+		for _, g := range matched {
+			set := perGroup[g]
+			if set == nil {
+				set = make(map[uint64]struct{})
+				perGroup[g] = set
+			}
+			fp := hashSeriesWithoutLabels(&h, seed, labels, g.dropLabels, &scratch)
+			set[fp] = struct{}{}
 		}
 		return true
 	})
 
-	return metrics, hasAnyDPM
+	return collapsed
 }
 
 func ensureGroup(groups map[amRuleKey]*amRuleGroup, order *[]amRuleKey, key amRuleKey) *amRuleGroup {
@@ -352,6 +415,15 @@ func ensureGroup(groups map[amRuleKey]*amRuleGroup, order *[]amRuleKey, key amRu
 	return g
 }
 
+func collectSortedDropLabels(indices []int, allRules []rules.Rule) []string {
+	dropLabels := make([]string, 0, len(indices))
+	for _, idx := range indices {
+		dropLabels = append(dropLabels, allRules[idx].Label)
+	}
+	slices.Sort(dropLabels)
+	return slices.Compact(dropLabels)
+}
+
 func emitDMLGroup(
 	g *amRuleGroup,
 	allRules []rules.Rule,
@@ -360,21 +432,13 @@ func emitDMLGroup(
 	emitted *[]AggregationRule,
 	emittedGroups *[]*amRuleGroup,
 ) {
-	dropLabels := make([]string, 0, len(g.dmlIndices))
-	for _, idx := range g.dmlIndices {
-		dropLabels = append(dropLabels, allRules[idx].Label)
-	}
-	slices.Sort(dropLabels)
-	dropLabels = slices.Compact(dropLabels)
-
-	aggs, conflict := resolveExplicitAggregations(g.dmlIndices, allRules)
-	if conflict {
+	if g.aggError != "" {
+		guide := "Rules sharing the same metric and match_type specify conflicting aggregations; align their aggregations or select one function list."
+		if g.aggError == "invalid_aggregation" {
+			guide = "Aggregations must be chosen from sum:counter, sum, min, max, or count."
+		}
 		for _, idx := range g.dmlIndices {
-			diags[idx].addReason(
-				"needs_aggregation_choice",
-				"conflicting_aggregations",
-				"Rules sharing the same metric and match_type specify conflicting aggregations; align their aggregations or select one function list.",
-			)
+			diags[idx].addReason("needs_aggregation_choice", g.aggError, guide)
 		}
 		return
 	}
@@ -382,12 +446,14 @@ func emitDMLGroup(
 	var hasObservedHistogram bool
 	for mIdx := range metrics {
 		m := &metrics[mIdx]
-		if matchMetricName(m.name, g.key.metric, wireMatchType(g.key.matchType)) && m.mtype == pipeline.MetricTypeHistogram {
+		if matchMetricName(m.name, g.key.metric, wireMatchType(g.key.matchType)) &&
+			(m.mtype == pipeline.MetricTypeHistogram || m.mtype == pipeline.MetricTypeGaugeHistogram) {
 			hasObservedHistogram = true
 			break
 		}
 	}
 
+	aggs := g.explicitAggs
 	if len(aggs) == 0 {
 		inferred, reason, guide := inferDefaultAggregations(g.key, metrics)
 		if reason != "" {
@@ -404,7 +470,7 @@ func emitDMLGroup(
 	*emitted = append(*emitted, AggregationRule{
 		Metric:       g.key.metric,
 		MatchType:    wireMatchType(g.key.matchType),
-		DropLabels:   dropLabels,
+		DropLabels:   g.dropLabels,
 		Aggregations: aggs,
 	})
 	*emittedGroups = append(*emittedGroups, g)
@@ -417,13 +483,10 @@ func emitDMLGroup(
 				"Dropping the le bucket label on a histogram breaks histogram_quantile() queries.",
 			)
 		}
-		if diags[idx].status == "" {
-			diags[idx].addReason("exact", "exact", "")
-		}
 	}
 }
 
-func resolveExplicitAggregations(indices []int, allRules []rules.Rule) ([]string, bool) {
+func resolveExplicitAggregations(indices []int, allRules []rules.Rule) ([]string, string) {
 	var first []string
 	var firstCanon string
 	for _, idx := range indices {
@@ -433,6 +496,9 @@ func resolveExplicitAggregations(indices []int, allRules []rules.Rule) ([]string
 		}
 		dedup := make([]string, 0, len(raw))
 		for _, a := range raw {
+			if !rules.IsValidAggregation(a) {
+				return nil, "invalid_aggregation"
+			}
 			if !slices.Contains(dedup, a) {
 				dedup = append(dedup, a)
 			}
@@ -444,10 +510,10 @@ func resolveExplicitAggregations(indices []int, allRules []rules.Rule) ([]string
 			first = dedup
 			firstCanon = canon
 		} else if canon != firstCanon {
-			return nil, true
+			return nil, "conflicting_aggregations"
 		}
 	}
-	return first, false
+	return first, ""
 }
 
 func inferDefaultAggregations(key amRuleKey, metrics []observedMetric) (aggs []string, reason string, guide string) {
@@ -516,30 +582,31 @@ func computeAMProjection(
 	metrics []observedMetric,
 	hasAnyDPM bool,
 	emitted []AggregationRule,
+	emittedGroups []*amRuleGroup,
+	collapsedByMetric map[uint32]map[*amRuleGroup]map[uint64]struct{},
 	includedDPM float64,
 ) AMProjection {
 	if len(metrics) == 0 {
 		return AMProjection{}
 	}
 
-	seed := maphash.MakeSeed()
 	var totalSeries int64
 	var totalDPM float64
 
 	for i := range metrics {
 		m := &metrics[i]
-		rule := matchSpecificityRule(m.name, emitted)
+		eIdx := matchSpecificityRuleIndex(m.name, emitted)
 
 		var storedSeries int64
 		var storedDPM float64
 
 		switch {
-		case rule != nil && rule.Drop:
+		case eIdx >= 0 && emitted[eIdx].Drop:
 			storedSeries = 0
 			storedDPM = 0.0
-		case rule != nil && len(rule.DropLabels) > 0:
-			groups := countCollapsedGroups(seed, m.series, rule.DropLabels)
-			storedSeries = groups * int64(len(rule.Aggregations))
+		case eIdx >= 0 && len(emitted[eIdx].DropLabels) > 0:
+			groups := int64(len(collapsedByMetric[m.id][emittedGroups[eIdx]]))
+			storedSeries = groups * int64(len(emitted[eIdx].Aggregations))
 			storedDPM = float64(storedSeries) * 1.0
 		default:
 			storedSeries = m.activeSeries
@@ -569,61 +636,57 @@ func computeAMProjection(
 	}
 }
 
-func matchSpecificityRule(metricName string, emitted []AggregationRule) *AggregationRule {
+func matchSpecificityRuleIndex(metricName string, emitted []AggregationRule) int {
 	for i := range emitted {
 		if emitted[i].MatchType == "" && emitted[i].Metric == metricName {
-			return &emitted[i]
+			return i
 		}
 	}
 	for i := range emitted {
 		if emitted[i].MatchType != "" && matchMetricName(metricName, emitted[i].Metric, emitted[i].MatchType) {
-			return &emitted[i]
+			return i
 		}
 	}
-	return nil
+	return -1
 }
 
-func countCollapsedGroups(seed maphash.Seed, series [][]pipeline.LabelPair, dropLabels []string) int64 {
-	if len(series) == 0 {
-		return 0
+func hashSeriesWithoutLabels(
+	h *maphash.Hash,
+	seed maphash.Seed,
+	lbls []pipeline.LabelPair,
+	dropLabels []string,
+	scratch *[]pipeline.LabelPair,
+) uint64 {
+	s := (*scratch)[:0]
+	sorted := true
+	for _, lp := range lbls {
+		if slices.Contains(dropLabels, lp.Name) {
+			continue
+		}
+		if len(s) > 0 && lp.Name < s[len(s)-1].Name {
+			sorted = false
+		}
+		s = append(s, lp)
 	}
-	seen := make(map[uint64]struct{}, len(series))
-	var (
-		h       maphash.Hash
-		lenBuf  [8]byte
-		scratch []pipeline.LabelPair
-	)
-	for _, lbls := range series {
-		scratch = scratch[:0]
-		sorted := true
-		for _, lp := range lbls {
-			if slices.Contains(dropLabels, lp.Name) {
-				continue
-			}
-			if len(scratch) > 0 && lp.Name < scratch[len(scratch)-1].Name {
-				sorted = false
-			}
-			scratch = append(scratch, lp)
-		}
-		if !sorted {
-			slices.SortFunc(scratch, func(a, b pipeline.LabelPair) int {
-				return cmp.Compare(a.Name, b.Name)
-			})
-		}
+	if !sorted {
+		slices.SortFunc(s, func(a, b pipeline.LabelPair) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+	}
+	*scratch = s
 
-		h.Reset()
-		h.SetSeed(seed)
-		for _, lp := range scratch {
-			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Name)))
-			_, _ = h.Write(lenBuf[:])
-			_, _ = h.WriteString(lp.Name)
-			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Value)))
-			_, _ = h.Write(lenBuf[:])
-			_, _ = h.WriteString(lp.Value)
-		}
-		seen[h.Sum64()] = struct{}{}
+	var lenBuf [8]byte
+	h.Reset()
+	h.SetSeed(seed)
+	for _, lp := range s {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Name)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.WriteString(lp.Name)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Value)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.WriteString(lp.Value)
 	}
-	return int64(len(seen))
+	return h.Sum64()
 }
 
 func normaliseIncludedDPM(v float64) float64 {

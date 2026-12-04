@@ -158,6 +158,34 @@ func TestParseExpositionPrometheusAndOpenMetrics(t *testing.T) {
 			t.Fatalf("invalid truncated Unit len=%d valid=%v", len(m.Unit), utf8.ValidString(m.Unit))
 		}
 	})
+
+	t.Run("empty HELP/UNIT and braced metric name in any label position", func(t *testing.T) {
+		payload := strings.Join([]string{
+			"# HELP empty_help_metric ",
+			"# UNIT empty_help_metric",
+			"# TYPE empty_help_metric gauge",
+			"empty_help_metric 1",
+			`{env="prod", "http.requests", zone="a"} 42`,
+		}, "\n")
+		batch, err := ingest.ParseExposition([]byte(payload), "application/openmetrics-text", receivedAt)
+		if err != nil {
+			t.Fatalf("ParseExposition failed: %v", err)
+		}
+		if len(batch.Metadata) != 1 || batch.Metadata[0].Help != "" || batch.Metadata[0].Unit != "" || batch.Metadata[0].Type != pipeline.MetricTypeGauge {
+			t.Fatalf("unexpected metadata: %+v", batch.Metadata)
+		}
+		if len(batch.Series) != 2 {
+			t.Fatalf("series count = %d, want 2", len(batch.Series))
+		}
+		wantL := []pipeline.LabelPair{
+			{Name: "__name__", Value: "http.requests"},
+			{Name: "env", Value: "prod"},
+			{Name: "zone", Value: "a"},
+		}
+		if !slices.Equal(batch.Series[1].Labels, wantL) {
+			t.Fatalf("braced mid-position labels = %+v, want %+v", batch.Series[1].Labels, wantL)
+		}
+	})
 }
 
 func TestParseExpositionValidationAndBounds(t *testing.T) {
@@ -203,6 +231,21 @@ func TestParseExpositionValidationAndBounds(t *testing.T) {
 			{
 				name:    "empty braces",
 				payload: "{} 1\n",
+				line:    1,
+			},
+			{
+				name:    "signed hex float timestamp rejected",
+				payload: "m 1 +0x1p10\n",
+				line:    1,
+			},
+			{
+				name:    "float timestamp overflow rejected",
+				payload: "m 1 1e308\n",
+				line:    1,
+			},
+			{
+				name:    "int64 scaled timestamp overflow rejected",
+				payload: "m 1 1e20\n",
 				line:    1,
 			},
 		}

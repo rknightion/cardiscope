@@ -30,10 +30,11 @@ type fakeMetric struct {
 }
 
 type fakeCatalogue struct {
-	series  []fakeSeries
-	metrics []fakeMetric
-	total   int64
-	estDPM  *float64
+	series          []fakeSeries
+	metrics         []fakeMetric
+	total           int64
+	estDPM          *float64
+	visitSeriesHits int
 }
 
 func floatPtr(v float64) *float64 { return &v }
@@ -61,6 +62,7 @@ func (f *fakeCatalogue) IngestDPM(_ time.Time) (int64, *float64) {
 }
 
 func (f *fakeCatalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	f.visitSeriesHits++
 	for _, s := range f.series {
 		if !fn(s.metricID, s.metricName, s.labels, nil) {
 			return
@@ -518,6 +520,97 @@ func TestEmitAdaptiveMetricsOrderOverlapAndAllTypes(t *testing.T) {
 		}
 		if proj.ProjectedSeries != 0 || proj.ProjectedDPM != nil || proj.BillableEquiv != 0 {
 			t.Fatalf("unexpected empty projection: %+v", proj)
+		}
+	})
+
+	t.Run("specificity_overlap without prior order hazard has clean reason without exact prefix", func(t *testing.T) {
+		cat := buildFakeCatalogue([]struct {
+			name   string
+			mtype  pipeline.MetricType
+			series [][]pipeline.LabelPair
+			dpm    *float64
+		}{
+			{
+				name:  "app_requests_total",
+				mtype: pipeline.MetricTypeCounter,
+				series: [][]pipeline.LabelPair{
+					{{Name: "pod", Value: "p1"}},
+					{{Name: "pod", Value: "p2"}},
+				},
+				dpm: floatPtr(4.0),
+			},
+		})
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "exact-dml", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "app_requests_total", MatchType: rules.MatchExact, Label: "pod"},
+				{ID: "prefix-drop", Kind: rules.KindDropMetric, Enabled: true, Metric: "app_", MatchType: rules.MatchPrefix},
+			},
+		}
+		_, report, _ := emit.EmitAdaptiveMetrics(rs, cat, 1.0, now)
+		if len(report.Items) != 2 {
+			t.Fatalf("expected 2 items, got %+v", report.Items)
+		}
+		for _, item := range report.Items {
+			if item.Status != "warning" || item.Reason != "specificity_overlap" {
+				t.Fatalf("rule %s: got status=%q reason=%q, want warning/specificity_overlap", item.RuleID, item.Status, item.Reason)
+			}
+		}
+	})
+
+	t.Run("skips VisitSeries when no enabled unshadowed drop_metric_label rules exist", func(t *testing.T) {
+		cat := buildFakeCatalogue([]struct {
+			name   string
+			mtype  pipeline.MetricType
+			series [][]pipeline.LabelPair
+			dpm    *float64
+		}{
+			{
+				name:   "up",
+				mtype:  pipeline.MetricTypeGauge,
+				series: [][]pipeline.LabelPair{{{Name: "job", Value: "a"}}},
+				dpm:    floatPtr(2.0),
+			},
+		})
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "dm", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
+			},
+		}
+		_, _, proj := emit.EmitAdaptiveMetrics(rs, cat, 1.0, now)
+		if cat.visitSeriesHits != 0 {
+			t.Fatalf("expected VisitSeries to be skipped when no drop_metric_label rules exist, got %d calls", cat.visitSeriesHits)
+		}
+		if proj.ProjectedSeries != 1 || proj.ProjectedDPM == nil || *proj.ProjectedDPM != 2.0 {
+			t.Fatalf("unexpected projection when skipping VisitSeries: %+v", proj)
+		}
+	})
+
+	t.Run("gauge_histogram warns when dropping le label", func(t *testing.T) {
+		cat := buildFakeCatalogue([]struct {
+			name   string
+			mtype  pipeline.MetricType
+			series [][]pipeline.LabelPair
+			dpm    *float64
+		}{
+			{
+				name:  "my_ghist_bucket",
+				mtype: pipeline.MetricTypeGaugeHistogram,
+				series: [][]pipeline.LabelPair{
+					{{Name: "le", Value: "0.5"}, {Name: "pod", Value: "p1"}},
+				},
+			},
+		})
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "gh-le", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "my_ghist_bucket", MatchType: rules.MatchExact, Label: "le"},
+			},
+		}
+		_, report, _ := emit.EmitAdaptiveMetrics(rs, cat, 1.0, now)
+		if len(report.Items) != 1 || report.Items[0].Status != "warning" || report.Items[0].Reason != "le_dropped_on_histogram" {
+			t.Fatalf("expected le_dropped_on_histogram warning on gauge_histogram, got %+v", report.Items)
 		}
 	})
 }

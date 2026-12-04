@@ -178,11 +178,14 @@ func parseExpositionComment(
 		return false, &ExpositionParseError{Line: lineNum, Class: "label_value_too_long"}
 	}
 
-	if pos >= len(afterKW) || (afterKW[pos] != ' ' && afterKW[pos] != '\t') {
+	if pos < len(afterKW) && afterKW[pos] != ' ' && afterKW[pos] != '\t' {
 		return false, &ExpositionParseError{Line: lineNum, Class: "invalid_metadata_line"}
 	}
-	valPart := strings.TrimLeft(afterKW[pos:], " \t")
-	if valPart == "" {
+	valPart := ""
+	if pos < len(afterKW) {
+		valPart = strings.TrimLeft(afterKW[pos:], " \t")
+	}
+	if keyword == "TYPE" && valPart == "" {
 		return false, &ExpositionParseError{Line: lineNum, Class: "invalid_metadata_line"}
 	}
 
@@ -211,6 +214,10 @@ func parseExpositionComment(
 		batch.Metadata[idx].Type = mtype
 
 	case "HELP":
+		if valPart == "" {
+			batch.Metadata[idx].Help = ""
+			return false, nil
+		}
 		helpText, err := unescapeHelpText(valPart, lineNum)
 		if err != nil {
 			return false, err
@@ -267,34 +274,13 @@ func parseExpositionSampleLine(
 
 	if line[0] == '{' {
 		hadBraces = true
-		pos = 1
-		pos = skipSpacesTabs(line, pos)
-		if pos >= len(line) || line[pos] != '"' {
-			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "missing_metric_name"}
-		}
-		name, nextPos, err := parseQuotedString(line, pos, lineNum)
+		var err error
+		metricName, labels, seenNames, pos, err = parseBracedLabelsAndOptionalMetric(line, 1, lineNum, "")
 		if err != nil {
 			return pipeline.SeriesRecord{}, err
 		}
-		if name == "" {
-			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "empty_metric_name"}
-		}
-		metricName = name
-		pos = skipSpacesTabs(line, nextPos)
-		if pos >= len(line) {
-			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
-		}
-		switch line[pos] {
-		case '}':
-			pos++
-		case ',':
-			pos++
-			labels, seenNames, pos, err = parseLabelList(line, pos, lineNum, labels, seenNames)
-			if err != nil {
-				return pipeline.SeriesRecord{}, err
-			}
-		default:
-			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "invalid_metric_name"}
+		if metricName == "" {
+			return pipeline.SeriesRecord{}, &ExpositionParseError{Line: lineNum, Class: "missing_metric_name"}
 		}
 	} else {
 		name, nextPos, err := parseMetricToken(line, lineNum)
@@ -305,8 +291,7 @@ func parseExpositionSampleLine(
 		pos = skipSpacesTabs(line, nextPos)
 		if pos < len(line) && line[pos] == '{' {
 			hadBraces = true
-			pos++
-			labels, seenNames, pos, err = parseLabelList(line, pos, lineNum, labels, seenNames)
+			_, labels, seenNames, pos, err = parseBracedLabelsAndOptionalMetric(line, pos+1, lineNum, metricName)
 			if err != nil {
 				return pipeline.SeriesRecord{}, err
 			}
@@ -372,55 +357,80 @@ func parseExpositionSampleLine(
 	return rec, nil
 }
 
-func parseLabelList(
+func parseBracedLabelsAndOptionalMetric(
 	line string,
 	pos int,
 	lineNum int,
-	labels []pipeline.LabelPair,
-	seenNames []string,
-) ([]pipeline.LabelPair, []string, int, error) {
+	initialMetric string,
+) (metricName string, labels []pipeline.LabelPair, seenNames []string, nextPosOut int, err error) {
+	metricName = initialMetric
+	allowMetricInside := initialMetric == ""
+
 	for {
 		pos = skipSpacesTabs(line, pos)
 		if pos >= len(line) {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
 		}
 		if line[pos] == '}' {
-			return labels, seenNames, pos + 1, nil
+			return metricName, labels, seenNames, pos + 1, nil
 		}
 
-		name, nextPos, err := parseLabelNameToken(line, pos, lineNum)
-		if err != nil {
-			return nil, nil, 0, err
+		name, afterTok, isQuoted, tokErr := parseLabelOrMetricToken(line, pos, lineNum)
+		if tokErr != nil {
+			return "", nil, nil, 0, tokErr
 		}
+
+		pos = skipSpacesTabs(line, afterTok)
+		if pos >= len(line) {
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
+		}
+
+		if line[pos] != '=' {
+			if !allowMetricInside || !isQuoted {
+				return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_equals"}
+			}
+			if metricName != "" {
+				return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "duplicate_metric_name"}
+			}
+			if name == "" {
+				return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "empty_metric_name"}
+			}
+			metricName = name
+			if line[pos] == '}' {
+				return metricName, labels, seenNames, pos + 1, nil
+			}
+			if line[pos] != ',' {
+				return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_comma_or_brace"}
+			}
+			pos++
+			continue
+		}
+
 		if name == "__name__" {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "reserved_label_name"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "reserved_label_name"}
 		}
 		if len(name) > config.MaxLabelNameBytes {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_name_too_long"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_name_too_long"}
 		}
 		if slices.Contains(seenNames, name) {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "duplicate_label_name"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "duplicate_label_name"}
 		}
 		seenNames = append(seenNames, name)
 		if len(seenNames)+1 > config.MaxLabelsPerSeries {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_limit_exceeded"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_limit_exceeded"}
 		}
 
-		pos = skipSpacesTabs(line, nextPos)
-		if pos >= len(line) || line[pos] != '=' {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_equals"}
-		}
 		pos = skipSpacesTabs(line, pos+1)
 		if pos >= len(line) || line[pos] != '"' {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_label_value"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_label_value"}
 		}
 
-		val, valEnd, err := parseQuotedString(line, pos, lineNum)
-		if err != nil {
-			return nil, nil, 0, err
+		val, valEnd, valErr := parseQuotedString(line, pos, lineNum)
+		if valErr != nil {
+			return "", nil, nil, 0, valErr
 		}
 		if len(val) > config.MaxLabelValueBytes {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_value_too_long"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "label_value_too_long"}
 		}
 		if val != "" {
 			labels = append(labels, pipeline.LabelPair{Name: name, Value: val})
@@ -428,16 +438,40 @@ func parseLabelList(
 
 		pos = skipSpacesTabs(line, valEnd)
 		if pos >= len(line) {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "unclosed_braces"}
 		}
 		if line[pos] == '}' {
-			return labels, seenNames, pos + 1, nil
+			return metricName, labels, seenNames, pos + 1, nil
 		}
 		if line[pos] != ',' {
-			return nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_comma_or_brace"}
+			return "", nil, nil, 0, &ExpositionParseError{Line: lineNum, Class: "expected_comma_or_brace"}
 		}
 		pos++
 	}
+}
+
+func parseLabelOrMetricToken(s string, pos int, lineNum int) (name string, nextPos int, isQuoted bool, err error) {
+	if pos >= len(s) {
+		return "", 0, false, &ExpositionParseError{Line: lineNum, Class: "invalid_label_name"}
+	}
+	if s[pos] == '"' {
+		val, end, qErr := parseQuotedString(s, pos, lineNum)
+		if qErr != nil {
+			return "", 0, true, qErr
+		}
+		if val == "" {
+			return "", 0, true, &ExpositionParseError{Line: lineNum, Class: "empty_label_name"}
+		}
+		return val, end, true, nil
+	}
+	if !isASCIIAlphaUnderscore(s[pos]) {
+		return "", 0, false, &ExpositionParseError{Line: lineNum, Class: "invalid_label_name"}
+	}
+	i := pos + 1
+	for i < len(s) && (isASCIIAlphaUnderscore(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
+		i++
+	}
+	return s[pos:i], i, false, nil
 }
 
 func parseMetricToken(s string, lineNum int) (string, int, error) {
@@ -462,30 +496,6 @@ func parseMetricToken(s string, lineNum int) (string, int, error) {
 		i++
 	}
 	return s[:i], i, nil
-}
-
-func parseLabelNameToken(s string, pos int, lineNum int) (string, int, error) {
-	if pos >= len(s) {
-		return "", 0, &ExpositionParseError{Line: lineNum, Class: "invalid_label_name"}
-	}
-	if s[pos] == '"' {
-		val, end, err := parseQuotedString(s, pos, lineNum)
-		if err != nil {
-			return "", 0, err
-		}
-		if val == "" {
-			return "", 0, &ExpositionParseError{Line: lineNum, Class: "empty_label_name"}
-		}
-		return val, end, nil
-	}
-	if !isASCIIAlphaUnderscore(s[pos]) {
-		return "", 0, &ExpositionParseError{Line: lineNum, Class: "invalid_label_name"}
-	}
-	i := pos + 1
-	for i < len(s) && (isASCIIAlphaUnderscore(s[i]) || (s[i] >= '0' && s[i] <= '9')) {
-		i++
-	}
-	return s[pos:i], i, nil
 }
 
 func parseQuotedString(s string, start int, lineNum int) (string, int, error) {
@@ -555,10 +565,16 @@ func unescapeHelpText(s string, lineNum int) (string, error) {
 	return b.String(), nil
 }
 
-func parseExpositionFloat(tok string, lineNum int) (float64, error) {
-	if tok == "" || strings.ContainsRune(tok, '_') || strings.HasPrefix(tok, "0x") || strings.HasPrefix(tok, "0X") ||
+func hasInvalidNumericPrefixOrUnderscore(tok string) bool {
+	return tok == "" ||
+		strings.ContainsRune(tok, '_') ||
+		strings.HasPrefix(tok, "0x") || strings.HasPrefix(tok, "0X") ||
 		strings.HasPrefix(tok, "+0x") || strings.HasPrefix(tok, "-0x") ||
-		strings.HasPrefix(tok, "+0X") || strings.HasPrefix(tok, "-0X") {
+		strings.HasPrefix(tok, "+0X") || strings.HasPrefix(tok, "-0X")
+}
+
+func parseExpositionFloat(tok string, lineNum int) (float64, error) {
+	if hasInvalidNumericPrefixOrUnderscore(tok) {
 		return 0, &ExpositionParseError{Line: lineNum, Class: "invalid_value"}
 	}
 	v, err := strconv.ParseFloat(tok, 64)
@@ -569,7 +585,7 @@ func parseExpositionFloat(tok string, lineNum int) (float64, error) {
 }
 
 func parseExpositionTimestamp(tok string, isOpenMetrics bool, lineNum int) (int64, error) {
-	if tok == "" || strings.ContainsRune(tok, '_') || strings.HasPrefix(tok, "0x") || strings.HasPrefix(tok, "0X") {
+	if hasInvalidNumericPrefixOrUnderscore(tok) {
 		return 0, &ExpositionParseError{Line: lineNum, Class: "invalid_timestamp"}
 	}
 	if isOpenMetrics || strings.ContainsAny(tok, ".eE") {
@@ -577,7 +593,11 @@ func parseExpositionTimestamp(tok string, isOpenMetrics bool, lineNum int) (int6
 		if err != nil || math.IsNaN(ts) || math.IsInf(ts, 0) {
 			return 0, &ExpositionParseError{Line: lineNum, Class: "invalid_timestamp"}
 		}
-		return int64(math.Round(ts * 1000)), nil
+		scaled := math.Round(ts * 1000)
+		if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= 9223372036854775808.0 || scaled < -9223372036854775808.0 {
+			return 0, &ExpositionParseError{Line: lineNum, Class: "invalid_timestamp"}
+		}
+		return int64(scaled), nil
 	}
 	ts, err := strconv.ParseInt(tok, 10, 64)
 	if err != nil {

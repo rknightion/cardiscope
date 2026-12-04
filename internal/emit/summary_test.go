@@ -125,4 +125,46 @@ func TestEmitSummaryGoldenAndEdgeCases(t *testing.T) {
 			t.Fatalf("expected empty JSON array [] for nil am slice:\n%s", got)
 		}
 	})
+
+	t.Run("escapes Markdown injection and dynamic code fences", func(t *testing.T) {
+		evilMetric := "![tracker](https://example.com/px.png)```fence"
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{
+					ID:        "r-evil",
+					Kind:      rules.KindDropMetric,
+					Enabled:   true,
+					Comment:   "comment with ``` backticks",
+					Metric:    evilMetric,
+					MatchType: rules.MatchExact,
+				},
+			},
+		}
+		alloy, err := emit.EmitAlloy(rs, emit.AlloyOptions{})
+		if err != nil {
+			t.Fatalf("EmitAlloy failed: %v", err)
+		}
+		am := []emit.AggregationRule{
+			{Metric: evilMetric, Drop: true},
+		}
+		in := emit.SummaryInput{
+			SessionID:      "default",
+			CapturedSeries: 1,
+			MetricCount:    1,
+			BaselineSeries: 1,
+			TopMetrics: []emit.SummaryMetricRow{
+				{Name: evilMetric, Type: "counter", ActiveSeries: 1, AfterSeries: 0, PercentOfTotal: 100},
+			},
+		}
+		got := emit.EmitSummary(in, rs, alloy, am)
+		// Active Rules target must be enclosed in an inline code span (backtick-fenced) so ![tracker](...) never renders as a live Markdown image.
+		if !strings.Contains(got, "```` exact:"+evilMetric+" ````") && !strings.Contains(got, "`exact:"+evilMetric+"`") {
+			t.Fatalf("Active Rules Target must be wrapped in a safe inline code span:\n%s", got)
+		}
+		// Alloy/AM code blocks containing triple backticks must use a 4+ backtick outer fence.
+		if !strings.Contains(got, "````alloy\n") || !strings.Contains(got, "````json\n") {
+			t.Fatalf("expected 4-backtick dynamic fence around body containing ```:\n%s", got)
+		}
+	})
 }

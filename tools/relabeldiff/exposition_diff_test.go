@@ -113,8 +113,10 @@ func TestExpositionParityAgainstUpstreamExpfmt(t *testing.T) {
 			payload: strings.Join([]string{
 				`# TYPE "http.server.duration" gauge`,
 				`# HELP "http.server.duration" Server \"latency\"\nseconds`,
+				`# HELP "empty.help.metric"`,
 				`{"http.server.duration", "k8s.pod/日本語"="api-1", "a/b"="c\"d"} 0.125 1700000005000`,
 				`{"simple.utf8.metric"} 7`,
+				`{env="prod", "empty.help.metric"} 9`,
 			}, "\n") + "\n",
 		},
 		{

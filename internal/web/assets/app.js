@@ -1245,7 +1245,7 @@
       showToast("Select at least one aggregation function");
       return false;
     }
-    var ok = await enqueueRuleEdit(function (next) {
+    return enqueueRuleEdit(function (next) {
       var updated = false;
       for (var i = 0; i < next.rules.length; i++) {
         if (next.rules[i].id === ruleID) {
@@ -1260,10 +1260,6 @@
       }
       return { ruleset: next, toast: "Updated Adaptive Metrics aggregations" };
     });
-    if (ok && state.activeTab === "output" && state.outputSubTab === "adaptive") {
-      await loadAdaptiveMetricsOutput();
-    }
-    return ok;
   }
 
   function renderAdaptiveMetricsOutput(resp) {
