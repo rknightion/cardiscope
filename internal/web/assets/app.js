@@ -20,6 +20,8 @@
     labels: { q: "", sort: "values_desc", page: 1, limit: 50, total: 0, items: [] },
     openMetricDetail: null,
     openLabelDetail: null,
+    amDraftAggs: Object.create(null),
+    lastAMExpressibilityKey: "",
     toastTimer: null
   };
 
@@ -827,6 +829,9 @@
         }
         var ok = await saveRules(plan.ruleset, plan.toast);
         if (ok) {
+          if (typeof plan.onSuccess === "function") {
+            plan.onSuccess();
+          }
           needsPostEditRefresh = true;
         }
         return ok;
@@ -1258,7 +1263,31 @@
         showToast("Rule not found in current ruleset");
         return null;
       }
-      return { ruleset: next, toast: "Updated Adaptive Metrics aggregations" };
+      return {
+        ruleset: next,
+        toast: "Updated Adaptive Metrics aggregations",
+        onSuccess: function () {
+          delete state.amDraftAggs[ruleID];
+          state.lastAMExpressibilityKey = "";
+        }
+      };
+    });
+  }
+
+  function pruneAMDrafts(items) {
+    var keep = Object.create(null);
+    items.forEach(function (item) {
+      if (item.status === "needs_aggregation_choice") {
+        var found = findRuleByID(item.rule_id);
+        if (found && found.rule.kind === "drop_metric_label") {
+          keep[item.rule_id] = true;
+        }
+      }
+    });
+    Object.keys(state.amDraftAggs).forEach(function (id) {
+      if (!keep[id]) {
+        delete state.amDraftAggs[id];
+      }
     });
   }
 
@@ -1268,8 +1297,20 @@
     out.textContent = JSON.stringify(rulesArr, null, 2);
 
     var tbody = byId("am-expressibility-tbody");
-    tbody.replaceChildren();
     var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+    var expKey = JSON.stringify({ rev: state.rulesRevision, items: items });
+    var hasDrafts = Object.keys(state.amDraftAggs).length > 0;
+    var activeInside =
+      typeof tbody.contains === "function" &&
+      document.activeElement &&
+      tbody.contains(document.activeElement);
+    if (expKey === state.lastAMExpressibilityKey && (hasDrafts || activeInside)) {
+      return;
+    }
+    state.lastAMExpressibilityKey = expKey;
+    pruneAMDrafts(items);
+
+    tbody.replaceChildren();
     if (items.length === 0) {
       var emptyTr = el("tr");
       var emptyTd = el("td", "meta", "No enabled rules to translate.");
@@ -1303,7 +1344,12 @@
         found.rule.kind === "drop_metric_label"
       ) {
         var picker = el("div", "agg-picker");
-        var existing = Array.isArray(found.rule.aggregations) ? found.rule.aggregations : [];
+        var draft = state.amDraftAggs[item.rule_id];
+        var existing = Array.isArray(draft)
+          ? draft
+          : Array.isArray(found.rule.aggregations)
+            ? found.rule.aggregations
+            : [];
         var checks = [];
         AM_AGGREGATION_CHOICES.forEach(function (fn) {
           var lbl = el("label", "agg-option");
@@ -1311,6 +1357,20 @@
           cb.type = "checkbox";
           cb.value = fn;
           cb.checked = existing.indexOf(fn) !== -1;
+          cb.addEventListener("change", function () {
+            var current = checks
+              .filter(function (c) {
+                return c.checked;
+              })
+              .map(function (c) {
+                return c.value;
+              });
+            if (current.length > 0) {
+              state.amDraftAggs[item.rule_id] = current;
+            } else {
+              delete state.amDraftAggs[item.rule_id];
+            }
+          });
           checks.push(cb);
           lbl.append(cb, fn);
           picker.append(lbl);
