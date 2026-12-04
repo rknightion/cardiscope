@@ -11,6 +11,7 @@
 !.goreleaser.yaml
 !.release-please-manifest.json
 !.vended.json
+!.worktreeinclude
 !AGENTS.md
 !CHANGELOG.md
 !CLAUDE.md
@@ -23,6 +24,7 @@
 !go.mod
 !go.sum
 !justfile
+!orca.yaml
 !release-please-config.json
 !renovate.json
 
