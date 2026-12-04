@@ -6,6 +6,7 @@
 package history
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,11 +37,19 @@ const (
 	maxSentinelBytes            = 4096
 	minExplicitFreeBytes uint64 = 64 << 20 // 64 MiB
 	minDefaultFreeBytes  uint64 = 16 << 20 // 16 MiB
+
+	defaultMaintenanceInterval = 30 * time.Second
+	closeDrainGraceTimeout     = 500 * time.Millisecond
+	maxSessionUIDLen           = 128
 )
 
 var (
-	errUnsafeScratchDir = errors.New("unsafe history scratch directory")
-	errLockContended    = errors.New("history scratch directory is locked by another process")
+	errUnsafeScratchDir   = errors.New("unsafe history scratch directory")
+	errLockContended      = errors.New("history scratch directory is locked by another process")
+	errInvalidSessionUID  = errors.New("history: invalid session uid")
+	errSessionAlreadyOpen = errors.New("history: session already open")
+	errSessionDraining    = errors.New("history: session still draining")
+	errManagerClosed      = errors.New("history: manager closed")
 
 	// Injectable hooks for deterministic unit tests of free-space clamping,
 	// Linux tmpfs handling, lock contention races, and atomic sentinel updates.
@@ -91,10 +101,13 @@ type Status struct {
 }
 
 // Manager owns the verified scratch directory lifecycle, OS lockfile, sentinel,
-// and global atomic disk budget for rolling metric sample history.
+// global atomic disk budget, shared Zstd codec pool, and background seal,
+// coalesce, eviction, and retention workers for rolling metric sample history.
 type Manager struct {
+	cfg    config.Config
 	obs    selfobs.HistoryObserver
 	logger *slog.Logger
+	nowFn  func() time.Time
 
 	enabled         bool
 	degradedError   string
@@ -106,7 +119,28 @@ type Manager struct {
 	root       *os.Root
 	lockFile   *os.File
 
-	budget *diskBudget
+	budget       *diskBudget
+	seriesBudget *spoolSeriesBudget
+	zstdPool     *zstdCodecPool
+	evictor      *diskEvictor
+	degrade      *diskDegradation
+
+	activeBufferBytes atomic.Int64
+
+	sessionsMu     sync.RWMutex
+	sessionsClosed bool
+	sessions       map[string]*SessionStore
+	opening        map[string]struct{}
+	draining       map[*SessionStore]struct{}
+	rrCursor       int
+
+	workerCtx           context.Context
+	workerCancel        context.CancelFunc
+	workNotify          chan struct{}
+	evictNeeded         atomic.Bool
+	evictionPasses      atomic.Int64
+	workerWg            sync.WaitGroup
+	maintenanceInterval time.Duration
 
 	closeMu sync.Mutex
 	closed  bool
@@ -132,14 +166,20 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	cfg := opts.Config
 	if cfg.HistoryRetention < 0 {
 		return nil, fmt.Errorf("invalid history retention %v: must be >= 0", cfg.HistoryRetention)
 	}
 	if cfg.HistoryRetention == 0 {
 		return &Manager{
+			cfg:     cfg,
 			obs:     obs,
 			logger:  logger,
+			nowFn:   nowFn,
 			enabled: false,
 			budget:  newDiskBudget(0),
 		}, nil
@@ -151,37 +191,51 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		cfg.HistoryMaxDiskBytes = config.DefaultHistoryMaxDiskBytes
 	}
 
+	var (
+		m   *Manager
+		err error
+	)
 	if strings.TrimSpace(cfg.DataDir) == "" {
-		return initDefaultManager(cfg, obs, logger)
+		m, err = initDefaultManager(cfg, obs, logger, nowFn)
+	} else {
+		m, err = initExplicitManager(cfg, obs, logger, nowFn)
 	}
-	return initExplicitManager(cfg, obs, logger)
+	if err != nil {
+		return nil, err
+	}
+	if m.enabled {
+		m.initRuntime(cfg, nowFn)
+	}
+	return m, nil
 }
 
-func newDegradedManager(obs selfobs.HistoryObserver, logger *slog.Logger, reason string) *Manager {
+func newDegradedManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time, reason string) *Manager {
 	obs.ObserveDiskError("init")
 	logger.Warn("history disabled because default scratch directory is unavailable; set -data-dir to a writable path or pass -history-retention=0s",
 		"degraded_disk_error", reason,
 	)
 	return &Manager{
+		cfg:           cfg,
 		obs:           obs,
 		logger:        logger,
+		nowFn:         nowFn,
 		enabled:       false,
 		degradedError: reason,
 		budget:        newDiskBudget(0),
 	}
 }
 
-func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger) (*Manager, error) {
+func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time) (*Manager, error) {
 	parentDir, err := defaultScratchParentDir()
 	if err != nil {
-		return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+		return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 	}
 	if err := ensureDefaultScratchParent(parentDir); err != nil {
 		if errors.Is(err, errUnsafeScratchDir) {
 			return nil, fmt.Errorf("default history scratch directory failed safety check: %w", err)
 		}
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("prepare default history scratch parent: %w", err)
 	}
@@ -194,7 +248,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	fsInfo, err := statFSFn(parentDir)
 	if err != nil {
 		if isUnwritableErr(err) {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("inspect default history scratch filesystem: %w", err)
 	}
@@ -203,7 +257,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		return nil, err
 	}
 	if degrade {
-		return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+		return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 	}
 
 	runUUID, err := newRunUUID()
@@ -214,7 +268,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	runDir := filepath.Join(parentDir, runDirName)
 	if err := os.Mkdir(runDir, 0o700); err != nil {
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("create history run directory: %w", err)
 	}
@@ -237,7 +291,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		_ = root.Close()
 		cleanupRunDir()
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("create history lockfile: %w", err)
 	}
@@ -256,7 +310,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		_ = root.Close()
 		cleanupRunDir()
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("write history sentinel: %w", err)
 	}
@@ -268,14 +322,16 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		_ = root.Close()
 		cleanupRunDir()
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
-			return newDegradedManager(obs, logger, degradedReasonDirUnwritable), nil
+			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
 		return nil, fmt.Errorf("create history sessions directory: %w", err)
 	}
 
 	return &Manager{
+		cfg:             cfg,
 		obs:             obs,
 		logger:          logger,
+		nowFn:           nowFn,
 		enabled:         true,
 		explicitDataDir: false,
 		parentDir:       parentDir,
@@ -287,7 +343,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	}, nil
 }
 
-func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger) (*Manager, error) {
+func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time) (*Manager, error) {
 	dataDir := filepath.Clean(cfg.DataDir)
 
 	fi, err := os.Lstat(dataDir)
@@ -415,8 +471,10 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 	}
 
 	return &Manager{
+		cfg:             cfg,
 		obs:             obs,
 		logger:          logger,
+		nowFn:           nowFn,
 		enabled:         true,
 		explicitDataDir: true,
 		rootDir:         dataDir,
@@ -424,6 +482,27 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 		lockFile:        lockFile,
 		budget:          newDiskBudget(effectiveCap),
 	}, nil
+}
+
+func (m *Manager) initRuntime(cfg config.Config, nowFn func() time.Time) {
+	m.cfg = cfg
+	m.nowFn = nowFn
+	m.seriesBudget = newSpoolSeriesBudget(cfg.MaxSeriesGlobal, cfg.MaxSeriesPerSession, cfg.MaxSessions)
+	m.zstdPool = newZstdCodecPool()
+	m.evictor = &diskEvictor{}
+	m.degrade = &diskDegradation{}
+	m.sessions = make(map[string]*SessionStore)
+	m.opening = make(map[string]struct{})
+	m.draining = make(map[*SessionStore]struct{})
+	m.maintenanceInterval = defaultMaintenanceInterval
+	m.startWorkers()
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
 }
 
 func computeEffectiveDiskCap(cfg config.Config, fsInfo fsStats, isExplicit bool, logger *slog.Logger) (effectiveCap int64, degrade bool, err error) {
@@ -772,6 +851,9 @@ func (m *Manager) DegradedError() string {
 	if m == nil {
 		return ""
 	}
+	if m.enabled && m.degrade != nil {
+		return m.degrade.reasonString()
+	}
 	return m.degradedError
 }
 
@@ -781,16 +863,264 @@ func (m *Manager) Stats() ManagerStats {
 	if m == nil || !m.enabled || m.budget == nil {
 		return ManagerStats{}
 	}
+	bufBytes := m.activeBufferBytes.Load()
+	if bufBytes < 0 {
+		bufBytes = 0
+	}
 	return ManagerStats{
 		DiskUsedBytes:     m.budget.GlobalUsed(),
 		DiskCapBytes:      m.budget.Cap(),
-		ActiveBufferBytes: 0,
+		ActiveBufferBytes: bufBytes,
 	}
 }
 
-// Close safely wipes ephemeral scratch contents and releases the directory
-// lockfile. In default temp mode it removes the run-<uuid> directory; in
-// explicit -data-dir mode it wipes sessions/ and leaves -data-dir intact.
+// validateSessionUID enforces that uid is a safe, non-empty single path
+// segment suitable for creating sessions/<uid> on Linux, macOS, and Windows.
+func validateSessionUID(uid string) error {
+	if uid == "" || len(uid) > maxSessionUIDLen {
+		return errInvalidSessionUID
+	}
+	if uid == "." || uid == ".." || uid[0] == '.' || uid[len(uid)-1] == '.' || strings.Contains(uid, "..") {
+		return errInvalidSessionUID
+	}
+	for i := range len(uid) {
+		c := uid[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.'
+		if !ok {
+			return errInvalidSessionUID
+		}
+	}
+	base := uid
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return errInvalidSessionUID
+	}
+	return nil
+}
+
+// OpenSession creates an isolated scratch directory and SessionStore for uid.
+// It returns (nil, nil) when history is disabled. Concurrent or duplicate opens
+// for the same uid fail cleanly, and invalid or path-traversing uids are
+// rejected before touching the filesystem.
+func (m *Manager) OpenSession(uid string) (*SessionStore, error) {
+	if m == nil || !m.enabled {
+		return nil, nil
+	}
+	if err := validateSessionUID(uid); err != nil {
+		return nil, err
+	}
+
+	m.sessionsMu.Lock()
+	if m.sessionsClosed {
+		m.sessionsMu.Unlock()
+		return nil, errManagerClosed
+	}
+	for ds := range m.draining {
+		if ds == nil || !ds.isDraining() {
+			delete(m.draining, ds)
+			continue
+		}
+		if ds.uid == uid {
+			m.sessionsMu.Unlock()
+			return nil, errSessionDraining
+		}
+	}
+	if _, exists := m.sessions[uid]; exists {
+		m.sessionsMu.Unlock()
+		return nil, errSessionAlreadyOpen
+	}
+	if _, opening := m.opening[uid]; opening {
+		m.sessionsMu.Unlock()
+		return nil, errSessionAlreadyOpen
+	}
+	m.opening[uid] = struct{}{}
+	root := m.root
+	m.sessionsMu.Unlock()
+
+	releaseOpening := func() {
+		m.sessionsMu.Lock()
+		delete(m.opening, uid)
+		m.sessionsMu.Unlock()
+	}
+
+	dirRelPath := path.Join(sessionsDirname, uid)
+	if err := root.Mkdir(dirRelPath, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			fi, lstatErr := root.Lstat(dirRelPath)
+			if lstatErr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				releaseOpening()
+				return nil, fmt.Errorf("verify history session directory: %w", errUnsafeScratchDir)
+			}
+		} else {
+			releaseOpening()
+			return nil, fmt.Errorf("create history session directory: %w", err)
+		}
+	}
+
+	quota := m.seriesBudget.openSession()
+	sessCtx, sessCancel := context.WithCancel(m.workerCtx)
+	sess := &SessionStore{
+		mgr:             m,
+		root:            root,
+		uid:             uid,
+		dirRelPath:      dirRelPath,
+		hasher:          newSeriesHasher(),
+		staggerInterval: staggeredInitialSpoolInterval(uid, config.HistorySpoolInterval),
+		firstSpool:      true,
+		seriesQuota:     quota,
+		sessionCtx:      sessCtx,
+		sessionCancel:   sessCancel,
+		zeroLiveCh:      make(chan struct{}),
+		sealWaitCh:      make(chan struct{}),
+	}
+	sess.onZeroLive = func() {
+		if sess.closedAtomic.Load() && sess.liveRefs.Load() == 0 {
+			sess.dirRemoveOnce.Do(func() {
+				_ = root.Remove(dirRelPath)
+				sess.dirRemoved.Store(true)
+				sess.signalZeroLive()
+			})
+		}
+	}
+
+	m.sessionsMu.Lock()
+	delete(m.opening, uid)
+	if m.sessionsClosed {
+		m.sessionsMu.Unlock()
+		sessCancel()
+		m.seriesBudget.closeSession(quota)
+		_ = root.Remove(dirRelPath)
+		return nil, errManagerClosed
+	}
+	m.sessions[uid] = sess
+	m.sessionsMu.Unlock()
+
+	return sess, nil
+}
+
+func (m *Manager) unregisterSession(s *SessionStore) {
+	if m == nil || s == nil {
+		return
+	}
+	m.sessionsMu.Lock()
+	for ds := range m.draining {
+		if ds == nil || !ds.isDraining() {
+			delete(m.draining, ds)
+		}
+	}
+	if cur, ok := m.sessions[s.uid]; ok && cur == s {
+		delete(m.sessions, s.uid)
+	}
+	if s.isDraining() {
+		m.draining[s] = struct{}{}
+	}
+	m.sessionsMu.Unlock()
+}
+
+func (m *Manager) pruneDrainingSessions() {
+	if m == nil {
+		return
+	}
+	m.sessionsMu.Lock()
+	for ds := range m.draining {
+		if ds == nil || !ds.isDraining() {
+			delete(m.draining, ds)
+		}
+	}
+	m.sessionsMu.Unlock()
+}
+
+func (m *Manager) activeSessionCount() int {
+	if m == nil {
+		return 0
+	}
+	m.sessionsMu.RLock()
+	n := len(m.sessions)
+	m.sessionsMu.RUnlock()
+	return n
+}
+
+// SessionStatus returns the per-session history retention, disk usage, and
+// health snapshot matching SummaryResponse.history in the HTTP API. It handles
+// nil Manager or nil SessionStore cleanly.
+func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
+	if m == nil {
+		return Status{
+			Enabled:     false,
+			StorageMode: "disabled",
+		}
+	}
+	if now.IsZero() {
+		now = m.now()
+	}
+	cfgRetSec := int64(m.cfg.HistoryRetention / time.Second)
+	if !m.enabled {
+		return Status{
+			Enabled:                    false,
+			StorageMode:                "disabled",
+			ConfiguredRetentionSeconds: cfgRetSec,
+			DiskCapBytes:               0,
+			DegradedDiskError:          m.degradedError,
+		}
+	}
+	if s == nil {
+		return Status{
+			Enabled:                    false,
+			StorageMode:                "disabled",
+			ConfiguredRetentionSeconds: cfgRetSec,
+			DiskCapBytes:               0,
+			DegradedDiskError:          m.DegradedError(),
+		}
+	}
+
+	s.metaMu.RLock()
+	diskEvictedUntilMs := s.diskEvictedUntilMs
+	evictionsTotal := s.diskCapEvictionsTotal
+	hasRetained := s.hasRetainedSamples
+	oldestRetained := s.oldestRetainedSampleMs
+	segCount := 0
+	for _, seg := range s.sealedSegments {
+		if seg != nil && !seg.deleted {
+			segCount++
+		}
+	}
+	s.metaMu.RUnlock()
+
+	rs := computeRetentionStatus(
+		now.UnixMilli(),
+		m.cfg.HistoryRetention.Milliseconds(),
+		diskEvictedUntilMs,
+		hasRetained,
+		oldestRetained,
+	)
+
+	return Status{
+		Enabled:                    true,
+		StorageMode:                "disk",
+		ConfiguredRetentionSeconds: cfgRetSec,
+		EffectiveRetentionStartMs:  rs.effectiveRetentionStartMs,
+		EffectiveRetentionSeconds:  rs.effectiveRetentionSeconds,
+		DiskUsedBytes:              m.budget.SessionTotal(s.uid),
+		DiskCapBytes:               m.budget.Cap(),
+		DiskCapEvictionsTotal:      evictionsTotal,
+		TruncatedByDiskCap:         rs.truncatedByDiskCap,
+		DegradedDiskError:          m.DegradedError(),
+		SegmentCount:               segCount,
+	}
+}
+
+// Close stops background workers, closes all open sessions, awaits detached
+// file references, safely wipes ephemeral scratch contents, and releases the
+// directory lockfile. In default temp mode it removes the run-<uuid> directory;
+// in explicit -data-dir mode it wipes sessions/ and leaves -data-dir intact.
 // Close is idempotent.
 func (m *Manager) Close() error {
 	if m == nil {
@@ -804,6 +1134,77 @@ func (m *Manager) Close() error {
 	}
 	m.closed = true
 	m.closeMu.Unlock()
+
+	// Prevent new OpenSession calls before stopping workers and closing sessions.
+	m.sessionsMu.Lock()
+	m.sessionsClosed = true
+	m.sessionsMu.Unlock()
+
+	if m.workerCancel != nil {
+		m.workerCancel()
+	}
+	m.workerWg.Wait()
+
+	// Snapshot and close all remaining open sessions outside m.sessionsMu.
+	m.sessionsMu.Lock()
+	openSessions := make([]*SessionStore, 0, len(m.sessions))
+	for _, sess := range m.sessions {
+		openSessions = append(openSessions, sess)
+	}
+	clear(m.sessions)
+	m.sessionsMu.Unlock()
+
+	for _, sess := range openSessions {
+		sess.Close()
+	}
+
+	if m.evictor != nil {
+		m.evictor.retryFailedUnlinks()
+	}
+
+	// Wait cleanly (with a bounded grace timeout so a caller that forgot to
+	// release a ReadSnapshot cannot hang shutdown forever) for detached refs.
+	// Include both m.draining and openSessions so a concurrent SessionStore.Close()
+	// paused between s.metaMu.Unlock() and unregisterSession() is never skipped.
+	drainingSet := make(map[*SessionStore]struct{}, len(openSessions))
+	m.sessionsMu.Lock()
+	for sess := range m.draining {
+		if sess != nil && sess.isDraining() {
+			drainingSet[sess] = struct{}{}
+		}
+	}
+	clear(m.draining)
+	m.sessionsMu.Unlock()
+
+	for _, sess := range openSessions {
+		if sess != nil && sess.isDraining() {
+			drainingSet[sess] = struct{}{}
+		}
+	}
+
+	if len(drainingSet) > 0 {
+		timer := time.NewTimer(closeDrainGraceTimeout)
+		for sess := range drainingSet {
+			if !sess.isDraining() {
+				continue
+			}
+			select {
+			case <-sess.zeroLiveCh:
+			case <-timer.C:
+				if m.logger != nil {
+					m.logger.Warn("history manager closing with pinned session snapshot references still active")
+				}
+			}
+			if sess.isDraining() {
+				break
+			}
+		}
+		timer.Stop()
+	}
+
+	if m.evictor != nil {
+		m.evictor.retryFailedUnlinks()
+	}
 
 	var firstErr error
 	recordErr := func(err error) {
