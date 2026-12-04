@@ -1,5 +1,7 @@
 // Example Grafana Alloy configuration sending Prometheus Remote-Write 2.0
 // streams to a local cardiscope preview instance.
+// Note: Grafana Alloy v1.22.0 requires --stability.level=experimental for
+// io.prometheus.write.v2.Request.
 
 prometheus.scrape "example_exporter" {
 	targets = [

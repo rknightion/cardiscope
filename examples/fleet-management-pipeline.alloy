@@ -1,5 +1,7 @@
 // Fleet Management pipeline: cardiscope-onboarding
 // Matchers: collector.os="linux", env="staging"
+// Note: Grafana Alloy v1.22.0 requires --stability.level=experimental when
+// remote_write uses protobuf_message = "io.prometheus.write.v2.Request".
 
 prometheus.scrape "fleet_target" {
 	targets = [

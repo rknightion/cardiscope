@@ -60,6 +60,18 @@ func assertFuzzBatchInvariants(t *testing.T, batch *pipeline.Batch, wantProto pi
 			}
 		}
 	}
+
+	for i, m := range batch.Metadata {
+		if len(m.FamilyName) > config.MaxLabelValueBytes {
+			t.Fatalf("metadata[%d] FamilyName length %d exceeds MaxLabelValueBytes", i, len(m.FamilyName))
+		}
+		if len(m.Help) > config.MaxHelpBytes {
+			t.Fatalf("metadata[%d] Help length %d exceeds MaxHelpBytes", i, len(m.Help))
+		}
+		if len(m.Unit) > config.MaxUnitBytes {
+			t.Fatalf("metadata[%d] Unit length %d exceeds MaxUnitBytes", i, len(m.Unit))
+		}
+	}
 }
 
 func FuzzDecodePRW2(f *testing.F) {

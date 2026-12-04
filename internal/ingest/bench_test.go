@@ -143,10 +143,17 @@ func BenchmarkIngestPRW2(b *testing.B) {
 	if err != nil {
 		b.Fatalf("warm DecodePRW2 failed: %v", err)
 	}
+	if warmRes.InvalidSeries != 0 {
+		b.Fatalf("warm DecodePRW2 InvalidSeries = %d, want 0 (%s)", warmRes.InvalidSeries, warmRes.FirstInvalidReason)
+	}
 	warmRes.Batch.SessionID = "bench-prw2"
 	warmRes.Batch.ReceivedAt = now
-	if _, err := pipe.Process(ctx, warmRes.Batch); err != nil {
+	warmRec, err := pipe.Process(ctx, warmRes.Batch)
+	if err != nil {
 		b.Fatalf("warm pipe.Process failed: %v", err)
+	}
+	if warmRec.SamplesRecorded != uint64(samplesPerBatch) {
+		b.Fatalf("warm SamplesRecorded = %d, want %d", warmRec.SamplesRecorded, samplesPerBatch)
 	}
 
 	b.ReportAllocs()
@@ -166,20 +173,25 @@ func BenchmarkIngestPRW2(b *testing.B) {
 		if err != nil {
 			b.Fatalf("DecodePRW2 failed: %v", err)
 		}
+		if res.InvalidSeries != 0 {
+			b.Fatalf("DecodePRW2 InvalidSeries = %d, want 0 (%s)", res.InvalidSeries, res.FirstInvalidReason)
+		}
 		res.Batch.SessionID = "bench-prw2"
 		res.Batch.ReceivedAt = now
 		recRes, err := pipe.Process(ctx, res.Batch)
 		if err != nil {
 			b.Fatalf("pipe.Process failed: %v", err)
 		}
+		if recRes.SamplesRecorded != uint64(samplesPerBatch) {
+			b.Fatalf("SamplesRecorded = %d, want %d", recRes.SamplesRecorded, samplesPerBatch)
+		}
 		totalSamples += recRes.SamplesRecorded
 	}
 	b.StopTimer()
 
 	elapsed := b.Elapsed()
-	if elapsed > 0 && totalSamples > 0 {
-		b.ReportMetric(float64(totalSamples)/elapsed.Seconds(), "samples/s")
-	} else {
-		b.ReportMetric(float64(b.N*samplesPerBatch)/elapsed.Seconds(), "samples/s")
+	if totalSamples == 0 || elapsed <= 0 {
+		b.Fatalf("invalid benchmark measurement: totalSamples=%d elapsed=%v", totalSamples, elapsed)
 	}
+	b.ReportMetric(float64(totalSamples)/elapsed.Seconds(), "samples/s")
 }

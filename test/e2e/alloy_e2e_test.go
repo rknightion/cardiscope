@@ -57,6 +57,13 @@ type apiAlloyEmitResponse struct {
 	Content string `json:"content"`
 }
 
+type apiLabelsResponse struct {
+	Total int `json:"total"`
+	Items []struct {
+		Name string `json:"name"`
+	} `json:"items"`
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -173,7 +180,7 @@ func waitHTTP200(t *testing.T, url string, timeout time.Duration, onTimeout func
 	t.Fatalf("timed out waiting for 200 OK from %s (last=%v)\nlogs:\n%s", url, lastErr, onTimeout())
 }
 
-func assertAlloyFmtZeroDiffAndValidate(t *testing.T, alloyBin, cfg string) {
+func assertAlloyFmtZeroDiff(t *testing.T, alloyBin, cfg string) {
 	t.Helper()
 	fmtCmd := exec.Command(alloyBin, "fmt", "-")
 	fmtCmd.Stdin = strings.NewReader(cfg)
@@ -214,8 +221,8 @@ func renderAlloyConfig(scrapeAddr, cardiscopeAddr, protobufMsg, relabelBlock str
 		__address__ = %q,
 		job         = "cardiscope_e2e",
 	}]
-	scrape_interval = "500ms"
-	scrape_timeout  = "400ms"
+	scrape_interval = "1s"
+	scrape_timeout  = "900ms"
 	forward_to      = [%s]
 }
 
@@ -380,6 +387,48 @@ func fetchMetricsMap(t *testing.T, client *http.Client, baseURL string) (map[str
 	return active, after
 }
 
+func fetchLabelsSet(t *testing.T, client *http.Client, baseURL string) map[string]struct{} {
+	t.Helper()
+	var resp apiLabelsResponse
+	mustDoJSON(t, client, http.MethodGet, baseURL+"/api/v1/sessions/default/labels?limit=200", nil, &resp)
+	out := make(map[string]struct{}, len(resp.Items))
+	for _, it := range resp.Items {
+		out[it.Name] = struct{}{}
+	}
+	return out
+}
+
+func fetchMetricsText(t *testing.T, client *http.Client, baseURL string) string {
+	t.Helper()
+	resp, err := client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d: %s", resp.StatusCode, string(raw))
+	}
+	return string(raw)
+}
+
+func assertIngestMetricPositive(t *testing.T, metricsText, protoLabel string) {
+	t.Helper()
+	prefix := fmt.Sprintf("cardiscope_ingest_requests_total{protocol=%q,status=\"204\"} ", protoLabel)
+	for line := range strings.SplitSeq(metricsText, "\n") {
+		if after, ok := strings.CutPrefix(line, prefix); ok {
+			var count uint64
+			if _, err := fmt.Sscanf(strings.TrimSpace(after), "%d", &count); err == nil && count > 0 {
+				return
+			}
+		}
+	}
+	t.Fatalf("expected positive %s in /metrics output:\n%s", prefix, metricsText)
+}
+
 func waitUntilCondition(t *testing.T, timeout time.Duration, desc string, check func() (bool, string), onTimeout func() string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -395,7 +444,7 @@ func waitUntilCondition(t *testing.T, timeout time.Duration, desc string, check 
 	t.Fatalf("timed out waiting for %s (last=%s)\n%s", desc, lastDetail, onTimeout())
 }
 
-func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg string, alloyExtraFlags []string) {
+func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, expectedProtoLabel string, alloyExtraFlags []string) {
 	t.Helper()
 
 	var scrapeCount atomic.Uint64
@@ -404,7 +453,9 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = io.WriteString(w, deterministicExpositionPayload(tick))
 	}))
-	defer scrapeSrv.Close()
+	// Registered before startManagedProcess so LIFO t.Cleanup stops Alloy
+	// before closing the scrape target.
+	t.Cleanup(scrapeSrv.Close)
 	scrapeAddr := strings.TrimPrefix(scrapeSrv.URL, "http://")
 
 	cardiscopeAddr := freeLoopbackAddr(t)
@@ -449,7 +500,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// Wait for all 16 deterministic baseline series (11 target + 5 scrape health).
-	waitUntilCondition(t, 20*time.Second, "baseline series capture", func() (bool, string) {
+	waitUntilCondition(t, 25*time.Second, "baseline series capture", func() (bool, string) {
 		var sum apiSummaryResponse
 		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &sum)
 		return sum.Ingest.CapturedSeries == expectedBaselineSeriesCount && sum.Ingest.MetricCount == 9,
@@ -486,7 +537,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 	var emitResp apiAlloyEmitResponse
 	emitURL := cardiscopeURL + "/api/v1/sessions/default/emit/alloy?forward_to=prometheus.remote_write.target.receiver&component_label=cardiscope_preview"
 	mustDoJSON(t, client, http.MethodGet, emitURL, nil, &emitResp)
-	assertAlloyFmtZeroDiffAndValidate(t, alloyBin, emitResp.Content)
+	assertAlloyFmtZeroDiff(t, alloyBin, emitResp.Content)
 
 	reloadedCfg := renderAlloyConfig(scrapeAddr, cardiscopeAddr, protobufMsg, emitResp.Content)
 	assertAlloyValidate(t, alloyBin, reloadedCfg, alloyExtraFlags...)
@@ -494,9 +545,11 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 		t.Fatalf("write reloaded alloy config: %v", err)
 	}
 
-	// Reload Alloy first, wait for at least 2 post-reload scrapes + WAL flush so
-	// any pre-reload direct-write batches settle before purging cardiscope.
-	scrapesAtReload := scrapeCount.Load()
+	// Reload Alloy, capture scrape count AFTER reload completes, and wait until
+	// at least one post-reload scrape finishes AND the reload-only label
+	// region_tier (from r-replace-region-tier) appears in cardiscope. Because
+	// max_shards = 1 drains Alloy's WAL FIFO, observing region_tier proves all
+	// pre-reload WAL batches have already flushed before purging.
 	reloadReq, err := http.NewRequest(http.MethodPost, alloyURL+"/-/reload", nil)
 	if err != nil {
 		t.Fatalf("build reload request: %v", err)
@@ -511,11 +564,16 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 		t.Fatalf("POST /-/reload status = %d, want 200\n%s", reloadResp.StatusCode, dumpAllLogs())
 	}
 
-	waitUntilCondition(t, 15*time.Second, "post-reload WAL settle scrapes", func() (bool, string) {
+	scrapesAtReload := scrapeCount.Load()
+	waitUntilCondition(t, 20*time.Second, "post-reload WAL flush marked by region_tier label", func() (bool, string) {
 		cur := scrapeCount.Load()
-		return cur >= scrapesAtReload+2, fmt.Sprintf("scrapes=%d target=%d", cur, scrapesAtReload+2)
+		if cur < scrapesAtReload+1 {
+			return false, fmt.Sprintf("scrapes=%d target=%d", cur, scrapesAtReload+1)
+		}
+		labels := fetchLabelsSet(t, client, cardiscopeURL)
+		_, hasRegionTier := labels["region_tier"]
+		return hasRegionTier, fmt.Sprintf("scrapes=%d has_region_tier=%v", cur, hasRegionTier)
 	}, dumpAllLogs)
-	time.Sleep(500 * time.Millisecond)
 
 	// Clear rules and purge cardiscope, then verify post-reload relabelled scrapes match predictions.
 	emptyRules := map[string]any{"schema_version": 1, "rules": []any{}}
@@ -523,44 +581,59 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg stri
 	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/purge", nil, nil)
 
 	scrapesAtPurge := scrapeCount.Load()
-	waitUntilCondition(t, 15*time.Second, "post-purge relabelled scrapes", func() (bool, string) {
+	verifyPostReloadMatch := func() (bool, string) {
 		cur := scrapeCount.Load()
-		return cur >= scrapesAtPurge+2, fmt.Sprintf("scrapes=%d target=%d", cur, scrapesAtPurge+2)
-	}, dumpAllLogs)
-
-	waitUntilCondition(t, 20*time.Second, "post-reload series match predicted after_series", func() (bool, string) {
+		if cur < scrapesAtPurge+2 {
+			return false, fmt.Sprintf("scrapes=%d target=%d", cur, scrapesAtPurge+2)
+		}
 		var sum apiSummaryResponse
 		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &sum)
-		return sum.Ingest.CapturedSeries == preReloadSummary.Prediction.AfterSeries,
-			fmt.Sprintf("captured=%d want=%d", sum.Ingest.CapturedSeries, preReloadSummary.Prediction.AfterSeries)
+		if sum.Ingest.CapturedSeries != preReloadSummary.Prediction.AfterSeries {
+			return false, fmt.Sprintf("captured=%d want=%d", sum.Ingest.CapturedSeries, preReloadSummary.Prediction.AfterSeries)
+		}
+		actualActiveByMetric, _ := fetchMetricsMap(t, client, cardiscopeURL)
+		if _, exists := actualActiveByMetric["svc_debug_trace_total"]; exists {
+			return false, "svc_debug_trace_total unexpectedly present"
+		}
+		for name, wantAfter := range predictedAfterByMetric {
+			if wantAfter == 0 {
+				if got := actualActiveByMetric[name]; got != 0 {
+					return false, fmt.Sprintf("metric %s active=%d want 0", name, got)
+				}
+				continue
+			}
+			if got := actualActiveByMetric[name]; got != wantAfter {
+				return false, fmt.Sprintf("metric %s active=%d want %d", name, got, wantAfter)
+			}
+		}
+		labels := fetchLabelsSet(t, client, cardiscopeURL)
+		if _, ok := labels["region_tier"]; !ok {
+			return false, "missing region_tier label"
+		}
+		if _, ok := labels["pod"]; ok {
+			return false, "dropped label pod unexpectedly present"
+		}
+		if _, ok := labels["tmp_id"]; ok {
+			return false, "dropped label tmp_id unexpectedly present"
+		}
+		return true, "matched"
+	}
+
+	waitUntilCondition(t, 25*time.Second, "post-reload series, metrics, and labels match predictions", verifyPostReloadMatch, dumpAllLogs)
+
+	// Confirm stability across a subsequent scrape interval with bounded polling.
+	scrapesAfterMatch := scrapeCount.Load()
+	waitUntilCondition(t, 10*time.Second, "post-reload stability across subsequent scrape", func() (bool, string) {
+		cur := scrapeCount.Load()
+		if cur < scrapesAfterMatch+1 {
+			return false, fmt.Sprintf("waiting for scrape %d (cur=%d)", scrapesAfterMatch+1, cur)
+		}
+		return verifyPostReloadMatch()
 	}, dumpAllLogs)
 
-	// Confirm stability across a follow-up scrape interval (ensure no pre-reload
-	// un-relabelled series arrive late).
-	time.Sleep(700 * time.Millisecond)
-
-	var finalSummary apiSummaryResponse
-	mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &finalSummary)
-	if finalSummary.Ingest.CapturedSeries != preReloadSummary.Prediction.AfterSeries {
-		t.Fatalf("post-reload captured_series = %d, want predicted after_series %d\n%s",
-			finalSummary.Ingest.CapturedSeries, preReloadSummary.Prediction.AfterSeries, dumpAllLogs())
-	}
-
-	actualActiveByMetric, _ := fetchMetricsMap(t, client, cardiscopeURL)
-	if _, exists := actualActiveByMetric["svc_debug_trace_total"]; exists {
-		t.Fatalf("dropped metric svc_debug_trace_total reappeared after reload (active=%d)", actualActiveByMetric["svc_debug_trace_total"])
-	}
-	for name, wantAfter := range predictedAfterByMetric {
-		if wantAfter == 0 {
-			if got := actualActiveByMetric[name]; got != 0 {
-				t.Fatalf("metric %q expected dropped (0 active), got %d", name, got)
-			}
-			continue
-		}
-		if got := actualActiveByMetric[name]; got != wantAfter {
-			t.Fatalf("metric %q post-reload active_series = %d, want predicted after_series %d", name, got, wantAfter)
-		}
-	}
+	// Verify expected wire protocol was negotiated end-to-end on /metrics.
+	metricsText := fetchMetricsText(t, client, cardiscopeURL)
+	assertIngestMetricPositive(t, metricsText, expectedProtoLabel)
 }
 
 func TestAlloyE2E(t *testing.T) {
@@ -581,7 +654,7 @@ func TestAlloyE2E(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read %s: %v", path, err)
 			}
-			assertAlloyFmtZeroDiffAndValidate(t, alloyBin, string(raw))
+			assertAlloyFmtZeroDiff(t, alloyBin, string(raw))
 			valCmd := exec.Command(alloyBin, "validate", path)
 			if out, err := valCmd.CombinedOutput(); err != nil {
 				t.Fatalf("alloy validate %s failed: %v\noutput:\n%s", path, err, string(out))
@@ -590,10 +663,10 @@ func TestAlloyE2E(t *testing.T) {
 	})
 
 	t.Run("PRW_2_0", func(t *testing.T) {
-		runAlloyProtocolE2E(t, alloyBin, cardiscopeBin, "io.prometheus.write.v2.Request", []string{"--stability.level=experimental"})
+		runAlloyProtocolE2E(t, alloyBin, cardiscopeBin, "io.prometheus.write.v2.Request", "prw2", []string{"--stability.level=experimental"})
 	})
 
 	t.Run("PRW_1_0", func(t *testing.T) {
-		runAlloyProtocolE2E(t, alloyBin, cardiscopeBin, "prometheus.WriteRequest", nil)
+		runAlloyProtocolE2E(t, alloyBin, cardiscopeBin, "prometheus.WriteRequest", "prw1", nil)
 	})
 }
