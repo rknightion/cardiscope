@@ -23,6 +23,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
 	"github.com/rknightion/cardiscope/internal/version"
@@ -69,8 +70,9 @@ func runServer(
 
 	readiness := selfobs.NewReadiness()
 	var (
-		store   *session.Store
-		histMgr *history.Manager
+		store       *session.Store
+		histMgr     *history.Manager
+		queryEngine *query.Engine
 	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
@@ -102,6 +104,12 @@ func runServer(
 				return 0
 			}
 			return histMgr.Stats().ActiveBufferBytes
+		},
+		HistoryQueriesInflight: func() int {
+			if queryEngine == nil {
+				return 0
+			}
+			return queryEngine.Inflight()
 		},
 	})
 
@@ -135,7 +143,10 @@ func runServer(
 	store.Start(ctx)
 	defer store.Close()
 
-	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, logger)
+	queryEngine = query.NewEngine(metrics)
+	defer func() { _ = queryEngine.Close() }()
+
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, logger)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
@@ -207,6 +218,7 @@ func buildRouter(
 	metrics *selfobs.Metrics,
 	store *session.Store,
 	histMgr *history.Manager,
+	queryEngine *query.Engine,
 	logger *slog.Logger,
 ) http.Handler {
 	mux := http.NewServeMux()
@@ -240,6 +252,7 @@ func buildRouter(
 	apiHandler := api.NewHandler(api.Options{
 		Store:         store,
 		History:       histMgr,
+		Query:         queryEngine,
 		Limiter:       limiter,
 		Pipeline:      pipe,
 		Readiness:     readiness,

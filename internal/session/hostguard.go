@@ -56,7 +56,7 @@ func HostGuard(allowedHosts []string, next http.Handler) http.Handler {
 			return
 		}
 
-		host, port, ok := parseRequestHost(r.Host)
+		host, port, ok := ParseRequestHost(r.Host)
 		if !ok {
 			writeForbiddenHost(w)
 			return
@@ -96,8 +96,9 @@ func writeForbiddenHost(w http.ResponseWriter) {
 	_, _ = w.Write([]byte("forbidden: disallowed Host header\n"))
 }
 
-// parseRequestHost validates an RFC 9110 Host header (host [ ":" port ]).
-func parseRequestHost(raw string) (host, port string, ok bool) {
+// ParseRequestHost validates an RFC 9110 Host header (host [ ":" port ]) and
+// returns its host (without IPv6 brackets) and optional port.
+func ParseRequestHost(raw string) (host, port string, ok bool) {
 	if raw == "" || hasInvalidHostChars(raw) {
 		return "", "", false
 	}
@@ -139,7 +140,7 @@ func parseRequestHost(raw string) (host, port string, ok bool) {
 // parseAllowedEntry parses an operator-supplied -allowed-hosts item, accepting
 // bare IPv6 literals (such as 2001:db8::1) in addition to RFC 9110 Host values.
 func parseAllowedEntry(raw string) (host, port string, ok bool) {
-	if h, p, valid := parseRequestHost(raw); valid {
+	if h, p, valid := ParseRequestHost(raw); valid {
 		return h, p, true
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil && addr.Is6() {

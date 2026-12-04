@@ -18,13 +18,16 @@ import (
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
 var (
-	durationBuckets      = [...]float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
-	durationBucketLabels = [...]string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
+	durationBuckets           = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+	durationBucketLabels      = []string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
+	queryDurationBuckets      = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15}
+	queryDurationBucketLabels = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "15"}
 )
 
 var (
 	_ Observer        = (*Metrics)(nil)
 	_ HistoryObserver = (*Metrics)(nil)
+	_ QueryObserver   = (*Metrics)(nil)
 )
 
 // MetricsOptions configures live gauge callbacks for Metrics.
@@ -34,6 +37,7 @@ type MetricsOptions struct {
 	HistoryDiskUsedBytes     func() int64
 	HistoryDiskCapBytes      func() int64
 	HistoryActiveBufferBytes func() int64
+	HistoryQueriesInflight   func() int
 }
 
 type requestKey struct {
@@ -41,21 +45,36 @@ type requestKey struct {
 	status   int
 }
 
+type queryKey struct {
+	endpoint string
+	outcome  string
+}
+
 type durationHistogram struct {
+	bounds []float64
+	labels []string
 	// counts[i] holds observations falling into bucket i (non-cumulative on write);
-	// counts[len(durationBuckets)] holds observations strictly greater than the
+	// counts[len(bounds)] holds observations strictly greater than the
 	// largest finite bound. Cumulative bucket totals are summed on scrape.
-	counts [len(durationBuckets) + 1]uint64
+	counts []uint64
 	count  uint64
 	sum    float64
+}
+
+func newDurationHistogram(bounds []float64, labels []string) durationHistogram {
+	return durationHistogram{
+		bounds: bounds,
+		labels: labels,
+		counts: make([]uint64, len(bounds)+1),
+	}
 }
 
 func (h *durationHistogram) observe(seconds float64) {
 	if seconds < 0 {
 		seconds = 0
 	}
-	idx := len(durationBuckets)
-	for i, upper := range durationBuckets {
+	idx := len(h.bounds)
+	for i, upper := range h.bounds {
 		if seconds <= upper {
 			idx = i
 			break
@@ -64,6 +83,16 @@ func (h *durationHistogram) observe(seconds float64) {
 	h.counts[idx]++
 	h.count++
 	h.sum += seconds
+}
+
+func (h *durationHistogram) snapshot() durationHistogram {
+	return durationHistogram{
+		bounds: h.bounds,
+		labels: h.labels,
+		counts: slices.Clone(h.counts),
+		count:  h.count,
+		sum:    h.sum,
+	}
 }
 
 // Metrics collects low-cardinality self-observability counters, histograms,
@@ -75,6 +104,7 @@ type Metrics struct {
 	historyDiskUsedBytesFn     func() int64
 	historyDiskCapBytesFn      func() int64
 	historyActiveBufferBytesFn func() int64
+	historyQueriesInflightFn   func() int
 
 	mu                    sync.Mutex
 	ingestRequests        map[requestKey]uint64
@@ -86,9 +116,12 @@ type Metrics struct {
 	historyEvictions      map[string]uint64
 	historyDiskErrors     map[string]uint64
 	historySamplesDropped map[string]uint64
+	historyQueries        map[queryKey]uint64
+	historyQueryDuration  durationHistogram
 }
 
-// NewMetrics constructs a Metrics collector implementing Observer and HistoryObserver.
+// NewMetrics constructs a Metrics collector implementing Observer,
+// HistoryObserver, and QueryObserver.
 func NewMetrics(opts MetricsOptions) *Metrics {
 	return &Metrics{
 		activeSeriesFn:             opts.ActiveSeries,
@@ -96,6 +129,7 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		historyDiskUsedBytesFn:     opts.HistoryDiskUsedBytes,
 		historyDiskCapBytesFn:      opts.HistoryDiskCapBytes,
 		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
+		historyQueriesInflightFn:   opts.HistoryQueriesInflight,
 		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
@@ -107,6 +141,8 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 			"prw1":       0,
 			"prw2":       0,
 		},
+		ingestDuration:  newDurationHistogram(durationBuckets, durationBucketLabels),
+		predictDuration: newDurationHistogram(durationBuckets, durationBucketLabels),
 		historySegmentsSealed: map[string]uint64{
 			"age":        0,
 			"coalesce":   0,
@@ -130,6 +166,8 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 			"seal_backpressure": 0,
 			"series_cap":        0,
 		},
+		historyQueries:       make(map[queryKey]uint64),
+		historyQueryDuration: newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels),
 	}
 }
 
@@ -214,6 +252,20 @@ func (m *Metrics) ObserveSamplesDropped(reason string, n uint64) {
 	m.mu.Unlock()
 }
 
+// ObserveQuery records one completed history or PromQL query by endpoint,
+// outcome, and latency.
+func (m *Metrics) ObserveQuery(endpoint, outcome string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	ep := normaliseQueryEndpoint(endpoint)
+	out := normaliseQueryOutcome(outcome)
+	m.mu.Lock()
+	m.historyQueries[queryKey{endpoint: ep, outcome: out}]++
+	m.historyQueryDuration.observe(dur.Seconds())
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -228,6 +280,11 @@ func (m *Metrics) HandleMetrics() http.HandlerFunc {
 
 type requestSample struct {
 	key   requestKey
+	count uint64
+}
+
+type querySample struct {
+	key   queryKey
 	count uint64
 }
 
@@ -277,6 +334,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.historyActiveBufferBytesFn != nil {
 		historyActiveBuf = m.historyActiveBufferBytesFn()
 	}
+	var historyQueriesInflight int
+	if m != nil && m.historyQueriesInflightFn != nil {
+		historyQueriesInflight = m.historyQueriesInflightFn()
+	}
+
+	ingestH := newDurationHistogram(durationBuckets, durationBucketLabels)
+	predictH := newDurationHistogram(durationBuckets, durationBucketLabels)
+	queryH := newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels)
 
 	var (
 		reqs      []requestSample
@@ -286,8 +351,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		evictions []labelSample
 		diskErrs  []labelSample
 		dropped   []labelSample
-		ingestH   durationHistogram
-		predictH  durationHistogram
+		queries   []querySample
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -301,8 +365,13 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		evictions = snapshotCounterMap(m.historyEvictions)
 		diskErrs = snapshotCounterMap(m.historyDiskErrors)
 		dropped = snapshotCounterMap(m.historySamplesDropped)
-		ingestH = m.ingestDuration
-		predictH = m.predictDuration
+		queries = make([]querySample, 0, len(m.historyQueries))
+		for k, v := range m.historyQueries {
+			queries = append(queries, querySample{key: k, count: v})
+		}
+		ingestH = m.ingestDuration.snapshot()
+		predictH = m.predictDuration.snapshot()
+		queryH = m.historyQueryDuration.snapshot()
 		m.mu.Unlock()
 	}
 
@@ -311,6 +380,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 			return c
 		}
 		return cmp.Compare(a.key.status, b.key.status)
+	})
+	slices.SortFunc(queries, func(a, b querySample) int {
+		if c := cmp.Compare(a.key.endpoint, b.key.endpoint); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.outcome, b.key.outcome)
 	})
 	sortLabelSamples(samples)
 	sortLabelSamples(hists)
@@ -397,17 +472,29 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	for _, d := range dropped {
 		_, _ = fmt.Fprintf(w, "cardiscope_history_samples_dropped_total{reason=%q} %d\n", d.label, d.count)
 	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_queries_total Total number of history and PromQL queries by endpoint and outcome.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_queries_total counter\n")
+	for _, q := range queries {
+		_, _ = fmt.Fprintf(w, "cardiscope_history_queries_total{endpoint=%q,outcome=%q} %d\n", q.key.endpoint, q.key.outcome, q.count)
+	}
+
+	writeHistogram(w, "cardiscope_history_query_duration_seconds", "History and PromQL query execution duration in seconds.", queryH)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_queries_inflight Current number of admitted in-flight history and PromQL queries.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_queries_inflight gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_history_queries_inflight %d\n", historyQueriesInflight)
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {
 	_, _ = fmt.Fprintf(w, "# HELP %s %s\n", name, help)
 	_, _ = fmt.Fprintf(w, "# TYPE %s histogram\n", name)
 	var cumulative uint64
-	for i, label := range durationBucketLabels {
+	for i, label := range h.labels {
 		cumulative += h.counts[i]
 		_, _ = fmt.Fprintf(w, "%s_bucket{le=%q} %d\n", name, label, cumulative)
 	}
-	cumulative += h.counts[len(durationBuckets)]
+	cumulative += h.counts[len(h.bounds)]
 	_, _ = fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", name, cumulative)
 	_, _ = fmt.Fprintf(w, "%s_sum %s\n", name, strconv.FormatFloat(h.sum, 'g', -1, 64))
 	_, _ = fmt.Fprintf(w, "%s_count %d\n", name, h.count)
@@ -453,6 +540,24 @@ func normaliseDropReason(r string) string {
 	switch r {
 	case "out_of_window", "future_skew", "disk_degraded", "seal_backpressure", "overflow", "series_cap":
 		return r
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseQueryEndpoint(ep string) string {
+	switch ep {
+	case "query", "query_range", "series", "labels", "label_values", "exemplars", "metadata", "history_series":
+		return ep
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseQueryOutcome(out string) string {
+	switch out {
+	case "ok", "bad_data", "limit", "timeout", "canceled", "error": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+		return out
 	default:
 		return "unknown"
 	}

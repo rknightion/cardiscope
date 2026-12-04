@@ -111,6 +111,7 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	historyDiskUsed := int64(123456)
 	historyDiskCap := int64(67108864)
 	historyActiveBuf := int64(4096)
+	historyQueriesInflight := 2
 	var gaugeMu sync.RWMutex
 
 	m := NewMetrics(MetricsOptions{
@@ -139,12 +140,18 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			defer gaugeMu.RUnlock()
 			return historyActiveBuf
 		},
+		HistoryQueriesInflight: func() int {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return historyQueriesInflight
+		},
 	})
 	var obs Observer = m
 	var histObs HistoryObserver = m
+	var queryObs QueryObserver = m
 	h := m.HandleMetrics()
 
-	// 1. Fresh scrape with zero observations still emits all 3 Go runtime gauges and all 14 cardiscope_* families.
+	// 1. Fresh scrape with zero observations still emits all 3 Go runtime gauges and all 17 cardiscope_* families.
 	rec0 := httptest.NewRecorder()
 	h.ServeHTTP(rec0, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec0.Code != http.StatusOK {
@@ -172,6 +179,9 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_history_evictions_total",
 		"cardiscope_history_disk_errors_total",
 		"cardiscope_history_samples_dropped_total",
+		"cardiscope_history_queries_total",
+		"cardiscope_history_query_duration_seconds",
+		"cardiscope_history_queries_inflight",
 	}
 	for _, name := range wantFamilies {
 		if !strings.Contains(body0, "# HELP "+name+" ") {
@@ -187,6 +197,7 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_history_disk_used_bytes 123456\n",
 		"cardiscope_history_disk_cap_bytes 67108864\n",
 		"cardiscope_history_active_buffer_bytes 4096\n",
+		"cardiscope_history_queries_inflight 2\n",
 	} {
 		if !strings.Contains(body0, gaugeLine) {
 			t.Errorf("expected %q, got:\n%s", gaugeLine, body0)
@@ -224,6 +235,16 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	histObs.ObserveSamplesDropped("series_cap", 7)
 	histObs.ObserveSamplesDropped("untrusted-drop-reason", 3)
 
+	queryObs.ObserveQuery("query", "ok", 4*time.Millisecond)
+	queryObs.ObserveQuery("query_range", "bad_data", 250*time.Millisecond)
+	queryObs.ObserveQuery("series", "limit", 1200*time.Millisecond)
+	queryObs.ObserveQuery("labels", "timeout", 15*time.Second)
+	queryObs.ObserveQuery("label_values", "canceled", 20*time.Second) //nolint:misspell // Prometheus/selfobs contract
+	queryObs.ObserveQuery("exemplars", "error", -2*time.Millisecond)
+	queryObs.ObserveQuery("metadata", "ok", 10*time.Millisecond)
+	queryObs.ObserveQuery("history_series", "ok", 7*time.Second)
+	queryObs.ObserveQuery("untrusted-query-endpoint", "untrusted-query-outcome", 50*time.Millisecond)
+
 	rec1 := httptest.NewRecorder()
 	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body1 := rec1.Body.String()
@@ -234,6 +255,8 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"untrusted-evict-reason",
 		"untrusted-disk-op",
 		"untrusted-drop-reason",
+		"untrusted-query-endpoint",
+		"untrusted-query-outcome",
 	} {
 		if strings.Contains(body1, leaked) {
 			t.Errorf("metrics output leaked arbitrary label string %q:\n%s", leaked, body1)
@@ -276,6 +299,26 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		`cardiscope_history_samples_dropped_total{reason="overflow"} 9`,
 		`cardiscope_history_samples_dropped_total{reason="series_cap"} 7`,
 		`cardiscope_history_samples_dropped_total{reason="unknown"} 3`,
+		`cardiscope_history_queries_total{endpoint="exemplars",outcome="error"} 1`,
+		`cardiscope_history_queries_total{endpoint="history_series",outcome="ok"} 1`,
+		`cardiscope_history_queries_total{endpoint="label_values",outcome="canceled"} 1`, //nolint:misspell // Prometheus/selfobs contract
+		`cardiscope_history_queries_total{endpoint="labels",outcome="timeout"} 1`,
+		`cardiscope_history_queries_total{endpoint="metadata",outcome="ok"} 1`,
+		`cardiscope_history_queries_total{endpoint="query",outcome="ok"} 1`,
+		`cardiscope_history_queries_total{endpoint="query_range",outcome="bad_data"} 1`,
+		`cardiscope_history_queries_total{endpoint="series",outcome="limit"} 1`,
+		`cardiscope_history_queries_total{endpoint="unknown",outcome="unknown"} 1`,
+		// 12-bucket query duration histogram: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, +Inf]
+		// Samples: 0s (-2ms clamped), 0.004s, 0.010s, 0.050s, 0.250s, 1.2s, 7s, 15s, 20s (9 total).
+		`cardiscope_history_query_duration_seconds_bucket{le="0.005"} 2`,
+		`cardiscope_history_query_duration_seconds_bucket{le="0.01"} 3`,
+		`cardiscope_history_query_duration_seconds_bucket{le="0.05"} 4`,
+		`cardiscope_history_query_duration_seconds_bucket{le="0.25"} 5`,
+		`cardiscope_history_query_duration_seconds_bucket{le="2.5"} 6`,
+		`cardiscope_history_query_duration_seconds_bucket{le="10"} 7`,
+		`cardiscope_history_query_duration_seconds_bucket{le="15"} 8`,
+		`cardiscope_history_query_duration_seconds_bucket{le="+Inf"} 9`,
+		`cardiscope_history_query_duration_seconds_count 9`,
 	}
 	for _, line := range wantLines {
 		if !strings.Contains(body1, line+"\n") {
@@ -285,7 +328,7 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 
 	// 3. Concurrent observations and scrapes are race-free.
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		for range 100 {
@@ -306,6 +349,13 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			histObs.ObserveEviction("retention", 1)
 			histObs.ObserveDiskError("read")
 			histObs.ObserveSamplesDropped("out_of_window", 2)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			queryObs.ObserveQuery("query", "ok", 15*time.Millisecond)
+			queryObs.ObserveQuery("history_series", "limit", 3*time.Second)
 		}
 	}()
 	go func() {

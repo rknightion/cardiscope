@@ -191,9 +191,7 @@ func Defaults() Config {
 		ActiveWindow:        DefaultActiveWindow,
 		MaxSessions:         DefaultMaxSessions,
 		DefaultSessionTTL:   DefaultSessionTTL,
-		// History stays disabled by default until M10 slice Q3 enables DefaultHistoryRetention (1h),
-		// because every merge cuts a release candidate and there is no query path until Q3.
-		HistoryRetention:    0,
+		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
 	}
 }
@@ -216,7 +214,7 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (>= 32 bytes)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
-	fs.DurationVar(&cfg.HistoryRetention, "history-retention", 0, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
+	fs.DurationVar(&cfg.HistoryRetention, "history-retention", DefaultHistoryRetention, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
 	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
 	return fs
 }

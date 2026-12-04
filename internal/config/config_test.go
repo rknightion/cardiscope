@@ -64,8 +64,8 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.DataDir != "" {
 		t.Errorf("DataDir = %q, want empty", cfg.DataDir)
 	}
-	if cfg.HistoryRetention != 0 {
-		t.Errorf("HistoryRetention = %v, want 0", cfg.HistoryRetention)
+	if cfg.HistoryRetention != DefaultHistoryRetention {
+		t.Errorf("HistoryRetention = %v, want %v", cfg.HistoryRetention, DefaultHistoryRetention)
 	}
 	if cfg.HistoryMaxDiskBytes != 10<<30 {
 		t.Errorf("HistoryMaxDiskBytes = %d, want %d", cfg.HistoryMaxDiskBytes, int64(10<<30))
@@ -421,12 +421,12 @@ func TestParseHistoryFlagsAndEnvPrecedence(t *testing.T) {
 	envDir := filepath.Join(t.TempDir(), "env-scratch")
 	cliDir := filepath.Join(t.TempDir(), "cli-scratch")
 
-	// 1. Unset defaults keep HistoryRetention == 0s and HistoryMaxDiskSet == false.
+	// 1. Unset defaults enable HistoryRetention == 1h and keep HistoryMaxDiskSet == false.
 	defCfg, err := Parse(nil, envMap(nil))
 	if err != nil {
 		t.Fatalf("Parse(nil) error = %v", err)
 	}
-	if defCfg.DataDir != "" || defCfg.HistoryRetention != 0 || defCfg.HistoryMaxDiskBytes != DefaultHistoryMaxDiskBytes || defCfg.HistoryMaxDiskSet {
+	if defCfg.DataDir != "" || defCfg.HistoryRetention != DefaultHistoryRetention || defCfg.HistoryMaxDiskBytes != DefaultHistoryMaxDiskBytes || defCfg.HistoryMaxDiskSet {
 		t.Fatalf("unexpected history defaults: %+v", defCfg)
 	}
 

@@ -1726,3 +1726,155 @@ func TestSessionHistoryConcurrentRecordPurgeDeleteCloseRace(t *testing.T) {
 		t.Errorf("leaked %d entries in sessions/ after concurrent close", len(entries))
 	}
 }
+
+func TestSessionCompiledRulesAtomicRevision(t *testing.T) {
+	store := NewStore(StoreOptions{Config: config.Defaults()})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	compiled0, rev0 := sess.CompiledRules()
+	if rev0 != 0 {
+		t.Fatalf("initial revision = %d, want 0", rev0)
+	}
+	if compiled0 != nil && compiled0.StepCount() != 0 {
+		t.Fatalf("initial compiled step count = %d, want 0", compiled0.StepCount())
+	}
+
+	now := time.Now().UTC()
+	_, rev1, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				Metric:    "drop_me_total",
+				MatchType: rules.MatchExact,
+			},
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("SetRules(1) error = %v", err)
+	}
+
+	compiled1, gotRev1 := sess.CompiledRules()
+	if gotRev1 != rev1 || rev1 != 1 {
+		t.Fatalf("CompiledRules revision = %d (SetRules %d), want 1", gotRev1, rev1)
+	}
+	if compiled1 == nil || compiled1.StepCount() != 1 || !compiled1.DropsMetricByNameOnly("drop_me_total") {
+		t.Fatalf("compiled1 did not match updated ruleset: %+v", compiled1)
+	}
+
+	// Second update advances revision atomically alongside the new compiled set.
+	_, rev2, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				Kind:      rules.KindDropMetricLabel,
+				Enabled:   true,
+				Metric:    "app_requests_total",
+				MatchType: rules.MatchExact,
+				Label:     "pod",
+			},
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("SetRules(2) error = %v", err)
+	}
+	compiled2, gotRev2 := sess.CompiledRules()
+	if gotRev2 != rev2 || rev2 != 2 {
+		t.Fatalf("CompiledRules revision = %d (SetRules %d), want 2", gotRev2, rev2)
+	}
+	if compiled2 == nil || compiled2.DropsMetricByNameOnly("drop_me_total") || !compiled2.MutatesLabel("pod") {
+		t.Fatalf("compiled2 did not match second ruleset")
+	}
+}
+
+func TestCSRFPromExemptionAndEncodedBypassPrevention(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := CSRF(okHandler)
+
+	// 1. Structurally valid /prom/ routes skip the mutating-method CSRF header check
+	// (delegating auth/CSRF/origin checks to internal/api/prom_api.go).
+	for _, target := range []string{
+		"/api/v1/sessions/default/prom/api/v1/query",
+		"/api/v1/sessions/default/prom/api/v1/query_range",
+		"/api/v1/sessions/team-alpha_1/prom/api/v1/series",
+		"/api/v1/sessions/default/prom/api/v1/labels",
+		"/api/v1/sessions/default/prom/api/v1/query_exemplars",
+		"/api/v1/sessions/default/prom/unknown",
+		"/api/v1/sessions/default/prom",
+		"/api/v1/sessions/default/prom/",
+	} {
+		req := httptest.NewRequest(http.MethodPost, target, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("POST %s without CSRF status = %d, want 200 (delegated to /prom/ guard)", target, rec.Code)
+		}
+	}
+
+	// 2. Authorization: Basic MUST still be rejected with 401 on /prom/ routes (GET and POST).
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req := httptest.NewRequest(method, "/api/v1/sessions/default/prom/api/v1/query", nil)
+		req.SetBasicAuth("default", "synthetic-ingest-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s /prom/ with Basic Auth status = %d, want 401", method, rec.Code)
+		}
+	}
+
+	// 3. Encoded slash, backslash, and dot-segment traversal bypass attempts MUST be blocked with 403.
+	bypassTargets := []string{
+		"/api/v1/sessions/a%2Fb/prom/api/v1/query",
+		"/api/v1/sessions/default%2F..%2Fother/prom/api/v1/query",
+		"/api/v1/sessions/default%5Cother/prom/api/v1/query",
+		"/api/v1/sessions/default/prom%2F..%2Fpurge",
+		"/api/v1/sessions/default/prom%2f..%2fpurge",
+		"/api/v1/sessions/default/prom/../purge",
+		"/api/v1/sessions/default/prom/api/v1/../../../purge",
+		"/api/v1/sessions/../default/prom/api/v1/query",
+		"/api/v1/sessions/./prom/api/v1/query",
+		"/api/v1/sessions//prom/api/v1/query",
+		"/api/v1/sessions/default/prom/api/v1/%2e%2e/purge",
+		"/api/v1/sessions/default/prom/api/v1/a%2Fb",
+	}
+	for _, target := range bypassTargets {
+		req := httptest.NewRequest(http.MethodPost, target, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("POST %s without CSRF status = %d, want 403 (must not bypass CSRF)", target, rec.Code)
+		}
+	}
+
+	// 4. POST /history/series STILL requires X-Cardiscope-CSRF: 1 or Authorization: Bearer.
+	reqHistNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", nil)
+	recHistNoCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recHistNoCSRF, reqHistNoCSRF)
+	if recHistNoCSRF.Code != http.StatusForbidden {
+		t.Errorf("POST /history/series without CSRF status = %d, want 403", recHistNoCSRF.Code)
+	}
+
+	reqHistCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", nil)
+	reqHistCSRF.Header.Set(HeaderCSRF, "1")
+	recHistCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recHistCSRF, reqHistCSRF)
+	if recHistCSRF.Code != http.StatusOK {
+		t.Errorf("POST /history/series with CSRF status = %d, want 200", recHistCSRF.Code)
+	}
+
+	reqHistBearer := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", nil)
+	reqHistBearer.Header.Set("Authorization", "Bearer synthetic-session-token")
+	recHistBearer := httptest.NewRecorder()
+	h.ServeHTTP(recHistBearer, reqHistBearer)
+	if recHistBearer.Code != http.StatusOK {
+		t.Errorf("POST /history/series with Bearer status = %d, want 200", recHistBearer.Code)
+	}
+}

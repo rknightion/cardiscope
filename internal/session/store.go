@@ -224,6 +224,17 @@ func (s *Session) RulesRevision() uint64 {
 	return rev
 }
 
+// CompiledRules returns the session's compiled rule set and its matching
+// revision atomically so rule_mode=after queries snapshot one consistent
+// revision without racing concurrent rule updates.
+func (s *Session) CompiledRules() (*rules.CompiledRuleSet, uint64) {
+	s.mu.RLock()
+	compiled := s.compiled
+	rev := s.rulesRevision
+	s.mu.RUnlock()
+	return compiled, rev
+}
+
 // SetRules validates rs, populates missing RFC 9562 UUIDv4 rule IDs, compiles
 // the rule chain, increments RulesRevision, and returns a fresh Prediction.
 func (s *Session) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
