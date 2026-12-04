@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package emit
+
+import (
+	"cmp"
+	"encoding/binary"
+	"hash/maphash"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/rules"
+)
+
+// AggregationRule represents one Grafana Cloud Adaptive Metrics aggregation
+// rule in the JSON format accepted by Adaptive Metrics APIs.
+type AggregationRule struct {
+	Metric       string   `json:"metric"`
+	MatchType    string   `json:"match_type,omitempty"`
+	Drop         bool     `json:"drop,omitempty"`
+	DropLabels   []string `json:"drop_labels,omitempty"`
+	Aggregations []string `json:"aggregations,omitempty"`
+}
+
+// RuleExpressibility describes how faithfully an IR rule translates to Grafana
+// Cloud Adaptive Metrics.
+type RuleExpressibility struct {
+	RuleID   string `json:"rule_id"`
+	Status   string `json:"status"`
+	Reason   string `json:"reason"`
+	Guidance string `json:"guidance,omitempty"`
+}
+
+// ExpressibilityReport summarises per-rule Adaptive Metrics translation status.
+type ExpressibilityReport struct {
+	Items []RuleExpressibility `json:"items"`
+}
+
+// AMProjection holds the neutral cost-shape projection for Adaptive Metrics.
+type AMProjection struct {
+	ProjectedSeries int64    `json:"projected_series"`
+	ProjectedDPM    *float64 `json:"projected_dpm"`
+	BillableEquiv   float64  `json:"billable_series_equiv"`
+}
+
+type amRuleKey struct {
+	metric    string
+	matchType string
+}
+
+type amRuleGroup struct {
+	key            amRuleKey
+	hasDrop        bool
+	dropIndices    []int
+	dmlIndices     []int
+	emittedIdx     int
+	hasEmitted     bool
+	orderDependent bool
+}
+
+type observedMetric struct {
+	id               uint32
+	name             string
+	mtype            pipeline.MetricType
+	activeSeries     int64
+	estimatedDPM     *float64
+	series           [][]pipeline.LabelPair
+	hasQuantileLabel bool
+}
+
+type ruleDiag struct {
+	status   string
+	reasons  []string
+	guidance []string
+}
+
+func (d *ruleDiag) addReason(status, reason, guide string) {
+	if status != "" {
+		switch d.status {
+		case "":
+			d.status = status
+		case "exact":
+			d.status = status
+		case "warning":
+			if status == "needs_aggregation_choice" || status == "unsupported" {
+				d.status = status
+			}
+		}
+	}
+	if reason != "" && !slices.Contains(d.reasons, reason) {
+		d.reasons = append(d.reasons, reason)
+	}
+	if guide != "" && !slices.Contains(d.guidance, guide) {
+		d.guidance = append(d.guidance, guide)
+	}
+}
+
+// EmitAdaptiveMetrics translates enabled IR rules in rs into Grafana Cloud
+// Adaptive Metrics AggregationRules, produces a per-rule ExpressibilityReport,
+// and computes the AM cost-shape projection over cat.
+func EmitAdaptiveMetrics(
+	rs rules.RuleSet,
+	cat rules.CatalogueReader,
+	includedDPM float64,
+	now time.Time,
+) ([]AggregationRule, ExpressibilityReport, AMProjection) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	metrics, hasAnyDPM := snapshotCatalogue(cat, now)
+
+	diags := make([]ruleDiag, len(rs.Rules))
+	groups := make(map[amRuleKey]*amRuleGroup)
+	var groupOrder []amRuleKey
+
+	priorOrderHazard := false
+	for i := range rs.Rules {
+		r := &rs.Rules[i]
+		if !r.Enabled {
+			continue
+		}
+
+		switch r.Kind {
+		case rules.KindDropMetric:
+			if r.MatchType != rules.MatchExact && r.MatchType != rules.MatchPrefix && r.MatchType != rules.MatchSuffix {
+				diags[i].addReason(
+					"unsupported",
+					"unsupported_rule_kind",
+					"Regex drop_metric rules cannot be expressed in Adaptive Metrics; use exact, prefix, or suffix matching.",
+				)
+				continue
+			}
+			key := amRuleKey{metric: r.Metric, matchType: r.MatchType}
+			g := ensureGroup(groups, &groupOrder, key)
+			g.hasDrop = true
+			g.dropIndices = append(g.dropIndices, i)
+			if priorOrderHazard {
+				g.orderDependent = true
+				diags[i].addReason(
+					"warning",
+					"order_dependent",
+					"Preceded by keep_metrics, keep_series, or __name__-mutating replace; Adaptive Metrics evaluates rules by metric specificity rather than top-to-bottom order.",
+				)
+			}
+
+		case rules.KindDropMetricLabel:
+			if r.MatchType != rules.MatchExact && r.MatchType != rules.MatchPrefix && r.MatchType != rules.MatchSuffix {
+				diags[i].addReason(
+					"unsupported",
+					"unsupported_rule_kind",
+					"Only exact, prefix, and suffix match_type values are supported in Adaptive Metrics.",
+				)
+				continue
+			}
+			key := amRuleKey{metric: r.Metric, matchType: r.MatchType}
+			g := ensureGroup(groups, &groupOrder, key)
+			g.dmlIndices = append(g.dmlIndices, i)
+			if priorOrderHazard {
+				g.orderDependent = true
+				diags[i].addReason(
+					"warning",
+					"order_dependent",
+					"Preceded by keep_metrics, keep_series, or __name__-mutating replace; Adaptive Metrics evaluates rules by metric specificity rather than top-to-bottom order.",
+				)
+			}
+
+		case rules.KindKeepMetrics, rules.KindKeepSeries:
+			priorOrderHazard = true
+			diags[i].addReason(
+				"unsupported",
+				"unsupported_rule_kind",
+				"Allowlist and label-predicate rules cannot be expressed in Adaptive Metrics.",
+			)
+
+		case rules.KindReplace:
+			if r.TargetLabel == rules.MetricNameLabel || strings.Contains(r.TargetLabel, "$") {
+				priorOrderHazard = true
+			}
+			diags[i].addReason(
+				"unsupported",
+				"unsupported_rule_kind",
+				"Relabel replace rules cannot be expressed in Adaptive Metrics.",
+			)
+
+		default:
+			diags[i].addReason(
+				"unsupported",
+				"unsupported_rule_kind",
+				"This relabel rule kind has no Adaptive Metrics equivalent.",
+			)
+		}
+	}
+
+	emitted := make([]AggregationRule, 0, len(groupOrder))
+	emittedGroups := make([]*amRuleGroup, 0, len(groupOrder))
+
+	for _, key := range groupOrder {
+		g := groups[key]
+		if g.hasDrop {
+			g.emittedIdx = len(emitted)
+			g.hasEmitted = true
+			emitted = append(emitted, AggregationRule{
+				Metric:    key.metric,
+				MatchType: wireMatchType(key.matchType),
+				Drop:      true,
+			})
+			emittedGroups = append(emittedGroups, g)
+
+			for _, idx := range g.dropIndices {
+				if diags[idx].status == "" {
+					diags[idx].addReason("exact", "exact", "")
+				}
+			}
+			for _, idx := range g.dmlIndices {
+				diags[idx].addReason(
+					"warning",
+					"shadowed_by_drop",
+					"Shadowed by a drop_metric rule with the same metric and match_type; drop: true takes precedence.",
+				)
+			}
+			continue
+		}
+
+		emitDMLGroup(g, rs.Rules, metrics, diags, &emitted, &emittedGroups)
+	}
+
+	// Cross-specificity overlap detection across emitted AM rules.
+	if len(emitted) > 1 && len(metrics) > 0 {
+		overlappingEmitted := make([]bool, len(emitted))
+		for mIdx := range metrics {
+			name := metrics[mIdx].name
+			var matched []int
+			for eIdx := range emitted {
+				if matchMetricName(name, emitted[eIdx].Metric, emitted[eIdx].MatchType) {
+					matched = append(matched, eIdx)
+				}
+			}
+			if len(matched) >= 2 {
+				for _, eIdx := range matched {
+					overlappingEmitted[eIdx] = true
+				}
+			}
+		}
+		for eIdx, overlaps := range overlappingEmitted {
+			if !overlaps {
+				continue
+			}
+			g := emittedGroups[eIdx]
+			const msg = "Multiple Adaptive Metrics rules match the same observed metric; Alloy applies rules sequentially whereas Grafana Cloud applies only the highest-specificity rule (exact before prefix/suffix)."
+			for _, idx := range g.dropIndices {
+				diags[idx].addReason("warning", "specificity_overlap", msg)
+			}
+			for _, idx := range g.dmlIndices {
+				diags[idx].addReason("warning", "specificity_overlap", msg)
+			}
+		}
+	}
+
+	items := make([]RuleExpressibility, 0, len(rs.Rules))
+	for i := range rs.Rules {
+		r := &rs.Rules[i]
+		if !r.Enabled {
+			continue
+		}
+		d := &diags[i]
+		status := d.status
+		if status == "" {
+			status = "exact"
+		}
+		reason := strings.Join(d.reasons, ",")
+		if reason == "" {
+			reason = status
+		}
+		items = append(items, RuleExpressibility{
+			RuleID:   r.ID,
+			Status:   status,
+			Reason:   reason,
+			Guidance: strings.Join(d.guidance, " "),
+		})
+	}
+
+	proj := computeAMProjection(metrics, hasAnyDPM, emitted, includedDPM)
+	return emitted, ExpressibilityReport{Items: items}, proj
+}
+
+func snapshotCatalogue(cat rules.CatalogueReader, now time.Time) ([]observedMetric, bool) {
+	if cat == nil {
+		return nil, false
+	}
+
+	_, catEstDPM := cat.IngestDPM(now)
+	hasAnyDPM := catEstDPM != nil
+
+	var metrics []observedMetric
+	byID := make(map[uint32]int)
+
+	cat.VisitMetrics(now, func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool {
+		var dpmCopy *float64
+		if estimatedDPM != nil {
+			hasAnyDPM = true
+			v := *estimatedDPM
+			dpmCopy = &v
+		}
+		byID[metricID] = len(metrics)
+		metrics = append(metrics, observedMetric{
+			id:           metricID,
+			name:         name,
+			mtype:        mtype,
+			activeSeries: activeSeries,
+			estimatedDPM: dpmCopy,
+		})
+		return true
+	})
+
+	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, _ []uint32) bool {
+		idx, ok := byID[metricID]
+		if !ok {
+			idx = len(metrics)
+			byID[metricID] = idx
+			metrics = append(metrics, observedMetric{
+				id:    metricID,
+				name:  metricName,
+				mtype: pipeline.MetricTypeUnknown,
+			})
+		}
+		m := &metrics[idx]
+		m.series = append(m.series, labels)
+		for _, lp := range labels {
+			if lp.Name == "quantile" {
+				m.hasQuantileLabel = true
+				break
+			}
+		}
+		return true
+	})
+
+	return metrics, hasAnyDPM
+}
+
+func ensureGroup(groups map[amRuleKey]*amRuleGroup, order *[]amRuleKey, key amRuleKey) *amRuleGroup {
+	if g, ok := groups[key]; ok {
+		return g
+	}
+	g := &amRuleGroup{key: key}
+	groups[key] = g
+	*order = append(*order, key)
+	return g
+}
+
+func emitDMLGroup(
+	g *amRuleGroup,
+	allRules []rules.Rule,
+	metrics []observedMetric,
+	diags []ruleDiag,
+	emitted *[]AggregationRule,
+	emittedGroups *[]*amRuleGroup,
+) {
+	dropLabels := make([]string, 0, len(g.dmlIndices))
+	for _, idx := range g.dmlIndices {
+		dropLabels = append(dropLabels, allRules[idx].Label)
+	}
+	slices.Sort(dropLabels)
+	dropLabels = slices.Compact(dropLabels)
+
+	aggs, conflict := resolveExplicitAggregations(g.dmlIndices, allRules)
+	if conflict {
+		for _, idx := range g.dmlIndices {
+			diags[idx].addReason(
+				"needs_aggregation_choice",
+				"conflicting_aggregations",
+				"Rules sharing the same metric and match_type specify conflicting aggregations; align their aggregations or select one function list.",
+			)
+		}
+		return
+	}
+
+	var hasObservedHistogram bool
+	for mIdx := range metrics {
+		m := &metrics[mIdx]
+		if matchMetricName(m.name, g.key.metric, wireMatchType(g.key.matchType)) && m.mtype == pipeline.MetricTypeHistogram {
+			hasObservedHistogram = true
+			break
+		}
+	}
+
+	if len(aggs) == 0 {
+		inferred, reason, guide := inferDefaultAggregations(g.key, metrics)
+		if reason != "" {
+			for _, idx := range g.dmlIndices {
+				diags[idx].addReason("needs_aggregation_choice", reason, guide)
+			}
+			return
+		}
+		aggs = inferred
+	}
+
+	g.emittedIdx = len(*emitted)
+	g.hasEmitted = true
+	*emitted = append(*emitted, AggregationRule{
+		Metric:       g.key.metric,
+		MatchType:    wireMatchType(g.key.matchType),
+		DropLabels:   dropLabels,
+		Aggregations: aggs,
+	})
+	*emittedGroups = append(*emittedGroups, g)
+
+	for _, idx := range g.dmlIndices {
+		if hasObservedHistogram && allRules[idx].Label == "le" {
+			diags[idx].addReason(
+				"warning",
+				"le_dropped_on_histogram",
+				"Dropping the le bucket label on a histogram breaks histogram_quantile() queries.",
+			)
+		}
+		if diags[idx].status == "" {
+			diags[idx].addReason("exact", "exact", "")
+		}
+	}
+}
+
+func resolveExplicitAggregations(indices []int, allRules []rules.Rule) ([]string, bool) {
+	var first []string
+	var firstCanon string
+	for _, idx := range indices {
+		raw := allRules[idx].Aggregations
+		if len(raw) == 0 {
+			continue
+		}
+		dedup := make([]string, 0, len(raw))
+		for _, a := range raw {
+			if !slices.Contains(dedup, a) {
+				dedup = append(dedup, a)
+			}
+		}
+		canonSlice := slices.Clone(dedup)
+		slices.Sort(canonSlice)
+		canon := strings.Join(canonSlice, ",")
+		if first == nil {
+			first = dedup
+			firstCanon = canon
+		} else if canon != firstCanon {
+			return nil, true
+		}
+	}
+	return first, false
+}
+
+func inferDefaultAggregations(key amRuleKey, metrics []observedMetric) (aggs []string, reason string, guide string) {
+	wireMT := wireMatchType(key.matchType)
+	var matched []*observedMetric
+	for i := range metrics {
+		if matchMetricName(metrics[i].name, key.metric, wireMT) {
+			matched = append(matched, &metrics[i])
+		}
+	}
+	if len(matched) == 0 {
+		return nil, "unknown_metric_type", "No observed metric matches this rule yet; select explicit aggregations to emit an Adaptive Metrics rule."
+	}
+
+	firstType := matched[0].mtype
+	for _, m := range matched {
+		if m.mtype != firstType {
+			return nil, "mixed_metric_types", "This prefix or suffix rule matches metrics of different types; select explicit aggregations to emit an Adaptive Metrics rule."
+		}
+	}
+
+	switch firstType {
+	case pipeline.MetricTypeCounter:
+		return []string{"sum:counter"}, "", ""
+	case pipeline.MetricTypeGauge:
+		return []string{"sum", "count"}, "", ""
+	case pipeline.MetricTypeHistogram:
+		return []string{"sum:counter"}, "", ""
+	case pipeline.MetricTypeGaugeHistogram:
+		return []string{"sum"}, "", ""
+	case pipeline.MetricTypeSummary:
+		for _, m := range matched {
+			if m.hasQuantileLabel || (!strings.HasSuffix(m.name, "_sum") && !strings.HasSuffix(m.name, "_count")) {
+				return nil, "summary_quantile_series", "Summary quantile series require explicit aggregation selection; _sum and _count series default to sum:counter."
+			}
+		}
+		return []string{"sum:counter"}, "", ""
+	default:
+		return nil, "unsupported_metric_type", "Metrics of type info, stateset, or unknown require explicit aggregation selection."
+	}
+}
+
+func wireMatchType(irMatchType string) string {
+	switch irMatchType {
+	case rules.MatchPrefix, rules.MatchSuffix:
+		return irMatchType
+	default:
+		return ""
+	}
+}
+
+func matchMetricName(name, pattern, wireMatchType string) bool {
+	switch wireMatchType {
+	case "":
+		return name == pattern
+	case rules.MatchPrefix:
+		return strings.HasPrefix(name, pattern)
+	case rules.MatchSuffix:
+		return strings.HasSuffix(name, pattern)
+	default:
+		return false
+	}
+}
+
+func computeAMProjection(
+	metrics []observedMetric,
+	hasAnyDPM bool,
+	emitted []AggregationRule,
+	includedDPM float64,
+) AMProjection {
+	if len(metrics) == 0 {
+		return AMProjection{}
+	}
+
+	seed := maphash.MakeSeed()
+	var totalSeries int64
+	var totalDPM float64
+
+	for i := range metrics {
+		m := &metrics[i]
+		rule := matchSpecificityRule(m.name, emitted)
+
+		var storedSeries int64
+		var storedDPM float64
+
+		switch {
+		case rule != nil && rule.Drop:
+			storedSeries = 0
+			storedDPM = 0.0
+		case rule != nil && len(rule.DropLabels) > 0:
+			groups := countCollapsedGroups(seed, m.series, rule.DropLabels)
+			storedSeries = groups * int64(len(rule.Aggregations))
+			storedDPM = float64(storedSeries) * 1.0
+		default:
+			storedSeries = m.activeSeries
+			if m.estimatedDPM != nil {
+				storedDPM = *m.estimatedDPM
+			}
+		}
+
+		totalSeries += storedSeries
+		totalDPM += storedDPM
+	}
+
+	if !hasAnyDPM {
+		return AMProjection{
+			ProjectedSeries: totalSeries,
+			ProjectedDPM:    nil,
+			BillableEquiv:   float64(totalSeries),
+		}
+	}
+
+	inc := normaliseIncludedDPM(includedDPM)
+	dpmOut := totalDPM
+	return AMProjection{
+		ProjectedSeries: totalSeries,
+		ProjectedDPM:    &dpmOut,
+		BillableEquiv:   math.Max(float64(totalSeries), dpmOut/inc),
+	}
+}
+
+func matchSpecificityRule(metricName string, emitted []AggregationRule) *AggregationRule {
+	for i := range emitted {
+		if emitted[i].MatchType == "" && emitted[i].Metric == metricName {
+			return &emitted[i]
+		}
+	}
+	for i := range emitted {
+		if emitted[i].MatchType != "" && matchMetricName(metricName, emitted[i].Metric, emitted[i].MatchType) {
+			return &emitted[i]
+		}
+	}
+	return nil
+}
+
+func countCollapsedGroups(seed maphash.Seed, series [][]pipeline.LabelPair, dropLabels []string) int64 {
+	if len(series) == 0 {
+		return 0
+	}
+	seen := make(map[uint64]struct{}, len(series))
+	var (
+		h       maphash.Hash
+		lenBuf  [8]byte
+		scratch []pipeline.LabelPair
+	)
+	for _, lbls := range series {
+		scratch = scratch[:0]
+		sorted := true
+		for _, lp := range lbls {
+			if slices.Contains(dropLabels, lp.Name) {
+				continue
+			}
+			if len(scratch) > 0 && lp.Name < scratch[len(scratch)-1].Name {
+				sorted = false
+			}
+			scratch = append(scratch, lp)
+		}
+		if !sorted {
+			slices.SortFunc(scratch, func(a, b pipeline.LabelPair) int {
+				return cmp.Compare(a.Name, b.Name)
+			})
+		}
+
+		h.Reset()
+		h.SetSeed(seed)
+		for _, lp := range scratch {
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Name)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.WriteString(lp.Name)
+			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Value)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.WriteString(lp.Value)
+		}
+		seen[h.Sum64()] = struct{}{}
+	}
+	return int64(len(seen))
+}
+
+func normaliseIncludedDPM(v float64) float64 {
+	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return config.DefaultIncludedDPM
+	}
+	return v
+}
