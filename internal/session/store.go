@@ -238,6 +238,19 @@ func (c *amCache) get(
 	incDPM float64,
 	now time.Time,
 ) ([]emit.AggregationRule, emit.ExpressibilityReport, emit.AMProjection) {
+	if cat == nil {
+		return c.getFromReader(nil, rs, rulesRev, incDPM, now)
+	}
+	return c.getFromReader(cat, rs, rulesRev, incDPM, now)
+}
+
+func (c *amCache) getFromReader(
+	cat rules.CatalogueReader,
+	rs rules.RuleSet,
+	rulesRev uint64,
+	incDPM float64,
+	now time.Time,
+) ([]emit.AggregationRule, emit.ExpressibilityReport, emit.AMProjection) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -250,35 +263,66 @@ func (c *amCache) get(
 	}
 
 	seed := c.ensureSeed()
-	gen := cat.Generation()
-	if c.valid && c.rulesRev == rulesRev && c.gen == gen {
-		typeFP, metricCount, hasAnyDPM, unchangedDPM := scanMetricsForAMCache(cat, seed, c.unchangedIDs, now)
-		if typeFP == c.typeFP {
+	preGen := cat.Generation()
+	var (
+		preTypeFP     uint64
+		havePreTypeFP bool
+	)
+	if c.valid && c.rulesRev == rulesRev && c.gen == preGen {
+		var (
+			metricCount  int
+			hasAnyDPM    bool
+			unchangedDPM float64
+		)
+		preTypeFP, metricCount, hasAnyDPM, unchangedDPM = scanMetricsForAMCache(cat, seed, c.unchangedIDs, now)
+		havePreTypeFP = true
+		if preTypeFP == c.typeFP {
 			proj := buildRecomputedAMProjection(c.projectedSeries, c.matchedDPM, metricCount, hasAnyDPM, unchangedDPM, incDPM)
 			return cloneAggregationRules(c.rules), cloneExpressibilityReport(c.report), proj
 		}
 	}
+	if !havePreTypeFP {
+		preTypeFP = computeMetricTypeFP(cat, seed, now)
+	}
 
 	amRules, report, proj := emit.EmitAdaptiveMetrics(rs, cat, incDPM, now)
-	unchangedIDs, unchangedSeries, typeFP := collectUnchangedAndTypeFP(cat, seed, amRules, now)
+	unchangedIDs, unchangedSeries, postTypeFP := collectUnchangedAndTypeFP(cat, seed, amRules, now)
+	postGen := cat.Generation()
 
 	if !c.valid || rulesRev >= c.rulesRev {
-		c.valid = true
-		c.rulesRev = rulesRev
-		c.gen = gen
-		c.typeFP = typeFP
-		c.rules = amRules
-		c.report = report
-		c.projectedSeries = proj.ProjectedSeries
-		c.matchedDPM = float64(proj.ProjectedSeries - unchangedSeries)
-		c.unchangedIDs = unchangedIDs
+		if postGen == preGen && postTypeFP == preTypeFP {
+			c.valid = true
+			c.rulesRev = rulesRev
+			c.gen = postGen
+			c.typeFP = postTypeFP
+			c.rules = amRules
+			c.report = report
+			c.projectedSeries = proj.ProjectedSeries
+			c.matchedDPM = float64(proj.ProjectedSeries - unchangedSeries)
+			c.unchangedIDs = unchangedIDs
+		} else {
+			c.valid = false
+			c.typeFP = 0
+			c.rules = nil
+			c.report = emit.ExpressibilityReport{}
+			c.unchangedIDs = nil
+		}
 	}
 
 	return cloneAggregationRules(amRules), cloneExpressibilityReport(report), cloneAMProjection(proj)
 }
 
+func computeMetricTypeFP(cat rules.CatalogueReader, seed maphash.Seed, now time.Time) uint64 {
+	var entries []metricTypeEntry
+	cat.VisitMetrics(now, func(metricID uint32, _ string, mtype pipeline.MetricType, _ int64, _ *float64) bool {
+		entries = append(entries, metricTypeEntry{id: metricID, mtype: mtype})
+		return true
+	})
+	return hashMetricTypes(seed, entries)
+}
+
 func scanMetricsForAMCache(
-	cat *catalogue.Catalogue,
+	cat rules.CatalogueReader,
 	seed maphash.Seed,
 	unchangedIDs map[uint32]struct{},
 	now time.Time,
@@ -304,7 +348,7 @@ func scanMetricsForAMCache(
 }
 
 func collectUnchangedAndTypeFP(
-	cat *catalogue.Catalogue,
+	cat rules.CatalogueReader,
 	seed maphash.Seed,
 	amRules []emit.AggregationRule,
 	now time.Time,

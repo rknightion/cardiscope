@@ -747,3 +747,89 @@ func TestSessionAdaptiveMetricsRecomputesOnMetadataBackfill(t *testing.T) {
 		t.Fatalf("after metadata backfill: am=%+v rep=%+v proj=%+v, want sum:counter rule and ProjectedSeries=1", am2, rep2, proj2)
 	}
 }
+
+type scriptedAMCatalogue struct {
+	gen           uint64
+	mtype         pipeline.MetricType
+	onVisitSeries func(s *scriptedAMCatalogue)
+}
+
+func (s *scriptedAMCatalogue) Generation() uint64 { return s.gen }
+
+func (s *scriptedAMCatalogue) IngestDPM(_ time.Time) (int64, *float64) { return 2, nil }
+
+func (s *scriptedAMCatalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	fn(1, "http_requests_total", []pipeline.LabelPair{
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "pod", Value: "p1"},
+	}, nil)
+	fn(1, "http_requests_total", []pipeline.LabelPair{
+		{Name: "__name__", Value: "http_requests_total"},
+		{Name: "pod", Value: "p2"},
+	}, nil)
+	if s.onVisitSeries != nil {
+		s.onVisitSeries(s)
+	}
+}
+
+func (s *scriptedAMCatalogue) VisitMetrics(_ time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool) {
+	fn(1, "http_requests_total", s.mtype, 2, nil)
+}
+
+func TestAMCacheDoesNotPoisonOnConcurrentMetadataBackfill(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID:        "r-dml",
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "http_requests_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}
+
+	t.Run("metadata backfill mid-evaluation with constant Generation", func(t *testing.T) {
+		var cache amCache
+		cat := &scriptedAMCatalogue{
+			gen:   1,
+			mtype: pipeline.MetricTypeUnknown,
+			onVisitSeries: func(s *scriptedAMCatalogue) {
+				// Concurrent metadata backfill arrives during EmitAdaptiveMetrics
+				// after its VisitMetrics snapshot already read Unknown.
+				s.mtype = pipeline.MetricTypeCounter
+			},
+		}
+
+		// Call 1 runs while metadata backfill flips Unknown -> Counter mid-evaluation.
+		am1, rep1, _ := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am1) != 0 || len(rep1.Items) != 1 || rep1.Items[0].Status != "needs_aggregation_choice" {
+			t.Fatalf("expected call 1 to observe pre-backfill snapshot, got am=%+v rep=%+v", am1, rep1)
+		}
+
+		// Call 2 must NOT serve stale needs_aggregation_choice cached under Counter typeFP.
+		am2, rep2, proj2 := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+			t.Fatalf("call 2 served poisoned cache: am=%+v rep=%+v proj=%+v, want sum:counter and ProjectedSeries=1", am2, rep2, proj2)
+		}
+	})
+
+	t.Run("series generation change mid-evaluation", func(t *testing.T) {
+		var cache amCache
+		cat := &scriptedAMCatalogue{
+			gen:   1,
+			mtype: pipeline.MetricTypeUnknown,
+			onVisitSeries: func(s *scriptedAMCatalogue) {
+				s.gen = 2
+				s.mtype = pipeline.MetricTypeCounter
+			},
+		}
+
+		_, _, _ = cache.getFromReader(cat, rs, 1, 1.0, now)
+		am2, rep2, proj2 := cache.getFromReader(cat, rs, 1, 1.0, now)
+		if len(am2) != 1 || len(rep2.Items) != 1 || rep2.Items[0].Status != "exact" || proj2.ProjectedSeries != 1 {
+			t.Fatalf("call 2 after mid-eval gen change served stale cache: am=%+v rep=%+v proj=%+v", am2, rep2, proj2)
+		}
+	})
+}
