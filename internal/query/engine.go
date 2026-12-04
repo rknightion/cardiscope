@@ -1141,6 +1141,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		labels            []pipeline.LabelPair
 		postKey           string
 		ref               history.ChunkRef
+		refBytes          int64
 		lastTS            int64
 		collapsed         bool
 		bestEx            *history.Exemplar
@@ -1181,15 +1182,21 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 			if pageOverflow || idx < offset || idx >= offset+pageLimit {
 				return nil
 			}
-			charge := labelPairsBytes(hdr.Labels) + 128
+			refBytes := ref.RetainedBytes()
+			var exBytes int64
+			if hdr.LatestExemplar != nil {
+				exBytes = labelPairsBytes(hdr.LatestExemplar.Labels)
+			}
+			charge := labelPairsBytes(hdr.Labels) + refBytes + exBytes + 128
 			if err := lease.acquire(charge); err != nil {
 				return err
 			}
 			pageSlice = append(pageSlice, pageCandidate{
-				labels: hdr.Labels,
-				ref:    ref,
-				lastTS: hdr.LastTimestampMs,
-				bestEx: hdr.LatestExemplar,
+				labels:   hdr.Labels,
+				ref:      ref,
+				refBytes: refBytes,
+				lastTS:   hdr.LastTimestampMs,
+				bestEx:   hdr.LatestExemplar,
 			})
 			return nil
 		})
@@ -1265,14 +1272,20 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 					}
 					preKey := pairsToPromLabels(hdr.Labels).String()
 					if hdr.LastTimestampMs > cur.lastTS || (hdr.LastTimestampMs == cur.lastTS && preKey < cur.preKey) {
-						if len(preKey) > len(cur.preKey) {
-							if err := lease.acquire(int64(len(preKey) - len(cur.preKey))); err != nil {
+						newRefBytes := ref.RetainedBytes()
+						delta := (int64(len(preKey)) - int64(len(cur.preKey))) + (newRefBytes - cur.refBytes)
+						if delta > 0 {
+							if err := lease.acquire(delta); err != nil {
 								return err
 							}
 						}
 						cur.lastTS = hdr.LastTimestampMs
 						cur.ref = ref
+						cur.refBytes = newRefBytes
 						cur.preKey = preKey
+						if delta < 0 {
+							lease.releasePartial(-delta)
+						}
 					}
 					if hdr.LatestExemplar != nil {
 						if cur.bestEx == nil || hdr.LatestExemplar.TimestampMs > cur.bestEx.TimestampMs {
@@ -1293,11 +1306,12 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 				}
 
 				preKeyEst := estPromLabelsStringBytes(hdr.Labels)
+				refBytes := ref.RetainedBytes()
 				var exBytes int64
 				if hdr.LatestExemplar != nil {
 					exBytes = labelPairsBytes(hdr.LatestExemplar.Labels)
 				}
-				charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + exBytes + 192
+				charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + refBytes + exBytes + 192
 				if err := lease.acquire(charge); err != nil {
 					return err
 				}
@@ -1310,6 +1324,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 					labels:            cloneLabelPairs(postPairs),
 					postKey:           postKey,
 					ref:               ref,
+					refBytes:          refBytes,
 					lastTS:            hdr.LastTimestampMs,
 					bestEx:            hdr.LatestExemplar,
 					ruleOutcome:       outcome,

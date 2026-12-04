@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 
 	"github.com/rknightion/cardiscope/internal/config"
@@ -1533,6 +1534,127 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 		}
 		if hsRes.Total != 2 || len(hsRes.Items) != 2 || hsRes.CollapsedSeriesCount != 0 {
 			t.Fatalf("[%s] HistorySeries total=%d len=%d collapsed=%d, want 2, 2, 0", mode, hsRes.Total, len(hsRes.Items), hsRes.CollapsedSeriesCount)
+		}
+	}
+}
+
+func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	base := now.Add(-5 * time.Minute).UnixMilli()
+
+	// Ingest 3 disjoint metrics into the LIVE (unsealed) ActiveSpool, each carrying
+	// 2 series x 32 samples of 512-bucket native histograms (~260 KiB of decoded
+	// histogram observations per metric inside ChunkRef.spoolSources).
+	metrics := []string{"spool_hist_a", "spool_hist_b", "spool_hist_c"}
+	for _, metric := range metrics {
+		for idx := range 2 {
+			hists := make([]pipeline.HistogramSample, 32)
+			for s := range 32 {
+				hists[s] = pipeline.HistogramSample{
+					TimestampMs: base + int64(s)*1000,
+					Int:         makeTestIntHistogram(512, float64(s+1)),
+				}
+			}
+			recordHistSeries(store, now, []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "idx", Value: fmt.Sprintf("%d", idx)},
+				{Name: "extra", Value: "v"},
+			}, hists)
+		}
+	}
+
+	// 1. Direct Querier check: while Querier holds live-spool ChunkRefs from Select,
+	// QueryMemPool MUST reflect the retained decoded histogram payloads (> 200 KiB),
+	// and release back to exact 0 on Close().
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	qable := &ruleOverlayQueryable{
+		store:            store,
+		sessionID:        "sess-1",
+		ruleMode:         RuleModeBefore,
+		mem:              eng.mem,
+		maxCollapseFanIn: config.QueryMaxCollapseFanIn,
+	}
+	qr, err := qable.Querier(base, base+60_000)
+	if err != nil {
+		t.Fatalf("Querier: %v", err)
+	}
+	mA, err := labels.NewMatcher(labels.MatchEqual, rules.MetricNameLabel, "spool_hist_a")
+	if err != nil {
+		_ = qr.Close()
+		t.Fatalf("matcher: %v", err)
+	}
+	ss := qr.Select(context.Background(), false, nil, mA)
+	if ss.Err() != nil {
+		_ = qr.Close()
+		t.Fatalf("Select: %v", ss.Err())
+	}
+	heldWhileOpen := eng.mem.GlobalUsed()
+	if heldWhileOpen < 200<<10 {
+		_ = qr.Close()
+		t.Fatalf("QueryMemPool held %d bytes while retaining ~260 KiB live-spool ChunkRefs, want >= 200 KiB", heldWhileOpen)
+	}
+	if err := qr.Close(); err != nil {
+		t.Fatalf("Querier.Close: %v", err)
+	}
+	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
+		t.Fatalf("QueryMemPool leaked after Querier.Close: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	}
+
+	// 2. Multi-selector InstantQuery under a BytePool that fits one selector's
+	// scan + retained ChunkRefs (~580 KiB peak) but cannot hold 3 selectors'
+	// retained spool payloads simultaneously (~1,088 KiB peak > 960 KiB cap ->
+	// single selector passes, 3-selector query MUST fail with ErrLimitExceeded
+	// and leak 0 bytes).
+	tightEng := NewEngine(nil)
+	defer func() { _ = tightEng.Close() }()
+	tightEng.mem = limit.NewBytePool(960<<10, 960<<10)
+
+	if _, err := tightEng.InstantQuery(context.Background(), InstantQueryRequest{
+		SessionID: "sess-1", Store: store, Query: "histogram_sum(spool_hist_a)",
+		Time: time.UnixMilli(base + 31_000),
+	}); err != nil {
+		t.Fatalf("single-selector live-spool query unexpectedly failed: %v", err)
+	}
+	if tightEng.mem.GlobalUsed() != 0 {
+		t.Fatalf("single-selector query leaked %d bytes", tightEng.mem.GlobalUsed())
+	}
+
+	if _, err := tightEng.InstantQuery(context.Background(), InstantQueryRequest{
+		SessionID: "sess-1", Store: store,
+		Query: "histogram_sum(spool_hist_a) + on(idx) histogram_sum(spool_hist_b) + on(idx) histogram_sum(spool_hist_c)",
+		Time:  time.UnixMilli(base + 31_000),
+	}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("3-selector live-spool query err = %v, want ErrLimitExceeded", err)
+	}
+	if tightEng.mem.GlobalUsed() != 0 || tightEng.mem.SessionUsed("sess-1") != 0 {
+		t.Fatalf("3-selector query leaked BytePool: global=%d session=%d", tightEng.mem.GlobalUsed(), tightEng.mem.SessionUsed("sess-1"))
+	}
+
+	// 3. HistorySeries (rule_mode=before & rule_mode=after) must also charge
+	// retained ChunkRefs against QueryMemPool and leak 0 bytes on failure.
+	compiled := mustCompileRules(t, rules.RuleSet{
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropLabel, Enabled: true, Regex: "extra"},
+		},
+	})
+	// All 3 metrics together hold ~780 KiB in spool scan + ~780 KiB in retained
+	// pageSlice/allPost ChunkRefs (> 1.1 MiB cap) -> must fail with ErrLimitExceeded!
+	for _, mode := range []string{RuleModeBefore, RuleModeAfter} {
+		if _, err := tightEng.HistorySeries(context.Background(), HistorySeriesRequest{
+			SessionID:     "sess-1",
+			Store:         store,
+			CompiledRules: compiled,
+			RuleMode:      mode,
+		}); !errors.Is(err, ErrLimitExceeded) {
+			t.Fatalf("[%s] HistorySeries over live-spool histograms err = %v, want ErrLimitExceeded", mode, err)
+		}
+		if tightEng.mem.GlobalUsed() != 0 || tightEng.mem.SessionUsed("sess-1") != 0 {
+			t.Fatalf("[%s] HistorySeries leaked BytePool: global=%d session=%d", mode, tightEng.mem.GlobalUsed(), tightEng.mem.SessionUsed("sess-1"))
 		}
 	}
 }

@@ -50,6 +50,15 @@ func (l *poolLease) acquire(n int64) error {
 	return nil
 }
 
+func (l *poolLease) releasePartial(delta int64) {
+	if l == nil || l.pool == nil || delta <= 0 || l.held <= 0 {
+		return
+	}
+	d := min(delta, l.held)
+	l.pool.ReleasePartial(l.sessionID, d)
+	l.held -= d
+}
+
 func (l *poolLease) release() {
 	if l == nil || l.pool == nil || l.held <= 0 {
 		return
@@ -390,12 +399,16 @@ func (q *ruleOverlayQuerier) Close() error {
 		iters = append(iters, it)
 	}
 	clear(q.activeIters)
+	held := q.lease.held
+	q.lease.held = 0
 	q.mu.Unlock()
 
 	for _, it := range iters {
 		it.close()
 	}
-	q.lease.release()
+	if held > 0 && q.lease.pool != nil {
+		q.lease.pool.Release(q.lease.sessionID, held)
+	}
 	if q.snap != nil {
 		q.snap.Release()
 	}
@@ -456,7 +469,7 @@ func (q *ruleOverlayQuerier) Select(
 		}
 
 		if !applyRules {
-			charge := labelPairsBytes(hdr.Labels) + seriesEntryOverhead + contribEntryOverhead
+			charge := labelPairsBytes(hdr.Labels) + ref.RetainedBytes() + seriesEntryOverhead + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
@@ -485,7 +498,7 @@ func (q *ruleOverlayQuerier) Select(
 		preSurviving++
 
 		if !mayMutate {
-			charge := labelPairsBytes(postPairs) + seriesEntryOverhead + contribEntryOverhead
+			charge := labelPairsBytes(postPairs) + ref.RetainedBytes() + seriesEntryOverhead + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
@@ -501,12 +514,13 @@ func (q *ruleOverlayQuerier) Select(
 
 		postKey := canonicalLabelPairsKey(postPairs)
 		preKeyEst := estPromLabelsStringBytes(hdr.Labels)
+		refBytes := ref.RetainedBytes()
 
 		if idx, exists := byPostKey[postKey]; exists {
 			if p.maxCollapseFanIn > 0 && len(series[idx].contribs) >= p.maxCollapseFanIn {
 				return newError(ErrLimitExceeded, "post-rule series collapse fan-in limit exceeded")
 			}
-			charge := preKeyEst + contribEntryOverhead
+			charge := preKeyEst + refBytes + contribEntryOverhead
 			if err := localLease.acquire(charge); err != nil {
 				return err
 			}
@@ -518,7 +532,7 @@ func (q *ruleOverlayQuerier) Select(
 			return nil
 		}
 
-		charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + seriesEntryOverhead + contribEntryOverhead
+		charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + refBytes + seriesEntryOverhead + contribEntryOverhead
 		if err := localLease.acquire(charge); err != nil {
 			return err
 		}
