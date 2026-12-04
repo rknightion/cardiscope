@@ -108,10 +108,13 @@ The task surface is `justfile`. Run `just` with stdin from `/dev/null`.
 - **UI**: server-rendered Go `html/template` embedded via `go:embed`, following the m7kni design
   system v2 console family (petrol accent, light default honouring `prefers-color-scheme`, dark
   mode toggle, semantic status colour paired with shape and word, AA contrast in both themes).
-- **Ephemeral data handling**: received metric data stays ephemeral in memory by default and is
-  never written to disk unless explicitly exported. Incoming metric names, labels, and values are
-  shown as-is in the workbench and exports, while `cardiscope`'s own logs, self-telemetry, and
-  error responses remain free of raw label values.
+- **Ephemeral data handling**: active catalogue state lives in ephemeral memory, and rolling
+  metric sample history (`-history-retention`, default `1h`, maximum `24h`, `0s` to disable) uses
+  local scratch disk only - wiped on startup, clean shutdown, session purge, and session delete
+  (history never survives a restart). Incoming metric names, labels, values, native histograms, and
+  exemplars are shown as-is in the workbench, API, and exports, while `cardiscope`'s own logs,
+  self-telemetry, and error responses remain free of raw label values, sample values, and query
+  strings.
 - **Work tracking**: GitHub issues and managed labels only (`ready` is the queue). Do not add
   `specs/`, `decisions.md`, roadmap, ledger, or checklist files. `docs/design.md` is the single
   settled architectural design document.
