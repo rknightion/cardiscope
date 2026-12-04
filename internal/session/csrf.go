@@ -90,6 +90,7 @@ func hasValidCSRFHeader(h http.Header) bool {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))

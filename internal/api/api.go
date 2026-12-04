@@ -61,6 +61,11 @@ type ValidationErrorResponse struct {
 	FieldErrors []FieldError `json:"field_errors"`
 }
 
+// LoginRequest carries the capability token submitted to POST /api/v1/auth/login.
+type LoginRequest struct {
+	Token string `json:"token"`
+}
+
 // AuthMeResponse reports the caller's active authentication scope and session.
 type AuthMeResponse struct {
 	AuthEnabled bool   `json:"auth_enabled"`
@@ -81,6 +86,20 @@ type SessionSummary struct {
 // SessionsResponse wraps the list returned by GET /api/v1/sessions.
 type SessionsResponse struct {
 	Sessions []SessionSummary `json:"sessions"`
+}
+
+// CreateSessionRequest carries inputs for POST /api/v1/sessions.
+type CreateSessionRequest struct {
+	ID          string   `json:"id"`
+	TTLSeconds  *int     `json:"ttl_seconds,omitempty"`
+	IncludedDPM *float64 `json:"included_dpm,omitempty"`
+}
+
+// CreateSessionResponse returns the created session and its one-time tokens.
+type CreateSessionResponse struct {
+	Session      SessionSummary `json:"session"`
+	IngestToken  string         `json:"ingest_token"`
+	SessionToken string         `json:"session_token,omitempty"`
 }
 
 // PatchSessionRequest carries mutable session settings for PATCH /api/v1/sessions/{id}.
@@ -315,6 +334,8 @@ func NewHandler(opts Options) *Handler {
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
+	h.mux.HandleFunc("/api/v1/auth/login", h.routeAuthLogin)
+	h.mux.HandleFunc("/api/v1/auth/logout", h.routeAuthLogout)
 	h.mux.HandleFunc("/api/v1/sessions", h.routeSessions)
 	h.mux.HandleFunc("/api/v1/sessions/{id}", h.routeSessionByID)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/ingest/exposition", h.routeIngestExposition)
@@ -334,8 +355,11 @@ func NewHandler(opts Options) *Handler {
 	return h
 }
 
-// ServeHTTP dispatches /api/v1/ management API requests.
+// ServeHTTP dispatches /api/v1/ management API requests with Cache-Control:
+// no-store so one-time tokens, login cookies, and authenticated reads are never
+// cached by browsers or intermediate proxies.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	h.mux.ServeHTTP(w, r)
 }
 
@@ -347,15 +371,106 @@ func (h *Handler) routeAuthMe(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
+	if h.store == nil || !h.store.AuthEnabled() {
+		writeJSON(w, http.StatusOK, AuthMeResponse{
+			AuthEnabled: false,
+			Scope:       string(session.ScopeLoopback),
+			SessionID:   config.DefaultSessionID,
+		})
+		return
+	}
+	p, ok := h.store.AuthenticateRequest(r)
+	if !ok || (p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession) {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
 	writeJSON(w, http.StatusOK, AuthMeResponse{
-		AuthEnabled: h.store != nil && h.store.AuthEnabled(),
-		Scope:       "loopback",
-		SessionID:   config.DefaultSessionID,
+		AuthEnabled: true,
+		Scope:       string(p.Scope),
+		SessionID:   p.SessionID,
 	})
 }
 
+func (h *Handler) routeAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if h.store == nil || !h.store.AuthEnabled() {
+		writeError(w, http.StatusBadRequest, "invalid_request", "authentication is disabled")
+		return
+	}
+	if !h.store.AllowLogin() {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts")
+		return
+	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxLoginBodyBytes)
+	var req LoginRequest
+	if !decodeStrictJSON(w, r.Body, &req) {
+		return
+	}
+
+	p, cookie, err := h.store.Login(req.Token)
+	if err != nil {
+		switch {
+		case errors.Is(err, session.ErrAuthDisabled):
+			writeError(w, http.StatusBadRequest, "invalid_request", "authentication is disabled")
+		case errors.Is(err, session.ErrInvalidCredentials):
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid token")
+		default:
+			h.logger.Error("login failed")
+			writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+		}
+		return
+	}
+
+	http.SetCookie(w, cookie)
+	writeJSON(w, http.StatusOK, AuthMeResponse{
+		AuthEnabled: true,
+		Scope:       string(p.Scope),
+		SessionID:   p.SessionID,
+	})
+}
+
+func (h *Handler) routeAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if h.store != nil && h.store.AuthEnabled() {
+		p, ok := h.store.AuthenticateRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return
+		}
+		if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession {
+			writeError(w, http.StatusForbidden, "forbidden", "ingest tokens cannot access management routes")
+			return
+		}
+	}
+	if h.store != nil {
+		http.SetCookie(w, h.store.Logout(r))
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) routeSessions(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet) {
+	switch r.Method {
+	case http.MethodGet:
+		h.handleListSessions(w, r)
+	case http.MethodPost:
+		h.handleCreateSession(w, r)
+	default:
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
+}
+
+func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
 		return
 	}
 	now := h.now()
@@ -368,10 +483,77 @@ func (h *Handler) routeSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, SessionsResponse{Sessions: out})
 }
 
-func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPatch) {
+func (h *Handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
 		return
 	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxSessionBodyBytes)
+	var req CreateSessionRequest
+	if !decodeStrictJSON(w, r.Body, &req) {
+		return
+	}
+
+	params := session.CreateSessionParams{
+		ID:          req.ID,
+		IncludedDPM: req.IncludedDPM,
+	}
+	if req.TTLSeconds != nil {
+		sec := *req.TTLSeconds
+		var ttl time.Duration
+		minSec := int(config.MinSessionTTL / time.Second)
+		maxSec := int(config.MaxSessionTTL / time.Second)
+		switch {
+		case sec < minSec:
+			ttl = 0
+		case sec > maxSec:
+			ttl = config.MaxSessionTTL + time.Second
+		default:
+			ttl = time.Duration(sec) * time.Second
+		}
+		params.TTL = &ttl
+	}
+
+	created, err := h.store.Create(params)
+	if err != nil {
+		var valErr *session.ValidationError
+		switch {
+		case errors.As(err, &valErr):
+			writeValidationError(w, convertSessionFieldErrors(valErr.Errors))
+		case errors.Is(err, session.ErrSessionExists):
+			writeError(w, http.StatusConflict, "conflict", "session already exists")
+		case errors.Is(err, session.ErrSessionLimitExceeded):
+			writeError(w, http.StatusTooManyRequests, "limit_exceeded", "maximum number of active sessions reached")
+		default:
+			h.logger.Error("failed to create session")
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, CreateSessionResponse{
+		Session:      buildSessionSummary(created.Session, 0, 0),
+		IngestToken:  created.IngestToken,
+		SessionToken: created.SessionToken,
+	})
+}
+
+func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPatch:
+		h.handlePatchSession(w, r)
+	case http.MethodDelete:
+		h.handleDeleteSession(w, r)
+	default:
+		w.Header().Set("Allow", http.MethodPatch+", "+http.MethodDelete)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
+}
+
+func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	sess, ok := h.lookupSession(w, r)
 	if !ok {
 		return
@@ -403,6 +585,26 @@ func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
 
 	snap := sess.Catalogue.Summary(h.now())
 	writeJSON(w, http.StatusOK, buildSessionSummary(sess, snap.CapturedSeries, snap.MetricCount))
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := h.store.Delete(id); err != nil {
+		switch {
+		case errors.Is(err, session.ErrCannotDeleteDefault):
+			writeError(w, http.StatusConflict, "conflict", "cannot delete default session")
+		case errors.Is(err, session.ErrSessionNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+		default:
+			h.logger.Error("failed to delete session", "session_id", id)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete session")
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) routePurge(w http.ResponseWriter, r *http.Request) {
@@ -864,9 +1066,9 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sess, ok := h.lookupSession(w, r)
-	if !ok {
-		observe(http.StatusNotFound)
+	sess, authStatus := h.lookupSessionForExposition(w, r)
+	if authStatus != 0 {
+		observe(authStatus)
 		return
 	}
 
@@ -1164,18 +1366,112 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, SummaryEmitResponse{Markdown: md})
 }
 
+func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if h.store == nil {
+		writeError(w, http.StatusNotFound, "not_found", "session store unavailable")
+		return false
+	}
+	if !h.store.AuthEnabled() {
+		return true
+	}
+	p, ok := h.store.AuthenticateRequest(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return false
+	}
+	if p.Scope != session.ScopeAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "admin privileges required")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p session.Principal, allowIngest bool) (*session.Session, int) {
+	if !allowIngest && p.Scope == session.ScopeIngest {
+		writeError(w, http.StatusForbidden, "forbidden", "ingest tokens are write-only")
+		return nil, http.StatusForbidden
+	}
+	if (p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest) && p.SessionID != id {
+		writeError(w, http.StatusForbidden, "forbidden", "session access denied")
+		return nil, http.StatusForbidden
+	}
+	if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession && p.Scope != session.ScopeIngest {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return nil, http.StatusUnauthorized
+	}
+	sess, ok := h.store.Get(id)
+	if p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest {
+		// Bind session-scoped and ingest credentials to the exact session
+		// incarnation UID so a deleted-and-recreated slug cannot inherit
+		// access from an earlier incarnation.
+		if !ok || p.SessionUID == "" || sess.UID != p.SessionUID {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return nil, http.StatusUnauthorized
+		}
+		return sess, 0
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return nil, http.StatusNotFound
+	}
+	return sess, 0
+}
+
 func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
 	if h.store == nil {
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
 		return nil, false
 	}
 	id := r.PathValue("id")
+	if h.store.AuthEnabled() {
+		p, ok := h.store.AuthenticateRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return nil, false
+		}
+		sess, status := h.resolveSessionForPrincipal(w, id, p, false)
+		return sess, status == 0
+	}
 	sess, ok := h.store.Get(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
 		return nil, false
 	}
 	return sess, true
+}
+
+func (h *Handler) lookupSessionForExposition(w http.ResponseWriter, r *http.Request) (*session.Session, int) {
+	if h.store == nil {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return nil, http.StatusNotFound
+	}
+	id := r.PathValue("id")
+	var sess *session.Session
+	if h.store.AuthEnabled() {
+		p, ok := h.store.AuthenticateRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return nil, http.StatusUnauthorized
+		}
+		var status int
+		sess, status = h.resolveSessionForPrincipal(w, id, p, true)
+		if status != 0 {
+			return nil, status
+		}
+	} else {
+		var ok bool
+		sess, ok = h.store.Get(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return nil, http.StatusNotFound
+		}
+	}
+	if !sess.AllowIngest() {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+		return nil, http.StatusTooManyRequests
+	}
+	return sess, 0
 }
 
 func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
@@ -1423,6 +1719,17 @@ func convertFieldErrors(in []rules.FieldError) []FieldError {
 	for _, fe := range in {
 		out = append(out, FieldError{
 			RuleID:  fe.RuleID,
+			Field:   fe.Field,
+			Message: fe.Message,
+		})
+	}
+	return out
+}
+
+func convertSessionFieldErrors(in []session.FieldError) []FieldError {
+	out := make([]FieldError, 0, len(in))
+	for _, fe := range in {
+		out = append(out, FieldError{
 			Field:   fe.Field,
 			Message: fe.Message,
 		})

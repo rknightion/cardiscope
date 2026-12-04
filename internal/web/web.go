@@ -23,11 +23,12 @@ const ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 
 
 const immutableCacheControl = "public, max-age=31536000, immutable"
 
-//go:embed index.html.tmpl assets/app.css assets/app.js
+//go:embed index.html.tmpl login.html.tmpl assets/app.css assets/app.js
 var embeddedFiles embed.FS
 
 var (
 	indexTmpl  = template.Must(template.ParseFS(embeddedFiles, "index.html.tmpl"))
+	loginTmpl  = template.Must(template.ParseFS(embeddedFiles, "login.html.tmpl"))
 	appCSSBody = mustReadEmbedded("assets/app.css")
 	appJSBody  = mustReadEmbedded("assets/app.js")
 	assetHash  = computeAssetHash(appCSSBody, appJSBody)
@@ -91,19 +92,26 @@ func SecurityHeaders(next http.Handler) http.Handler {
 
 func handleIndex(opts Options) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var (
+			tmpl *template.Template
+			data pageData
+		)
 		if opts.AuthChecker != nil && !opts.AuthChecker(r) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte("unauthenticated\n"))
-			return
+			tmpl = loginTmpl
+			data = pageData{
+				Version:   version.String(),
+				AssetHash: assetHash,
+			}
+		} else {
+			tmpl = indexTmpl
+			data = pageData{
+				Version:    version.String(),
+				ListenAddr: opts.ListenAddr,
+				AssetHash:  assetHash,
+			}
 		}
 		var buf bytes.Buffer
-		err := indexTmpl.Execute(&buf, pageData{
-			Version:    version.String(),
-			ListenAddr: opts.ListenAddr,
-			AssetHash:  assetHash,
-		})
-		if err != nil {
+		if err := tmpl.Execute(&buf, data); err != nil {
 			http.Error(w, "internal render error", http.StatusInternalServerError)
 			return
 		}

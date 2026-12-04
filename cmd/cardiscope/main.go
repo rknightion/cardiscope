@@ -74,15 +74,30 @@ func runServer(
 
 	boundAddr := ln.Addr().String()
 	readiness := selfobs.NewReadiness()
-	store := session.NewStore(session.StoreOptions{
+	var store *session.Store
+	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
+		ActiveSeries: func() int64 {
+			if store == nil {
+				return 0
+			}
+			return store.ActiveSeries()
+		},
+		ActiveSessions: func() int {
+			if store == nil {
+				return 0
+			}
+			return store.ActiveSessions()
+		},
+	})
+	store = session.NewStore(session.StoreOptions{
 		Config:   cfg,
-		Observer: selfobs.NopObserver{},
+		Observer: metrics,
 		Logger:   logger,
 	})
 	store.Start(ctx)
 	defer store.Close()
 
-	handler := buildRouter(cfg, boundAddr, readiness, store, logger)
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, logger)
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -92,10 +107,12 @@ func runServer(
 		IdleTimeout:       60 * time.Second,
 	}
 
-	if host, _, splitErr := net.SplitHostPort(cfg.Listen); splitErr == nil && config.IsLoopbackHost(host) {
-		printLoopbackBanner(stdout, boundAddr)
+	if !cfg.AuthEnabled() {
+		if host, _, splitErr := net.SplitHostPort(cfg.Listen); splitErr == nil && config.IsLoopbackHost(host) {
+			printLoopbackBanner(stdout, boundAddr)
+		}
 	}
-	logger.Info("cardiscope listening", "addr", boundAddr, "version", version.Version)
+	logger.Info("cardiscope listening", "addr", boundAddr, "version", version.Version, "auth_enabled", cfg.AuthEnabled())
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -139,12 +156,14 @@ func buildRouter(
 	cfg config.Config,
 	boundAddr string,
 	readiness *selfobs.Readiness,
+	metrics *selfobs.Metrics,
 	store *session.Store,
 	logger *slog.Logger,
 ) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", selfobs.HandleHealthz(version.Version))
 	mux.HandleFunc("GET /readyz", selfobs.HandleReadyz(readiness))
+	mux.Handle("GET /metrics", store.MetricsGuard(metrics.HandleMetrics()))
 
 	pipe := &pipeline.Pipeline{
 		Mode:      pipeline.ModePredictOnly,
@@ -152,7 +171,10 @@ func buildRouter(
 		Forwarder: pipeline.NopForwarder{},
 	}
 	limiter := ingest.NewLimiter()
-	obs := selfobs.NopObserver{}
+	var obs selfobs.Observer = metrics
+	if metrics == nil {
+		obs = selfobs.NopObserver{}
+	}
 
 	ingestHandler := ingest.NewHandler(ingest.Options{
 		Readiness: readiness,
@@ -174,7 +196,8 @@ func buildRouter(
 	})
 	mux.Handle("/api/v1/", session.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{
-		ListenAddr: boundAddr,
+		ListenAddr:  boundAddr,
+		AuthChecker: store.IsUIAuthenticated,
 	}))
 
 	var h http.Handler = mux

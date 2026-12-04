@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package session provides loopback DNS-rebinding Host validation and, in
-// later milestones, session storage, CSRF protection, and scoped capability
-// authentication.
+// Package session provides loopback DNS-rebinding Host validation, multi-session
+// in-memory storage, CSRF protection, decoupled rate limiting, and three-scope
+// capability authentication.
 package session
 
 import (

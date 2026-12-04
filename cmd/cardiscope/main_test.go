@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/rknightion/cardiscope/internal/api"
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/rules"
@@ -69,17 +72,25 @@ func TestRunVersionFlag(t *testing.T) {
 }
 
 func TestRunFailClosedStartup(t *testing.T) {
-	const fakeToken = "synthetic-admin-token-0123456789abcdef"
+	validToken := strings.Repeat("z", config.MinAdminTokenBytes)
+	shortToken := strings.Repeat("s", config.MinAdminTokenBytes-1)
+	tokFile := filepath.Join(t.TempDir(), "admin.tok")
+	if err := os.WriteFile(tokFile, []byte(validToken+"\n"), 0o600); err != nil {
+		t.Fatalf("write temp token file: %v", err)
+	}
 
 	cases := []struct {
-		name string
-		args []string
-		env  map[string]string
+		name   string
+		args   []string
+		env    map[string]string
+		noEcho string
 	}{
-		{"non-loopback 0.0.0.0 without opt-in", []string{"-listen", "0.0.0.0:0"}, nil},
-		{"empty host wildcard without opt-in", []string{"-listen", ":0"}, nil},
-		{"admin-token-file rejected in M1", []string{"-listen", "127.0.0.1:0", "-admin-token-file", "/tmp/token"}, nil},
-		{"CARDISCOPE_ADMIN_TOKEN rejected in M1", []string{"-listen", "127.0.0.1:0"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": fakeToken}},
+		{"non-loopback 0.0.0.0 without opt-in or auth", []string{"-listen", "0.0.0.0:0"}, nil, ""},
+		{"empty host wildcard without opt-in or auth", []string{"-listen", ":0"}, nil, ""},
+		{"short CARDISCOPE_ADMIN_TOKEN rejected", []string{"-listen", "127.0.0.1:0"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": shortToken}, shortToken},
+		{"missing admin-token-file rejected", []string{"-listen", "127.0.0.1:0", "-admin-token-file", filepath.Join(t.TempDir(), "missing")}, nil, ""},
+		{"conflict file and env admin token", []string{"-listen", "127.0.0.1:0", "-admin-token-file", tokFile}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
+		{"conflict allow-unauthenticated and env admin token", []string{"-listen", "127.0.0.1:0", "-allow-unauthenticated"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,7 +99,7 @@ func TestRunFailClosedStartup(t *testing.T) {
 			if err == nil {
 				t.Fatalf("run(%v) succeeded, want fail-closed error", tc.args)
 			}
-			if strings.Contains(err.Error(), fakeToken) {
+			if tc.noEcho != "" && strings.Contains(err.Error(), tc.noEcho) {
 				t.Errorf("error echoed token: %v", err)
 			}
 		})
@@ -560,7 +571,21 @@ func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
 		t.Fatalf("GET /emit/summary status=%d body=%s", mdResp.StatusCode, string(mdBytes))
 	}
 
-	// 5. Purge clears catalogue while leaving server healthy.
+	// 5. Purge clears catalogue while leaving server healthy; unauthenticated /metrics works when auth is disabled.
+	metricsRespLoop, err := client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error = %v", err)
+	}
+	metricsBytesLoop, _ := io.ReadAll(metricsRespLoop.Body)
+	metricsRespLoop.Body.Close()
+	if metricsRespLoop.StatusCode != http.StatusOK {
+		t.Fatalf("loopback GET /metrics status = %d, want 200", metricsRespLoop.StatusCode)
+	}
+	if !strings.Contains(string(metricsBytesLoop), "cardiscope_active_series 4\n") ||
+		!strings.Contains(string(metricsBytesLoop), "cardiscope_active_sessions 1\n") {
+		t.Errorf("loopback /metrics unexpected live gauges:\n%s", string(metricsBytesLoop))
+	}
+
 	reqPurge, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/purge", nil)
 	reqPurge.Header.Set(session.HeaderCSRF, "1")
 	respPurge, err := client.Do(reqPurge)
@@ -581,5 +606,334 @@ func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for server shutdown")
+	}
+}
+
+func TestRunEndToEndAuthMultiSessionCookieReloadAndMetrics(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	adminToken := strings.Repeat("p", config.MinAdminTokenBytes)
+	tokFile := filepath.Join(t.TempDir(), "cardiscope-admin")
+	if err := os.WriteFile(tokFile, []byte(adminToken+"\r\n"), 0o600); err != nil {
+		t.Fatalf("write admin token file: %v", err)
+	}
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{"-listen", "127.0.0.1:0", "-admin-token-file", tokFile},
+			envMap(nil),
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("auth server exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auth server to bind")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	baseURL := "http://" + boundAddr
+
+	// 1. Unauthenticated GET / with non-loopback Host succeeds (HostGuard inactive in auth mode)
+	// and serves login.html.tmpl with zero session data under strict CSP, while /assets/* stay loadable.
+	reqRoot, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/", nil)
+	reqRoot.Host = "staging.example.com:8080"
+	respRoot, err := client.Do(reqRoot)
+	if err != nil {
+		t.Fatalf("GET / error = %v", err)
+	}
+	rootBytes, _ := io.ReadAll(respRoot.Body)
+	respRoot.Body.Close()
+	if respRoot.StatusCode != http.StatusOK {
+		t.Fatalf("unauthenticated GET / status = %d, want 200", respRoot.StatusCode)
+	}
+	if got := respRoot.Header.Get("Content-Security-Policy"); got != web.ContentSecurityPolicy {
+		t.Errorf("login CSP = %q, want %q", got, web.ContentSecurityPolicy)
+	}
+	if !strings.Contains(string(rootBytes), `id="login-form"`) || strings.Contains(string(rootBytes), `id="metrics-tbody"`) {
+		t.Fatalf("unauthenticated GET / did not serve login.html.tmpl")
+	}
+
+	for _, asset := range []string{"/assets/app.css", "/assets/app.js"} {
+		resp, err := client.Get(baseURL + asset)
+		if err != nil {
+			t.Fatalf("GET %s error = %v", asset, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Security-Policy") != web.ContentSecurityPolicy {
+			t.Errorf("GET %s status=%d csp=%q", asset, resp.StatusCode, resp.Header.Get("Content-Security-Policy"))
+		}
+	}
+
+	// Unauthenticated GET /api/v1/auth/me -> 401.
+	respMe0, err := client.Get(baseURL + "/api/v1/auth/me")
+	if err != nil {
+		t.Fatalf("GET /auth/me error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respMe0.Body)
+	respMe0.Body.Close()
+	if respMe0.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /auth/me status = %d, want 401", respMe0.StatusCode)
+	}
+
+	// 2. Admin logs in via POST /api/v1/auth/login and receives HttpOnly SameSite=Strict cookie.
+	loginAs := func(tok string) (*http.Response, *http.Cookie) {
+		body, _ := json.Marshal(api.LoginRequest{Token: tok})
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /auth/login error = %v", err)
+		}
+		var sid *http.Cookie
+		for _, c := range resp.Cookies() {
+			if c.Name == session.CookieName {
+				sid = c
+			}
+		}
+		return resp, sid
+	}
+
+	respAdminLogin, adminCookie := loginAs(adminToken)
+	_, _ = io.Copy(io.Discard, respAdminLogin.Body)
+	respAdminLogin.Body.Close()
+	if respAdminLogin.StatusCode != http.StatusOK || adminCookie == nil || !adminCookie.HttpOnly || adminCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("admin login status=%d cookie=%+v", respAdminLogin.StatusCode, adminCookie)
+	}
+
+	// 3. Admin creates team-alpha and team-beta.
+	createTeam := func(id string) api.CreateSessionResponse {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions", strings.NewReader(fmt.Sprintf(`{"id":%q}`, id)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		req.AddCookie(adminCookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /sessions %s error = %v", id, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("POST /sessions %s status=%d body=%s", id, resp.StatusCode, string(body))
+		}
+		var out api.CreateSessionResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode CreateSessionResponse: %v", err)
+		}
+		return out
+	}
+
+	alpha := createTeam("team-alpha")
+	beta := createTeam("team-beta")
+
+	// 4. Unauthenticated and wrong-scope POST /api/v1/write are rejected with 401 and no Written headers,
+	// while valid Basic Auth (username=team-alpha, password=alpha.IngestToken) succeeds with 204.
+	reqWriteUnauth, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makeMultiSeriesPRW2Snappy()))
+	reqWriteUnauth.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	reqWriteUnauth.Header.Set("Content-Encoding", "snappy")
+	respWriteUnauth, err := client.Do(reqWriteUnauth)
+	if err != nil {
+		t.Fatalf("unauthenticated POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respWriteUnauth.Body)
+	respWriteUnauth.Body.Close()
+	if respWriteUnauth.StatusCode != http.StatusUnauthorized || respWriteUnauth.Header.Get(ingest.HeaderSamplesWritten) != "" {
+		t.Fatalf("unauthenticated /api/v1/write status=%d written=%q, want 401/empty", respWriteUnauth.StatusCode, respWriteUnauth.Header.Get(ingest.HeaderSamplesWritten))
+	}
+
+	reqWrite, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makeMultiSeriesPRW2Snappy()))
+	reqWrite.SetBasicAuth("team-alpha", alpha.IngestToken)
+	reqWrite.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	reqWrite.Header.Set("Content-Encoding", "snappy")
+	respWrite, err := client.Do(reqWrite)
+	if err != nil {
+		t.Fatalf("POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respWrite.Body)
+	respWrite.Body.Close()
+	if respWrite.StatusCode != http.StatusNoContent || respWrite.Header.Get(ingest.HeaderSamplesWritten) != "3" {
+		t.Fatalf("PRW2 Basic write status=%d written=%q", respWrite.StatusCode, respWrite.Header.Get(ingest.HeaderSamplesWritten))
+	}
+
+	// 5. Team Alpha logs into UI, reloads GET / with HttpOnly cookie, restores session via GET /auth/me,
+	// reads own summary (3 series), and is forbidden from reading team-beta.
+	respAlphaLogin, alphaCookie := loginAs(alpha.SessionToken)
+	_, _ = io.Copy(io.Discard, respAlphaLogin.Body)
+	respAlphaLogin.Body.Close()
+	if respAlphaLogin.StatusCode != http.StatusOK || alphaCookie == nil {
+		t.Fatalf("alpha login status=%d cookie=%v", respAlphaLogin.StatusCode, alphaCookie)
+	}
+
+	reqReload, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/", nil)
+	reqReload.AddCookie(alphaCookie)
+	respReload, err := client.Do(reqReload)
+	if err != nil {
+		t.Fatalf("authenticated GET / error = %v", err)
+	}
+	reloadBytes, _ := io.ReadAll(respReload.Body)
+	respReload.Body.Close()
+	if respReload.StatusCode != http.StatusOK || !strings.Contains(string(reloadBytes), `id="metrics-tbody"`) {
+		t.Fatalf("reload GET / with HttpOnly cookie did not serve workbench shell")
+	}
+
+	reqMeAlpha, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/auth/me", nil)
+	reqMeAlpha.AddCookie(alphaCookie)
+	respMeAlpha, err := client.Do(reqMeAlpha)
+	if err != nil {
+		t.Fatalf("GET /auth/me with alpha cookie error = %v", err)
+	}
+	var meAlpha api.AuthMeResponse
+	_ = json.NewDecoder(respMeAlpha.Body).Decode(&meAlpha)
+	respMeAlpha.Body.Close()
+	if respMeAlpha.StatusCode != http.StatusOK || !meAlpha.AuthEnabled || meAlpha.Scope != "session" || meAlpha.SessionID != "team-alpha" {
+		t.Fatalf("alpha reload /auth/me = %d %+v", respMeAlpha.StatusCode, meAlpha)
+	}
+
+	reqAlphaSum, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/sessions/team-alpha/summary", nil)
+	reqAlphaSum.AddCookie(alphaCookie)
+	respAlphaSum, err := client.Do(reqAlphaSum)
+	if err != nil {
+		t.Fatalf("GET alpha summary error = %v", err)
+	}
+	var alphaSum api.SummaryResponse
+	_ = json.NewDecoder(respAlphaSum.Body).Decode(&alphaSum)
+	respAlphaSum.Body.Close()
+	if respAlphaSum.StatusCode != http.StatusOK || alphaSum.Ingest.CapturedSeries != 3 {
+		t.Fatalf("alpha summary = %d %+v, want 3 captured series", respAlphaSum.StatusCode, alphaSum.Ingest)
+	}
+
+	reqCrossBeta, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/sessions/team-beta/summary", nil)
+	reqCrossBeta.AddCookie(alphaCookie)
+	respCrossBeta, err := client.Do(reqCrossBeta)
+	if err != nil {
+		t.Fatalf("cross-session summary error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respCrossBeta.Body)
+	respCrossBeta.Body.Close()
+	if respCrossBeta.StatusCode != http.StatusForbidden {
+		t.Errorf("alpha reading beta summary status = %d, want 403", respCrossBeta.StatusCode)
+	}
+
+	// 6. GET /metrics requires Admin Bearer ONLY (rejects unauthenticated, Admin cookie, and non-admin Bearer).
+	metricsAuthCases := []struct {
+		name  string
+		setup func(*http.Request)
+		want  int
+	}{
+		{"unauthenticated", nil, http.StatusUnauthorized},
+		{"admin cookie rejected", func(r *http.Request) { r.AddCookie(adminCookie) }, http.StatusUnauthorized},
+		{"session access bearer rejected", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+beta.SessionToken) }, http.StatusForbidden},
+		{"session ingest bearer rejected", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+alpha.IngestToken) }, http.StatusForbidden},
+	}
+	for _, tc := range metricsAuthCases {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/metrics", nil)
+		if tc.setup != nil {
+			tc.setup(req)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("/metrics %s error = %v", tc.name, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("/metrics %s status = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+
+	reqMetrics, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/metrics", nil)
+	reqMetrics.Header.Set("Authorization", "Bearer "+adminToken)
+	respMetrics, err := client.Do(reqMetrics)
+	if err != nil {
+		t.Fatalf("Admin Bearer GET /metrics error = %v", err)
+	}
+	metricsBytes, _ := io.ReadAll(respMetrics.Body)
+	respMetrics.Body.Close()
+	if respMetrics.StatusCode != http.StatusOK {
+		t.Fatalf("Admin Bearer GET /metrics status = %d, want 200", respMetrics.StatusCode)
+	}
+	metricsText := string(metricsBytes)
+
+	// Parse /metrics through our own Prometheus 0.0.4 exposition parser to prove syntax validity.
+	if _, err := ingest.ParseExposition(metricsBytes, respMetrics.Header.Get("Content-Type"), time.Now()); err != nil {
+		t.Fatalf("/metrics output failed Prometheus 0.0.4 parse: %v\n%s", err, metricsText)
+	}
+
+	for _, want := range []string{
+		"go_memstats_heap_inuse_bytes",
+		"go_memstats_alloc_bytes",
+		"go_goroutines",
+		`cardiscope_ingest_requests_total{protocol="prw2",status="204"} 1`,
+		`cardiscope_ingest_requests_total{protocol="unknown",status="401"} 1`,
+		`cardiscope_ingest_samples_total{protocol="prw2"} 3`,
+		`cardiscope_ingest_histograms_total{protocol="prw2"} 0`,
+		`cardiscope_ingest_duration_seconds_count 2`,
+		"cardiscope_active_series 3\n",
+		"cardiscope_active_sessions 2\n",
+		"cardiscope_predict_duration_seconds_count 1\n",
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Errorf("/metrics missing %q:\n%s", want, metricsText)
+		}
+	}
+	// Self-telemetry must NEVER carry tenant session IDs, incoming label values, or credentials.
+	for _, secret := range []string{"team-alpha", "team-beta", "192.0.2.42:9100", adminToken, alpha.IngestToken} {
+		if strings.Contains(metricsText, secret) {
+			t.Errorf("/metrics leaked %q", secret)
+		}
+	}
+
+	// 7. Deleting team-alpha immediately revokes alphaCookie on both / and /api/v1/auth/me.
+	reqDel, _ := http.NewRequestWithContext(context.Background(), http.MethodDelete, baseURL+"/api/v1/sessions/team-alpha", nil)
+	reqDel.Header.Set(session.HeaderCSRF, "1")
+	reqDel.AddCookie(adminCookie)
+	respDel, err := client.Do(reqDel)
+	if err != nil {
+		t.Fatalf("DELETE team-alpha error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respDel.Body)
+	respDel.Body.Close()
+	if respDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE team-alpha status = %d, want 204", respDel.StatusCode)
+	}
+
+	reqAfterDelRoot, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/", nil)
+	reqAfterDelRoot.AddCookie(alphaCookie)
+	respAfterDelRoot, err := client.Do(reqAfterDelRoot)
+	if err != nil {
+		t.Fatalf("GET / after session delete error = %v", err)
+	}
+	afterDelBytes, _ := io.ReadAll(respAfterDelRoot.Body)
+	respAfterDelRoot.Body.Close()
+	if !strings.Contains(string(afterDelBytes), `id="login-form"`) {
+		t.Error("deleted session cookie was not redirected back to login.html.tmpl on GET /")
+	}
+
+	// Startup logs never echo the admin token.
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("auth server shutdown error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auth server shutdown")
+	}
+	if strings.Contains(stdout.String(), adminToken) || strings.Contains(stderr.String(), adminToken) {
+		t.Error("stdout or stderr echoed admin token")
 	}
 }

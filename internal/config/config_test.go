@@ -4,6 +4,8 @@ package config
 
 import (
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +62,7 @@ func TestParseDefaults(t *testing.T) {
 		t.Error("CookieSecure = true, want false")
 	}
 	if cfg.AuthEnabled() {
-		t.Error("AuthEnabled() = true, want false in M1")
+		t.Error("AuthEnabled() = true, want false when no admin token is configured")
 	}
 }
 
@@ -164,10 +166,15 @@ func TestIsLoopbackHost(t *testing.T) {
 }
 
 func TestFailClosedStartup(t *testing.T) {
-	t.Run("non-loopback rejected without opt-in", func(t *testing.T) {
+	t.Run("non-loopback rejected without opt-in and error names both CARDISCOPE_ADMIN_TOKEN and -allow-unauthenticated", func(t *testing.T) {
 		for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080", "198.51.100.10:8080", "metrics.example.com:8080"} {
-			if _, err := Parse([]string{"-listen", addr}, envMap(nil)); err == nil {
+			_, err := Parse([]string{"-listen", addr}, envMap(nil))
+			if err == nil {
 				t.Errorf("Parse(-listen %s) succeeded, want fail-closed error", addr)
+				continue
+			}
+			if !strings.Contains(err.Error(), "CARDISCOPE_ADMIN_TOKEN") || !strings.Contains(err.Error(), "-allow-unauthenticated") {
+				t.Errorf("Parse(-listen %s) error = %q, want both CARDISCOPE_ADMIN_TOKEN and -allow-unauthenticated", addr, err.Error())
 			}
 		}
 	})
@@ -181,31 +188,90 @@ func TestFailClosedStartup(t *testing.T) {
 	})
 
 	t.Run("non-loopback accepted with allow-unauthenticated", func(t *testing.T) {
-		if _, err := Parse([]string{"-listen", "0.0.0.0:8080", "-allow-unauthenticated"}, envMap(nil)); err != nil {
+		cfg, err := Parse([]string{"-listen", "0.0.0.0:8080", "-allow-unauthenticated"}, envMap(nil))
+		if err != nil {
 			t.Errorf("Parse(non-loopback + -allow-unauthenticated) error = %v", err)
+		}
+		if cfg.AuthEnabled() {
+			t.Error("AuthEnabled() = true, want false")
 		}
 	})
 
-	t.Run("admin token settings fail closed in M1 without echoing token", func(t *testing.T) {
-		const fakeToken = "synthetic-admin-token-0123456789abcdef"
+	t.Run("admin token loading, trimming, length check, and mutual-exclusion conflicts", func(t *testing.T) {
+		validToken := strings.Repeat("a", 32)
+		shortToken := strings.Repeat("b", 31)
 
-		cases := []struct {
-			name string
-			args []string
-			env  map[string]string
-		}{
-			{"cli admin-token-file", []string{"-admin-token-file", "/tmp/nonexistent-token"}, nil},
-			{"env admin-token-file", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN_FILE": "/tmp/nonexistent-token"}},
-			{"env admin-token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN": fakeToken}},
-			{"env admin-token with allow-unauthenticated", []string{"-allow-unauthenticated"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": fakeToken}},
+		tokenFile := filepath.Join(t.TempDir(), "admin-token")
+		if err := os.WriteFile(tokenFile, []byte(validToken+"\r\n\n"), 0o600); err != nil {
+			t.Fatalf("write valid token file: %v", err)
 		}
-		for _, tc := range cases {
+		shortFile := filepath.Join(t.TempDir(), "short-token")
+		if err := os.WriteFile(shortFile, []byte(shortToken+"\r\n"), 0o600); err != nil {
+			t.Fatalf("write short token file: %v", err)
+		}
+		missingFile := filepath.Join(t.TempDir(), "missing-token")
+
+		// Valid CARDISCOPE_ADMIN_TOKEN enables auth and permits non-loopback listen.
+		cfgEnv, err := Parse([]string{"-listen", "0.0.0.0:8080"}, envMap(map[string]string{
+			"CARDISCOPE_ADMIN_TOKEN": validToken + "\r\n",
+		}))
+		if err != nil {
+			t.Fatalf("Parse(CARDISCOPE_ADMIN_TOKEN) error = %v", err)
+		}
+		if !cfgEnv.AuthEnabled() {
+			t.Error("AuthEnabled() = false, want true for CARDISCOPE_ADMIN_TOKEN")
+		}
+		if got := cfgEnv.EffectiveAdminToken(); got != validToken {
+			t.Errorf("EffectiveAdminToken() = %q, want trimmed %q", got, validToken)
+		}
+
+		// Valid -admin-token-file enables auth, trims trailing \r\n, and permits non-loopback listen.
+		cfgFile, err := Parse([]string{"-listen", "0.0.0.0:8080", "-admin-token-file", tokenFile}, envMap(nil))
+		if err != nil {
+			t.Fatalf("Parse(-admin-token-file) error = %v", err)
+		}
+		if !cfgFile.AuthEnabled() {
+			t.Error("AuthEnabled() = false, want true for -admin-token-file")
+		}
+		if got := cfgFile.EffectiveAdminToken(); got != validToken {
+			t.Errorf("EffectiveAdminToken() = %q, want trimmed %q", got, validToken)
+		}
+
+		// Env CARDISCOPE_ADMIN_TOKEN_FILE works when CLI flag is omitted.
+		cfgEnvFile, err := Parse([]string{"-listen", "0.0.0.0:8080"}, envMap(map[string]string{
+			"CARDISCOPE_ADMIN_TOKEN_FILE": tokenFile,
+		}))
+		if err != nil {
+			t.Fatalf("Parse(CARDISCOPE_ADMIN_TOKEN_FILE) error = %v", err)
+		}
+		if got := cfgEnvFile.EffectiveAdminToken(); got != validToken {
+			t.Errorf("EffectiveAdminToken() = %q, want %q", got, validToken)
+		}
+
+		// Trailing spaces are NOT trimmed as \r\n; 31 bytes + spaces = 32 bytes is allowed,
+		// while 31 bytes + \r\n is rejected without echoing the token.
+		rejectCases := []struct {
+			name   string
+			args   []string
+			env    map[string]string
+			noEcho string
+		}{
+			{"short env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN": shortToken + "\r\n"}, shortToken},
+			{"only newlines env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN": "\r\n"}, ""},
+			{"short file token", []string{"-admin-token-file", shortFile}, nil, shortToken},
+			{"missing file", []string{"-admin-token-file", missingFile}, nil, ""},
+			{"both file and env token", []string{"-admin-token-file", tokenFile}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
+			{"both env file and env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN_FILE": tokenFile, "CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
+			{"allow-unauthenticated with env token", []string{"-allow-unauthenticated"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
+			{"allow-unauthenticated with token file", []string{"-allow-unauthenticated", "-admin-token-file", tokenFile}, nil, validToken},
+		}
+		for _, tc := range rejectCases {
 			_, err := Parse(tc.args, envMap(tc.env))
 			if err == nil {
-				t.Errorf("%s: Parse succeeded, want fail-closed error in M1", tc.name)
+				t.Errorf("%s: Parse succeeded, want error", tc.name)
 				continue
 			}
-			if strings.Contains(err.Error(), fakeToken) {
+			if tc.noEcho != "" && strings.Contains(err.Error(), tc.noEcho) {
 				t.Errorf("%s: error echoed token value: %v", tc.name, err)
 			}
 		}
