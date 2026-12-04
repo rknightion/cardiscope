@@ -10,12 +10,15 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
@@ -55,6 +58,7 @@ type Session struct {
 	compiled      *rules.CompiledRuleSet
 	rulesRevision uint64
 	predCache     *rules.PredictionCache
+	amCache       *amCache
 	observer      selfobs.Observer
 }
 
@@ -164,11 +168,194 @@ func (s *Session) Predict(now time.Time) rules.Prediction {
 	return cache.Get(s.Catalogue, compiled, rev, incDPM, now)
 }
 
+// AdaptiveMetrics returns the memoised or freshly evaluated Adaptive Metrics
+// rules, expressibility report, and cost-shape projection for the session.
+func (s *Session) AdaptiveMetrics(now time.Time) ([]emit.AggregationRule, emit.ExpressibilityReport, emit.AMProjection) {
+	s.mu.RLock()
+	rs := cloneRuleSet(s.rules)
+	rev := s.rulesRevision
+	incDPM := s.includedDPM
+	cache := s.amCache
+	s.mu.RUnlock()
+
+	return cache.get(s.Catalogue, rs, rev, incDPM, now)
+}
+
 // Purge clears the session's catalogue and invalidates its cached prediction
-// while preserving the session, rules, and settings.
+// and Adaptive Metrics projection while preserving the session, rules, and
+// settings.
 func (s *Session) Purge() {
 	s.Catalogue.Purge()
 	s.predCache.Invalidate()
+	if s.amCache != nil {
+		s.amCache.invalidate()
+	}
+}
+
+type amCache struct {
+	mu              sync.Mutex
+	valid           bool
+	rulesRev        uint64
+	gen             uint64
+	rules           []emit.AggregationRule
+	report          emit.ExpressibilityReport
+	projectedSeries int64
+	matchedDPM      float64
+	unchangedIDs    map[uint32]struct{}
+}
+
+func (c *amCache) invalidate() {
+	c.mu.Lock()
+	c.valid = false
+	c.rules = nil
+	c.report = emit.ExpressibilityReport{}
+	c.unchangedIDs = nil
+	c.mu.Unlock()
+}
+
+func (c *amCache) get(
+	cat *catalogue.Catalogue,
+	rs rules.RuleSet,
+	rulesRev uint64,
+	incDPM float64,
+	now time.Time,
+) ([]emit.AggregationRule, emit.ExpressibilityReport, emit.AMProjection) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if cat == nil {
+		r, rep, proj := emit.EmitAdaptiveMetrics(rs, nil, incDPM, now)
+		return r, rep, proj
+	}
+
+	gen := cat.Generation()
+	if c.valid && c.rulesRev == rulesRev && c.gen == gen {
+		proj := recomputeAMProjection(cat, c.projectedSeries, c.matchedDPM, c.unchangedIDs, incDPM, now)
+		return cloneAggregationRules(c.rules), cloneExpressibilityReport(c.report), proj
+	}
+
+	amRules, report, proj := emit.EmitAdaptiveMetrics(rs, cat, incDPM, now)
+	unchangedIDs, unchangedSeries := collectUnchangedMetrics(cat, amRules, now)
+
+	if !c.valid || rulesRev >= c.rulesRev {
+		c.valid = true
+		c.rulesRev = rulesRev
+		c.gen = gen
+		c.rules = amRules
+		c.report = report
+		c.projectedSeries = proj.ProjectedSeries
+		c.matchedDPM = float64(proj.ProjectedSeries - unchangedSeries)
+		c.unchangedIDs = unchangedIDs
+	}
+
+	return cloneAggregationRules(amRules), cloneExpressibilityReport(report), cloneAMProjection(proj)
+}
+
+func collectUnchangedMetrics(cat *catalogue.Catalogue, amRules []emit.AggregationRule, now time.Time) (map[uint32]struct{}, int64) {
+	unchanged := make(map[uint32]struct{})
+	var unchangedSeries int64
+	cat.VisitMetrics(now, func(metricID uint32, name string, _ pipeline.MetricType, activeSeries int64, _ *float64) bool {
+		if !hasMatchingAMRule(name, amRules) {
+			unchanged[metricID] = struct{}{}
+			unchangedSeries += activeSeries
+		}
+		return true
+	})
+	return unchanged, unchangedSeries
+}
+
+func hasMatchingAMRule(metricName string, amRules []emit.AggregationRule) bool {
+	for i := range amRules {
+		r := &amRules[i]
+		switch r.MatchType {
+		case "":
+			if metricName == r.Metric {
+				return true
+			}
+		case rules.MatchPrefix:
+			if strings.HasPrefix(metricName, r.Metric) {
+				return true
+			}
+		case rules.MatchSuffix:
+			if strings.HasSuffix(metricName, r.Metric) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recomputeAMProjection(
+	cat *catalogue.Catalogue,
+	projectedSeries int64,
+	matchedDPM float64,
+	unchangedIDs map[uint32]struct{},
+	incDPM float64,
+	now time.Time,
+) emit.AMProjection {
+	_, catEstDPM := cat.IngestDPM(now)
+	hasAnyDPM := catEstDPM != nil
+	var unchangedDPM float64
+
+	cat.VisitMetrics(now, func(metricID uint32, _ string, _ pipeline.MetricType, _ int64, estDPM *float64) bool {
+		if estDPM != nil {
+			hasAnyDPM = true
+			if _, ok := unchangedIDs[metricID]; ok {
+				unchangedDPM += *estDPM
+			}
+		}
+		return true
+	})
+
+	if !hasAnyDPM {
+		return emit.AMProjection{
+			ProjectedSeries: projectedSeries,
+			ProjectedDPM:    nil,
+			BillableEquiv:   float64(projectedSeries),
+		}
+	}
+
+	if incDPM <= 0 || math.IsNaN(incDPM) || math.IsInf(incDPM, 0) {
+		incDPM = config.DefaultIncludedDPM
+	}
+	totalDPM := matchedDPM + unchangedDPM
+	return emit.AMProjection{
+		ProjectedSeries: projectedSeries,
+		ProjectedDPM:    &totalDPM,
+		BillableEquiv:   math.Max(float64(projectedSeries), totalDPM/incDPM),
+	}
+}
+
+func cloneAggregationRules(in []emit.AggregationRule) []emit.AggregationRule {
+	out := make([]emit.AggregationRule, len(in))
+	for i, r := range in {
+		if len(r.DropLabels) > 0 {
+			r.DropLabels = slices.Clone(r.DropLabels)
+		}
+		if len(r.Aggregations) > 0 {
+			r.Aggregations = slices.Clone(r.Aggregations)
+		}
+		out[i] = r
+	}
+	return out
+}
+
+func cloneExpressibilityReport(in emit.ExpressibilityReport) emit.ExpressibilityReport {
+	items := make([]emit.RuleExpressibility, len(in.Items))
+	copy(items, in.Items)
+	return emit.ExpressibilityReport{Items: items}
+}
+
+func cloneAMProjection(in emit.AMProjection) emit.AMProjection {
+	out := in
+	if in.ProjectedDPM != nil {
+		v := *in.ProjectedDPM
+		out.ProjectedDPM = &v
+	}
+	return out
 }
 
 func cloneRuleSet(in rules.RuleSet) rules.RuleSet {
@@ -323,6 +510,7 @@ func (s *Store) newSessionLocked(id string, expiresAt *time.Time) *Session {
 		rules:       emptyRules,
 		compiled:    compiled,
 		predCache:   rules.NewPredictionCache(s.observer),
+		amCache:     &amCache{},
 		observer:    s.observer,
 	}
 }

@@ -151,18 +151,26 @@ func buildRouter(
 		Evaluator: pipeline.NopEvaluator{},
 		Forwarder: pipeline.NopForwarder{},
 	}
+	limiter := ingest.NewLimiter()
+	obs := selfobs.NopObserver{}
+
 	ingestHandler := ingest.NewHandler(ingest.Options{
 		Readiness: readiness,
-		Observer:  selfobs.NopObserver{},
+		Observer:  obs,
 		Pipeline:  pipe,
 		Resolver:  store,
+		Limiter:   limiter,
 		Logger:    logger,
 	})
 	mux.Handle("/api/v1/write", ingestHandler)
 
 	apiHandler := api.NewHandler(api.Options{
-		Store:  store,
-		Logger: logger,
+		Store:     store,
+		Limiter:   limiter,
+		Pipeline:  pipe,
+		Readiness: readiness,
+		Observer:  obs,
+		Logger:    logger,
 	})
 	mux.Handle("/api/v1/", session.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

@@ -101,6 +101,12 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 	}
 
+	for _, tok := range []string{`id="exposition-modal"`, `id="subtab-adaptive"`, `id="subtab-summary"`} {
+		if !strings.Contains(body, tok) {
+			t.Errorf("index HTML missing M6 element %q", tok)
+		}
+	}
+
 	// 2. Static embedded /assets/app.css and /assets/app.js served with immutable cache headers.
 	assetCases := []struct {
 		path        string
@@ -127,6 +133,17 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 		if !strings.Contains(assetRec.Body.String(), tc.mustContain) {
 			t.Errorf("GET %s body missing expected token %q", tc.path, tc.mustContain)
+		}
+		if strings.HasPrefix(tc.path, "/assets/app.js") {
+			jsBody := assetRec.Body.String()
+			if strings.Contains(jsBody, "innerHTML") {
+				t.Error("app.js must not use innerHTML")
+			}
+			for _, endpoint := range []string{"/ingest/exposition", "/emit/adaptive-metrics", "/emit/summary"} {
+				if !strings.Contains(jsBody, endpoint) {
+					t.Errorf("app.js missing M6 endpoint %q", endpoint)
+				}
+			}
 		}
 	}
 

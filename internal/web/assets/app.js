@@ -3,12 +3,14 @@
 
   var POLL_INTERVAL_MS = 5000;
   var LEGACY_LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+  var AM_AGGREGATION_CHOICES = ["sum:counter", "sum", "min", "max", "count"];
 
   var state = {
     sessionId: "default",
     scope: "loopback",
     authEnabled: false,
     activeTab: "overview",
+    outputSubTab: "alloy",
     paused: false,
     pollTimer: null,
     summary: null,
@@ -187,6 +189,8 @@
   function updateExportLinks() {
     byId("btn-export-rules").setAttribute("href", sessionBase() + "/rules?download=true");
     byId("btn-download-alloy").setAttribute("href", buildAlloyURL(true));
+    byId("btn-download-am").setAttribute("href", sessionBase() + "/emit/adaptive-metrics?download=true");
+    byId("btn-download-summary").setAttribute("href", sessionBase() + "/emit/summary?download=true");
   }
 
   /* Render summary stat strip */
@@ -219,9 +223,14 @@
     byId("stat-billable").textContent =
       formatFloat(pred.before_billable_series_equiv) + " -> " + formatFloat(pred.alloy_billable_series_equiv);
     if (pred.am_billable_series_equiv === null || pred.am_billable_series_equiv === undefined) {
-      byId("stat-am-sub").textContent = "Adaptive Metrics: M6";
+      byId("stat-am-sub").textContent = "Adaptive Metrics: N/A";
     } else {
-      byId("stat-am-sub").textContent = "Adaptive Metrics: " + formatFloat(pred.am_billable_series_equiv);
+      byId("stat-am-sub").textContent =
+        "Adaptive Metrics: " +
+        formatFloat(pred.am_billable_series_equiv) +
+        " (" +
+        formatInt(pred.am_projected_series) +
+        " series)";
     }
 
     var overflowBanner = byId("banner-overflow");
@@ -1203,6 +1212,256 @@
     }
   }
 
+  function expressibilityBadge(status) {
+    var badge = el("span", "status-badge");
+    var sym = el("span");
+    sym.setAttribute("aria-hidden", "true");
+    if (status === "exact") {
+      badge.classList.add("status-ok");
+      sym.textContent = "\u25A0";
+    } else if (status === "warning" || status === "needs_aggregation_choice") {
+      badge.classList.add("status-warn");
+      sym.textContent = "\u25B2";
+    } else {
+      badge.classList.add("status-fail");
+      sym.textContent = "\u25CF";
+    }
+    badge.append(sym, " " + status);
+    return badge;
+  }
+
+  function findRuleByID(ruleID) {
+    var rulesList = (state.ruleset && state.ruleset.rules) || [];
+    for (var i = 0; i < rulesList.length; i++) {
+      if (rulesList[i].id === ruleID) {
+        return { rule: rulesList[i], index: i };
+      }
+    }
+    return null;
+  }
+
+  async function applyRuleAggregations(ruleID, selected) {
+    if (!selected || selected.length === 0) {
+      showToast("Select at least one aggregation function");
+      return false;
+    }
+    var ok = await enqueueRuleEdit(function (next) {
+      var updated = false;
+      for (var i = 0; i < next.rules.length; i++) {
+        if (next.rules[i].id === ruleID) {
+          next.rules[i].aggregations = selected.slice();
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        showToast("Rule not found in current ruleset");
+        return null;
+      }
+      return { ruleset: next, toast: "Updated Adaptive Metrics aggregations" };
+    });
+    if (ok && state.activeTab === "output" && state.outputSubTab === "adaptive") {
+      await loadAdaptiveMetricsOutput();
+    }
+    return ok;
+  }
+
+  function renderAdaptiveMetricsOutput(resp) {
+    var out = byId("am-output");
+    var rulesArr = (resp && resp.rules) || [];
+    out.textContent = JSON.stringify(rulesArr, null, 2);
+
+    var tbody = byId("am-expressibility-tbody");
+    tbody.replaceChildren();
+    var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+    if (items.length === 0) {
+      var emptyTr = el("tr");
+      var emptyTd = el("td", "meta", "No enabled rules to translate.");
+      emptyTd.setAttribute("colspan", "4");
+      emptyTr.append(emptyTd);
+      tbody.append(emptyTr);
+      return;
+    }
+
+    items.forEach(function (item) {
+      var tr = el("tr");
+      var found = findRuleByID(item.rule_id);
+      var ruleText = found ? describeRule(found.rule) : item.rule_id;
+
+      tr.append(el("td", "mono-cell", ruleText));
+
+      var statusTd = el("td");
+      statusTd.append(expressibilityBadge(item.status));
+      tr.append(statusTd);
+
+      var detailText = item.reason || "";
+      if (item.guidance) {
+        detailText = detailText ? detailText + " — " + item.guidance : item.guidance;
+      }
+      tr.append(el("td", "helper-note", detailText));
+
+      var actionTd = el("td");
+      if (
+        item.status === "needs_aggregation_choice" &&
+        found &&
+        found.rule.kind === "drop_metric_label"
+      ) {
+        var picker = el("div", "agg-picker");
+        var existing = Array.isArray(found.rule.aggregations) ? found.rule.aggregations : [];
+        var checks = [];
+        AM_AGGREGATION_CHOICES.forEach(function (fn) {
+          var lbl = el("label", "agg-option");
+          var cb = el("input");
+          cb.type = "checkbox";
+          cb.value = fn;
+          cb.checked = existing.indexOf(fn) !== -1;
+          checks.push(cb);
+          lbl.append(cb, fn);
+          picker.append(lbl);
+        });
+        var applyBtn = el("button", "btn btn-sm btn-primary", "Apply");
+        applyBtn.type = "button";
+        applyBtn.addEventListener("click", function () {
+          var chosen = checks
+            .filter(function (c) {
+              return c.checked;
+            })
+            .map(function (c) {
+              return c.value;
+            });
+          applyRuleAggregations(item.rule_id, chosen);
+        });
+        picker.append(applyBtn);
+        actionTd.append(picker);
+      } else {
+        actionTd.append(el("span", "meta", "-"));
+      }
+      tr.append(actionTd);
+      tbody.append(tr);
+    });
+  }
+
+  async function loadAdaptiveMetricsOutput() {
+    updateExportLinks();
+    var out = byId("am-output");
+    try {
+      var resp = await apiFetch(sessionBase() + "/emit/adaptive-metrics");
+      renderAdaptiveMetricsOutput(resp);
+    } catch (err) {
+      out.textContent = "// Error generating Adaptive Metrics JSON: " + err.message;
+    }
+  }
+
+  async function loadSummaryOutput() {
+    updateExportLinks();
+    var out = byId("summary-output");
+    try {
+      var resp = await apiFetch(sessionBase() + "/emit/summary");
+      out.textContent = (resp && resp.markdown) || "";
+    } catch (err) {
+      out.textContent = "# Error generating summary\n\n" + err.message;
+    }
+  }
+
+  function switchOutputSubTab(subtab) {
+    if (subtab !== "alloy" && subtab !== "adaptive" && subtab !== "summary") {
+      subtab = "alloy";
+    }
+    state.outputSubTab = subtab;
+    document.querySelectorAll(".subtab-btn").forEach(function (btn) {
+      var selected = btn.getAttribute("data-output-tab") === subtab;
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+    });
+    ["alloy", "adaptive", "summary"].forEach(function (name) {
+      var panel = byId("output-panel-" + name);
+      if (panel) {
+        panel.hidden = name !== subtab;
+      }
+    });
+    refreshOutputSubTab();
+  }
+
+  async function refreshOutputSubTab() {
+    if (state.outputSubTab === "adaptive") {
+      await loadAdaptiveMetricsOutput();
+    } else if (state.outputSubTab === "summary") {
+      await loadSummaryOutput();
+    } else {
+      await loadAlloyOutput();
+    }
+  }
+
+  /* Paste Exposition Modal */
+  function setExpositionFeedback(msg, isError) {
+    var box = byId("exposition-feedback");
+    if (!msg) {
+      box.hidden = true;
+      box.textContent = "";
+      box.className = "banner banner-info";
+      return;
+    }
+    box.className = isError ? "banner banner-fail" : "banner banner-info";
+    box.textContent = msg;
+    box.hidden = false;
+  }
+
+  function openExpositionModal() {
+    setExpositionFeedback("", false);
+    byId("exposition-modal-backdrop").hidden = false;
+    byId("exposition-text").focus();
+  }
+
+  function closeExpositionModal() {
+    byId("exposition-modal-backdrop").hidden = true;
+  }
+
+  async function submitExpositionPayload(ev) {
+    ev.preventDefault();
+    var ct = byId("exposition-content-type").value || "text/plain";
+    var body = byId("exposition-text").value;
+    if (!body || !body.trim()) {
+      setExpositionFeedback("Paste Prometheus or OpenMetrics exposition lines first.", true);
+      return;
+    }
+    var submitBtn = byId("btn-submit-exposition");
+    submitBtn.disabled = true;
+    try {
+      var resp = await apiFetch(sessionBase() + "/ingest/exposition", {
+        method: "POST",
+        headers: { "Content-Type": ct },
+        body: body
+      });
+      setExpositionFeedback(
+        "Ingested " +
+          formatInt(resp.series_ingested) +
+          " series across " +
+          formatInt(resp.metrics_updated) +
+          " metric(s).",
+        false
+      );
+      showToast("Exposition ingested (" + formatInt(resp.series_ingested) + " series)");
+      await refreshAll();
+    } catch (err) {
+      setExpositionFeedback("Exposition ingest failed: " + err.message, true);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  }
+
+  async function copyElementText(elementId, label) {
+    var text = byId(elementId).textContent || "";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied " + label + " to clipboard");
+      } else {
+        showToast("Clipboard unavailable; use Download");
+      }
+    } catch (err) {
+      showToast("Clipboard copy failed: " + err.message);
+    }
+  }
+
   /* Data fetching & polling */
   async function loadSummary() {
     var data = await apiFetch(sessionBase() + "/summary");
@@ -1263,7 +1522,7 @@
       } else if (state.activeTab === "rules") {
         await loadRules();
       } else if (state.activeTab === "output") {
-        await loadAlloyOutput();
+        await refreshOutputSubTab();
       }
     } catch (err) {
       setErrorBanner("Refresh failed: " + err.message);
@@ -1435,8 +1694,20 @@
       if (ev.key === "Escape") {
         closeMetricDrawer();
         closeLabelDrawer();
+        closeExpositionModal();
       }
     });
+
+    /* Paste Exposition modal */
+    byId("btn-open-exposition-modal").addEventListener("click", openExpositionModal);
+    byId("btn-close-exposition-modal").addEventListener("click", closeExpositionModal);
+    byId("btn-cancel-exposition").addEventListener("click", closeExpositionModal);
+    byId("exposition-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("exposition-modal-backdrop")) {
+        closeExpositionModal();
+      }
+    });
+    byId("exposition-form").addEventListener("submit", submitExpositionPayload);
 
     /* Rules workbench forms */
     byId("rule-kind").addEventListener("change", updateRuleFormFields);
@@ -1523,24 +1794,27 @@
       });
     });
 
-    /* Alloy output form */
+    /* Output sub-tabs and copy/refresh controls */
+    document.querySelectorAll(".subtab-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchOutputSubTab(btn.getAttribute("data-output-tab"));
+      });
+    });
     byId("alloy-options-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       loadAlloyOutput();
     });
     byId("alloy-fleet-pipeline").addEventListener("change", loadAlloyOutput);
-    byId("btn-copy-alloy").addEventListener("click", async function () {
-      var text = byId("alloy-output").textContent || "";
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-          showToast("Copied Alloy configuration to clipboard");
-        } else {
-          showToast("Clipboard unavailable; use Download relabel.alloy");
-        }
-      } catch (err) {
-        showToast("Clipboard copy failed: " + err.message);
-      }
+    byId("btn-copy-alloy").addEventListener("click", function () {
+      copyElementText("alloy-output", "Alloy configuration");
+    });
+    byId("btn-refresh-am").addEventListener("click", loadAdaptiveMetricsOutput);
+    byId("btn-copy-am").addEventListener("click", function () {
+      copyElementText("am-output", "Adaptive Metrics JSON");
+    });
+    byId("btn-refresh-summary").addEventListener("click", loadSummaryOutput);
+    byId("btn-copy-summary").addEventListener("click", function () {
+      copyElementText("summary-output", "Markdown summary");
     });
   }
 

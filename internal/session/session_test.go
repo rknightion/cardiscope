@@ -568,6 +568,7 @@ func TestStoreConcurrentOperationsRaceFree(t *testing.T) {
 		defer wg.Done()
 		for range 30 {
 			_ = sess.Predict(now)
+			_, _, _ = sess.AdaptiveMetrics(now)
 			_, _ = sess.Rules()
 		}
 	}()
@@ -581,4 +582,90 @@ func TestStoreConcurrentOperationsRaceFree(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestSessionAdaptiveMetricsCacheAndDPMRecompute(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store := NewStore(StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return t0 },
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	pipe := &pipeline.Pipeline{}
+	ingestAt := func(at time.Time) {
+		batch := &pipeline.Batch{
+			SessionID:  sess.ID,
+			Protocol:   pipeline.ProtocolExposition,
+			ReceivedAt: at,
+			Series: []pipeline.SeriesRecord{
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "req_total"}, {Name: "pod", Value: "p1"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "req_total"}, {Name: "pod", Value: "p2"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+				{
+					Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "steady_gauge"}},
+					Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeGauge},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+			},
+		}
+		if _, err := pipe.ProcessWithRecorder(context.Background(), batch, sess.Catalogue); err != nil {
+			t.Fatalf("record error: %v", err)
+		}
+	}
+
+	// Single exposition scrape -> ProjectedDPM is nil.
+	ingestAt(t0)
+	_, _, _, err := sess.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			Kind:      rules.KindDropMetricLabel,
+			Enabled:   true,
+			Metric:    "req_total",
+			MatchType: rules.MatchExact,
+			Label:     "pod",
+		}},
+	}, t0)
+	if err != nil {
+		t.Fatalf("SetRules failed: %v", err)
+	}
+
+	amRules, report, proj := sess.AdaptiveMetrics(t0)
+	if len(amRules) != 1 || len(report.Items) != 1 {
+		t.Fatalf("unexpected AM output: rules=%+v report=%+v", amRules, report)
+	}
+	if proj.ProjectedSeries != 2 || proj.ProjectedDPM != nil || proj.BillableEquiv != 2.0 {
+		t.Fatalf("single scrape projection = %+v, want series=2 dpm=nil billable=2", proj)
+	}
+
+	// Second exposition scrape for the SAME series (seriesSetGeneration unchanged!)
+	// must recompute DPM in O(metrics) so ProjectedDPM transitions from nil to numeric.
+	t1 := t0.Add(30 * time.Second)
+	ingestAt(t1)
+	_, _, proj2 := sess.AdaptiveMetrics(t1)
+	if proj2.ProjectedSeries != 2 || proj2.ProjectedDPM == nil || *proj2.ProjectedDPM <= 0 {
+		t.Fatalf("second scrape projection = %+v, want non-nil positive ProjectedDPM", proj2)
+	}
+
+	// Purge invalidates AM cache.
+	sess.Purge()
+	amAfterPurge, _, projAfterPurge := sess.AdaptiveMetrics(t1)
+	if len(amAfterPurge) != 0 || projAfterPurge.ProjectedSeries != 0 || projAfterPurge.ProjectedDPM != nil {
+		t.Fatalf("expected empty AM cache after Purge, got rules=%+v proj=%+v", amAfterPurge, projAfterPurge)
+	}
 }
