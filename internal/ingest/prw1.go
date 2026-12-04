@@ -4,6 +4,7 @@ package ingest
 
 import (
 	"errors"
+	"math"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -16,12 +17,20 @@ import (
 // incrementally using protowire, enforcing all structural and size caps before
 // allocating slices.
 func DecodePRW1(data []byte) (DecodeResult, error) {
+	return DecodePRW1WithOptions(data, DecodeOptions{})
+}
+
+// DecodePRW1WithOptions decodes an uncompressed prometheus.WriteRequest
+// protobuf payload with configurable sample payload retention and Go-heap byte
+// budget tracking.
+func DecodePRW1WithOptions(data []byte, opts DecodeOptions) (DecodeResult, error) {
 	batch := &pipeline.Batch{
 		Protocol: pipeline.ProtocolPRW1,
 	}
 	var (
 		res     = DecodeResult{Batch: batch}
 		totals  batchTotals
+		budget  = newBatchBudget(int64(len(data)), opts)
 		tsCount int
 	)
 
@@ -48,7 +57,7 @@ func DecodePRW1(data []byte) (DecodeResult, error) {
 				return DecodeResult{}, errors.New("timeseries limit exceeded")
 			}
 
-			rec, valid, reason, err := decodePRW1TimeSeries(tsRaw, &totals)
+			rec, valid, reason, err := decodePRW1TimeSeries(tsRaw, &totals, opts.RetainSamples, batch, &budget)
 			if err != nil {
 				return DecodeResult{}, err
 			}
@@ -79,6 +88,10 @@ func DecodePRW1(data []byte) (DecodeResult, error) {
 			if err != nil {
 				return DecodeResult{}, err
 			}
+			metaCost := estBytesPerMetadata + int64(len(meta.FamilyName)+len(meta.Help)+len(meta.Unit))
+			if err := budget.charge(metaCost); err != nil {
+				return DecodeResult{}, err
+			}
 			batch.Metadata = append(batch.Metadata, meta)
 
 		default:
@@ -90,10 +103,22 @@ func DecodePRW1(data []byte) (DecodeResult, error) {
 		}
 	}
 
+	res.EstBatchBytes = budget.estBytes
 	return res, nil
 }
 
-func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRecord, bool, string, error) {
+func decodePRW1TimeSeries(
+	tsRaw []byte,
+	totals *batchTotals,
+	retain bool,
+	batch *pipeline.Batch,
+	budget *batchBudget,
+) (pipeline.SeriesRecord, bool, string, error) {
+	snapSamples := len(batch.FloatSamples)
+	snapHistograms := len(batch.Histograms)
+	snapExemplars := len(batch.Exemplars)
+	snapExLabels := len(batch.ExemplarLabels)
+
 	var (
 		rec           pipeline.SeriesRecord
 		labels        []pipeline.LabelPair
@@ -165,6 +190,9 @@ func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRec
 				markInvalid("unsorted_or_duplicate_labels")
 				continue
 			}
+			if err := budget.charge(estBytesPerLabelPair + int64(len(name)+len(val))); err != nil {
+				return pipeline.SeriesRecord{}, false, "", err
+			}
 			prevName = name
 			hasPrevName = true
 			if name == "__name__" {
@@ -191,6 +219,15 @@ func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRec
 			}
 			rec.SampleCount++
 			recordObservation(&rec, ts, valBits == StaleNaNBits)
+			if retain && invalidReason == "" {
+				if err := budget.charge(estBytesPerFloatSample); err != nil {
+					return pipeline.SeriesRecord{}, false, "", err
+				}
+				batch.FloatSamples = append(batch.FloatSamples, pipeline.FloatSample{
+					TimestampMs: ts,
+					Value:       math.Float64frombits(valBits),
+				})
+			}
 
 		case 3: // repeated Exemplar exemplars (field 3 in PRW 1.0)
 			if typ != protowire.BytesType {
@@ -205,8 +242,13 @@ func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRec
 			if totals.exemplars > config.MaxExemplarsPerRequest {
 				return pipeline.SeriesRecord{}, false, "", errors.New("exemplars limit exceeded")
 			}
-			if err := skipSubmessage(eb); err != nil {
+			exInvalid, err := decodePRW1Exemplar(eb, totals, retain && invalidReason == "", batch, budget)
+			if err != nil {
 				return pipeline.SeriesRecord{}, false, "", err
+			}
+			if exInvalid != "" {
+				markInvalid(exInvalid)
+				continue
 			}
 			rec.ExemplarCount++
 
@@ -223,12 +265,22 @@ func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRec
 			if totals.histograms > config.MaxHistogramsPerRequest {
 				return pipeline.SeriesRecord{}, false, "", errors.New("histograms limit exceeded")
 			}
-			sumBits, ts, _, err := decodeHistogram(hb, false)
+			dh, err := decodeHistogram(hb, false, totals, retain && invalidReason == "")
 			if err != nil {
 				return pipeline.SeriesRecord{}, false, "", err
 			}
+			if dh.invalidReason != "" {
+				markInvalid(dh.invalidReason)
+				continue
+			}
 			rec.HistogramCount++
-			recordObservation(&rec, ts, sumBits == StaleNaNBits)
+			recordObservation(&rec, dh.timestamp, dh.sumBits == StaleNaNBits)
+			if retain && invalidReason == "" {
+				if err := budget.charge(dh.estBytes); err != nil {
+					return pipeline.SeriesRecord{}, false, "", err
+				}
+				batch.Histograms = append(batch.Histograms, dh.sample)
+			}
 
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, b)
@@ -243,10 +295,29 @@ func decodePRW1TimeSeries(tsRaw []byte, totals *batchTotals) (pipeline.SeriesRec
 		markInvalid("missing_metric_name")
 	}
 	if invalidReason != "" {
+		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
 		return pipeline.SeriesRecord{}, false, invalidReason, nil
+	}
+	if err := budget.charge(estBytesPerSeriesRecord); err != nil {
+		rollbackBatchPayloads(batch, snapSamples, snapHistograms, snapExemplars, snapExLabels)
+		return pipeline.SeriesRecord{}, false, "", err
 	}
 
 	rec.Labels = labels
+	if retain {
+		if n := len(batch.FloatSamples) - snapSamples; n > 0 {
+			rec.SamplesOff = checkedUint32(snapSamples)
+			rec.SamplesLen = checkedUint32(n)
+		}
+		if n := len(batch.Histograms) - snapHistograms; n > 0 {
+			rec.HistogramsOff = checkedUint32(snapHistograms)
+			rec.HistogramsLen = checkedUint32(n)
+		}
+		if n := len(batch.Exemplars) - snapExemplars; n > 0 {
+			rec.ExemplarsOff = checkedUint32(snapExemplars)
+			rec.ExemplarsLen = checkedUint32(n)
+		}
+	}
 	return rec, true, "", nil
 }
 

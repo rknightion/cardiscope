@@ -16,6 +16,7 @@ import (
 	"github.com/klauspost/compress/snappy"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
@@ -82,24 +83,26 @@ func (s StaticSessionResolver) ResolveIngest(_ *http.Request) (SessionTarget, er
 
 // Options configures a remote-write Handler.
 type Options struct {
-	Readiness *selfobs.Readiness
-	Observer  selfobs.Observer
-	Pipeline  *pipeline.Pipeline
-	Resolver  SessionResolver
-	Limiter   *Limiter
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Readiness     *selfobs.Readiness
+	Observer      selfobs.Observer
+	Pipeline      *pipeline.Pipeline
+	Resolver      SessionResolver
+	Limiter       *Limiter
+	Logger        *slog.Logger
+	Now           func() time.Time
+	RetainSamples bool
 }
 
 // Handler serves POST /api/v1/write for Prometheus Remote-Write 2.0 and 1.0.
 type Handler struct {
-	readiness *selfobs.Readiness
-	observer  selfobs.Observer
-	pipeline  *pipeline.Pipeline
-	resolver  SessionResolver
-	limiter   *Limiter
-	logger    *slog.Logger
-	now       func() time.Time
+	readiness     *selfobs.Readiness
+	observer      selfobs.Observer
+	pipeline      *pipeline.Pipeline
+	resolver      SessionResolver
+	limiter       *Limiter
+	logger        *slog.Logger
+	now           func() time.Time
+	retainSamples bool
 }
 
 // NewHandler constructs a remote-write Handler with safe defaults for any
@@ -134,13 +137,14 @@ func NewHandler(opts Options) *Handler {
 		nowFn = time.Now
 	}
 	return &Handler{
-		readiness: readiness,
-		observer:  observer,
-		pipeline:  pipe,
-		resolver:  resolver,
-		limiter:   limiter,
-		logger:    logger,
-		now:       nowFn,
+		readiness:     readiness,
+		observer:      observer,
+		pipeline:      pipe,
+		resolver:      resolver,
+		limiter:       limiter,
+		logger:        logger,
+		now:           nowFn,
+		retainSamples: opts.RetainSamples,
 	}
 }
 
@@ -227,8 +231,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Step 7 & Step 8: Two-pool byte-weighted ingress admission, Snappy
 	// decompression, and incremental protowire decoding. Pool A is released
-	// immediately after Snappy decode; Pool B is released before Stage 3-5.
-	decodeRes, errStatus, errMsg := h.admitAndDecode(r, target.SessionID, isPRW2, prw2Mode)
+	// immediately after Snappy decode; Pool B is shrunk to EstBatchBytes after
+	// Stage 2 and held through Stage 5.
+	var poolBHeld int64
+	defer func() {
+		if poolBHeld > 0 {
+			h.limiter.PoolB.Release(target.SessionID, poolBHeld)
+		}
+	}()
+
+	decodeRes, errStatus, errMsg := h.admitAndDecode(r, target.SessionID, isPRW2, prw2Mode, &poolBHeld)
 	if errStatus != 0 {
 		if errStatus == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1")
@@ -267,35 +279,63 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	observe(http.StatusNoContent)
 }
 
-func (h *Handler) admitAndDecode(r *http.Request, sessionID string, isPRW2 bool, prw2Mode PRW2Mode) (DecodeResult, int, string) {
-	decoded, poolBHeld, status, msg := h.readAndDecompress(r, sessionID)
+func (h *Handler) admitAndDecode(
+	r *http.Request,
+	sessionID string,
+	isPRW2 bool,
+	prw2Mode PRW2Mode,
+	poolBHeld *int64,
+) (DecodeResult, int, string) {
+	decoded, status, msg := h.readAndDecompress(r, sessionID, poolBHeld)
 	if status != 0 {
 		return DecodeResult{}, status, msg
 	}
-	defer func() {
-		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(sessionID, poolBHeld)
-		}
-	}()
+
+	decodeOpts := DecodeOptions{
+		RetainSamples: h.retainSamples,
+		MaxBatchBytes: config.MaxBatchBytes,
+		ReserveExtra: func(delta int64) error {
+			if err := h.limiter.PoolB.TryAcquire(sessionID, delta); err != nil {
+				return err
+			}
+			*poolBHeld += delta
+			return nil
+		},
+	}
 
 	var (
 		res DecodeResult
 		err error
 	)
 	if isPRW2 {
-		res, err = DecodePRW2(decoded, prw2Mode)
+		res, err = DecodePRW2WithOptions(decoded, prw2Mode, decodeOpts)
 	} else {
-		res, err = DecodePRW1(decoded)
+		res, err = DecodePRW1WithOptions(decoded, decodeOpts)
 	}
 	if err != nil {
-		return DecodeResult{}, http.StatusBadRequest, fmt.Sprintf("invalid request: %s\n", err.Error())
+		switch {
+		case errors.Is(err, ErrBatchTooLarge):
+			return DecodeResult{}, http.StatusRequestEntityTooLarge, "decoded batch too large\n"
+		case errors.Is(err, limit.ErrPoolExhausted), errors.Is(err, limit.ErrPoolLimitExceeded):
+			return DecodeResult{}, http.StatusTooManyRequests, "too many requests\n"
+		default:
+			return DecodeResult{}, http.StatusBadRequest, fmt.Sprintf("invalid request: %s\n", err.Error())
+		}
+	}
+
+	// decoded is no longer referenced once Stage 2 finishes; shrink Pool B down
+	// to the estimated Go-heap footprint retained on Batch while Stage 3-5 run.
+	targetHeld := max(res.EstBatchBytes, 0)
+	if targetHeld < *poolBHeld {
+		h.limiter.PoolB.ReleasePartial(sessionID, *poolBHeld-targetHeld)
+		*poolBHeld = targetHeld
 	}
 	return res, 0, ""
 }
 
-func (h *Handler) readAndDecompress(r *http.Request, sessionID string) ([]byte, int64, int, string) {
+func (h *Handler) readAndDecompress(r *http.Request, sessionID string, poolBHeld *int64) ([]byte, int, string) {
 	if r.ContentLength > config.MaxRequestBytes {
-		return nil, 0, http.StatusRequestEntityTooLarge, "request body too large\n"
+		return nil, http.StatusRequestEntityTooLarge, "request body too large\n"
 	}
 
 	var poolAHeld int64
@@ -307,34 +347,30 @@ func (h *Handler) readAndDecompress(r *http.Request, sessionID string) ([]byte, 
 
 	compressed, readStatus, readMsg := h.readCompressedBody(r, sessionID, &poolAHeld)
 	if readStatus != 0 {
-		return nil, 0, readStatus, readMsg
+		return nil, readStatus, readMsg
 	}
 
 	decodedLen, err := snappy.DecodedLen(compressed)
 	if err != nil {
-		return nil, 0, http.StatusBadRequest, "invalid snappy payload\n"
+		return nil, http.StatusBadRequest, "invalid snappy payload\n"
 	}
 	if decodedLen < 0 || decodedLen > config.MaxDecodedBytes {
-		return nil, 0, http.StatusRequestEntityTooLarge, "decoded payload too large\n"
+		return nil, http.StatusRequestEntityTooLarge, "decoded payload too large\n"
 	}
 
-	var poolBHeld int64
 	if decodedLen > 0 {
 		if acqErr := h.limiter.PoolB.Acquire(r.Context(), sessionID, int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
-			return nil, 0, http.StatusTooManyRequests, "too many requests\n"
+			return nil, http.StatusTooManyRequests, "too many requests\n"
 		}
-		poolBHeld = int64(decodedLen)
+		*poolBHeld = int64(decodedLen)
 	}
 
 	decodedBuf := make([]byte, decodedLen)
 	decoded, err := snappy.Decode(decodedBuf, compressed)
 	if err != nil {
-		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(sessionID, poolBHeld)
-		}
-		return nil, 0, http.StatusBadRequest, "corrupt snappy payload\n"
+		return nil, http.StatusBadRequest, "corrupt snappy payload\n"
 	}
-	return decoded, poolBHeld, 0, ""
+	return decoded, 0, ""
 }
 
 func (h *Handler) readCompressedBody(r *http.Request, sessionID string, poolAHeld *int64) ([]byte, int, string) {

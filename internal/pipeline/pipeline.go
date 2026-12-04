@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/prometheus/prometheus/model/histogram"
 )
 
 // Protocol identifies the ingest wire format that produced a Batch.
@@ -87,8 +89,34 @@ type MetricMetadata struct {
 	Unit       string // UTF-8-safely truncated to 128 bytes
 }
 
-// SeriesRecord carries compact v1 summary fields (no per-sample slice allocation).
-// A v2 forwarding implementation extends this struct with optional raw sample/histogram slices.
+// FloatSample holds a single retained float observation from Stage 2.
+// Populated only when DecodeOptions.RetainSamples is true.
+type FloatSample struct {
+	TimestampMs      int64
+	StartTimestampMs int64 // 0 when unset (PRW 1.0 / exposition / PRW 2.0 omitted)
+	Value            float64
+}
+
+// HistogramSample holds a single retained native histogram observation from Stage 2.
+// Exactly one of Int or Float is non-nil.
+type HistogramSample struct {
+	TimestampMs      int64
+	StartTimestampMs int64
+	Int              *histogram.Histogram      // non-nil for integer native histograms
+	Float            *histogram.FloatHistogram // non-nil for float native histograms
+}
+
+// Exemplar holds a single retained exemplar observation whose labels live in
+// Batch.ExemplarLabels[LabelsOff : LabelsOff+LabelsLen].
+type Exemplar struct {
+	TimestampMs int64
+	Value       float64
+	LabelsOff   uint32 // offset and length into Batch.ExemplarLabels
+	LabelsLen   uint32
+}
+
+// SeriesRecord carries compact summary fields plus payload references populated
+// only when DecodeOptions.RetainSamples is true.
 type SeriesRecord struct {
 	Labels                  []LabelPair
 	Metadata                *MetricMetadata // non-nil for PRW 2.0 per-series metadata
@@ -102,6 +130,10 @@ type SeriesRecord struct {
 	LastIsStale             bool   // true if final observation in this batch is StaleNaN
 	OutOfOrderCount         uint32 // intra-batch out-of-order observations
 	DuplicateTimestampCount uint32 // intra-batch duplicate-timestamp observations
+	// Payload slice references into Batch (all zero when RetainSamples == false):
+	SamplesOff, SamplesLen       uint32
+	HistogramsOff, HistogramsLen uint32
+	ExemplarsOff, ExemplarsLen   uint32
 }
 
 // Batch is immutable after Stage 2 (Decoder) produces it.
@@ -111,6 +143,11 @@ type Batch struct {
 	ReceivedAt time.Time // server wall-clock ingest timestamp
 	Series     []SeriesRecord
 	Metadata   []MetricMetadata // PRW 1.0 WriteRequest.metadata and exposition # TYPE/# HELP/# UNIT
+	// Retained sample payloads (nil when history is disabled):
+	FloatSamples   []FloatSample
+	Histograms     []HistogramSample
+	Exemplars      []Exemplar
+	ExemplarLabels []LabelPair
 }
 
 // EvalMode controls whether Stage 3 acts as a pass-through preview or enforces rules.
@@ -151,10 +188,11 @@ type ForwardResult struct {
 // RecordResult reports the counts recorded by Stage 5 for PRW 2.0 Written headers
 // and self-observability counters.
 type RecordResult struct {
-	SamplesRecorded    uint64
-	HistogramsRecorded uint64
-	ExemplarsRecorded  uint64
-	SeriesOverflowed   uint64
+	SamplesRecorded                  uint64
+	HistogramsRecorded               uint64
+	ExemplarsRecorded                uint64
+	SeriesOverflowed                 uint64
+	HistorySamplesDroppedOutOfWindow uint64
 }
 
 // Evaluator is Stage 3 of the ingest pipeline.

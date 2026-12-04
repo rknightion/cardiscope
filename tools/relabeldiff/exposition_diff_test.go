@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -223,4 +224,158 @@ func TestExpositionParityAgainstUpstreamExpfmt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExpositionOpenMetricsExemplarsAndProm004Parity(t *testing.T) {
+	receivedAt := time.Date(2026, 12, 3, 22, 0, 0, 0, time.UTC)
+
+	t.Run("openmetrics 1.0.0 exemplars match upstream expfmt", func(t *testing.T) {
+		payload := strings.Join([]string{
+			`# TYPE app_events counter`,
+			`# HELP app_events Processed events`,
+			`# UNIT app_events events`,
+			`app_events_total{env="prod"} 99 1700000000.250 # {trace_id="t1",span_id="s1"} 1.5 1700000000.500`,
+			`app_events_total{env="dev"} 12 # {trace_id="t2"} 2.25`,
+			`# TYPE req_dur histogram`,
+			`req_dur_bucket{le="0.5"} 3 # {trace_id="h1"} 0.25 1700000001.125`,
+			`req_dur_bucket{le="+Inf"} 5`,
+			`req_dur_sum 1.75`,
+			`req_dur_count 5`,
+			`# EOF`,
+		}, "\n") + "\n"
+
+		// Upstream expfmt parse.
+		dec := expfmt.NewDecoder(strings.NewReader(payload), expfmt.FmtOpenMetrics_1_0_0)
+		var fams []*dto.MetricFamily
+		for {
+			var mf dto.MetricFamily
+			err := dec.Decode(&mf)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("upstream expfmt Decode: %v", err)
+			}
+			fams = append(fams, &mf)
+		}
+
+		type wantEx struct {
+			labels []pipeline.LabelPair
+			val    float64
+			tsMs   int64
+		}
+		var wantExemplars []wantEx
+		extractDTOEx := func(ex *dto.Exemplar) {
+			if ex == nil {
+				return
+			}
+			pairs := make([]pipeline.LabelPair, 0, len(ex.GetLabel()))
+			for _, lp := range ex.GetLabel() {
+				pairs = append(pairs, pipeline.LabelPair{Name: lp.GetName(), Value: lp.GetValue()})
+			}
+			slices.SortFunc(pairs, func(a, b pipeline.LabelPair) int {
+				return cmp.Compare(a.Name, b.Name)
+			})
+			tsMs := receivedAt.UnixMilli()
+			if ex.Timestamp != nil {
+				tsMs = ex.Timestamp.AsTime().UnixMilli()
+			}
+			wantExemplars = append(wantExemplars, wantEx{
+				labels: pairs,
+				val:    ex.GetValue(),
+				tsMs:   tsMs,
+			})
+		}
+		for _, mf := range fams {
+			for _, m := range mf.GetMetric() {
+				if m.Counter != nil {
+					extractDTOEx(m.Counter.Exemplar)
+				}
+				if m.Histogram != nil {
+					for _, b := range m.Histogram.Bucket {
+						extractDTOEx(b.Exemplar)
+					}
+				}
+			}
+		}
+
+		batch, estBytes, err := ingest.ParseExpositionWithOptions(
+			[]byte(payload),
+			"application/openmetrics-text; version=1.0.0; charset=utf-8",
+			receivedAt,
+			ingest.DecodeOptions{RetainSamples: true},
+		)
+		if err != nil {
+			t.Fatalf("ParseExpositionWithOptions: %v", err)
+		}
+		if estBytes <= 0 {
+			t.Fatalf("estBytes = %d, want > 0", estBytes)
+		}
+		if len(batch.Exemplars) != len(wantExemplars) {
+			t.Fatalf("got %d exemplars, want %d", len(batch.Exemplars), len(wantExemplars))
+		}
+		for i, want := range wantExemplars {
+			got := batch.Exemplars[i]
+			if got.TimestampMs != want.tsMs {
+				t.Fatalf("exemplar[%d].TimestampMs = %d, want %d", i, got.TimestampMs, want.tsMs)
+			}
+			if math.Float64bits(got.Value) != math.Float64bits(want.val) {
+				t.Fatalf("exemplar[%d].Value = %v, want %v", i, got.Value, want.val)
+			}
+			gotLabels := batch.ExemplarLabels[got.LabelsOff : got.LabelsOff+got.LabelsLen]
+			if !slices.Equal(gotLabels, want.labels) {
+				t.Fatalf("exemplar[%d].Labels = %+v, want %+v", i, gotLabels, want.labels)
+			}
+		}
+
+		// Verify RetainSamples=false allocates nil payload slices while keeping ExemplarCount accurate.
+		batchNoRetain, _, err := ingest.ParseExpositionWithOptions(
+			[]byte(payload),
+			"application/openmetrics-text; version=1.0.0; charset=utf-8",
+			receivedAt,
+			ingest.DecodeOptions{RetainSamples: false},
+		)
+		if err != nil {
+			t.Fatalf("ParseExpositionWithOptions(RetainSamples=false): %v", err)
+		}
+		if batchNoRetain.FloatSamples != nil || batchNoRetain.Exemplars != nil || batchNoRetain.ExemplarLabels != nil {
+			t.Fatalf("expected nil payload slices when RetainSamples=false")
+		}
+		var exCount uint32
+		for _, s := range batchNoRetain.Series {
+			exCount += s.ExemplarCount
+		}
+		if int(exCount) != len(wantExemplars) {
+			t.Fatalf("total ExemplarCount = %d, want %d", exCount, len(wantExemplars))
+		}
+	})
+
+	t.Run("prometheus 0.0.4 trailing # rejected by both upstream expfmt and cardiscope", func(t *testing.T) {
+		payloads := []string{
+			"http_requests_total{method=\"GET\"} 42 1700000000000 # {trace_id=\"t1\"} 1.0\n",
+			"http_requests_total{method=\"GET\"} 42 # {trace_id=\"t1\"} 1.0\n",
+			"http_requests_total 42 # trailing comment\n",
+		}
+		for _, p := range payloads {
+			dec := expfmt.NewDecoder(strings.NewReader(p), expfmt.FmtText)
+			var upErr error
+			for {
+				var mf dto.MetricFamily
+				err := dec.Decode(&mf)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					upErr = err
+					break
+				}
+			}
+			if upErr == nil {
+				t.Fatalf("expected upstream expfmt FmtText to reject %q", p)
+			}
+			if _, _, err := ingest.ParseExpositionWithOptions([]byte(p), "text/plain; version=0.0.4; charset=utf-8", receivedAt, ingest.DecodeOptions{RetainSamples: true}); err == nil {
+				t.Fatalf("expected ParseExpositionWithOptions to reject Prometheus 0.0.4 trailing # in %q", p)
+			}
+		}
+	})
 }
