@@ -8,13 +8,14 @@
 <link rel="stylesheet" href="/assets/app.css?v={{.AssetHash}}">
 <script src="/assets/app.js?v={{.AssetHash}}" defer></script>
 </head>
-<body data-listen-addr="{{.ListenAddr}}">
+<body data-page="workbench" data-listen-addr="{{.ListenAddr}}">
 <header class="topbar">
   <div class="brand">
     <h1>cardiscope</h1>
     <span class="meta">{{.Version}}</span>
     <span class="meta">{{.ListenAddr}}</span>
     <span class="session-pill" id="session-badge">session: default</span>
+    <select class="session-select" id="session-selector" aria-label="Active session" hidden></select>
   </div>
   <div class="topbar-controls">
     <form class="dpm-form" id="included-dpm-form">
@@ -26,6 +27,7 @@
     <button class="btn" id="btn-poll-toggle" type="button">Pause</button>
     <button class="btn" id="btn-refresh" type="button">Refresh</button>
     <button class="btn btn-danger" id="btn-purge" type="button">Purge</button>
+    <button class="btn" id="btn-logout" type="button" hidden>Log out</button>
     <button class="btn" id="theme-toggle" type="button">Theme</button>
   </div>
 </header>
@@ -396,10 +398,55 @@
     </div>
   </section>
 
-  <!-- M7 seam: Sessions view -->
+  <!-- View 6: Sessions Management -->
   <section id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
     <div class="panel">
-      <p class="meta">Multi-session management is enabled when authentication is configured (M7).</p>
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <span class="meta" id="sessions-count-label">0 sessions</span>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="btn-refresh-sessions" type="button">Refresh sessions</button>
+        </div>
+      </div>
+
+      <form class="panel" id="create-session-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="create-session-id">Session ID</label>
+            <input class="mono" id="create-session-id" type="text" required placeholder="team-alpha-net">
+          </div>
+          <div class="field">
+            <label for="create-session-ttl">TTL seconds (900-86400)</label>
+            <input class="mono" id="create-session-ttl" type="number" min="900" max="86400" step="60" value="14400">
+          </div>
+          <div class="field">
+            <label for="create-session-dpm">Included DPM (0.01-1000)</label>
+            <input class="mono" id="create-session-dpm" type="number" min="0.01" max="1000" step="0.01" value="1.0">
+          </div>
+        </div>
+        <ul class="error-list" id="sessions-errors" hidden></ul>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="btn-create-session" type="submit">Create session</button>
+        </div>
+      </form>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Session ID</th>
+              <th class="col-num">Captured series</th>
+              <th class="col-num">Metrics</th>
+              <th class="col-num">Included DPM</th>
+              <th>Created</th>
+              <th>Expires</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </section>
 </main>
@@ -466,6 +513,48 @@
         </div>
       </div>
     </form>
+  </section>
+</div>
+
+<!-- One-Time Session Tokens Modal -->
+<div class="modal-backdrop" id="session-tokens-modal-backdrop" hidden>
+  <section class="modal" id="session-tokens-modal" role="dialog" aria-modal="true" aria-labelledby="session-tokens-modal-title">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="session-tokens-modal-title">Session Created</h2>
+        <span class="meta" id="created-session-id"></span>
+      </div>
+      <button class="btn" id="btn-close-session-tokens-modal" type="button">Close</button>
+    </div>
+
+    <div class="banner banner-warn" role="status">
+      <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> ONCE ONLY</span>
+      <span>Copy these tokens now. They are stored only as SHA-256 digests and cannot be shown again.</span>
+    </div>
+
+    <div class="token-block">
+      <div class="toolbar">
+        <span class="stat-label">Ingest token (write-only for Alloy / exposition)</span>
+        <button class="btn btn-sm btn-primary" id="btn-copy-ingest-token" type="button">Copy</button>
+      </div>
+      <pre class="code-block token-value" id="created-ingest-token"></pre>
+    </div>
+
+    <div class="token-block" id="created-session-token-row" hidden>
+      <div class="toolbar">
+        <span class="stat-label">Session access token (team workbench login)</span>
+        <button class="btn btn-sm btn-primary" id="btn-copy-session-token" type="button">Copy</button>
+      </div>
+      <pre class="code-block token-value" id="created-session-token"></pre>
+    </div>
+
+    <div class="token-block">
+      <div class="toolbar">
+        <span class="stat-label">Alloy prometheus.remote_write snippet</span>
+        <button class="btn btn-sm" id="btn-copy-created-alloy" type="button">Copy snippet</button>
+      </div>
+      <pre class="code-block" id="created-alloy-snippet"></pre>
+    </div>
   </section>
 </div>
 

@@ -5,6 +5,8 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/web"
@@ -832,4 +835,491 @@ func TestAMCacheDoesNotPoisonOnConcurrentMetadataBackfill(t *testing.T) {
 			t.Fatalf("call 2 after mid-eval gen change served stale cache: am=%+v rep=%+v proj=%+v", am2, rep2, proj2)
 		}
 	})
+}
+
+func testAdminToken() string {
+	return strings.Repeat("k", config.MinAdminTokenBytes)
+}
+
+func newAuthTestStore(t *testing.T, nowFn func() time.Time, mutate func(*config.Config)) *Store {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.AdminToken = testAdminToken()
+	cfg.ResolvedAdminToken = cfg.AdminToken
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	s := NewStore(StoreOptions{
+		Config: cfg,
+		Now:    nowFn,
+	})
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestMultiSessionCRUDTTLExpiryAndFloorRelease(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// Auth-enabled store starts with zero sessions (no default session).
+	store := newAuthTestStore(t, nowFn, func(cfg *config.Config) {
+		cfg.MaxSessions = 2
+		cfg.DefaultSessionTTL = 2 * time.Hour
+	})
+	if store.ActiveSessions() != 0 || len(store.List()) != 0 {
+		t.Fatalf("auth-enabled store should start empty, got active=%d list=%d", store.ActiveSessions(), len(store.List()))
+	}
+	if _, ok := store.Get(config.DefaultSessionID); ok {
+		t.Fatal("default session must not exist when auth is enabled")
+	}
+
+	// Validation errors: invalid IDs, reserved "default", out-of-range TTL, invalid included_dpm.
+	badIDs := []string{"", "Default", "TEAM-A", "-leading", "_leading", "has space", "has/slash", "default", strings.Repeat("a", 64)}
+	for _, id := range badIDs {
+		_, err := store.Create(CreateSessionParams{ID: id})
+		var valErr *ValidationError
+		if !errors.As(err, &valErr) {
+			t.Errorf("Create(id=%q) err = %v, want *ValidationError", id, err)
+		}
+	}
+	for _, ttl := range []time.Duration{14 * time.Minute, 25 * time.Hour} {
+		ttlCopy := ttl
+		_, err := store.Create(CreateSessionParams{ID: "valid-id", TTL: &ttlCopy})
+		var valErr *ValidationError
+		if !errors.As(err, &valErr) {
+			t.Errorf("Create(ttl=%v) err = %v, want *ValidationError", ttl, err)
+		}
+	}
+	badDPM := 0.001
+	if _, err := store.Create(CreateSessionParams{ID: "valid-id", IncludedDPM: &badDPM}); err == nil {
+		t.Error("Create(bad included_dpm) succeeded, want error")
+	}
+
+	// Create two sessions up to MaxSessions=2.
+	ttl1 := time.Hour
+	dpm1 := 2.5
+	c1, err := store.Create(CreateSessionParams{ID: "team-alpha", TTL: &ttl1, IncludedDPM: &dpm1})
+	if err != nil {
+		t.Fatalf("Create(team-alpha) error = %v", err)
+	}
+	if c1.IngestToken == "" || c1.SessionToken == "" || c1.IngestToken == c1.SessionToken {
+		t.Fatalf("expected distinct non-empty ingest and session tokens")
+	}
+	if c1.Session.ExpiresAt == nil || !c1.Session.ExpiresAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("ExpiresAt = %v, want %v", c1.Session.ExpiresAt, now.Add(time.Hour))
+	}
+	if c1.Session.IncludedDPM() != 2.5 {
+		t.Errorf("IncludedDPM = %v, want 2.5", c1.Session.IncludedDPM())
+	}
+
+	// Duplicate ID -> ErrSessionExists.
+	if _, err := store.Create(CreateSessionParams{ID: "team-alpha"}); !errors.Is(err, ErrSessionExists) {
+		t.Errorf("duplicate Create error = %v, want ErrSessionExists", err)
+	}
+
+	c2, err := store.Create(CreateSessionParams{ID: "team-beta"})
+	if err != nil {
+		t.Fatalf("Create(team-beta) error = %v", err)
+	}
+	if c2.Session.ExpiresAt == nil || !c2.Session.ExpiresAt.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("default TTL ExpiresAt = %v, want %v", c2.Session.ExpiresAt, now.Add(2*time.Hour))
+	}
+
+	// Third session exceeds MaxSessions=2 -> ErrSessionLimitExceeded.
+	if _, err := store.Create(CreateSessionParams{ID: "team-gamma"}); !errors.Is(err, ErrSessionLimitExceeded) {
+		t.Errorf("over-cap Create error = %v, want ErrSessionLimitExceeded", err)
+	}
+
+	// Dynamic floors are reserved in GlobalBudget.
+	statsOpen := store.BudgetStats()
+	if statsOpen.SeriesReserved == 0 || statsOpen.StringBytesReserved == 0 {
+		t.Fatalf("expected positive floor reservations, got %+v", statsOpen)
+	}
+	if store.ActiveSessions() != 2 {
+		t.Errorf("ActiveSessions = %d, want 2", store.ActiveSessions())
+	}
+
+	// Delete team-beta -> returns its reserved floors and deletes session.
+	if err := store.Delete("team-beta"); err != nil {
+		t.Fatalf("Delete(team-beta) error = %v", err)
+	}
+	if err := store.Delete("team-beta"); !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("second Delete(team-beta) error = %v, want ErrSessionNotFound", err)
+	}
+	if store.ActiveSessions() != 1 {
+		t.Errorf("ActiveSessions after delete = %d, want 1", store.ActiveSessions())
+	}
+
+	// Advance clock past team-alpha's fixed 1h TTL -> immediate expiry before sweep,
+	// and Sweep releases remaining floors to 0.
+	now = now.Add(time.Hour)
+	if _, ok := store.Get("team-alpha"); ok {
+		t.Error("expired team-alpha still returned by Get")
+	}
+	store.Sweep(now)
+	statsAfter := store.BudgetStats()
+	if statsAfter.SeriesReserved != 0 || statsAfter.SeriesUsed != 0 || statsAfter.StringBytesReserved != 0 {
+		t.Errorf("BudgetStats after expiry not zeroed: %+v", statsAfter)
+	}
+	if store.ActiveSessions() != 0 {
+		t.Errorf("ActiveSessions after expiry = %d, want 0", store.ActiveSessions())
+	}
+
+	// Loopback default session cannot be deleted (ErrCannotDeleteDefault),
+	// and named sessions created in loopback mode mint IngestToken but omit SessionToken.
+	loopStore := NewStore(StoreOptions{Config: config.Defaults(), Now: nowFn})
+	defer loopStore.Close()
+	if err := loopStore.Delete(config.DefaultSessionID); !errors.Is(err, ErrCannotDeleteDefault) {
+		t.Errorf("Delete(default) in loopback error = %v, want ErrCannotDeleteDefault", err)
+	}
+	loopNamed, err := loopStore.Create(CreateSessionParams{ID: "local-team"})
+	if err != nil {
+		t.Fatalf("Create(local-team) in loopback error = %v", err)
+	}
+	if loopNamed.IngestToken == "" || loopNamed.SessionToken != "" {
+		t.Errorf("loopback named tokens: ingest=%q session=%q, want non-empty/empty", loopNamed.IngestToken, loopNamed.SessionToken)
+	}
+}
+
+func TestThreeScopeAuthCookieRevocationAndSlugReuse(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	store := newAuthTestStore(t, nowFn, func(cfg *config.Config) {
+		cfg.CookieSecure = true
+	})
+
+	ttl2h := 2 * time.Hour
+	ttl12h := 12 * time.Hour
+	alpha, err := store.Create(CreateSessionParams{ID: "team-alpha", TTL: &ttl2h})
+	if err != nil {
+		t.Fatalf("Create alpha: %v", err)
+	}
+	beta, err := store.Create(CreateSessionParams{ID: "team-beta", TTL: &ttl12h})
+	if err != nil {
+		t.Fatalf("Create beta: %v", err)
+	}
+
+	// 1. Login rejects ingest_token and invalid token.
+	if _, _, err := store.Login(alpha.IngestToken); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("Login(ingest_token) error = %v, want ErrInvalidCredentials", err)
+	}
+	if _, _, err := store.Login("wrong-token"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("Login(wrong) error = %v, want ErrInvalidCredentials", err)
+	}
+
+	// 2. Admin login cookie attributes: HttpOnly, SameSite=Strict, Secure (per -cookie-secure), 8h TTL.
+	adminP, adminCookie, err := store.Login(testAdminToken())
+	if err != nil {
+		t.Fatalf("Login(admin) error = %v", err)
+	}
+	if adminP.Scope != ScopeAdmin || adminCookie.Name != CookieName || !adminCookie.HttpOnly ||
+		adminCookie.SameSite != http.SameSiteStrictMode || !adminCookie.Secure || adminCookie.Path != "/" {
+		t.Fatalf("unexpected admin login result: principal=%+v cookie=%+v", adminP, adminCookie)
+	}
+	if !adminCookie.Expires.Equal(now.Add(config.AdminCookieTTL)) {
+		t.Errorf("admin cookie Expires = %v, want %v", adminCookie.Expires, now.Add(config.AdminCookieTTL))
+	}
+
+	// 3. Session Access cookie TTL = min(8h, session.ExpiresAt - now).
+	alphaP, alphaCookie, err := store.Login(alpha.SessionToken)
+	if err != nil {
+		t.Fatalf("Login(alpha session_token) error = %v", err)
+	}
+	if alphaP.Scope != ScopeSession || alphaP.SessionID != "team-alpha" || alphaP.SessionUID != alpha.Session.UID {
+		t.Fatalf("unexpected alpha principal: %+v", alphaP)
+	}
+	if !alphaCookie.Expires.Equal(now.Add(2 * time.Hour)) {
+		t.Errorf("2h session cookie Expires = %v, want +2h", alphaCookie.Expires)
+	}
+
+	_, betaCookie, err := store.Login(beta.SessionToken)
+	if err != nil {
+		t.Fatalf("Login(beta session_token) error = %v", err)
+	}
+	if !betaCookie.Expires.Equal(now.Add(config.AdminCookieTTL)) {
+		t.Errorf("12h session cookie Expires = %v, want capped at +8h", betaCookie.Expires)
+	}
+
+	// 4. IsUIAuthenticated accepts Admin and Session Access cookies/Bearers, rejects Ingest and Basic.
+	reqAlphaCookie := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqAlphaCookie.AddCookie(alphaCookie)
+	if !store.IsUIAuthenticated(reqAlphaCookie) {
+		t.Error("expected alpha session cookie to authenticate UI")
+	}
+
+	reqIngestBearer := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqIngestBearer.Header.Set("Authorization", "Bearer "+alpha.IngestToken)
+	if store.IsUIAuthenticated(reqIngestBearer) {
+		t.Error("ingest_token must not authenticate UI")
+	}
+
+	// Explicit invalid Authorization header must NOT fall back to ambient valid Admin cookie.
+	reqConflict := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
+	reqConflict.AddCookie(adminCookie)
+	reqConflict.Header.Set("Authorization", "Bearer invalid-override")
+	if _, ok := store.AuthenticateRequest(reqConflict); ok {
+		t.Error("invalid Bearer header fell back to ambient Admin cookie")
+	}
+
+	// 5. Deleting team-alpha and recreating same slug immediately revokes old sessionUID-bound cookie.
+	if err := store.Delete("team-alpha"); err != nil {
+		t.Fatalf("Delete(team-alpha) error = %v", err)
+	}
+	if _, ok := store.AuthenticateRequest(reqAlphaCookie); ok {
+		t.Error("alpha cookie remained valid after session delete")
+	}
+	recreated, err := store.Create(CreateSessionParams{ID: "team-alpha", TTL: &ttl2h})
+	if err != nil {
+		t.Fatalf("recreate team-alpha: %v", err)
+	}
+	if recreated.Session.UID == alpha.Session.UID {
+		t.Fatal("recreated session reused previous UID")
+	}
+	if _, ok := store.AuthenticateRequest(reqAlphaCookie); ok {
+		t.Error("old alpha cookie accepted after slug recreation")
+	}
+
+	// 6. Session expiry revokes cookie immediately before background sweep.
+	_, recCookie, err := store.Login(recreated.SessionToken)
+	if err != nil {
+		t.Fatalf("Login(recreated): %v", err)
+	}
+	reqRec := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqRec.AddCookie(recCookie)
+	if _, ok := store.AuthenticateRequest(reqRec); !ok {
+		t.Fatal("fresh recreated cookie should authenticate")
+	}
+	now = now.Add(2 * time.Hour)
+	if _, ok := store.AuthenticateRequest(reqRec); ok {
+		t.Error("expired session cookie still authenticated")
+	}
+
+	// 7. Logout deletes cookie and emits Max-Age=0 clearing Set-Cookie header.
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqLogout.AddCookie(adminCookie)
+	cleared := store.Logout(reqLogout)
+	if !strings.Contains(cleared.String(), "Max-Age=0") || !cleared.HttpOnly || !cleared.Secure {
+		t.Errorf("cleared cookie header = %q, want Max-Age=0, HttpOnly, Secure", cleared.String())
+	}
+	reqAfterLogout := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqAfterLogout.AddCookie(adminCookie)
+	if _, ok := store.AuthenticateRequest(reqAfterLogout); ok {
+		t.Error("admin cookie remained valid after logout")
+	}
+}
+
+func TestCookieStoreReservedAdminSlots(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store := newAuthTestStore(t, func() time.Time { return now }, nil)
+
+	team, err := store.Create(CreateSessionParams{ID: "team-churn"})
+	if err != nil {
+		t.Fatalf("Create team-churn: %v", err)
+	}
+
+	// Log in 64 Admins first.
+	adminCookies := make([]*http.Cookie, 0, config.ReservedAdminCookies)
+	for i := range config.ReservedAdminCookies {
+		_, c, err := store.Login(testAdminToken())
+		if err != nil {
+			t.Fatalf("admin login %d: %v", i, err)
+		}
+		adminCookies = append(adminCookies, c)
+	}
+
+	// Flood with 1,100 Session Access logins (> MaxAuthCookies=1024).
+	const totalSessionLogins = config.MaxAuthCookies + 76
+	sessCookies := make([]*http.Cookie, 0, totalSessionLogins)
+	for i := range totalSessionLogins {
+		_, c, err := store.Login(team.SessionToken)
+		if err != nil {
+			t.Fatalf("session login %d: %v", i, err)
+		}
+		sessCookies = append(sessCookies, c)
+	}
+
+	// All 64 Admin cookies MUST survive team login churn.
+	for i, c := range adminCookies {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.AddCookie(c)
+		p, ok := store.AuthenticateRequest(req)
+		if !ok || p.Scope != ScopeAdmin {
+			t.Fatalf("reserved admin cookie %d evicted by session churn", i)
+		}
+	}
+
+	// Earliest Session Access cookies were evicted, latest 960 remain valid.
+	maxSessionSlots := config.MaxAuthCookies - config.ReservedAdminCookies
+	evictedCount := totalSessionLogins - maxSessionSlots
+	for i := range evictedCount {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.AddCookie(sessCookies[i])
+		if _, ok := store.AuthenticateRequest(req); ok {
+			t.Fatalf("expected oldest session cookie %d to be evicted", i)
+		}
+	}
+	for i := evictedCount; i < totalSessionLogins; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.AddCookie(sessCookies[i])
+		p, ok := store.AuthenticateRequest(req)
+		if !ok || p.Scope != ScopeSession {
+			t.Fatalf("expected recent session cookie %d to remain valid", i)
+		}
+	}
+}
+
+func TestResolveIngestBasicAuthAndDecoupledRateLimiters(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	store := newAuthTestStore(t, nowFn, nil)
+
+	alpha, err := store.Create(CreateSessionParams{ID: "team-alpha"})
+	if err != nil {
+		t.Fatalf("Create alpha: %v", err)
+	}
+	beta, err := store.Create(CreateSessionParams{ID: "team-beta"})
+	if err != nil {
+		t.Fatalf("Create beta: %v", err)
+	}
+
+	// 1. Cross-session & wrong-scope Basic Auth credentials rejected.
+	badCreds := []struct {
+		name string
+		user string
+		pass string
+	}{
+		{"wrong password", "team-alpha", "wrong-secret"},
+		{"cross-session ingest token", "team-alpha", beta.IngestToken},
+		{"session access token on /write", "team-alpha", alpha.SessionToken},
+		{"admin token on /write", "team-alpha", testAdminToken()},
+		{"unknown session", "team-unknown", alpha.IngestToken},
+	}
+	for _, tc := range badCreds {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+		req.SetBasicAuth(tc.user, tc.pass)
+		if _, err := store.ResolveIngest(req); !errors.Is(err, ingest.ErrUnauthorized) {
+			t.Errorf("%s: ResolveIngest err = %v, want ErrUnauthorized", tc.name, err)
+		}
+	}
+
+	// 2. Exhaust the write-auth-fail limiter (burst=40; 5 already consumed above -> 35 more 401s, then 429).
+	for i := len(badCreds); i < config.WriteAuthFailRateBurst; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+		req.SetBasicAuth("team-alpha", "bad")
+		if _, err := store.ResolveIngest(req); !errors.Is(err, ingest.ErrUnauthorized) {
+			t.Fatalf("bad auth #%d err = %v, want ErrUnauthorized", i+1, err)
+		}
+	}
+	req41 := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	req41.SetBasicAuth("team-alpha", "bad")
+	if _, err := store.ResolveIngest(req41); !errors.Is(err, ingest.ErrRateLimited) {
+		t.Fatalf("41st failed write auth err = %v, want ErrRateLimited", err)
+	}
+
+	// Decoupled: exhausting write-auth-fail MUST NOT block valid writes or UI login!
+	reqValid := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	reqValid.SetBasicAuth("team-alpha", alpha.IngestToken)
+	target, err := store.ResolveIngest(reqValid)
+	if err != nil || target.SessionID != "team-alpha" {
+		t.Fatalf("valid write blocked by write-auth-fail exhaustion: target=%+v err=%v", target, err)
+	}
+	if !store.AllowLogin() {
+		t.Fatal("login limiter was coupled to write-auth-fail limiter")
+	}
+
+	// 3. Exhaust global login limiter (burst=40; 1 consumed above -> 39 more allowed, then false).
+	for i := 1; i < config.LoginRateBurst; i++ {
+		if !store.AllowLogin() {
+			t.Fatalf("login #%d unexpectedly rate-limited", i+1)
+		}
+	}
+	if store.AllowLogin() {
+		t.Fatal("41st login burst unexpectedly allowed")
+	}
+	// Advancing clock by 100ms refills 2 login tokens (20 req/s).
+	now = now.Add(100 * time.Millisecond)
+	firstRefill := store.AllowLogin()
+	secondRefill := store.AllowLogin()
+	thirdRefill := store.AllowLogin()
+	if !firstRefill || !secondRefill || thirdRefill {
+		t.Fatalf("expected exact 2-token login refill after 100ms, got (%v, %v, %v)", firstRefill, secondRefill, thirdRefill)
+	}
+
+	// 4. Per-session rate limiter (100 req/s, burst=200): 199 remaining on alpha -> 201st returns ErrRateLimited,
+	// while beta remains unaffected.
+	now = now.Add(10 * time.Second) // refill alpha to full burst=200
+	for i := range config.SessionRateBurst {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+		req.SetBasicAuth("team-alpha", alpha.IngestToken)
+		if _, err := store.ResolveIngest(req); err != nil {
+			t.Fatalf("alpha burst write %d err = %v", i+1, err)
+		}
+	}
+	reqOver := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	reqOver.SetBasicAuth("team-alpha", alpha.IngestToken)
+	if _, err := store.ResolveIngest(reqOver); !errors.Is(err, ingest.ErrRateLimited) {
+		t.Fatalf("alpha write 201 err = %v, want ErrRateLimited", err)
+	}
+
+	reqBeta := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	reqBeta.SetBasicAuth("team-beta", beta.IngestToken)
+	if targetBeta, err := store.ResolveIngest(reqBeta); err != nil || targetBeta.SessionID != "team-beta" {
+		t.Fatalf("beta affected by alpha per-session limiter: target=%+v err=%v", targetBeta, err)
+	}
+}
+
+func TestMetricsGuardAdminBearerOnly(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, "metrics-ok")
+	})
+
+	// Auth disabled -> unauthenticated access allowed.
+	loopStore := NewStore(StoreOptions{Config: config.Defaults(), Now: func() time.Time { return now }})
+	defer loopStore.Close()
+	recLoop := httptest.NewRecorder()
+	loopStore.MetricsGuard(okHandler).ServeHTTP(recLoop, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recLoop.Code != http.StatusOK {
+		t.Fatalf("unauthenticated /metrics when auth disabled status = %d, want 200", recLoop.Code)
+	}
+
+	// Auth enabled -> Admin Bearer ONLY.
+	authStore := newAuthTestStore(t, func() time.Time { return now }, nil)
+	team, err := authStore.Create(CreateSessionParams{ID: "team-a"})
+	if err != nil {
+		t.Fatalf("Create team-a: %v", err)
+	}
+	_, adminCookie, err := authStore.Login(testAdminToken())
+	if err != nil {
+		t.Fatalf("Login admin: %v", err)
+	}
+
+	guarded := authStore.MetricsGuard(okHandler)
+
+	cases := []struct {
+		name   string
+		setup  func(*http.Request)
+		status int
+	}{
+		{"missing auth", nil, http.StatusUnauthorized},
+		{"admin login cookie rejected", func(r *http.Request) { r.AddCookie(adminCookie) }, http.StatusUnauthorized},
+		{"basic auth rejected", func(r *http.Request) { r.SetBasicAuth("team-a", team.IngestToken) }, http.StatusUnauthorized},
+		{"invalid bearer", func(r *http.Request) { r.Header.Set("Authorization", "Bearer bogus") }, http.StatusUnauthorized},
+		{"session access bearer forbidden", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+team.SessionToken) }, http.StatusForbidden},
+		{"session ingest bearer forbidden", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+team.IngestToken) }, http.StatusForbidden},
+		{"admin bearer allowed", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+testAdminToken()) }, http.StatusOK},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		if tc.setup != nil {
+			tc.setup(req)
+		}
+		rec := httptest.NewRecorder()
+		guarded.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("%s: /metrics status = %d, want %d", tc.name, rec.Code, tc.status)
+		}
+	}
 }

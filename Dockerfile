@@ -26,7 +26,9 @@ EXPOSE 8080
 # For 512 MiB containers, set GOMEMLIMIT=400MiB so the Go runtime stays within
 # the container memory budget under sustained remote-write bursts.
 #
-# Binding 0.0.0.0:8080 fails closed unless authentication is configured or
+# Binding 0.0.0.0:8080 fails closed unless authentication is configured via
+# CARDISCOPE_ADMIN_TOKEN (>= 32 bytes, e.g. -e CARDISCOPE_ADMIN_TOKEN=...) or
+# -admin-token-file (pair with -cookie-secure behind TLS), or
 # -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true) is explicitly
 # enabled for trusted local or private-network testing.
 ENTRYPOINT ["/usr/local/bin/cardiscope"]

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +69,8 @@ const (
 	DefaultIncludedDPM    = 1.0
 
 	// Auth and rate-limit caps.
+	MinAdminTokenBytes     = 32
+	maxAdminTokenFileBytes = 64 << 10 // 64 KiB cap on -admin-token-file reads
 	MaxAuthCookies         = 1024
 	ReservedAdminCookies   = 64
 	AdminCookieTTL         = 8 * time.Hour
@@ -117,6 +120,7 @@ type Config struct {
 	DefaultSessionTTL    time.Duration
 	AdminTokenFile       string
 	AdminToken           string
+	ResolvedAdminToken   string
 	CookieSecure         bool
 }
 
@@ -148,7 +152,7 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.DurationVar(&cfg.ActiveWindow, "active-window", DefaultActiveWindow, "Rolling active series window (1m-2h)")
 	fs.IntVar(&cfg.MaxSessions, "max-sessions", DefaultMaxSessions, "Maximum concurrent sessions (1-128)")
 	fs.DurationVar(&cfg.DefaultSessionTTL, "default-session-ttl", DefaultSessionTTL, "Default TTL for created sessions (15m-24h)")
-	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (not yet enabled in M1)")
+	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (>= 32 bytes)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
 	return fs
 }
@@ -194,7 +198,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	cfg.AllowedHosts = parseAllowedHosts(allowedHostsRaw)
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.validateAndResolve(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -324,8 +328,13 @@ func parseAllowedHosts(raw string) []string {
 	return out
 }
 
-// Validate checks every field range and enforces M1 fail-closed startup rules.
+// Validate checks every field range and enforces fail-closed startup and
+// admin-token rules.
 func (c Config) Validate() error {
+	return c.validateAndResolve()
+}
+
+func (c *Config) validateAndResolve() error {
 	host, portStr, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return fmt.Errorf("invalid -listen address %q: must be host:port", c.Listen)
@@ -335,15 +344,14 @@ func (c Config) Validate() error {
 		return fmt.Errorf("invalid -listen port %q: must be 0-65535", portStr)
 	}
 
-	// Fail closed in M1-M6 whenever an admin token setting is supplied:
-	// authentication is not yet active, so accepting a configured token would
-	// mislead operators into thinking the listener is protected.
-	if c.AdminTokenFile != "" || c.AdminToken != "" {
-		return errors.New("admin authentication (-admin-token-file / CARDISCOPE_ADMIN_TOKEN) is not yet enabled; refusing to start unauthenticated with an admin token configured")
+	resolved, err := c.ResolveAdminToken()
+	if err != nil {
+		return err
 	}
+	c.ResolvedAdminToken = resolved
 
-	if !IsLoopbackHost(host) && !c.AllowUnauthenticated {
-		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
+	if !IsLoopbackHost(host) && !c.AllowUnauthenticated && !c.AuthEnabled() {
+		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, configure -admin-token-file / -e CARDISCOPE_ADMIN_TOKEN=..., or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
 	}
 
 	if c.ShutdownDrainDelay < MinShutdownDrainDelay || c.ShutdownDrainDelay > MaxShutdownDrainDelay {
@@ -374,6 +382,78 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// ResolveAdminToken validates mutual-exclusion constraints and returns the
+// configured admin token trimmed of trailing \r\n characters. It returns an
+// empty string and nil error when authentication is disabled. Error messages
+// never echo token contents.
+func (c Config) ResolveAdminToken() (string, error) {
+	if c.AdminTokenFile != "" && c.AdminToken != "" {
+		return "", errors.New("configuration conflict: cannot set both -admin-token-file (CARDISCOPE_ADMIN_TOKEN_FILE) and CARDISCOPE_ADMIN_TOKEN")
+	}
+	if c.AllowUnauthenticated && (c.AdminTokenFile != "" || c.AdminToken != "" || c.ResolvedAdminToken != "") {
+		return "", errors.New("configuration conflict: cannot combine -allow-unauthenticated with -admin-token-file or CARDISCOPE_ADMIN_TOKEN")
+	}
+
+	if c.AdminTokenFile != "" {
+		// #nosec G304 -- path is explicitly configured by the operator via -admin-token-file.
+		f, err := os.Open(c.AdminTokenFile)
+		if err != nil {
+			return "", fmt.Errorf("invalid -admin-token-file: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		raw, err := io.ReadAll(io.LimitReader(f, maxAdminTokenFileBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("invalid -admin-token-file: %w", err)
+		}
+		if len(raw) > maxAdminTokenFileBytes {
+			return "", fmt.Errorf("invalid -admin-token-file: file exceeds %d bytes", maxAdminTokenFileBytes)
+		}
+		trimmed := strings.TrimRight(string(raw), "\r\n")
+		if len(trimmed) < MinAdminTokenBytes {
+			return "", fmt.Errorf("invalid -admin-token-file: admin token must be at least %d bytes", MinAdminTokenBytes)
+		}
+		return trimmed, nil
+	}
+
+	if c.AdminToken != "" {
+		trimmed := strings.TrimRight(c.AdminToken, "\r\n")
+		if len(trimmed) < MinAdminTokenBytes {
+			return "", fmt.Errorf("invalid CARDISCOPE_ADMIN_TOKEN: admin token must be at least %d bytes", MinAdminTokenBytes)
+		}
+		return trimmed, nil
+	}
+
+	if c.ResolvedAdminToken != "" {
+		trimmed := strings.TrimRight(c.ResolvedAdminToken, "\r\n")
+		if len(trimmed) < MinAdminTokenBytes {
+			return "", fmt.Errorf("invalid admin token: must be at least %d bytes", MinAdminTokenBytes)
+		}
+		return trimmed, nil
+	}
+
+	return "", nil
+}
+
+// EffectiveAdminToken returns the resolved admin token trimmed of trailing
+// \r\n characters, falling back to AdminToken when Config was constructed
+// directly without Parse.
+func (c Config) EffectiveAdminToken() string {
+	if c.ResolvedAdminToken != "" {
+		return c.ResolvedAdminToken
+	}
+	if c.AdminToken != "" {
+		return strings.TrimRight(c.AdminToken, "\r\n")
+	}
+	if c.AdminTokenFile != "" {
+		tok, err := c.ResolveAdminToken()
+		if err == nil {
+			return tok
+		}
+	}
+	return ""
+}
+
 // SlogLevel maps the validated LogLevel string to its slog.Level equivalent.
 func (c Config) SlogLevel() slog.Level {
 	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
@@ -389,9 +469,8 @@ func (c Config) SlogLevel() slog.Level {
 }
 
 // AuthEnabled reports whether token authentication is active.
-// It always returns false until M7 enables authentication.
 func (c Config) AuthEnabled() bool {
-	return false
+	return c.ResolvedAdminToken != "" || c.AdminToken != "" || c.AdminTokenFile != ""
 }
 
 // IsLoopbackHost reports whether host is strictly one of the local loopback

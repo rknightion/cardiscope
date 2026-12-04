@@ -1114,3 +1114,350 @@ func TestExpositionIngestEmitAdaptiveMetricsAndSummary(t *testing.T) {
 		t.Fatalf("draining exposition status=%d retry=%q, want 503 Retry-After:5", recDrain.Code, recDrain.Header().Get("Retry-After"))
 	}
 }
+
+func TestAuthEndpointsMultiSessionIsolationAndRateLimits(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	curNow := now
+	adminTok := strings.Repeat("m", config.MinAdminTokenBytes)
+
+	// 1. Loopback mode: POST /auth/login returns 400 invalid_request; DELETE /sessions/default returns 409 conflict.
+	_, loopH := newTestAPI(t, curNow)
+	reqLoopLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"token":"anything"}`))
+	reqLoopLogin.Header.Set("Content-Type", "application/json")
+	reqLoopLogin.Header.Set(session.HeaderCSRF, "1")
+	recLoopLogin := httptest.NewRecorder()
+	loopH.ServeHTTP(recLoopLogin, reqLoopLogin)
+	if recLoopLogin.Code != http.StatusBadRequest {
+		t.Fatalf("loopback POST /auth/login status = %d, want 400 (%s)", recLoopLogin.Code, recLoopLogin.Body.String())
+	}
+
+	reqDelDef := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/default", nil)
+	reqDelDef.Header.Set(session.HeaderCSRF, "1")
+	recDelDef := httptest.NewRecorder()
+	loopH.ServeHTTP(recDelDef, reqDelDef)
+	if recDelDef.Code != http.StatusConflict {
+		t.Fatalf("loopback DELETE /sessions/default status = %d, want 409 (%s)", recDelDef.Code, recDelDef.Body.String())
+	}
+
+	// 2. Auth-enabled store with max_sessions=2.
+	cfg := config.Defaults()
+	cfg.AdminToken = adminTok
+	cfg.ResolvedAdminToken = adminTok
+	cfg.MaxSessions = 2
+	store := session.NewStore(session.StoreOptions{
+		Config: cfg,
+		Now:    func() time.Time { return curNow },
+	})
+	t.Cleanup(store.Close)
+	h := session.CSRF(NewHandler(Options{
+		Store: store,
+		Now:   func() time.Time { return curNow },
+	}))
+
+	// Unauthenticated GET /api/v1/auth/me -> 401 unauthenticated.
+	recMeUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recMeUnauth, httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil))
+	if recMeUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /auth/me status = %d, want 401", recMeUnauth.Code)
+	}
+
+	// Oversized POST /api/v1/auth/login (> 4 KiB) -> 413 payload_too_large.
+	hugeLogin := `{"token":"` + strings.Repeat("x", config.MaxLoginBodyBytes+32) + `"}`
+	reqHuge := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(hugeLogin))
+	reqHuge.Header.Set("Content-Type", "application/json")
+	reqHuge.Header.Set(session.HeaderCSRF, "1")
+	recHuge := httptest.NewRecorder()
+	h.ServeHTTP(recHuge, reqHuge)
+	if recHuge.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize login status = %d, want 413", recHuge.Code)
+	}
+
+	// Admin cookie login (sending X-Forwarded-Proto: https must NOT set Secure when -cookie-secure is false).
+	loginAs := func(tok string) (*httptest.ResponseRecorder, *http.Cookie) {
+		body, _ := json.Marshal(LoginRequest{Token: tok})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var sid *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == session.CookieName {
+				sid = c
+			}
+		}
+		return rec, sid
+	}
+
+	recAdminLogin, adminCookie := loginAs(adminTok)
+	if recAdminLogin.Code != http.StatusOK || adminCookie == nil {
+		t.Fatalf("admin login status=%d cookie=%v body=%s", recAdminLogin.Code, adminCookie, recAdminLogin.Body.String())
+	}
+	if adminCookie.Secure {
+		t.Errorf("login cookie set Secure=true from spoofable X-Forwarded-Proto when CookieSecure=false")
+	}
+	var adminMe AuthMeResponse
+	if err := json.Unmarshal(recAdminLogin.Body.Bytes(), &adminMe); err != nil {
+		t.Fatalf("decode admin AuthMeResponse: %v", err)
+	}
+	if !adminMe.AuthEnabled || adminMe.Scope != "admin" || adminMe.SessionID != "" {
+		t.Errorf("admin AuthMeResponse = %+v", adminMe)
+	}
+
+	// Admin creates team-alpha and team-beta via cookie + CSRF.
+	createSession := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		req.AddCookie(adminCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recAlpha := createSession(`{"id":"team-alpha","ttl_seconds":3600,"included_dpm":2.0}`)
+	if recAlpha.Code != http.StatusCreated {
+		t.Fatalf("create team-alpha status=%d body=%s", recAlpha.Code, recAlpha.Body.String())
+	}
+	var alphaResp CreateSessionResponse
+	if err := json.Unmarshal(recAlpha.Body.Bytes(), &alphaResp); err != nil {
+		t.Fatalf("decode CreateSessionResponse: %v", err)
+	}
+	if alphaResp.Session.ID != "team-alpha" || alphaResp.IngestToken == "" || alphaResp.SessionToken == "" {
+		t.Fatalf("unexpected alpha create resp: %+v", alphaResp)
+	}
+
+	// Validation errors -> 422 (reserved "default", huge overflow TTL, out-of-range DPM).
+	for _, bad := range []string{
+		`{"id":"default"}`,
+		`{"id":"Bad_ID"}`,
+		`{"id":"team-x","ttl_seconds":100}`,
+		`{"id":"team-x","ttl_seconds":9223372036854775}`,
+		`{"id":"team-x","included_dpm":0}`,
+	} {
+		recBad := createSession(bad)
+		if recBad.Code != http.StatusUnprocessableEntity {
+			t.Errorf("create %s status = %d, want 422 (%s)", bad, recBad.Code, recBad.Body.String())
+		}
+	}
+
+	// Duplicate ID -> 409 conflict.
+	if recDup := createSession(`{"id":"team-alpha"}`); recDup.Code != http.StatusConflict {
+		t.Errorf("duplicate session status = %d, want 409", recDup.Code)
+	}
+
+	recBeta := createSession(`{"id":"team-beta"}`)
+	if recBeta.Code != http.StatusCreated {
+		t.Fatalf("create team-beta status=%d body=%s", recBeta.Code, recBeta.Body.String())
+	}
+	var betaResp CreateSessionResponse
+	_ = json.Unmarshal(recBeta.Body.Bytes(), &betaResp)
+
+	// Exceeding max_sessions=2 -> 429 limit_exceeded.
+	recLimit := createSession(`{"id":"team-gamma"}`)
+	if recLimit.Code != http.StatusTooManyRequests {
+		t.Errorf("over max_sessions status = %d, want 429", recLimit.Code)
+	}
+	var errLimit ErrorResponse
+	_ = json.Unmarshal(recLimit.Body.Bytes(), &errLimit)
+	if errLimit.Error.Code != "limit_exceeded" {
+		t.Errorf("over max_sessions error code = %q, want limit_exceeded", errLimit.Error.Code)
+	}
+
+	// 3. Write-only ingest_token privilege boundaries.
+	recIngLogin, _ := loginAs(alphaResp.IngestToken)
+	if recIngLogin.Code != http.StatusUnauthorized {
+		t.Errorf("login with ingest_token status = %d, want 401", recIngLogin.Code)
+	}
+
+	reqIngMe := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqIngMe.Header.Set("Authorization", "Bearer "+alphaResp.IngestToken)
+	recIngMe := httptest.NewRecorder()
+	h.ServeHTTP(recIngMe, reqIngMe)
+	if recIngMe.Code != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me with ingest_token status = %d, want 401", recIngMe.Code)
+	}
+
+	forbiddenIngestRoutes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/v1/sessions", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/summary", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/metrics", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/labels", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/rules", ""},
+		{http.MethodPut, "/api/v1/sessions/team-alpha/rules", `{"schema_version":1,"rules":[]}`},
+		{http.MethodPost, "/api/v1/sessions/team-alpha/purge", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/emit/alloy", ""},
+		{http.MethodDelete, "/api/v1/sessions/team-alpha", ""},
+		{http.MethodPost, "/api/v1/sessions/team-beta/ingest/exposition", "up 1\n"},
+	}
+	for _, tc := range forbiddenIngestRoutes {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+alphaResp.IngestToken)
+		if tc.method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		} else if tc.body != "" {
+			req.Header.Set("Content-Type", "text/plain")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("ingest_token %s %s status = %d, want 403 (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Basic Auth rejected on exposition & management routes (401).
+	reqBasicExp := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", strings.NewReader("up 1\n"))
+	reqBasicExp.SetBasicAuth("team-alpha", alphaResp.IngestToken)
+	reqBasicExp.Header.Set("Content-Type", "text/plain")
+	recBasicExp := httptest.NewRecorder()
+	h.ServeHTTP(recBasicExp, reqBasicExp)
+	if recBasicExp.Code != http.StatusUnauthorized {
+		t.Errorf("Basic Auth on /ingest/exposition status = %d, want 401", recBasicExp.Code)
+	}
+
+	// Valid Bearer ingest_token writes ONLY to team-alpha.
+	reqIngExp := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", strings.NewReader("alpha_only_metric 1\n"))
+	reqIngExp.Header.Set("Authorization", "Bearer "+alphaResp.IngestToken)
+	reqIngExp.Header.Set("Content-Type", "text/plain")
+	recIngExp := httptest.NewRecorder()
+	h.ServeHTTP(recIngExp, reqIngExp)
+	if recIngExp.Code != http.StatusOK {
+		t.Fatalf("Bearer ingest_token on own exposition status = %d (%s)", recIngExp.Code, recIngExp.Body.String())
+	}
+
+	// 4. Session Access login, reload /auth/me, and cross-session isolation.
+	recAlphaLogin, alphaCookie := loginAs(alphaResp.SessionToken)
+	if recAlphaLogin.Code != http.StatusOK || alphaCookie == nil {
+		t.Fatalf("alpha login status=%d cookie=%v", recAlphaLogin.Code, alphaCookie)
+	}
+	reqAlphaMe := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqAlphaMe.AddCookie(alphaCookie)
+	recAlphaMe := httptest.NewRecorder()
+	h.ServeHTTP(recAlphaMe, reqAlphaMe)
+	var alphaMe AuthMeResponse
+	_ = json.Unmarshal(recAlphaMe.Body.Bytes(), &alphaMe)
+	if recAlphaMe.Code != http.StatusOK || alphaMe.Scope != "session" || alphaMe.SessionID != "team-alpha" {
+		t.Fatalf("alpha /auth/me status=%d body=%+v", recAlphaMe.Code, alphaMe)
+	}
+
+	// Session Access CAN read own session and sees ingested metric.
+	reqAlphaSum := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-alpha/summary", nil)
+	reqAlphaSum.AddCookie(alphaCookie)
+	recAlphaSum := httptest.NewRecorder()
+	h.ServeHTTP(recAlphaSum, reqAlphaSum)
+	var alphaSum SummaryResponse
+	_ = json.Unmarshal(recAlphaSum.Body.Bytes(), &alphaSum)
+	if recAlphaSum.Code != http.StatusOK || alphaSum.Ingest.CapturedSeries != 1 {
+		t.Fatalf("alpha summary status=%d ingest=%+v", recAlphaSum.Code, alphaSum.Ingest)
+	}
+
+	// Session Access CANNOT access team-beta, nonexistent sessions, or admin endpoints.
+	forbiddenSessionRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/sessions"},
+		{http.MethodPost, "/api/v1/sessions"},
+		{http.MethodDelete, "/api/v1/sessions/team-alpha"},
+		{http.MethodGet, "/api/v1/sessions/team-beta/summary"},
+		{http.MethodGet, "/api/v1/sessions/does-not-exist/summary"},
+		{http.MethodPost, "/api/v1/sessions/team-beta/purge"},
+	}
+	for _, tc := range forbiddenSessionRoutes {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.AddCookie(alphaCookie)
+		if tc.method != http.MethodGet {
+			req.Header.Set(session.HeaderCSRF, "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("session_token %s %s status = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// team-beta sees 0 series (full isolation from team-alpha).
+	reqBetaSum := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-beta/summary", nil)
+	reqBetaSum.Header.Set("Authorization", "Bearer "+betaResp.SessionToken)
+	recBetaSum := httptest.NewRecorder()
+	h.ServeHTTP(recBetaSum, reqBetaSum)
+	var betaSum SummaryResponse
+	_ = json.Unmarshal(recBetaSum.Body.Bytes(), &betaSum)
+	if recBetaSum.Code != http.StatusOK || betaSum.Ingest.CapturedSeries != 0 {
+		t.Fatalf("beta summary status=%d ingest=%+v, want 0 series", recBetaSum.Code, betaSum.Ingest)
+	}
+
+	// 5. Per-session rate limit on /ingest/exposition (burst 200; 1 already sent to team-alpha -> 199 more succeed, 201st returns 429).
+	for i := 1; i < config.SessionRateBurst; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", strings.NewReader("alpha_only_metric 1\n"))
+		req.Header.Set("Authorization", "Bearer "+alphaResp.IngestToken)
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("exposition burst #%d status=%d, want 200", i+1, rec.Code)
+		}
+	}
+	reqExpLimit := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/ingest/exposition", strings.NewReader("alpha_only_metric 1\n"))
+	reqExpLimit.Header.Set("Authorization", "Bearer "+alphaResp.IngestToken)
+	reqExpLimit.Header.Set("Content-Type", "text/plain")
+	recExpLimit := httptest.NewRecorder()
+	h.ServeHTTP(recExpLimit, reqExpLimit)
+	if recExpLimit.Code != http.StatusTooManyRequests || recExpLimit.Header().Get("Retry-After") != "1" {
+		t.Fatalf("exposition 201st status=%d retry=%q, want 429 Retry-After:1", recExpLimit.Code, recExpLimit.Header().Get("Retry-After"))
+	}
+
+	// 6. Admin DELETE revokes team-alpha cookie immediately.
+	reqDelAlpha := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/team-alpha", nil)
+	reqDelAlpha.Header.Set(session.HeaderCSRF, "1")
+	reqDelAlpha.AddCookie(adminCookie)
+	recDelAlpha := httptest.NewRecorder()
+	h.ServeHTTP(recDelAlpha, reqDelAlpha)
+	if recDelAlpha.Code != http.StatusNoContent {
+		t.Fatalf("DELETE team-alpha status = %d, want 204", recDelAlpha.Code)
+	}
+	reqRevoked := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqRevoked.AddCookie(alphaCookie)
+	recRevoked := httptest.NewRecorder()
+	h.ServeHTTP(recRevoked, reqRevoked)
+	if recRevoked.Code != http.StatusUnauthorized {
+		t.Errorf("revoked alpha cookie /auth/me status = %d, want 401", recRevoked.Code)
+	}
+
+	// 7. Admin logout clears cookie (Max-Age=0) and invalidates it.
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqLogout.Header.Set(session.HeaderCSRF, "1")
+	reqLogout.AddCookie(adminCookie)
+	recLogout := httptest.NewRecorder()
+	h.ServeHTTP(recLogout, reqLogout)
+	if recLogout.Code != http.StatusNoContent {
+		t.Fatalf("POST /auth/logout status = %d, want 204", recLogout.Code)
+	}
+	if setCookie := recLogout.Header().Get("Set-Cookie"); !strings.Contains(setCookie, "Max-Age=0") {
+		t.Errorf("logout Set-Cookie = %q, want Max-Age=0", setCookie)
+	}
+	reqAfterLogout := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqAfterLogout.AddCookie(adminCookie)
+	recAfterLogout := httptest.NewRecorder()
+	h.ServeHTTP(recAfterLogout, reqAfterLogout)
+	if recAfterLogout.Code != http.StatusUnauthorized {
+		t.Errorf("logged-out admin cookie /auth/me status = %d, want 401", recAfterLogout.Code)
+	}
+
+	// 8. Global login rate limit (burst 40; 4 login attempts already consumed above -> 36 more, then 429).
+	for i := 4; i < config.LoginRateBurst; i++ {
+		rec, _ := loginAs("wrong-token")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("login #%d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+	recLogin429, _ := loginAs("wrong-token")
+	if recLogin429.Code != http.StatusTooManyRequests || recLogin429.Header().Get("Retry-After") != "1" {
+		t.Fatalf("41st login status=%d retry=%q, want 429 Retry-After:1", recLogin429.Code, recLogin429.Header().Get("Retry-After"))
+	}
+}

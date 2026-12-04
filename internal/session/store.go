@@ -5,12 +5,15 @@ package session
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"log/slog"
 	"math"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -41,8 +44,55 @@ const (
 	MaxIncludedDPM = 1000.0
 )
 
-// ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
-var ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
+var (
+	// ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
+	ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
+	// ErrSessionExists reports a duplicate session ID on Create.
+	ErrSessionExists = errors.New("session already exists")
+	// ErrSessionNotFound reports a missing or expired session.
+	ErrSessionNotFound = errors.New("session not found")
+	// ErrSessionLimitExceeded reports that max_sessions is reached.
+	ErrSessionLimitExceeded = errors.New("maximum number of active sessions reached")
+	// ErrCannotDeleteDefault reports an attempt to delete the loopback default session.
+	ErrCannotDeleteDefault = errors.New("cannot delete default session")
+	// ErrStoreClosed reports an operation against a closed session Store.
+	ErrStoreClosed = errors.New("session store is closed")
+
+	sessionIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+)
+
+// FieldError describes one structured field-level validation failure.
+type FieldError struct {
+	Field   string
+	Message string
+}
+
+// ValidationError aggregates one or more session parameter validation errors.
+type ValidationError struct {
+	Errors []FieldError
+}
+
+// Error summarises the first validation failure.
+func (e *ValidationError) Error() string {
+	if e == nil || len(e.Errors) == 0 {
+		return "validation failed"
+	}
+	return fmt.Sprintf("validation failed: %s: %s", e.Errors[0].Field, e.Errors[0].Message)
+}
+
+// CreateSessionParams holds inputs for Store.Create.
+type CreateSessionParams struct {
+	ID          string
+	TTL         *time.Duration
+	IncludedDPM *float64
+}
+
+// CreatedSession returns a newly created Session alongside its one-time tokens.
+type CreatedSession struct {
+	Session      *Session
+	IngestToken  string
+	SessionToken string
+}
 
 // Session holds the in-memory catalogue, rule set, compiled steps, and
 // memoised prediction cache for one isolated workbench session.
@@ -53,6 +103,12 @@ type Session struct {
 	ExpiresAt *time.Time
 	Catalogue *catalogue.Catalogue
 
+	ingestTokenHash [32]byte
+	hasIngestToken  bool
+	accessTokenHash [32]byte
+	hasAccessToken  bool
+	rateLimiter     *tokenBucket
+
 	writeMu       sync.Mutex // serialises SetRules updates
 	mu            sync.RWMutex
 	includedDPM   float64
@@ -62,6 +118,38 @@ type Session struct {
 	predCache     *rules.PredictionCache
 	amCache       *amCache
 	observer      selfobs.Observer
+}
+
+// IsExpired reports whether s has reached or passed its fixed ExpiresAt time.
+func (s *Session) IsExpired(now time.Time) bool {
+	return s.ExpiresAt != nil && !now.Before(*s.ExpiresAt)
+}
+
+// AllowIngest consumes one token from the session's per-session rate limiter
+// (100 req/s, burst 200).
+func (s *Session) AllowIngest() bool {
+	if s.rateLimiter == nil {
+		return true
+	}
+	return s.rateLimiter.allow()
+}
+
+// MatchIngestToken performs a constant-time SHA-256 comparison against the
+// session's write-only ingest token digest.
+func (s *Session) MatchIngestToken(raw string) bool {
+	if !s.hasIngestToken || raw == "" {
+		return false
+	}
+	return matchDigest(sha256.Sum256([]byte(raw)), s.ingestTokenHash)
+}
+
+// MatchAccessToken performs a constant-time SHA-256 comparison against the
+// session's workbench access token digest.
+func (s *Session) MatchAccessToken(raw string) bool {
+	if !s.hasAccessToken || raw == "" {
+		return false
+	}
+	return matchDigest(sha256.Sum256([]byte(raw)), s.accessTokenHash)
 }
 
 // IncludedDPM returns the configured data-points-per-minute allowance used to
@@ -507,14 +595,20 @@ type StoreOptions struct {
 }
 
 // Store owns the process-wide catalogue GlobalBudget, active in-memory
-// sessions, and the periodic 30-second catalogue sweep goroutine.
+// sessions, cookie auth state, decoupled rate limiters, and the periodic
+// 30-second catalogue and session reaper goroutine.
 type Store struct {
-	cfg           config.Config
-	budget        *catalogue.GlobalBudget
-	observer      selfobs.Observer
-	logger        *slog.Logger
-	sweepInterval time.Duration
-	now           func() time.Time
+	cfg                  config.Config
+	budget               *catalogue.GlobalBudget
+	observer             selfobs.Observer
+	logger               *slog.Logger
+	sweepInterval        time.Duration
+	now                  func() time.Time
+	adminTokenHash       [32]byte
+	hasAdminToken        bool
+	cookies              *cookieStore
+	loginLimiter         *tokenBucket
+	writeAuthFailLimiter *tokenBucket
 
 	mu       sync.RWMutex
 	sessions map[string]*Session
@@ -543,6 +637,9 @@ func NewStore(opts StoreOptions) *Store {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = config.DefaultMaxSessions
 	}
+	if cfg.DefaultSessionTTL <= 0 {
+		cfg.DefaultSessionTTL = config.DefaultSessionTTL
+	}
 
 	obs := opts.Observer
 	if obs == nil {
@@ -568,22 +665,44 @@ func NewStore(opts StoreOptions) *Store {
 	budget := catalogue.NewGlobalBudget(budgetCfg)
 
 	s := &Store{
-		cfg:           cfg,
-		budget:        budget,
-		observer:      obs,
-		logger:        logger,
-		sweepInterval: sweepInterval,
-		now:           nowFn,
-		sessions:      make(map[string]*Session),
+		cfg:                  cfg,
+		budget:               budget,
+		observer:             obs,
+		logger:               logger,
+		sweepInterval:        sweepInterval,
+		now:                  nowFn,
+		cookies:              newCookieStore(config.MaxAuthCookies, config.ReservedAdminCookies),
+		loginLimiter:         newTokenBucket(config.LoginRateLimit, config.LoginRateBurst, nowFn),
+		writeAuthFailLimiter: newTokenBucket(config.WriteAuthFailRateLimit, config.WriteAuthFailRateBurst, nowFn),
+		sessions:             make(map[string]*Session),
 	}
 
-	if !cfg.AuthEnabled() {
-		s.sessions[config.DefaultSessionID] = s.newSessionLocked(config.DefaultSessionID, nil)
+	if cfg.AuthEnabled() {
+		if adminTok := cfg.EffectiveAdminToken(); adminTok != "" {
+			s.adminTokenHash = sha256.Sum256([]byte(adminTok))
+			s.hasAdminToken = true
+		}
+	} else {
+		s.sessions[config.DefaultSessionID] = s.newSession(
+			config.DefaultSessionID,
+			s.now().UTC(),
+			nil,
+			config.DefaultIncludedDPM,
+			[32]byte{}, false,
+			[32]byte{}, false,
+		)
 	}
 	return s
 }
 
-func (s *Store) newSessionLocked(id string, expiresAt *time.Time) *Session {
+func (s *Store) newSession(
+	id string,
+	createdAt time.Time,
+	expiresAt *time.Time,
+	includedDPM float64,
+	ingestHash [32]byte, hasIngest bool,
+	accessHash [32]byte, hasAccess bool,
+) *Session {
 	uid, err := rules.NewRuleID()
 	if err != nil {
 		// crypto/rand failure is non-recoverable for UUID generation; fall back
@@ -607,18 +726,179 @@ func (s *Store) newSessionLocked(id string, expiresAt *time.Time) *Session {
 	})
 
 	return &Session{
-		UID:         uid,
-		ID:          id,
-		CreatedAt:   s.now().UTC(),
-		ExpiresAt:   expiresAt,
-		Catalogue:   cat,
-		includedDPM: config.DefaultIncludedDPM,
-		rules:       emptyRules,
-		compiled:    compiled,
-		predCache:   rules.NewPredictionCache(s.observer),
-		amCache:     &amCache{},
-		observer:    s.observer,
+		UID:             uid,
+		ID:              id,
+		CreatedAt:       createdAt,
+		ExpiresAt:       expiresAt,
+		Catalogue:       cat,
+		ingestTokenHash: ingestHash,
+		hasIngestToken:  hasIngest,
+		accessTokenHash: accessHash,
+		hasAccessToken:  hasAccess,
+		rateLimiter:     newTokenBucket(config.SessionRateLimit, config.SessionRateBurst, s.now),
+		includedDPM:     includedDPM,
+		rules:           emptyRules,
+		compiled:        compiled,
+		predCache:       rules.NewPredictionCache(s.observer),
+		amCache:         &amCache{},
+		observer:        s.observer,
 	}
+}
+
+// Create validates params, mints one-time capability tokens, reserves dynamic
+// budget floors via a new Catalogue, and stores the session in memory.
+func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
+	var fieldErrs []FieldError
+
+	if params.ID == "" {
+		fieldErrs = append(fieldErrs, FieldError{Field: "id", Message: "id is required"})
+	} else if params.ID == config.DefaultSessionID {
+		fieldErrs = append(fieldErrs, FieldError{Field: "id", Message: "id cannot be \"default\""})
+	} else if !sessionIDRe.MatchString(params.ID) {
+		fieldErrs = append(fieldErrs, FieldError{Field: "id", Message: "id must match ^[a-z0-9][a-z0-9_-]{0,62}$"})
+	}
+
+	ttl := s.cfg.DefaultSessionTTL
+	if params.TTL != nil {
+		ttl = *params.TTL
+		if ttl < config.MinSessionTTL || ttl > config.MaxSessionTTL {
+			fieldErrs = append(fieldErrs, FieldError{
+				Field:   "ttl_seconds",
+				Message: "ttl_seconds must be between 900 and 86400",
+			})
+		}
+	}
+
+	includedDPM := config.DefaultIncludedDPM
+	if params.IncludedDPM != nil {
+		v := *params.IncludedDPM
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < MinIncludedDPM || v > MaxIncludedDPM {
+			fieldErrs = append(fieldErrs, FieldError{
+				Field:   "included_dpm",
+				Message: ErrInvalidIncludedDPM.Error(),
+			})
+		} else {
+			includedDPM = v
+		}
+	}
+
+	if len(fieldErrs) > 0 {
+		return CreatedSession{}, &ValidationError{Errors: fieldErrs}
+	}
+
+	ingestToken, err := generateRandomToken(16)
+	if err != nil {
+		return CreatedSession{}, fmt.Errorf("session: generate ingest token: %w", err)
+	}
+	ingestHash := sha256.Sum256([]byte(ingestToken))
+
+	var (
+		sessionToken string
+		accessHash   [32]byte
+		hasAccess    bool
+	)
+	if s.cfg.AuthEnabled() {
+		sessionToken, err = generateRandomToken(16)
+		if err != nil {
+			return CreatedSession{}, fmt.Errorf("session: generate session token: %w", err)
+		}
+		accessHash = sha256.Sum256([]byte(sessionToken))
+		hasAccess = true
+	}
+
+	now := s.now().UTC()
+	var expired []*Session
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return CreatedSession{}, ErrStoreClosed
+	}
+
+	// Reap any already-expired sessions so they do not falsely trigger 409 or 429.
+	for id, existing := range s.sessions {
+		if existing.IsExpired(now) {
+			delete(s.sessions, id)
+			expired = append(expired, existing)
+		}
+	}
+
+	if _, exists := s.sessions[params.ID]; exists {
+		s.mu.Unlock()
+		s.cleanupRemoved(expired)
+		return CreatedSession{}, ErrSessionExists
+	}
+	if len(s.sessions) >= s.cfg.MaxSessions {
+		s.mu.Unlock()
+		s.cleanupRemoved(expired)
+		return CreatedSession{}, ErrSessionLimitExceeded
+	}
+
+	exp := now.Add(ttl)
+	sess := s.newSession(params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess)
+	s.sessions[params.ID] = sess
+	s.mu.Unlock()
+
+	s.cleanupRemoved(expired)
+	return CreatedSession{
+		Session:      sess,
+		IngestToken:  ingestToken,
+		SessionToken: sessionToken,
+	}, nil
+}
+
+// Delete removes session id, immediately revokes every login cookie bound to
+// its sessionUID, and closes its Catalogue so reserved floors return to
+// GlobalBudget. Deleting the loopback "default" session returns
+// ErrCannotDeleteDefault.
+func (s *Store) Delete(id string) error {
+	if id == config.DefaultSessionID && !s.cfg.AuthEnabled() {
+		return ErrCannotDeleteDefault
+	}
+
+	now := s.now().UTC()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStoreClosed
+	}
+	sess, ok := s.sessions[id]
+	if !ok {
+		s.mu.Unlock()
+		return ErrSessionNotFound
+	}
+	delete(s.sessions, id)
+	wasExpired := sess.IsExpired(now)
+	s.mu.Unlock()
+
+	s.cookies.revokeSession(sess.UID)
+	sess.Catalogue.Close()
+	if wasExpired {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+func (s *Store) cleanupRemoved(removed []*Session) {
+	for _, sess := range removed {
+		s.cookies.revokeSession(sess.UID)
+		sess.Catalogue.Close()
+	}
+}
+
+func (s *Store) evictExpired(now time.Time) {
+	var expired []*Session
+	s.mu.Lock()
+	if !s.closed {
+		for id, sess := range s.sessions {
+			if sess.IsExpired(now) {
+				delete(s.sessions, id)
+				expired = append(expired, sess)
+			}
+		}
+	}
+	s.mu.Unlock()
+	s.cleanupRemoved(expired)
 }
 
 // Start launches the background 30-second catalogue sweep goroutine. Calling
@@ -655,17 +935,21 @@ func (s *Store) Start(ctx context.Context) {
 	}()
 }
 
-// Sweep runs Catalogue.Sweep(now) on every active session without holding the
-// store mutex during per-session sweeping.
+// Sweep expires sessions past their fixed ExpiresAt TTL, sweeps expired auth
+// cookies, and runs Catalogue.Sweep(now) on every remaining active session
+// without holding the store mutex during per-session sweeping.
 func (s *Store) Sweep(now time.Time) {
+	s.evictExpired(now)
+	s.cookies.sweep(now)
 	sessions := s.List()
 	for _, sess := range sessions {
 		sess.Catalogue.Sweep(now)
 	}
 }
 
-// Close stops the background sweep goroutine and closes every session's
-// Catalogue, releasing all global budget reservations. Close is idempotent.
+// Close stops the background sweep goroutine, clears all login cookies, and
+// closes every session's Catalogue, releasing all global budget reservations.
+// Close is idempotent.
 func (s *Store) Close() {
 	s.sweepMu.Lock()
 	s.sweepClosed = true
@@ -692,40 +976,84 @@ func (s *Store) Close() {
 	s.sessions = make(map[string]*Session)
 	s.mu.Unlock()
 
+	s.cookies.clear()
 	for _, sess := range toClose {
 		sess.Catalogue.Close()
 	}
 	s.logger.Debug("session store closed", "sessions_closed", len(toClose))
 }
 
-// Get returns the session with id if present and the store is open.
+// Get returns the session with id if present, unexpired, and the store is open.
 func (s *Store) Get(id string) (*Session, bool) {
+	now := s.now().UTC()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if s.closed {
+		s.mu.RUnlock()
 		return nil, false
 	}
 	sess, ok := s.sessions[id]
-	return sess, ok
+	s.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if sess.IsExpired(now) {
+		s.evictExpired(now)
+		return nil, false
+	}
+	return sess, true
 }
 
-// List returns all open sessions sorted by ID ascending.
+// List returns all open, unexpired sessions sorted by ID ascending.
 func (s *Store) List() []*Session {
+	now := s.now().UTC()
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
 		return []*Session{}
 	}
 	out := make([]*Session, 0, len(s.sessions))
+	var sawExpired bool
 	for _, sess := range s.sessions {
+		if sess.IsExpired(now) {
+			sawExpired = true
+			continue
+		}
 		out = append(out, sess)
 	}
 	s.mu.RUnlock()
+
+	if sawExpired {
+		s.evictExpired(now)
+	}
 
 	slices.SortFunc(out, func(a, b *Session) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return out
+}
+
+// ActiveSessions returns the current count of live unexpired sessions.
+func (s *Store) ActiveSessions() int {
+	now := s.now().UTC()
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return 0
+	}
+	count := 0
+	for _, sess := range s.sessions {
+		if !sess.IsExpired(now) {
+			count++
+		}
+	}
+	s.mu.RUnlock()
+	return count
+}
+
+// ActiveSeries returns the current live count of captured series across all
+// active sessions.
+func (s *Store) ActiveSeries() int64 {
+	return s.budget.Stats().SeriesUsed
 }
 
 // AuthEnabled reports whether token authentication is active for this store.
@@ -738,15 +1066,50 @@ func (s *Store) BudgetStats() catalogue.BudgetStats {
 	return s.budget.Stats()
 }
 
-// ResolveIngest implements ingest.SessionResolver. When authentication is
-// disabled it routes remote-write requests to the loopback "default" session.
-func (s *Store) ResolveIngest(_ *http.Request) (ingest.SessionTarget, error) {
-	if s.cfg.AuthEnabled() {
+// ResolveIngest implements ingest.SessionResolver. It verifies HTTP Basic
+// credentials against the target session's write-only ingest token (with a
+// decoupled global write-auth-fail limiter on failure) and enforces the
+// per-session rate limiter (100 req/s, burst 200). When authentication is
+// disabled and no Authorization header is sent, requests route to the loopback
+// "default" session.
+func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
+	failAuth := func() (ingest.SessionTarget, error) {
+		if !s.writeAuthFailLimiter.allow() {
+			return ingest.SessionTarget{}, ingest.ErrRateLimited
+		}
 		return ingest.SessionTarget{}, ingest.ErrUnauthorized
 	}
+
+	if username, password, hasBasic := r.BasicAuth(); hasBasic {
+		sess, ok := s.Get(username)
+		if !ok {
+			// Perform a dummy constant-time hash comparison so missing session
+			// IDs follow the same timing profile as mismatched tokens.
+			_ = matchDigest(sha256.Sum256([]byte(password)), [32]byte{})
+			return failAuth()
+		}
+		if !sess.MatchIngestToken(password) {
+			return failAuth()
+		}
+		if !sess.AllowIngest() {
+			return ingest.SessionTarget{}, ingest.ErrRateLimited
+		}
+		return ingest.SessionTarget{
+			SessionID: sess.ID,
+			Recorder:  sess.Catalogue,
+		}, nil
+	}
+
+	if s.cfg.AuthEnabled() || len(r.Header.Values("Authorization")) > 0 {
+		return failAuth()
+	}
+
 	sess, ok := s.Get(config.DefaultSessionID)
 	if !ok {
 		return ingest.SessionTarget{}, ingest.ErrUnauthorized
+	}
+	if !sess.AllowIngest() {
+		return ingest.SessionTarget{}, ingest.ErrRateLimited
 	}
 	return ingest.SessionTarget{
 		SessionID: sess.ID,

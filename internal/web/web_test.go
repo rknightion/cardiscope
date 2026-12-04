@@ -101,9 +101,17 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 	}
 
-	for _, tok := range []string{`id="exposition-modal"`, `id="subtab-adaptive"`, `id="subtab-summary"`} {
+	for _, tok := range []string{
+		`id="exposition-modal"`,
+		`id="subtab-adaptive"`,
+		`id="subtab-summary"`,
+		`id="btn-logout"`,
+		`id="session-selector"`,
+		`id="create-session-form"`,
+		`id="session-tokens-modal"`,
+	} {
 		if !strings.Contains(body, tok) {
-			t.Errorf("index HTML missing M6 element %q", tok)
+			t.Errorf("index HTML missing expected element %q", tok)
 		}
 	}
 
@@ -139,9 +147,17 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 			if strings.Contains(jsBody, "innerHTML") {
 				t.Error("app.js must not use innerHTML")
 			}
-			for _, endpoint := range []string{"/ingest/exposition", "/emit/adaptive-metrics", "/emit/summary"} {
+			for _, endpoint := range []string{
+				"/ingest/exposition",
+				"/emit/adaptive-metrics",
+				"/emit/summary",
+				"/api/v1/auth/login",
+				"/api/v1/auth/logout",
+				"/api/v1/auth/me",
+				"/api/v1/sessions",
+			} {
 				if !strings.Contains(jsBody, endpoint) {
-					t.Errorf("app.js missing M6 endpoint %q", endpoint)
+					t.Errorf("app.js missing endpoint %q", endpoint)
 				}
 			}
 		}
@@ -158,24 +174,66 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 }
 
-func TestAuthCheckerSeamKeepsAssetsUnauthenticated(t *testing.T) {
-	h := NewHandler(Options{
-		ListenAddr:  "127.0.0.1:8080",
-		AuthChecker: func(*http.Request) bool { return false },
-	})
+func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
+	authed := false
+	h := SecurityHeaders(NewHandler(Options{
+		ListenAddr:  "198.51.100.10:8080",
+		AuthChecker: func(*http.Request) bool { return authed },
+	}))
 
-	recIdx := httptest.NewRecorder()
-	h.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/", nil))
-	if recIdx.Code != http.StatusUnauthorized {
-		t.Errorf("unauthenticated GET / with AuthChecker status = %d, want 401", recIdx.Code)
+	// 1. Unauthenticated GET / serves login.html.tmpl with zero session data under strict CSP.
+	recLogin := httptest.NewRecorder()
+	h.ServeHTTP(recLogin, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET / status = %d, want 200 (login view)", recLogin.Code)
+	}
+	if ct := recLogin.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("login Content-Type = %q, want text/html", ct)
+	}
+	if cc := recLogin.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("login Cache-Control = %q, want no-store", cc)
+	}
+	if csp := recLogin.Header().Get("Content-Security-Policy"); csp != wantStrictCSP {
+		t.Errorf("login CSP = %q, want %q", csp, wantStrictCSP)
 	}
 
+	loginBody := recLogin.Body.String()
+	for _, want := range []string{`data-page="login"`, `id="login-form"`, `id="login-token"`, `/assets/app.css?v=`, `/assets/app.js?v=`} {
+		if !strings.Contains(loginBody, want) {
+			t.Errorf("login view missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{`metrics-tbody`, `rules-list`, `session: default`, `198.51.100.10:8080`, `<style`} {
+		if strings.Contains(strings.ToLower(loginBody), strings.ToLower(forbidden)) {
+			t.Errorf("login view must not contain %q", forbidden)
+		}
+	}
+	if matched, _ := regexp.MatchString(`(?i)\bon[a-z]+\s*=`, loginBody); matched {
+		t.Error("login HTML must not contain inline on*= event handler attributes")
+	}
+
+	// 2. /assets/* remains loadable unauthenticated under strict CSP.
 	for _, asset := range []string{"/assets/app.css", "/assets/app.js"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, asset, nil))
 		if rec.Code != http.StatusOK {
-			t.Errorf("GET %s with AuthChecker status = %d, want 200", asset, rec.Code)
+			t.Errorf("unauthenticated GET %s status = %d, want 200", asset, rec.Code)
 		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantStrictCSP {
+			t.Errorf("GET %s CSP = %q, want %q", asset, got, wantStrictCSP)
+		}
+	}
+
+	// 3. Authenticated GET / renders index.html.tmpl workbench shell.
+	authed = true
+	recWB := httptest.NewRecorder()
+	h.ServeHTTP(recWB, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recWB.Code != http.StatusOK {
+		t.Fatalf("authenticated GET / status = %d, want 200", recWB.Code)
+	}
+	wbBody := recWB.Body.String()
+	if !strings.Contains(wbBody, `id="metrics-tbody"`) || strings.Contains(wbBody, `id="login-form"`) {
+		t.Error("authenticated GET / did not render workbench shell")
 	}
 }
 

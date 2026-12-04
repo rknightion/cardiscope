@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cardiscope - sign in</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%231d6a8a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/app.css?v={{.AssetHash}}">
+<script src="/assets/app.js?v={{.AssetHash}}" defer></script>
+</head>
+<body data-page="login">
+<header class="topbar">
+  <div class="brand">
+    <h1>cardiscope</h1>
+    <span class="meta">{{.Version}}</span>
+  </div>
+  <div class="topbar-controls">
+    <button class="btn" id="theme-toggle" type="button">Theme</button>
+  </div>
+</header>
+
+<main class="login-shell">
+  <section class="panel login-card" aria-labelledby="login-heading">
+    <h2 id="login-heading">Sign in</h2>
+    <p class="helper-note">Enter an Admin token or a team-scoped Session Access token to open the workbench. Write-only ingest tokens are accepted only on ingest endpoints.</p>
+
+    <div class="banner banner-fail" id="login-error" role="alert" hidden>
+      <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> ERROR</span>
+      <span id="login-error-text"></span>
+    </div>
+
+    <form class="login-form" id="login-form">
+      <div class="field">
+        <label for="login-token">Capability token</label>
+        <input class="mono" id="login-token" type="password" autocomplete="current-password" required placeholder="Paste admin or session token">
+      </div>
+      <div class="toolbar">
+        <button class="btn btn-primary" id="btn-login-submit" type="submit">Sign in</button>
+      </div>
+    </form>
+  </section>
+</main>
+</body>
+</html>
