@@ -207,3 +207,131 @@ func TestClassifyDiskErrorUnix(t *testing.T) {
 		}
 	}
 }
+
+// Regression test for Codex P2 Finding 3: if removing a dead sibling's
+// sessions/ fails mid-sweep (or during Manager.Close()), BOTH .cardiscope-scratch
+// and .cardiscope.lock must stay intact so a later startup sweep retries and
+// finishes removing the directory once permissions/disk recover.
+func TestDeadSiblingPreservesMarkersOnIncompleteCleanupUnix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission-bit unremovable-subdir tests require non-root euid")
+	}
+
+	t.Run("sweep preserves markers on failed sessions removal then succeeds on retry", func(t *testing.T) {
+		isolateDefaultTempEnv(t)
+		parentDir, err := defaultScratchParentDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureDefaultScratchParent(parentDir); err != nil {
+			t.Fatal(err)
+		}
+
+		deadDir := filepath.Join(parentDir, "run-dead-stuck")
+		lockedSubdir := filepath.Join(deadDir, sessionsDirname, "locked")
+		if err := os.MkdirAll(lockedSubdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSubdir, "seg.csg"), []byte("stuck"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(deadDir, lockFilename)
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sentinelPath := filepath.Join(deadDir, sentinelFilename)
+		sentinelBytes := []byte(`{"magic":"cardiscope-scratch-v1","pid":654321}`)
+		if err := os.WriteFile(sentinelPath, sentinelBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Make lockedSubdir read-only so unlinking seg.csg fails with EACCES.
+		if err := os.Chmod(lockedSubdir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedSubdir, 0o700) })
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		m1, err := NewManager(ManagerOptions{Config: enabledConfig(""), Logger: logger})
+		if err != nil {
+			t.Fatalf("m1 NewManager: %v", err)
+		}
+
+		// Both recovery markers must still be intact because sessions/ removal failed.
+		if got, err := os.ReadFile(sentinelPath); err != nil || string(got) != string(sentinelBytes) {
+			_ = m1.Close()
+			t.Fatalf("sentinel was deleted despite incomplete sweep: err=%v content=%q", err, got)
+		}
+		if _, err := os.Lstat(lockPath); err != nil {
+			_ = m1.Close()
+			t.Fatalf("lockfile was deleted despite incomplete sweep: err=%v", err)
+		}
+		if strings.Contains(logBuf.String(), deadDir) {
+			_ = m1.Close()
+			t.Fatalf("warning log leaked raw sibling path: %s", logBuf.String())
+		}
+		if err := m1.Close(); err != nil {
+			t.Fatalf("m1.Close(): %v", err)
+		}
+
+		// Restore permissions: next Manager startup must now retry and completely sweep deadDir.
+		if err := os.Chmod(lockedSubdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m2, err := NewManager(ManagerOptions{Config: enabledConfig("")})
+		if err != nil {
+			t.Fatalf("m2 NewManager: %v", err)
+		}
+		defer func() { _ = m2.Close() }()
+
+		if _, err := os.Lstat(deadDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected deadDir completely swept on retry, err=%v", err)
+		}
+	})
+
+	t.Run("Close preserves markers on failed sessions removal so next startup sweeps it", func(t *testing.T) {
+		isolateDefaultTempEnv(t)
+		m1, err := NewManager(ManagerOptions{Config: enabledConfig("")})
+		if err != nil {
+			t.Fatalf("m1 NewManager: %v", err)
+		}
+		runDir := m1.rootDir
+		lockedSubdir := filepath.Join(runDir, sessionsDirname, "locked")
+		if err := os.MkdirAll(lockedSubdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSubdir, "seg.csg"), []byte("stuck"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedSubdir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedSubdir, 0o700) })
+
+		if err := m1.Close(); err == nil {
+			t.Fatalf("expected m1.Close() to report sessions/ removal error")
+		}
+		// Both markers must remain intact so next startup can reclaim runDir.
+		if _, err := os.Lstat(filepath.Join(runDir, sentinelFilename)); err != nil {
+			t.Fatalf("Close() deleted sentinel despite sessions/ removal failure: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(runDir, lockFilename)); err != nil {
+			t.Fatalf("Close() deleted lockfile despite sessions/ removal failure: %v", err)
+		}
+
+		if err := os.Chmod(lockedSubdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m2, err := NewManager(ManagerOptions{Config: enabledConfig("")})
+		if err != nil {
+			t.Fatalf("m2 NewManager: %v", err)
+		}
+		defer func() { _ = m2.Close() }()
+
+		if _, err := os.Lstat(runDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected failed-Close runDir to be swept by next Manager startup, err=%v", err)
+		}
+	})
+}

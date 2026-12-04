@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	lockFilename     = ".cardiscope.lock"
-	sentinelFilename = ".cardiscope-scratch"
-	sessionsDirname  = "sessions"
-	sentinelMagic    = "cardiscope-scratch-v1"
-	runDirPrefix     = "run-"
+	lockFilename        = ".cardiscope.lock"
+	sentinelFilename    = ".cardiscope-scratch"
+	sentinelTmpFilename = ".cardiscope-scratch.tmp"
+	sessionsDirname     = "sessions"
+	sentinelMagic       = "cardiscope-scratch-v1"
+	runDirPrefix        = "run-"
 
 	maxSentinelBytes            = 4096
 	minExplicitFreeBytes uint64 = 64 << 20 // 64 MiB
@@ -40,11 +41,11 @@ var (
 	errUnsafeScratchDir = errors.New("unsafe history scratch directory")
 	errLockContended    = errors.New("history scratch directory is locked by another process")
 
-	// statFSFn and lockFileExclusiveNBFn are injectable for deterministic unit
-	// tests of free-space clamping, Linux tmpfs handling, and lock contention
-	// races without requiring root mounts or racy sleeps.
+	// Injectable hooks for deterministic unit tests of free-space clamping,
+	// Linux tmpfs handling, lock contention races, and atomic sentinel updates.
 	statFSFn              = statFS
 	lockFileExclusiveNBFn = lockFileExclusiveNB
+	writeSentinelTmpFn    = writeSentinelTmp
 )
 
 type fsStats struct {
@@ -185,6 +186,11 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		return nil, fmt.Errorf("prepare default history scratch parent: %w", err)
 	}
 
+	// Reclaim dead sibling runs before inspecting free space so leftover
+	// scratch files from a crashed process do not cause a false degraded-mode
+	// decision or artificially low disk cap.
+	sweepDeadSiblings(parentDir, "", logger)
+
 	fsInfo, err := statFSFn(parentDir)
 	if err != nil {
 		if isUnwritableErr(err) {
@@ -246,7 +252,6 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	if err := writeSentinel(root); err != nil {
 		_ = unlockFile(lockFile)
 		_ = lockFile.Close()
-		_ = root.Remove(sentinelFilename)
 		_ = root.Remove(lockFilename)
 		_ = root.Close()
 		cleanupRunDir()
@@ -267,8 +272,6 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		}
 		return nil, fmt.Errorf("create history sessions directory: %w", err)
 	}
-
-	sweepDeadSiblings(parentDir, runDirName)
 
 	return &Manager{
 		obs:             obs,
@@ -316,17 +319,6 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 			return nil, fmt.Errorf("explicit -data-dir is unwritable (set a writable -data-dir or -history-retention=0s): %w", err)
 		}
 		return nil, fmt.Errorf("verify explicit -data-dir: %w", err)
-	}
-
-	fsInfo, err := statFSFn(dataDir)
-	if err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("inspect explicit -data-dir filesystem: %w", err)
-	}
-	effectiveCap, _, err := computeEffectiveDiskCap(cfg, fsInfo, true, logger)
-	if err != nil {
-		_ = root.Close()
-		return nil, err
 	}
 
 	// Lock-before-sentinel order: open and acquire .cardiscope.lock FIRST,
@@ -388,13 +380,32 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 		if !okEmpty {
 			return abortLocked(fmt.Errorf("refusing to use non-empty -data-dir without a valid %s sentinel (use an empty directory or pass -history-retention=0s): %w", sentinelFilename, errUnsafeScratchDir))
 		}
+	} else {
+		// Reclaim prior crashed sessions/ and any leftover sentinel temp file
+		// before measuring available disk space so a previously full explicit
+		// scratch directory can recover cleanly on restart.
+		_ = root.Remove(sentinelTmpFilename)
+		if err := root.RemoveAll(sessionsDirname); err != nil {
+			return abortLocked(fmt.Errorf("wipe prior history sessions directory: %w", err))
+		}
+	}
+
+	fsInfo, err := statFSFn(dataDir)
+	if err != nil {
+		return abortLocked(fmt.Errorf("inspect explicit -data-dir filesystem: %w", err))
+	}
+	effectiveCap, _, err := computeEffectiveDiskCap(cfg, fsInfo, true, logger)
+	if err != nil {
+		return abortLocked(err)
 	}
 
 	if err := writeSentinel(root); err != nil {
 		return abortLocked(fmt.Errorf("write history sentinel in -data-dir: %w", err))
 	}
-	if err := root.RemoveAll(sessionsDirname); err != nil {
-		return abortLocked(fmt.Errorf("wipe prior history sessions directory: %w", err))
+	if !validSentinel {
+		if err := root.RemoveAll(sessionsDirname); err != nil {
+			return abortLocked(fmt.Errorf("wipe prior history sessions directory: %w", err))
+		}
 	}
 	if err := root.Mkdir(sessionsDirname, 0o700); err != nil {
 		return abortLocked(fmt.Errorf("create history sessions directory: %w", err))
@@ -494,7 +505,33 @@ func writeSentinel(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	f, err := root.OpenFile(sentinelFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+
+	// Write to a sibling temp file and atomically rename over .cardiscope-scratch
+	// so a crash or write failure never truncates an existing valid sentinel.
+	if err := writeSentinelTmpFn(root, data); err != nil {
+		_ = root.Remove(sentinelTmpFilename)
+		return err
+	}
+	if err := root.Rename(sentinelTmpFilename, sentinelFilename); err != nil {
+		_ = root.Remove(sentinelTmpFilename)
+		return err
+	}
+	return nil
+}
+
+func writeSentinelTmp(root *os.Root, data []byte) error {
+	if fi, err := root.Lstat(sentinelTmpFilename); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", errUnsafeScratchDir, sentinelTmpFilename)
+		}
+		if rmErr := root.Remove(sentinelTmpFilename); rmErr != nil {
+			return rmErr
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	f, err := root.OpenFile(sentinelTmpFilename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -594,7 +631,7 @@ func isSafeEmptyExplicitDir(root *os.Root) (bool, error) {
 // sweepDeadSiblings reclaims crashed or SIGKILL-terminated sibling run-*
 // directories under the verified default temp parent without touching live
 // instances, symlinks, or foreign directories.
-func sweepDeadSiblings(parentDir, selfRunName string) {
+func sweepDeadSiblings(parentDir, selfRunName string, logger *slog.Logger) {
 	parentRoot, err := openVerifiedRoot(parentDir)
 	if err != nil {
 		return
@@ -607,17 +644,17 @@ func sweepDeadSiblings(parentDir, selfRunName string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == selfRunName || !strings.HasPrefix(name, runDirPrefix) {
+		if (selfRunName != "" && name == selfRunName) || !strings.HasPrefix(name, runDirPrefix) {
 			continue
 		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
-		sweepOneSibling(parentRoot, parentDir, name)
+		sweepOneSibling(parentRoot, parentDir, name, logger)
 	}
 }
 
-func sweepOneSibling(parentRoot *os.Root, parentDir, name string) {
+func sweepOneSibling(parentRoot *os.Root, parentDir, name string, logger *slog.Logger) {
 	sibPath := filepath.Join(parentDir, name)
 	owned, err := isDirOwnedByCurrentUser(sibPath)
 	if err != nil || !owned {
@@ -665,18 +702,47 @@ func sweepOneSibling(parentRoot *os.Root, parentDir, name string) {
 		return
 	}
 
-	// Wipe all sibling children other than the held lockfile first (including
-	// .cardiscope-scratch), then unlock and close .cardiscope.lock and sibRoot
-	// strictly before removing .cardiscope.lock and run-<uuid>/ so Windows
-	// never hits ERROR_SHARING_VIOLATION.
+	// Phase 1: Remove all non-marker entries (sessions/, temp files, etc.)
+	// first. If any removal fails, leave BOTH .cardiscope-scratch and
+	// .cardiscope.lock intact so a future startup sweep can retry cleanup.
 	children, err := readRootDirEntries(sibRoot)
-	if err == nil {
-		for _, child := range children {
-			if child.Name() == lockFilename {
-				continue
-			}
-			_ = sibRoot.RemoveAll(child.Name())
+	if err != nil {
+		if logger != nil {
+			logger.Warn("dead history scratch sibling inspection failed; preserving recovery markers for retry",
+				"degraded_disk_error", classifyDiskError(err),
+			)
 		}
+		_ = unlockFile(sibLock)
+		_ = sibLock.Close()
+		_ = sibRoot.Close()
+		return
+	}
+	for _, child := range children {
+		childName := child.Name()
+		if childName == lockFilename || childName == sentinelFilename {
+			continue
+		}
+		if rmErr := sibRoot.RemoveAll(childName); rmErr != nil {
+			if logger != nil {
+				logger.Warn("dead history scratch sibling cleanup incomplete; preserving recovery markers for retry",
+					"degraded_disk_error", classifyDiskError(rmErr),
+				)
+			}
+			_ = unlockFile(sibLock)
+			_ = sibLock.Close()
+			_ = sibRoot.Close()
+			return
+		}
+	}
+
+	// Phase 2: All non-marker data is gone. Remove .cardiscope-scratch while
+	// still holding sibLock, then unlock and close sibLock strictly before
+	// removing .cardiscope.lock and closing sibRoot (Windows safety).
+	if rmErr := sibRoot.Remove(sentinelFilename); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		_ = unlockFile(sibLock)
+		_ = sibLock.Close()
+		_ = sibRoot.Close()
+		return
 	}
 
 	_ = unlockFile(sibLock)
@@ -746,10 +812,35 @@ func (m *Manager) Close() error {
 		}
 	}
 
+	// In default temp mode, preserve recovery markers (.cardiscope-scratch and
+	// .cardiscope.lock) if wiping sessions/ or non-marker scratch files fails
+	// so a future startup sweep can retry cleanup.
+	dataClean := true
 	if m.root != nil {
-		recordErr(m.root.RemoveAll(sessionsDirname))
-		if !m.explicitDataDir {
+		if err := m.root.RemoveAll(sessionsDirname); err != nil {
+			dataClean = false
+			recordErr(err)
+		}
+		if !m.explicitDataDir && dataClean {
+			if entries, err := readRootDirEntries(m.root); err != nil {
+				dataClean = false
+				recordErr(err)
+			} else {
+				for _, entry := range entries {
+					name := entry.Name()
+					if name == lockFilename || name == sentinelFilename {
+						continue
+					}
+					if rmErr := m.root.RemoveAll(name); rmErr != nil {
+						dataClean = false
+						recordErr(rmErr)
+					}
+				}
+			}
+		}
+		if !m.explicitDataDir && dataClean {
 			if err := m.root.Remove(sentinelFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+				dataClean = false
 				recordErr(err)
 			}
 		}
@@ -762,8 +853,9 @@ func (m *Manager) Close() error {
 	}
 
 	if m.root != nil {
-		if !m.explicitDataDir {
+		if !m.explicitDataDir && dataClean {
 			if err := m.root.Remove(lockFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+				dataClean = false
 				recordErr(err)
 			}
 		}
@@ -771,7 +863,7 @@ func (m *Manager) Close() error {
 		m.root = nil
 	}
 
-	if !m.explicitDataDir && m.parentDir != "" && m.runDirName != "" {
+	if !m.explicitDataDir && dataClean && m.parentDir != "" && m.runDirName != "" {
 		if parentRoot, err := openVerifiedRoot(m.parentDir); err == nil {
 			if rmErr := parentRoot.Remove(m.runDirName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				recordErr(rmErr)

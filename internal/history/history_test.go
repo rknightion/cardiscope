@@ -72,6 +72,15 @@ func setFakeLockFile(t *testing.T, fn func(*os.File) error) {
 	})
 }
 
+func setFakeWriteSentinelTmp(t *testing.T, fn func(*os.Root, []byte) error) {
+	t.Helper()
+	prev := writeSentinelTmpFn
+	writeSentinelTmpFn = fn
+	t.Cleanup(func() {
+		writeSentinelTmpFn = prev
+	})
+}
+
 func isolateDefaultTempEnv(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
@@ -512,7 +521,7 @@ func TestSweepOneSiblingSkipsNoSentinelWithoutContendingOnLock(t *testing.T) {
 		return lockFileExclusiveNB(f)
 	})
 
-	sweepDeadSiblings(parentDir, "run-self")
+	sweepDeadSiblings(parentDir, "run-self", nil)
 
 	if got := lockCalls.Load(); got != 0 {
 		t.Fatalf("sweepDeadSiblings attempted %d lock(s) on sentinel-less sibling, want 0", got)
@@ -534,7 +543,7 @@ func TestSweepOneSiblingSkipsNoSentinelWithoutContendingOnLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sweepDeadSiblings(parentDir, "run-self")
+	sweepDeadSiblings(parentDir, "run-self", nil)
 
 	if got := lockCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 lock attempt for dead sibling with sentinel, got %d", got)
@@ -955,6 +964,167 @@ func TestFreeSpaceAndTmpfsClamping(t *testing.T) {
 		}
 		if obs.diskErrorCount("init") != 1 {
 			t.Fatalf("expected ObserveDiskError(init) once, got %d", obs.diskErrorCount("init"))
+		}
+	})
+}
+
+// Regression test for Codex P2 Finding 1: dead runs (default mode) and prior
+// crashed sessions/ (explicit mode) must be reclaimed BEFORE statFS makes the
+// low-space degrade/fail-closed decision.
+func TestDeadRunsReclaimedBeforeFreeSpaceDecision(t *testing.T) {
+	const (
+		mib = 1 << 20
+		gib = 1 << 30
+	)
+
+	t.Run("default mode sweeps dead sibling before statFS", func(t *testing.T) {
+		isolateDefaultTempEnv(t)
+		parentDir, err := defaultScratchParentDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureDefaultScratchParent(parentDir); err != nil {
+			t.Fatal(err)
+		}
+
+		deadDir := filepath.Join(parentDir, "run-dead-filled-disk")
+		if err := os.MkdirAll(filepath.Join(deadDir, sessionsDirname), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(deadDir, lockFilename), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sentinelBytes, _ := json.Marshal(scratchSentinel{Magic: sentinelMagic, PID: 88888})
+		if err := os.WriteFile(filepath.Join(deadDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(deadDir, sessionsDirname, "huge.csg"), []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		setFakeStatFS(t, func(string) (fsStats, error) {
+			// Simulate < 16 MiB free while dead sibling still exists, and 2 GiB
+			// free once dead sibling has been swept.
+			if _, statErr := os.Lstat(deadDir); statErr == nil {
+				return fsStats{freeBytes: 4 * mib, isTmpfs: false}, nil
+			}
+			return fsStats{freeBytes: 2 * gib, isTmpfs: false}, nil
+		})
+
+		m, err := NewManager(ManagerOptions{Config: enabledConfig("")})
+		if err != nil {
+			t.Fatalf("NewManager failed: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+
+		if !m.Enabled() || m.DegradedError() != "" {
+			t.Fatalf("expected enabled manager after pre-statfs dead-sibling sweep, got enabled=%v degraded=%q",
+				m.Enabled(), m.DegradedError())
+		}
+		if _, statErr := os.Lstat(deadDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected dead sibling swept, statErr=%v", statErr)
+		}
+		if m.Stats().DiskCapBytes <= 0 {
+			t.Fatalf("expected positive DiskCapBytes, got %d", m.Stats().DiskCapBytes)
+		}
+	})
+
+	t.Run("explicit data-dir wipes prior sessions before statFS", func(t *testing.T) {
+		dataDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dataDir, lockFilename), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sentinelBytes, _ := json.Marshal(scratchSentinel{Magic: sentinelMagic, PID: 77777})
+		if err := os.WriteFile(filepath.Join(dataDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleSeg := filepath.Join(dataDir, sessionsDirname, "huge.csg")
+		if err := os.MkdirAll(filepath.Dir(staleSeg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleSeg, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		setFakeStatFS(t, func(string) (fsStats, error) {
+			// Simulate < 64 MiB free while stale sessions/ file still exists,
+			// and 2 GiB free once sessions/ is wiped.
+			if _, statErr := os.Lstat(staleSeg); statErr == nil {
+				return fsStats{freeBytes: 10 * mib, isTmpfs: false}, nil
+			}
+			return fsStats{freeBytes: 2 * gib, isTmpfs: false}, nil
+		})
+
+		m, err := NewManager(ManagerOptions{Config: enabledConfig(dataDir)})
+		if err != nil {
+			t.Fatalf("expected explicit data-dir to recover after wiping sessions/, got error: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+
+		if !m.Enabled() {
+			t.Fatalf("expected Enabled()=true")
+		}
+		if _, statErr := os.Lstat(staleSeg); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected stale segment wiped, statErr=%v", statErr)
+		}
+	})
+}
+
+// Regression test for Codex P2 Finding 2: writeSentinel must atomically
+// replace .cardiscope-scratch via a temp file + Rename so a write failure
+// never truncates an existing valid sentinel and leaves zero .tmp leftovers.
+func TestWriteSentinelAtomicNoTruncation(t *testing.T) {
+	dataDir := t.TempDir()
+	origSentinel := `{"magic":"cardiscope-scratch-v1","pid":424242}`
+	sentinelPath := filepath.Join(dataDir, sentinelFilename)
+	tmpPath := filepath.Join(dataDir, sentinelTmpFilename)
+	if err := os.WriteFile(sentinelPath, []byte(origSentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("simulated temp write failure preserves existing valid sentinel", func(t *testing.T) {
+		setFakeWriteSentinelTmp(t, func(root *os.Root, _ []byte) error {
+			// Write partial junk to temp file, then fail (simulating ENOSPC).
+			_ = root.WriteFile(sentinelTmpFilename, []byte(`{"magic":`), 0o600)
+			return errors.New("simulated sentinel tmp write failure")
+		})
+
+		m, err := NewManager(ManagerOptions{Config: enabledConfig(dataDir)})
+		if err == nil {
+			_ = m.Close()
+			t.Fatalf("expected NewManager to fail on simulated sentinel write failure")
+		}
+
+		// Original valid sentinel must remain completely intact and un-truncated.
+		got, readErr := os.ReadFile(sentinelPath)
+		if readErr != nil || string(got) != origSentinel {
+			t.Fatalf("existing valid sentinel corrupted/truncated: err=%v content=%q, want %q", readErr, got, origSentinel)
+		}
+		if _, statErr := os.Lstat(tmpPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("leftover %s not cleaned up after failure: err=%v", sentinelTmpFilename, statErr)
+		}
+	})
+
+	t.Run("normal refresh atomically updates sentinel with no tmp leftover", func(t *testing.T) {
+		m, err := NewManager(ManagerOptions{Config: enabledConfig(dataDir)})
+		if err != nil {
+			t.Fatalf("NewManager after recovery: %v", err)
+		}
+		defer func() { _ = m.Close() }()
+
+		got, err := os.ReadFile(sentinelPath)
+		if err != nil {
+			t.Fatalf("ReadFile(sentinel): %v", err)
+		}
+		var s scratchSentinel
+		if err := json.Unmarshal(got, &s); err != nil {
+			t.Fatalf("Unmarshal sentinel %q: %v", got, err)
+		}
+		if s.Magic != sentinelMagic || s.PID != os.Getpid() {
+			t.Fatalf("refreshed sentinel = %+v, want magic=%q pid=%d", s, sentinelMagic, os.Getpid())
+		}
+		if _, statErr := os.Lstat(tmpPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("leftover %s after atomic rename: err=%v", sentinelTmpFilename, statErr)
 		}
 	})
 }
