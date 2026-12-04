@@ -2,81 +2,186 @@
 
 **Prometheus remote-write metric preview and drop-rule workbench.**
 
-`cardiscope` is a single static Go binary with an embedded web UI. Point Grafana Alloy (or any
-Prometheus remote-write sender) at it with live scrape data to inspect what metrics, labels, and
-series counts are arriving, test keep and drop rules interactively against the real series set,
-preview active-series reductions before anything reaches a paid backend, and generate copy-ready
-rules for Alloy `prometheus.relabel` and Grafana Cloud Adaptive Metrics.
+`cardiscope` is a single static Go binary with an embedded web UI and zero runtime dependencies.
+Point Grafana Alloy (or another Prometheus remote-write sender) at it, or paste a `/metrics`
+exposition snapshot, to inspect incoming metrics, native histograms, and label cardinality in
+memory. You can test keep, drop, and relabel rules interactively, preview active-series and
+cost-shape impact before metrics reach a paid backend, and export copy-ready Grafana Alloy
+`prometheus.relabel` blocks, Grafana Cloud Adaptive Metrics JSON, and Markdown change summaries.
 
-> **Personal project notice:** `cardiscope` is an independent open-source personal project under
+> **Personal project notice:** `cardiscope` is an independent open-source project maintained by
 > `rknightion`. It is not affiliated with, endorsed by, or a product of Grafana Labs.
-
-## Status
-
-Currently in **design and initial scaffold**. The compiling skeleton serves liveness (`/healthz`),
-readiness (`/readyz`), and an embedded placeholder UI (`/`). See [`docs/design.md`](./docs/design.md) and the repository issues for the
-delivery milestones.
 
 ## Quick start
 
-Build and run locally with Go 1.27+:
+### Local loopback
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/rknightion/cardiscope/releases)
+(Linux, macOS, and Windows binaries with `SHA256SUMS` and cosign signatures), or build from source
+with Go 1.27+:
 
 ```bash
-just build
-./bin/cardiscope -listen 127.0.0.1:8080
+just build </dev/null
+./bin/cardiscope
 ```
 
-Or run directly in development:
+For development, `just run </dev/null` builds and starts the server on `127.0.0.1:8080`.
 
-```bash
-just run
-```
-
-Open `http://127.0.0.1:8080/` in a browser, or verify health:
+Open `http://127.0.0.1:8080/` in a browser, and verify health and readiness:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-## Example Grafana Alloy sender snippet
+### Docker local preview
 
-Once the remote-write receiver lands (see the issue tracker), point an Alloy pipeline at a
-`cardiscope` session endpoint using either Remote-Write 2.0 or 1.0:
+Run the distroless container image with the recommended `512 MiB` memory envelope:
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
+  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated
+```
+
+`-allow-unauthenticated` is only for trusted local or private-network testing. See
+[Multi-team staging mode](#multi-team-staging-mode) before exposing `cardiscope` to a shared
+network.
+
+## Sending metrics
+
+### From Grafana Alloy
+
+`cardiscope` accepts Prometheus Remote-Write 2.0 (`io.prometheus.write.v2.Request`) and 1.0
+(`prometheus.WriteRequest`) at `POST /api/v1/write`. Add a `prometheus.remote_write` block pointing
+at your running instance:
 
 ```alloy
-prometheus.remote_write "preview" {
+prometheus.remote_write "cardiscope" {
 	endpoint {
-		url              = "https://cardiscope.example.com/api/v1/write"
+		url              = "http://127.0.0.1:8080/api/v1/write"
 		protobuf_message = "io.prometheus.write.v2.Request"
-
-		basic_auth {
-			username = "preview-session"
-			password = sys.env("CARDISCOPE_TOKEN")
-		}
 	}
 }
 ```
 
-For Remote-Write 1.0 senders, omit `protobuf_message` (Alloy defaults to
-`"prometheus.WriteRequest"`).
+Grafana Alloy `v1.22.0`+ requires `--stability.level=experimental` when sending Remote-Write 2.0
+(`io.prometheus.write.v2.Request`). For Remote-Write 1.0 senders, set
+`protobuf_message = "prometheus.WriteRequest"` (or omit `protobuf_message`).
+
+Full example pipelines live in [`examples/`](./examples):
+
+- [`examples/alloy-remote-write-v2.alloy`](./examples/alloy-remote-write-v2.alloy) for Remote-Write 2.0 with native histograms
+- [`examples/alloy-remote-write-v1.alloy`](./examples/alloy-remote-write-v1.alloy) for Remote-Write 1.0
+- [`examples/fleet-management-pipeline.alloy`](./examples/fleet-management-pipeline.alloy) for deploying exported `prometheus.relabel` rules in Fleet Management
+
+### Without Alloy (paste exposition)
+
+To preview metrics without running Alloy, open the UI, click **Paste exposition**, and paste raw
+Prometheus text (`0.0.4`) or OpenMetrics (`1.0`) exposition output from any `/metrics` endpoint.
+
+You can also push an exposition snapshot directly over HTTP:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/ingest/exposition \
+  -H 'Content-Type: text/plain' \
+  -H 'X-Cardiscope-CSRF: 1' \
+  --data-binary @metrics.txt
+```
+
+Use `Content-Type: application/openmetrics-text` for OpenMetrics payloads.
+
+## Multi-team staging mode
+
+By default `cardiscope` binds to `127.0.0.1:8080` in single-session loopback mode. Non-loopback
+listeners fail closed at startup until you configure an admin token via `-admin-token-file` or
+`CARDISCOPE_ADMIN_TOKEN` (minimum 32 bytes):
+
+```bash
+cardiscope \
+  -listen 0.0.0.0:8080 \
+  -admin-token-file /run/secrets/cardiscope-admin-token \
+  -cookie-secure
+```
+
+Deploy behind a TLS-terminating reverse proxy (for example `https://cardiscope.example.com`) and
+set `-cookie-secure` so the `cardiscope_sid` login cookie carries the `Secure` attribute.
+
+When authentication is enabled, `cardiscope` enforces three capability scopes:
+
+- **Admin token** (`-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN`): manages sessions (create,
+  list, delete), logs in to the full web workbench, and scrapes `GET /metrics` using
+  `Authorization: Bearer <token>` only (cookies and Basic Auth are rejected on `/metrics`).
+- **Session Access token** (shown once when a session is created): logs in to the UI or calls
+  `/api/v1/` endpoints scoped strictly to that single session's catalogue, rules, and exports.
+- **Session Ingest token** (shown once when a session is created, write-only): authenticates
+  Remote-Write streams on `POST /api/v1/write` via HTTP Basic Auth (`username` = session ID,
+  `password` = ingest token) and exposition uploads on
+  `POST /api/v1/sessions/{id}/ingest/exposition` via `Authorization: Bearer <token>`. It cannot
+  read session data or edit rules.
+
+### Self-observability
+
+- `GET /healthz`: liveness check (exempt from `Host` guard and auth).
+- `GET /readyz`: readiness check; returns `503` while draining during `-shutdown-drain-delay`.
+- `GET /metrics`: Prometheus `0.0.4` self-observability (`cardiscope_*` counters, histograms, and
+  gauges plus Go runtime metrics, with no incoming metric names or label values). Requires an Admin
+  Bearer token when authentication is enabled.
+
+## Configuration
+
+CLI flags take precedence over `CARDISCOPE_*` environment variables, which override built-in
+defaults. Run `cardiscope -help` or inspect [`internal/config/config.go`](./internal/config/config.go)
+for the full parser and validation rules.
+
+| CLI flag | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `-listen` | `CARDISCOPE_LISTEN` | `127.0.0.1:8080` | HTTP listen address (`host:port`) |
+| `-admin-token-file` | `CARDISCOPE_ADMIN_TOKEN_FILE` | empty | Path to admin token file (`>= 32` bytes; conflicts with `CARDISCOPE_ADMIN_TOKEN`) |
+| none | `CARDISCOPE_ADMIN_TOKEN` | empty | Admin token string (`>= 32` bytes; conflicts with `-admin-token-file`) |
+| `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set `Secure` attribute on login cookies |
+| `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with admin token) |
+| `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when auth is disabled |
+| `-max-series-per-session` | `CARDISCOPE_MAX_SERIES_PER_SESSION` | `100000` | Maximum active series per session (`100` to `500000`) |
+| `-max-series-global` | `CARDISCOPE_MAX_SERIES_GLOBAL` | `250000` | Maximum active series across all sessions (`max-series-per-session` to `1000000`) |
+| `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `20m` | Rolling active series window (`1m` to `2h`) |
+| `-max-sessions` | `CARDISCOPE_MAX_SESSIONS` | `32` | Maximum concurrent sessions (`1` to `128`) |
+| `-default-session-ttl` | `CARDISCOPE_DEFAULT_SESSION_TTL` | `4h` | Default TTL for created sessions (`15m` to `24h`) |
+| `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | Duration to return `503` during graceful shutdown (`0s` to `60s`) |
+| `-log-level` | `CARDISCOPE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
+| `-version` | none | `false` | Print version information and exit |
+
+## Security, data handling, and limits
+
+- **Ephemeral by default:** received metric data and cardinality state live only in memory and
+  expire with their session. Nothing is written to disk unless you explicitly export rules or
+  summaries.
+- **Raw visibility vs content-free telemetry:** `cardiscope` displays incoming metric names,
+  labels, and values as-is in the workbench and exports so you can author exact rules. Its own
+  structured logs, HTTP error responses, and `/metrics` endpoint remain free of raw label values
+  and credentials.
+- **Loopback `Host` header guard:** when authentication is disabled, requests carrying a `Host`
+  header outside loopback (`127.0.0.1`, `::1`, `localhost`) or `-allowed-hosts` are rejected with
+  `403` (except `GET /healthz` and `GET /readyz`).
+- **Bounded memory:** `cardiscope` targets a `512 MiB` container with `GOMEMLIMIT=400MiB`
+  ([`Dockerfile`](./Dockerfile)) using fixed per-request, Snappy-decompressed, symbol, and pool
+  caps defined in [`internal/config/config.go`](./internal/config/config.go).
+
+See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting and security boundaries, and
+[`docs/design.md`](./docs/design.md) for the architecture, pipeline contracts, and internal limits.
 
 ## Development
 
+The task surface is [`justfile`](./justfile) (see [`CONTRIBUTING.md`](./CONTRIBUTING.md) for
+contributor workflow):
+
 ```bash
-just setup       # install pinned tools into .tools/ and download modules
-just check-fast  # format check, go vet, race tests, and build
-just check       # full local and CI gate
+just setup </dev/null        # install pinned tools into .tools/ and download Go modules
+just check-fast </dev/null   # forbidden-words, format check, vet, race tests, and build
+just check </dev/null        # full local and CI gate (adds golangci-lint, tidy-check, govulncheck)
+just tools-check </dev/null  # differential relabel and wire-decode tests in tools/relabeldiff
+just bench-load </dev/null   # 100k load-budget tests and throughput benchmarks
+just fuzz </dev/null         # run the three ingest fuzz targets (15s each)
 ```
-
-## Security and data handling
-
-`cardiscope` displays incoming metric names, labels, and values as-is so you can inspect live
-traffic accurately and author exact keep, drop, and relabel rules. Preview state stays ephemeral in
-memory by default and is never written to disk unless you explicitly export rules or summaries.
-`cardiscope` binds to loopback (`127.0.0.1:8080`) with `Host` header validation by default, refuses
-unauthenticated non-loopback binds unless explicitly overridden, and keeps its own logs and error
-responses free of raw label values. See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting
-and operational security boundaries.
 
 ## Licence
 
