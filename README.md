@@ -47,12 +47,12 @@ docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
 [Multi-team staging mode](#multi-team-staging-mode) before exposing `cardiscope` to a shared
 network.
 
-To opt into rolling scratch-disk sample history in a container, mount a disk-backed writable volume
-instead of a RAM-backed `tmpfs` (for example `-v cardiscope-scratch:/var/lib/cardiscope` with
-`-data-dir /var/lib/cardiscope -history-retention=1h`). On Kubernetes, set `-history-max-disk-bytes`
-explicitly below the pod's `ephemeral-storage` limit because the startup `80%` free-space clamp
-inspects the node filesystem rather than the pod limit. Keep `-history-retention=0s` for diskless
-`--read-only` containers.
+Rolling scratch-disk sample history is enabled by default (`-history-retention=1h`, up to `24h`).
+In containers, mount a disk-backed writable volume instead of a RAM-backed `tmpfs` (for example
+`-v cardiscope-scratch:/var/lib/cardiscope` with `-data-dir /var/lib/cardiscope`). On Kubernetes,
+set `-history-max-disk-bytes` explicitly below the pod's `ephemeral-storage` limit because the
+startup `80%` free-space clamp inspects the node filesystem rather than the pod limit. Pass
+`-history-retention=0s` for diskless `--read-only` containers.
 
 ## Sending metrics
 
@@ -96,6 +96,33 @@ curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/ingest/expositio
 ```
 
 Use `Content-Type: application/openmetrics-text` for OpenMetrics payloads.
+
+## Querying rolling history
+
+When `-history-retention` is non-zero (default `1h`, up to `24h`), `cardiscope` exposes a
+read-only Prometheus HTTP API v1 subset per session alongside paginated series inspection:
+
+- **Prometheus HTTP API v1** (`/api/v1/sessions/{id}/prom/api/v1/*`): `query`, `query_range`,
+  `series`, `labels`, `label/{name}/values`, `query_exemplars`, and `metadata`. Pass
+  `rule_mode=after` (default `before`) to evaluate queries through the session's current relabel
+  rules (`metadata` always serves live catalogue metadata).
+- **Grafana Prometheus data source:** set the data source URL to
+  `http://127.0.0.1:8080/api/v1/sessions/default/prom` locally, or
+  `https://cardiscope.example.com/api/v1/sessions/<id>/prom` with a custom HTTP header
+  `Authorization: Bearer <admin-or-session-token>` when authentication is enabled.
+- **Paginated series inspection** (`POST /api/v1/sessions/{id}/history/series`): returns
+  canonically sorted series with latest float, native histogram, and exemplar payloads plus
+  per-series rule outcomes (`X-Cardiscope-CSRF: 1` or `Authorization: Bearer` required).
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/prom/api/v1/query \
+  --data-urlencode 'query=up'
+
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/history/series \
+  -H 'Content-Type: application/json' \
+  -H 'X-Cardiscope-CSRF: 1' \
+  -d '{"rule_mode":"before","limit":20}'
+```
 
 ## Multi-team staging mode
 
@@ -154,7 +181,7 @@ for the full parser and validation rules.
 | `-max-sessions` | `CARDISCOPE_MAX_SESSIONS` | `32` | Maximum concurrent sessions (`1` to `128`) |
 | `-default-session-ttl` | `CARDISCOPE_DEFAULT_SESSION_TTL` | `4h` | Default TTL for created sessions (`15m` to `24h`) |
 | `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Ephemeral scratch directory for rolling sample history (empty uses a per-run directory under the OS temp dir) |
-| `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `0s` | Rolling sample history retention: `0s` (disabled, default until query endpoints land) or `5m` to `24h` (opt in with `-history-retention=1h`) |
+| `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history retention: `0s` (disabled, zero disk I/O) or `5m` to `24h` |
 | `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (`10 GiB`) | Global scratch disk budget in bytes (`64 MiB` to `100 GiB`), auto-clamped to `80%` free space (and `min(64 MiB, 50% free)` on Linux `tmpfs` when unset) |
 | `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | Duration to return `503` during graceful shutdown (`0s` to `60s`) |
 | `-log-level` | `CARDISCOPE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
@@ -163,11 +190,10 @@ for the full parser and validation rules.
 ## Security, data handling, and limits
 
 - **Ephemeral scratch-only storage:** active cardinality state lives only in memory and expires
-  with its session. Rolling sample history (`-history-retention`, currently defaulting to `0s`
-  diskless mode until M10 query endpoints land, and opt-in with `-history-retention=1h` up to
-  `24h`) uses local scratch files only - wiped on startup, graceful shutdown, session purge, and
-  session delete so history never survives a restart. Nothing is persisted across restarts unless
-  you explicitly export rules or summaries.
+  with its session. Rolling sample history (`-history-retention`, default `1h`, up to `24h`, or
+  `0s` to disable scratch disk) uses local scratch files only - wiped on startup, graceful
+  shutdown, session purge, and session delete so history never survives a restart. Nothing is
+  persisted across restarts unless you explicitly export rules or summaries.
 - **Raw visibility vs content-free telemetry:** `cardiscope` displays incoming metric names,
   labels, and values as-is in the workbench and exports so you can author exact rules. Its own
   structured logs, HTTP error responses, and `/metrics` endpoint remain free of raw label values

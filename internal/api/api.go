@@ -25,6 +25,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
@@ -276,6 +277,7 @@ type SummaryEmitResponse struct {
 type Options struct {
 	Store         *session.Store
 	History       *history.Manager
+	Query         *query.Engine
 	Limiter       *ingest.Limiter
 	Pipeline      *pipeline.Pipeline
 	Readiness     *selfobs.Readiness
@@ -289,6 +291,7 @@ type Options struct {
 type Handler struct {
 	store         *session.Store
 	history       *history.Manager
+	query         *query.Engine
 	limiter       *ingest.Limiter
 	pipeline      *pipeline.Pipeline
 	readiness     *selfobs.Readiness
@@ -330,10 +333,19 @@ func NewHandler(opts Options) *Handler {
 	if observer == nil {
 		observer = selfobs.NopObserver{}
 	}
+	queryEng := opts.Query
+	if queryEng == nil {
+		var qObs selfobs.QueryObserver
+		if qo, ok := observer.(selfobs.QueryObserver); ok {
+			qObs = qo
+		}
+		queryEng = query.NewEngine(qObs)
+	}
 
 	h := &Handler{
 		store:         opts.Store,
 		history:       opts.History,
+		query:         queryEng,
 		limiter:       limiter,
 		pipeline:      pipe,
 		readiness:     readiness,
@@ -362,6 +374,16 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/alloy", h.routeEmitAlloy)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/summary", h.routeEmitSummary)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/history/series", h.routeHistorySeries)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query", h.routePromQuery)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query_range", h.routePromQueryRange)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/series", h.routePromSeries)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/labels", h.routePromLabels)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/label/{name}/values", h.routePromLabelValues)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query_exemplars", h.routePromQueryExemplars)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/metadata", h.routePromMetadata)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom", h.routePromNotFound)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/", h.routePromNotFound)
 	h.mux.HandleFunc("/", h.routeNotFound)
 
 	return h
@@ -1440,18 +1462,15 @@ func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p session.Principal, allowIngest bool) (*session.Session, int) {
+func (h *Handler) decideSessionForPrincipal(id string, p session.Principal, allowIngest bool) (sess *session.Session, status int, code, msg string) {
 	if !allowIngest && p.Scope == session.ScopeIngest {
-		writeError(w, http.StatusForbidden, "forbidden", "ingest tokens are write-only")
-		return nil, http.StatusForbidden
+		return nil, http.StatusForbidden, "forbidden", "ingest tokens are write-only"
 	}
 	if (p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest) && p.SessionID != id {
-		writeError(w, http.StatusForbidden, "forbidden", "session access denied")
-		return nil, http.StatusForbidden
+		return nil, http.StatusForbidden, "forbidden", "session access denied"
 	}
 	if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession && p.Scope != session.ScopeIngest {
-		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-		return nil, http.StatusUnauthorized
+		return nil, http.StatusUnauthorized, "unauthenticated", "authentication required"
 	}
 	sess, ok := h.store.Get(id)
 	if p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest {
@@ -1459,14 +1478,21 @@ func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p
 		// incarnation UID so a deleted-and-recreated slug cannot inherit
 		// access from an earlier incarnation.
 		if !ok || p.SessionUID == "" || sess.UID != p.SessionUID {
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-			return nil, http.StatusUnauthorized
+			return nil, http.StatusUnauthorized, "unauthenticated", "authentication required"
 		}
-		return sess, 0
+		return sess, 0, "", ""
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, http.StatusNotFound
+		return nil, http.StatusNotFound, "not_found", "session not found"
+	}
+	return sess, 0, "", ""
+}
+
+func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p session.Principal, allowIngest bool) (*session.Session, int) {
+	sess, status, code, msg := h.decideSessionForPrincipal(id, p, allowIngest)
+	if status != 0 {
+		writeError(w, status, code, msg)
+		return nil, status
 	}
 	return sess, 0
 }

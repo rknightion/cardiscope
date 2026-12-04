@@ -965,7 +965,7 @@ func makePRW2SnappyAt(metricName string, tsMs int64, val float64) []byte {
 	return snappy.Encode(nil, raw)
 }
 
-func TestRunHistoryDefaultDisabledCreatesNoScratch(t *testing.T) {
+func TestRunHistoryDisabledCreatesNoScratch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -977,7 +977,7 @@ func TestRunHistoryDefaultDisabledCreatesNoScratch(t *testing.T) {
 	go func() {
 		errCh <- runServer(
 			ctx,
-			[]string{"-listen", "127.0.0.1:0", "-data-dir", scratchPath},
+			[]string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-data-dir", scratchPath},
 			envMap(nil),
 			&stdout,
 			&stderr,
@@ -1025,7 +1025,31 @@ func TestRunHistoryDefaultDisabledCreatesNoScratch(t *testing.T) {
 	}
 
 	if _, statErr := os.Stat(scratchPath); !os.IsNotExist(statErr) {
-		t.Errorf("default disabled history created scratch path %q: err=%v", scratchPath, statErr)
+		t.Errorf("disabled history created scratch path %q: err=%v", scratchPath, statErr)
+	}
+
+	// Both /prom/api/v1/query and POST /history/series return 503 when history is disabled.
+	respPromDis, err := client.Get(baseURL + "/api/v1/sessions/default/prom/api/v1/query?query=disabled_hist_total")
+	if err != nil {
+		t.Fatalf("GET disabled /prom/api/v1/query error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respPromDis.Body)
+	respPromDis.Body.Close()
+	if respPromDis.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("disabled /prom/api/v1/query status = %d, want 503", respPromDis.StatusCode)
+	}
+
+	reqHistDis, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/history/series", strings.NewReader(`{}`))
+	reqHistDis.Header.Set("Content-Type", "application/json")
+	reqHistDis.Header.Set(session.HeaderCSRF, "1")
+	respHistDis, err := client.Do(reqHistDis)
+	if err != nil {
+		t.Fatalf("POST disabled /history/series error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respHistDis.Body)
+	respHistDis.Body.Close()
+	if respHistDis.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("disabled /history/series status = %d, want 503", respHistDis.StatusCode)
 	}
 
 	cancel()
@@ -1048,10 +1072,11 @@ func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
 	errCh := make(chan error, 1)
 	var stdout, stderr bytes.Buffer
 
+	// Omit -history-retention to prove default startup now has 1h rolling history enabled.
 	go func() {
 		errCh <- runServer(
 			ctx,
-			[]string{"-listen", "127.0.0.1:0", "-history-retention", "1h", "-data-dir", dataDir},
+			[]string{"-listen", "127.0.0.1:0", "-data-dir", dataDir},
 			envMap(nil),
 			&stdout,
 			&stderr,
@@ -1123,7 +1148,33 @@ func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
 		t.Fatalf("expected disk_used_bytes > 0, disk_cap_bytes > 0, and effective_retention_start_ms != nil, got %+v", sum.History)
 	}
 
-	// 4. /metrics exposes cardiscope_history_* gauges and counters and parses as Prometheus 0.0.4.
+	// 3b. Query ingested samples back via POST /prom/api/v1/query and POST /history/series.
+	reqPromQ, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/prom/api/v1/query", strings.NewReader("query=enabled_prw2_total"))
+	reqPromQ.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	respPromQ, err := client.Do(reqPromQ)
+	if err != nil {
+		t.Fatalf("POST /prom/api/v1/query error = %v", err)
+	}
+	promQBody, _ := io.ReadAll(respPromQ.Body)
+	respPromQ.Body.Close()
+	if respPromQ.StatusCode != http.StatusOK || !strings.Contains(string(promQBody), `"enabled_prw2_total"`) || !strings.Contains(string(promQBody), `"99"`) {
+		t.Fatalf("POST /prom/api/v1/query status=%d body=%s", respPromQ.StatusCode, string(promQBody))
+	}
+
+	reqHistS, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/history/series", strings.NewReader(`{"metric":"enabled_prw2_total"}`))
+	reqHistS.Header.Set("Content-Type", "application/json")
+	reqHistS.Header.Set(session.HeaderCSRF, "1")
+	respHistS, err := client.Do(reqHistS)
+	if err != nil {
+		t.Fatalf("POST /history/series error = %v", err)
+	}
+	histSBody, _ := io.ReadAll(respHistS.Body)
+	respHistS.Body.Close()
+	if respHistS.StatusCode != http.StatusOK || !strings.Contains(string(histSBody), `"enabled_prw2_total"`) || !strings.Contains(string(histSBody), `"99"`) {
+		t.Fatalf("POST /history/series status=%d body=%s", respHistS.StatusCode, string(histSBody))
+	}
+
+	// 4. /metrics exposes cardiscope_history_* gauges, counters, and query metrics and parses as Prometheus 0.0.4.
 	metricsResp, err := client.Get(baseURL + "/metrics")
 	if err != nil {
 		t.Fatalf("GET /metrics error = %v", err)
@@ -1142,6 +1193,10 @@ func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
 		fmt.Sprintf("cardiscope_history_disk_cap_bytes %d\n", sum.History.DiskCapBytes),
 		"cardiscope_history_active_buffer_bytes ",
 		`cardiscope_history_samples_dropped_total{reason="out_of_window"} 1` + "\n",
+		`cardiscope_history_queries_total{endpoint="query",outcome="ok"} 1` + "\n",
+		`cardiscope_history_queries_total{endpoint="history_series",outcome="ok"} 1` + "\n",
+		"cardiscope_history_query_duration_seconds_count 2\n",
+		"cardiscope_history_queries_inflight 0\n",
 	} {
 		if !strings.Contains(metricsText, want) {
 			t.Errorf("/metrics missing %q:\n%s", want, metricsText)
@@ -1181,7 +1236,7 @@ func TestRunForeignDataDirFailsClosedBeforeBindingSocket(t *testing.T) {
 	listened := false
 	err := runServer(
 		ctx,
-		[]string{"-listen", "127.0.0.1:0", "-history-retention", "1h", "-data-dir", foreignDir},
+		[]string{"-listen", "127.0.0.1:0", "-data-dir", foreignDir},
 		envMap(nil),
 		&stdout,
 		&stderr,
