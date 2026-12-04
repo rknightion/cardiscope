@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -1453,7 +1454,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		// Fake TOC with metricCount = 0xFFFFFFFF (would OOM if unchecked).
 		var badTOC [4]byte
 		binary.LittleEndian.PutUint32(badTOC[:], math.MaxUint32)
-		if _, err := parseTOC(badTOC[:], env); !errors.Is(err, errCorruptSegment) {
+		if _, err := parseTOC(badTOC[:], env, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("parseTOC(MaxUint32): err = %v, want errCorruptSegment", err)
 		}
 
@@ -1477,7 +1478,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		badSub = binary.LittleEndian.AppendUint32(badSub, 0)  // totalChunks
 		badSub = binary.LittleEndian.AppendUint32(badSub, 0)  // exemplarCount
 		badSub = binary.LittleEndian.AppendUint32(badSub, 0)  // totalExLabelPairs
-		if _, err := parseSubIndex(badSub, sbRef); !errors.Is(err, errCorruptSegment) {
+		if _, err := parseSubIndex(badSub, sbRef, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("parseSubIndex(bad symID): err = %v, want errCorruptSegment", err)
 		}
 
@@ -1827,7 +1828,7 @@ func TestCSGOversizedCompressedSectionRejectedBeforePoolOrAlloc(t *testing.T) {
 		postOff:  uint64(csgHeaderSize) + uint64(oversizedLen) + 64,
 		fileSize: fakeFileSize + 1024,
 	}
-	if _, err := parseTOC(badTOC, bigPostEnv); !errors.Is(err, errCorruptSegment) {
+	if _, err := parseTOC(badTOC, bigPostEnv, nil); !errors.Is(err, errCorruptSegment) {
 		t.Fatalf("parseTOC(oversized subIdxLen): err = %v, want errCorruptSegment", err)
 	}
 }
@@ -1929,11 +1930,11 @@ func TestCSGZeroMetricSegmentRejectsCorruptPostingOrdinal(t *testing.T) {
 
 	for _, badOrd := range []uint32{0, 999} {
 		raw := buildCorruptZeroMetricPostings(badOrd)
-		if _, err := parsePostings(raw, 0); !errors.Is(err, errCorruptSegment) {
+		if _, err := parsePostings(raw, 0, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("parsePostings(ord=%d, metricCount=0): err = %v, want errCorruptSegment", badOrd, err)
 		}
 		// Negative metricCount explicitly denotes unknown metric count and accepts the ordinal.
-		if p, err := parsePostings(raw, -1); err != nil || len(p.labels) != 1 {
+		if p, err := parsePostings(raw, -1, nil); err != nil || len(p.labels) != 1 {
 			t.Fatalf("parsePostings(ord=%d, metricCount=-1): p=%v err=%v, want success", badOrd, p, err)
 		}
 
@@ -2078,4 +2079,262 @@ func TestCSGWriterClonesCallerLabelAndExemplarSlices(t *testing.T) {
 			t.Fatalf("series[%d] exemplar = %+v, want %+v", i, gotEx, wantExemplars[i])
 		}
 	}
+}
+
+func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
+	root := openTestRoot(t)
+
+	t.Run("readPostings charges parsed structs, slices, and strings beyond wire size", func(t *testing.T) {
+		const relPath = "seg-pool-postings.csg"
+		w, err := newCSGWriterInRoot(root, relPath, csgWriterOptions{segmentSeq: 1})
+		if err != nil {
+			t.Fatalf("newCSGWriterInRoot: %v", err)
+		}
+		// 200 short 2-byte values on label "k": ~14 B/value on disk vs ~46 B/value on 64-bit heap.
+		for i := range 200 {
+			if err := w.addSeries(csgSeriesInput{
+				Labels:       makeCanonicalLabels("__name__", "m", "k", fmt.Sprintf("%02x", i)),
+				Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: 1000, Value: float64(i)}},
+			}); err != nil {
+				t.Fatalf("addSeries(%d): %v", i, err)
+			}
+		}
+		env, err := w.finish()
+		if err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		f, err := root.Open(relPath)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		raw, relRaw, err := readAndDecodeSection(
+			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
+			env.fileSize, "postings", env.postOff, env.postLen, env.postCRC,
+			csgMaxSectionReadBytes, nil, nil, "",
+		)
+		if err != nil {
+			t.Fatalf("readAndDecodeSection: %v", err)
+		}
+		rawLen := int64(len(raw))
+		relRaw()
+
+		baseline, relBase, err := readPostings(f, env, int(env.metricCount), nil, nil, "")
+		if err != nil {
+			t.Fatalf("baseline readPostings: %v", err)
+		}
+		wantHeap := int64(unsafe.Sizeof(csgPostings{})) +
+			int64(len(baseline.labels))*int64(unsafe.Sizeof(csgPostingsLabel{}))
+		for _, lbl := range baseline.labels {
+			wantHeap += int64(len(lbl.name)) +
+				int64(len(lbl.metricOrds))*int64(unsafe.Sizeof(uint32(0))) +
+				int64(len(lbl.values))*int64(unsafe.Sizeof(csgPostingsValue{}))
+			for _, v := range lbl.values {
+				wantHeap += int64(len(v.value)) + int64(len(v.metricOrds))*int64(unsafe.Sizeof(uint32(0)))
+			}
+		}
+		relBase()
+
+		if wantHeap <= rawLen {
+			t.Fatalf("fixture sanity: wantHeap (%d) must exceed wire rawLen (%d)", wantHeap, rawLen)
+		}
+
+		// Pool sized above compressed + decompressed wire bytes, but below parsed Go-heap footprint.
+		capAboveWire := int64(env.postLen) + rawLen + 64
+		if capAboveWire >= wantHeap {
+			t.Fatalf("fixture sanity: capAboveWire (%d) must be < wantHeap (%d)", capAboveWire, wantHeap)
+		}
+		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
+		_, _, err = readPostings(f, env, int(env.metricCount), nil, tightPool, "s-post")
+		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+			t.Fatalf("readPostings with cap=%d (< parsedHeap=%d): err = %v, want pool error", capAboveWire, wantHeap, err)
+		}
+		if got := tightPool.GlobalUsed(); got != 0 {
+			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
+		}
+
+		// Roomy pool must hold exact parsed Go-heap footprint (not wire bytes) until release().
+		roomyPool := limit.NewBytePool(1<<20, 1<<20)
+		_, rel, err := readPostings(f, env, int(env.metricCount), nil, roomyPool, "s-post")
+		if err != nil {
+			t.Fatalf("readPostings(roomy): %v", err)
+		}
+		if got := roomyPool.GlobalUsed(); got != wantHeap {
+			rel()
+			t.Fatalf("roomyPool.GlobalUsed() while postings held = %d, want parsed heap %d (wire=%d)", got, wantHeap, rawLen)
+		}
+		rel()
+		if got := roomyPool.GlobalUsed(); got != 0 {
+			t.Fatalf("roomyPool.GlobalUsed() after release = %d, want 0", got)
+		}
+	})
+
+	t.Run("readTOC charges parsed metric and sub-block heap footprint", func(t *testing.T) {
+		const relPath = "seg-pool-toc.csg"
+		w, err := newCSGWriterInRoot(root, relPath, csgWriterOptions{segmentSeq: 2})
+		if err != nil {
+			t.Fatalf("newCSGWriterInRoot: %v", err)
+		}
+		for i := range 60 {
+			if err := w.addSeries(csgSeriesInput{
+				Labels:       makeCanonicalLabels("__name__", fmt.Sprintf("m%02d", i)),
+				Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: 1000, Value: float64(i)}},
+			}); err != nil {
+				t.Fatalf("addSeries(%d): %v", i, err)
+			}
+		}
+		env, err := w.finish()
+		if err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		f, err := root.Open(relPath)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		raw, relRaw, err := readAndDecodeSection(
+			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
+			env.fileSize, "toc", env.tocOff, env.tocLen, env.tocCRC,
+			csgMaxSectionReadBytes, nil, nil, "",
+		)
+		if err != nil {
+			t.Fatalf("readAndDecodeSection: %v", err)
+		}
+		rawLen := int64(len(raw))
+		relRaw()
+
+		baseline, relBase, err := readTOC(f, env, nil, nil, "")
+		if err != nil {
+			t.Fatalf("baseline readTOC: %v", err)
+		}
+		wantHeap := int64(unsafe.Sizeof(csgTOC{})) +
+			int64(len(baseline.metrics))*int64(unsafe.Sizeof(csgTOCMetric{}))
+		for _, m := range baseline.metrics {
+			wantHeap += int64(len(m.name)) + int64(len(m.subBlocks))*int64(unsafe.Sizeof(csgSubBlockRef{}))
+		}
+		relBase()
+
+		if wantHeap <= rawLen {
+			t.Fatalf("fixture sanity: wantHeap (%d) must exceed wire rawLen (%d)", wantHeap, rawLen)
+		}
+
+		// Pool sized above compressed + decompressed wire bytes, but below wire + parsed heap.
+		capAboveWire := int64(env.tocLen) + rawLen + 64
+		if capAboveWire >= rawLen+wantHeap {
+			t.Fatalf("fixture sanity: capAboveWire (%d) must be < rawLen+wantHeap (%d)", capAboveWire, rawLen+wantHeap)
+		}
+		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
+		_, _, err = readTOC(f, env, nil, tightPool, "s-toc")
+		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+			t.Fatalf("readTOC with cap=%d (< raw+parsed=%d): err = %v, want pool error", capAboveWire, rawLen+wantHeap, err)
+		}
+		if got := tightPool.GlobalUsed(); got != 0 {
+			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
+		}
+
+		roomyPool := limit.NewBytePool(1<<20, 1<<20)
+		_, rel, err := readTOC(f, env, nil, roomyPool, "s-toc")
+		if err != nil {
+			t.Fatalf("readTOC(roomy): %v", err)
+		}
+		if got := roomyPool.GlobalUsed(); got != wantHeap {
+			rel()
+			t.Fatalf("roomyPool.GlobalUsed() while TOC held = %d, want parsed heap %d (wire=%d)", got, wantHeap, rawLen)
+		}
+		rel()
+		if got := roomyPool.GlobalUsed(); got != 0 {
+			t.Fatalf("roomyPool.GlobalUsed() after release = %d, want 0", got)
+		}
+	})
+
+	t.Run("readSubIndex charges parsed descriptors, slices, and symbol slab", func(t *testing.T) {
+		const relPath = "seg-pool-subidx.csg"
+		w, err := newCSGWriterInRoot(root, relPath, csgWriterOptions{segmentSeq: 3})
+		if err != nil {
+			t.Fatalf("newCSGWriterInRoot: %v", err)
+		}
+		for i := range 200 {
+			if err := w.addSeries(csgSeriesInput{
+				Labels:       makeCanonicalLabels("__name__", "m", "i", fmt.Sprintf("%03d", i)),
+				Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: 1000, Value: float64(i)}},
+			}); err != nil {
+				t.Fatalf("addSeries(%d): %v", i, err)
+			}
+		}
+		env, err := w.finish()
+		if err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		f, err := root.Open(relPath)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		toc, relTOC, err := readTOC(f, env, nil, nil, "")
+		if err != nil {
+			t.Fatalf("readTOC: %v", err)
+		}
+		sbRef := toc.metrics[0].subBlocks[0]
+		relTOC()
+
+		raw, relRaw, err := readAndDecodeSection(
+			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
+			env.fileSize, "sub-index", sbRef.subIdxOff, sbRef.subIdxLen, sbRef.subIdxCRC,
+			csgMaxSectionReadBytes, nil, nil, "",
+		)
+		if err != nil {
+			t.Fatalf("readAndDecodeSection: %v", err)
+		}
+		rawLen := int64(len(raw))
+		relRaw()
+
+		baseline, relBase, err := readSubIndex(f, env, sbRef, nil, nil, "")
+		if err != nil {
+			t.Fatalf("baseline readSubIndex: %v", err)
+		}
+		wantHeap := int64(unsafe.Sizeof(csgSubIndex{})) +
+			int64(len(baseline.symSpans))*int64(unsafe.Sizeof(csgSymbolSpan{})) +
+			int64(len(baseline.symSlab)) +
+			int64(len(baseline.series))*int64(unsafe.Sizeof(csgSeriesDesc{})) +
+			int64(len(baseline.labelSyms))*int64(unsafe.Sizeof(csgLabelSym{})) +
+			int64(len(baseline.chunks))*int64(unsafe.Sizeof(csgChunkDesc{})) +
+			int64(len(baseline.exemplars))*int64(unsafe.Sizeof(csgExemplarDesc{})) +
+			int64(len(baseline.exemplarLabels))*int64(unsafe.Sizeof(csgLabelSym{}))
+		relBase()
+
+		if wantHeap <= rawLen {
+			t.Fatalf("fixture sanity: wantHeap (%d) must exceed wire rawLen (%d)", wantHeap, rawLen)
+		}
+
+		// Pool sized above compressed + decompressed wire bytes, but below wire + parsed heap.
+		capAboveWire := int64(sbRef.subIdxLen) + rawLen + 64
+		if capAboveWire >= rawLen+wantHeap {
+			t.Fatalf("fixture sanity: capAboveWire (%d) must be < rawLen+wantHeap (%d)", capAboveWire, rawLen+wantHeap)
+		}
+		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
+		_, _, err = readSubIndex(f, env, sbRef, nil, tightPool, "s-sub")
+		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+			t.Fatalf("readSubIndex with cap=%d (< raw+parsed=%d): err = %v, want pool error", capAboveWire, rawLen+wantHeap, err)
+		}
+		if got := tightPool.GlobalUsed(); got != 0 {
+			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
+		}
+
+		roomyPool := limit.NewBytePool(1<<20, 1<<20)
+		_, rel, err := readSubIndex(f, env, sbRef, nil, roomyPool, "s-sub")
+		if err != nil {
+			t.Fatalf("readSubIndex(roomy): %v", err)
+		}
+		if got := roomyPool.GlobalUsed(); got != wantHeap {
+			rel()
+			t.Fatalf("roomyPool.GlobalUsed() while sub-index held = %d, want parsed heap %d (wire=%d)", got, wantHeap, rawLen)
+		}
+		rel()
+		if got := roomyPool.GlobalUsed(); got != 0 {
+			t.Fatalf("roomyPool.GlobalUsed() after release = %d, want 0", got)
+		}
+	})
 }

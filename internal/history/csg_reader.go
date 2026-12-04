@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"unsafe"
 
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 
@@ -137,6 +138,69 @@ func makeMemRelease(mem *limit.BytePool, sessionID string, n int64) func() {
 	}
 }
 
+func mulInt64Checked(a, b uint64) (int64, error) {
+	if a == 0 || b == 0 {
+		return 0, nil
+	}
+	if a > uint64(math.MaxInt64)/b {
+		return 0, fmt.Errorf("allocation size overflow: %d * %d", a, b)
+	}
+	return int64(a * b), nil //nolint:gosec // bounded <= math.MaxInt64 above
+}
+
+type poolReservation struct {
+	pool      *limit.BytePool
+	sessionID string
+	held      int64
+}
+
+func (r *poolReservation) reserve(n int64) error {
+	if r == nil || r.pool == nil || n <= 0 {
+		return nil
+	}
+	if err := r.pool.TryAcquire(r.sessionID, n); err != nil {
+		return err
+	}
+	r.held += n
+	return nil
+}
+
+func (r *poolReservation) reserveSlice(count uint32, elemSize uintptr) error {
+	if r == nil || r.pool == nil || count == 0 || elemSize == 0 {
+		return nil
+	}
+	n, err := mulInt64Checked(uint64(count), uint64(elemSize))
+	if err != nil {
+		return limit.ErrPoolLimitExceeded
+	}
+	return r.reserve(n)
+}
+
+func (r *poolReservation) reserveString(n uint32) error {
+	if r == nil || r.pool == nil || n == 0 {
+		return nil
+	}
+	return r.reserve(int64(n))
+}
+
+func (r *poolReservation) release() {
+	if r != nil && r.pool != nil && r.held > 0 {
+		r.pool.Release(r.sessionID, r.held)
+		r.held = 0
+	}
+}
+
+func (r *poolReservation) releaseFunc() func() {
+	if r == nil || r.pool == nil || r.held <= 0 {
+		return func() {}
+	}
+	pool := r.pool
+	sessionID := r.sessionID
+	held := r.held
+	r.held = 0
+	return makeMemRelease(pool, sessionID, held)
+}
+
 func readAndDecodeSection(
 	readRange func(dst []byte, off int64) error,
 	fileSize int64,
@@ -246,9 +310,16 @@ func (r *binReader) readInt64() (int64, error) {
 	return int64(u), nil //nolint:gosec // intentional two's-complement bit conversion
 }
 
-func (r *binReader) readBytes(n uint32) ([]byte, error) {
+func (r *binReader) checkAvailable(n uint32) error {
 	if uint64(n) > uint64(len(r.b)) {
-		return nil, fmt.Errorf("%w: section truncated reading %d bytes", errCorruptSegment, n)
+		return fmt.Errorf("%w: section truncated reading %d bytes", errCorruptSegment, n)
+	}
+	return nil
+}
+
+func (r *binReader) readBytes(n uint32) ([]byte, error) {
+	if err := r.checkAvailable(n); err != nil {
+		return nil, err
 	}
 	out := r.b[:n]
 	r.b = r.b[n:]
@@ -292,7 +363,7 @@ func readTOCWithReader(
 	mem *limit.BytePool,
 	sessionID string,
 ) (*csgTOC, func(), error) {
-	raw, release, err := readAndDecodeSection(
+	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "toc",
 		env.tocOff, env.tocLen, env.tocCRC,
 		csgMaxSectionReadBytes, pool, mem, sessionID,
@@ -301,21 +372,29 @@ func readTOCWithReader(
 		return nil, nil, err
 	}
 
-	toc, err := parseTOC(raw, env)
+	res := poolReservation{pool: mem, sessionID: sessionID}
+	toc, err := parseTOC(raw, env, &res)
+	rawRelease()
 	if err != nil {
-		release()
+		res.release()
 		return nil, nil, err
 	}
-	return toc, release, nil
+	return toc, res.releaseFunc(), nil
 }
 
-func parseTOC(raw []byte, env csgEnvelope) (*csgTOC, error) {
+func parseTOC(raw []byte, env csgEnvelope, res *poolReservation) (*csgTOC, error) {
 	br := binReader{b: raw}
 	metricCount, err := br.readUint32()
 	if err != nil {
 		return nil, err
 	}
 	if err := checkSliceCount(metricCount, csgTOCMetricFixedBytes+1, br.remaining()); err != nil {
+		return nil, err
+	}
+	if err := res.reserve(int64(unsafe.Sizeof(csgTOC{}))); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(metricCount, unsafe.Sizeof(csgTOCMetric{})); err != nil {
 		return nil, err
 	}
 
@@ -328,6 +407,12 @@ func parseTOC(raw []byte, env csgEnvelope) (*csgTOC, error) {
 		}
 		if nameLen == 0 {
 			return nil, fmt.Errorf("%w: empty metric name in toc", errCorruptSegment)
+		}
+		if err := br.checkAvailable(nameLen); err != nil {
+			return nil, err
+		}
+		if err := res.reserveString(nameLen); err != nil {
+			return nil, err
 		}
 		name, err := br.readString(nameLen)
 		if err != nil {
@@ -361,6 +446,9 @@ func parseTOC(raw []byte, env csgEnvelope) (*csgTOC, error) {
 			return nil, fmt.Errorf("%w: toc metric has series without sub-blocks", errCorruptSegment)
 		}
 		if err := checkSliceCount(sbCount, csgSubBlockRefDiskBytes, br.remaining()); err != nil {
+			return nil, err
+		}
+		if err := res.reserveSlice(sbCount, unsafe.Sizeof(csgSubBlockRef{})); err != nil {
 			return nil, err
 		}
 
@@ -437,7 +525,7 @@ func readPostingsWithReader(
 	mem *limit.BytePool,
 	sessionID string,
 ) (*csgPostings, func(), error) {
-	raw, release, err := readAndDecodeSection(
+	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "postings",
 		env.postOff, env.postLen, env.postCRC,
 		csgMaxSectionReadBytes, pool, mem, sessionID,
@@ -446,20 +534,25 @@ func readPostingsWithReader(
 		return nil, nil, err
 	}
 
-	postings, err := parsePostings(raw, metricCount)
+	res := poolReservation{pool: mem, sessionID: sessionID}
+	postings, err := parsePostings(raw, metricCount, &res)
+	rawRelease()
 	if err != nil {
-		release()
+		res.release()
 		return nil, nil, err
 	}
-	return postings, release, nil
+	return postings, res.releaseFunc(), nil
 }
 
-func readMetricOrds(br *binReader, count uint32, metricCount int) ([]uint32, error) {
+func readMetricOrds(br *binReader, count uint32, metricCount int, res *poolReservation) ([]uint32, error) {
 	if err := checkSliceCount(count, 4, br.remaining()); err != nil {
 		return nil, err
 	}
 	if count == 0 {
 		return nil, nil
+	}
+	if err := res.reserveSlice(count, unsafe.Sizeof(uint32(0))); err != nil {
+		return nil, err
 	}
 	ords := make([]uint32, count)
 	for i := range count {
@@ -478,7 +571,7 @@ func readMetricOrds(br *binReader, count uint32, metricCount int) ([]uint32, err
 	return ords, nil
 }
 
-func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
+func parsePostings(raw []byte, metricCount int, res *poolReservation) (*csgPostings, error) {
 	br := binReader{b: raw}
 	flags, err := br.readUint8()
 	if err != nil {
@@ -494,6 +587,12 @@ func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
 	if err := checkSliceCount(labelCount, 10, br.remaining()); err != nil {
 		return nil, err
 	}
+	if err := res.reserve(int64(unsafe.Sizeof(csgPostings{}))); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(labelCount, unsafe.Sizeof(csgPostingsLabel{})); err != nil {
+		return nil, err
+	}
 
 	out := make([]csgPostingsLabel, labelCount)
 	var prevName string
@@ -504,6 +603,12 @@ func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
 		}
 		if nameLen == 0 {
 			return nil, fmt.Errorf("%w: empty label name in postings", errCorruptSegment)
+		}
+		if err := br.checkAvailable(nameLen); err != nil {
+			return nil, err
+		}
+		if err := res.reserveString(nameLen); err != nil {
+			return nil, err
 		}
 		name, err := br.readString(nameLen)
 		if err != nil {
@@ -529,7 +634,7 @@ func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
 		if mode == csgPostingsModeAllMetrics && ordCount != 0 {
 			return nil, fmt.Errorf("%w: all-metrics posting carries explicit ordinals", errCorruptSegment)
 		}
-		ords, err := readMetricOrds(&br, ordCount, metricCount)
+		ords, err := readMetricOrds(&br, ordCount, metricCount, res)
 		if err != nil {
 			return nil, err
 		}
@@ -543,11 +648,20 @@ func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
 			if err := checkSliceCount(valCount, 8, br.remaining()); err != nil {
 				return nil, err
 			}
+			if err := res.reserveSlice(valCount, unsafe.Sizeof(csgPostingsValue{})); err != nil {
+				return nil, err
+			}
 			vals = make([]csgPostingsValue, valCount)
 			var prevVal string
 			for j := range valCount {
 				valLen, err := br.readUint32()
 				if err != nil {
+					return nil, err
+				}
+				if err := br.checkAvailable(valLen); err != nil {
+					return nil, err
+				}
+				if err := res.reserveString(valLen); err != nil {
 					return nil, err
 				}
 				val, err := br.readString(valLen)
@@ -563,7 +677,7 @@ func parsePostings(raw []byte, metricCount int) (*csgPostings, error) {
 				if err != nil {
 					return nil, err
 				}
-				vOrds, err := readMetricOrds(&br, vOrdCount, metricCount)
+				vOrds, err := readMetricOrds(&br, vOrdCount, metricCount, res)
 				if err != nil {
 					return nil, err
 				}
@@ -614,7 +728,7 @@ func readSubIndexWithReader(
 		return nil, nil, err
 	}
 
-	raw, release, err := readAndDecodeSection(
+	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "sub-index",
 		ref.subIdxOff, ref.subIdxLen, ref.subIdxCRC,
 		csgMaxSectionReadBytes, pool, mem, sessionID,
@@ -623,16 +737,22 @@ func readSubIndexWithReader(
 		return nil, nil, err
 	}
 
-	subIdx, err := parseSubIndex(raw, ref)
+	res := poolReservation{pool: mem, sessionID: sessionID}
+	subIdx, err := parseSubIndex(raw, ref, &res)
+	rawRelease()
 	if err != nil {
-		release()
+		res.release()
 		return nil, nil, err
 	}
-	return subIdx, release, nil
+	return subIdx, res.releaseFunc(), nil
 }
 
-func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
+func parseSubIndex(raw []byte, ref csgSubBlockRef, res *poolReservation) (*csgSubIndex, error) {
 	br := binReader{b: raw}
+
+	if err := res.reserve(int64(unsafe.Sizeof(csgSubIndex{}))); err != nil {
+		return nil, err
+	}
 
 	// 1. Local symbol table.
 	symCount, err := br.readUint32()
@@ -644,6 +764,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 		return nil, err
 	}
 	if err := checkSliceCount(symCount, 8, br.remaining()); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(symCount, unsafe.Sizeof(csgSymbolSpan{})); err != nil {
 		return nil, err
 	}
 	symSpans := make([]csgSymbolSpan, symCount)
@@ -660,6 +783,12 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 			return nil, fmt.Errorf("%w: symbol %d span [%d, +%d) exceeds slab %d", errCorruptSegment, i, off, length, slabLen)
 		}
 		symSpans[i] = csgSymbolSpan{off: off, len: length}
+	}
+	if err := br.checkAvailable(slabLen); err != nil {
+		return nil, err
+	}
+	if err := res.reserveString(slabLen); err != nil {
+		return nil, err
 	}
 	symSlab, err := br.readString(slabLen)
 	if err != nil {
@@ -679,6 +808,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 		return nil, err
 	}
 	if err := checkSliceCount(seriesCount, csgSeriesDescDiskBytes, br.remaining()); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(seriesCount, unsafe.Sizeof(csgSeriesDesc{})); err != nil {
 		return nil, err
 	}
 	series := make([]csgSeriesDesc, seriesCount)
@@ -725,6 +857,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 	if err := checkSliceCount(totalLabelPairs, 8, br.remaining()); err != nil {
 		return nil, err
 	}
+	if err := res.reserveSlice(totalLabelPairs, unsafe.Sizeof(csgLabelSym{})); err != nil {
+		return nil, err
+	}
 	labelSyms := make([]csgLabelSym, totalLabelPairs)
 	for i := range totalLabelPairs {
 		nameSym, err := br.readUint32()
@@ -747,6 +882,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 		return nil, err
 	}
 	if err := checkSliceCount(totalChunks, csgChunkDescDiskBytes, br.remaining()); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(totalChunks, unsafe.Sizeof(csgChunkDesc{})); err != nil {
 		return nil, err
 	}
 	chunks := make([]csgChunkDesc, totalChunks)
@@ -801,6 +939,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 	if err := checkSliceCount(exemplarCount, csgExemplarDescDiskSize, br.remaining()); err != nil {
 		return nil, err
 	}
+	if err := res.reserveSlice(exemplarCount, unsafe.Sizeof(csgExemplarDesc{})); err != nil {
+		return nil, err
+	}
 	exemplars := make([]csgExemplarDesc, exemplarCount)
 	for i := range exemplarCount {
 		ts, err := br.readInt64()
@@ -832,6 +973,9 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef) (*csgSubIndex, error) {
 		return nil, err
 	}
 	if err := checkSliceCount(totalExLabelPairs, 8, br.remaining()); err != nil {
+		return nil, err
+	}
+	if err := res.reserveSlice(totalExLabelPairs, unsafe.Sizeof(csgLabelSym{})); err != nil {
 		return nil, err
 	}
 	exLabelSyms := make([]csgLabelSym, totalExLabelPairs)
