@@ -170,6 +170,38 @@ type ChunkRef struct {
 	exemplars    []taggedExemplar
 }
 
+// RetainedBytes returns the Go heap footprint retained by r across its sealed
+// chunk descriptors, copied spool observations (including native histogram
+// payloads), and tagged exemplars, accounting for slice backing capacities.
+func (r ChunkRef) RetainedBytes() int64 {
+	var total int64
+	if cap(r.csgSources) > 0 {
+		total += int64(cap(r.csgSources)) * int64(unsafe.Sizeof(chunkRefCSGSource{}))
+		for i := range r.csgSources {
+			total += int64(cap(r.csgSources[i].chunks)) * int64(unsafe.Sizeof(csgChunkDesc{}))
+		}
+	}
+	if cap(r.spoolSources) > 0 {
+		total += int64(cap(r.spoolSources)) * int64(unsafe.Sizeof(chunkRefSpoolSource{}))
+		for i := range r.spoolSources {
+			obs := r.spoolSources[i].obs
+			total += int64(cap(obs)) * int64(unsafe.Sizeof(csgObservation{}))
+			for j := range obs {
+				total += obsPayloadHeapBytes(obs[j])
+			}
+		}
+	}
+	if cap(r.exemplars) > 0 {
+		total += int64(cap(r.exemplars)) * int64(unsafe.Sizeof(taggedExemplar{}))
+		for i := range r.exemplars {
+			if ex := r.exemplars[i].ex; ex != nil {
+				total += int64(unsafe.Sizeof(Exemplar{})) + labelsHeapBytes(ex.Labels)
+			}
+		}
+	}
+	return total
+}
+
 // ChunkSlice holds one encoded Prometheus chunkenc payload overlapping a
 // ReadSnapshot's [mint, maxt] range, tagged with SegmentSeq for deterministic
 // cross-segment last-write-wins deduplication. Callers must invoke Release when
