@@ -4,12 +4,19 @@ package rules
 
 import (
 	"cmp"
+	"math/bits"
 	"regexp"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/rknightion/cardiscope/internal/pipeline"
+)
+
+const (
+	maxFlatMemoID      = 65536
+	maxValMemoEntries  = 4096
+	valMemoProbeWindow = 256
+	valMemoMinHits     = 16
 )
 
 // EvalResult reports the outcome of evaluating a relabel step chain on a single
@@ -61,71 +68,165 @@ func EvalSteps(in []pipeline.LabelPair, steps []CompiledStep) EvalResult {
 }
 
 type workLabel struct {
-	name  string
-	value string
-	id    uint32
-	hasID bool
+	name    string
+	value   string
+	id      uint32
+	hasID   bool
+	origIdx uint8 // 0 = untracked, 1..64 = index+1 in original sorted input
 }
 
 type evalOutcome struct {
 	keep               bool
 	mutated            bool
+	droppedMask        uint64
+	droppedFallback    bool
 	droppedByRuleID    string
 	lastMutatingRuleID string
+	lastMutatingStep   uint32 // 0 = none (or empty RuleID), otherwise stepIdx+1
 	clearedMetricName  bool
 }
 
+// idMatchCache caches boolean regex match outcomes keyed by monotonic uint32
+// metric or label IDs in a dense L1-friendly byte slice (falling back to a map
+// only if IDs exceed maxFlatMemoID).
+type idMatchCache struct {
+	flat   []uint8 // 0 = unset, 1 = false, 2 = true
+	sparse map[uint32]bool
+}
+
+func (c *idMatchCache) get(id uint32) (matched, ok bool) {
+	if id < uint32(len(c.flat)) { //nolint:gosec // len(c.flat) <= maxFlatMemoID
+		if v := c.flat[id]; v != 0 {
+			return v == 2, true
+		}
+		return false, false
+	}
+	if c.sparse != nil {
+		matched, ok = c.sparse[id]
+		return matched, ok
+	}
+	return false, false
+}
+
+func (c *idMatchCache) set(id uint32, matched bool) {
+	if id < maxFlatMemoID {
+		idx := int(id)
+		if idx >= len(c.flat) {
+			newLen := min(max(len(c.flat)*2, idx+1, 64), maxFlatMemoID)
+			next := make([]uint8, newLen)
+			copy(next, c.flat)
+			c.flat = next
+		}
+		if matched {
+			c.flat[idx] = 2
+		} else {
+			c.flat[idx] = 1
+		}
+		return
+	}
+	if c.sparse == nil {
+		c.sparse = make(map[uint32]bool)
+	}
+	c.sparse[id] = matched
+}
+
+type boolValCache struct {
+	entries  map[string]bool
+	hits     uint32
+	misses   uint32
+	disabled bool
+}
+
+type replaceMemoOutcome struct {
+	apply       bool
+	target      string
+	replacement string
+}
+
+type replaceValCache struct {
+	entries  map[string]replaceMemoOutcome
+	hits     uint32
+	misses   uint32
+	disabled bool
+}
+
 type passMemo struct {
-	metricMatches []map[uint32]bool
-	labelMatches  []map[uint32]bool
+	metricMatches []idMatchCache
+	labelMatches  []idMatchCache
+	boolVals      []boolValCache
+	replaceVals   []replaceValCache
 }
 
 func newPassMemo(steps []CompiledStep) *passMemo {
-	pm := &passMemo{
-		metricMatches: make([]map[uint32]bool, len(steps)),
-		labelMatches:  make([]map[uint32]bool, len(steps)),
+	return &passMemo{
+		metricMatches: make([]idMatchCache, len(steps)),
+		labelMatches:  make([]idMatchCache, len(steps)),
+		boolVals:      make([]boolValCache, len(steps)),
+		replaceVals:   make([]replaceValCache, len(steps)),
 	}
-	for i := range steps {
-		if steps[i].canMemoByMetric {
-			pm.metricMatches[i] = make(map[uint32]bool)
-		}
-		if steps[i].Action == ActionLabelDrop || steps[i].Action == ActionLabelKeep {
-			pm.labelMatches[i] = make(map[uint32]bool)
-		}
-	}
-	return pm
 }
 
 type evalWorkspace struct {
-	work      []workLabel
-	joinBuf   strings.Builder
-	expandBuf []byte
+	work          []workLabel
+	joinBytes     []byte
+	expandBuf     []byte
+	trackOrigBits bool
 }
 
 func (ws *evalWorkspace) load(in []pipeline.LabelPair, labelIDs []uint32) {
-	ws.work = ws.work[:0]
-	useIDs := len(labelIDs) == len(in)
-	sorted := true
-	prevName := ""
-	hasPrev := false
-
-	for i, lp := range in {
-		if lp.Value == "" {
-			continue
-		}
-		if hasPrev && lp.Name <= prevName {
-			sorted = false
-		}
-		prevName = lp.Name
-		hasPrev = true
-
-		wl := workLabel{name: lp.Name, value: lp.Value}
-		if useIDs {
-			wl.id = labelIDs[i]
-			wl.hasID = true
-		}
-		ws.work = append(ws.work, wl)
+	if cap(ws.work) < len(in) {
+		ws.work = make([]workLabel, len(in))
+	} else {
+		ws.work = ws.work[:len(in)]
 	}
+	work := ws.work
+
+	useIDs := len(labelIDs) == len(in)
+	canTrackBits := len(in) <= 64
+	sorted := true
+	n := 0
+
+	if useIDs && canTrackBits && len(in) > 0 {
+		_ = labelIDs[len(in)-1]
+		for i := range in {
+			lp := &in[i]
+			if lp.Value == "" {
+				continue
+			}
+			if n > 0 && lp.Name <= work[n-1].name {
+				sorted = false
+			}
+			work[n] = workLabel{
+				name:    lp.Name,
+				value:   lp.Value,
+				id:      labelIDs[i],
+				hasID:   true,
+				origIdx: uint8(i + 1), //nolint:gosec // i < len(in) <= 64
+			}
+			n++
+		}
+	} else {
+		for i := range in {
+			lp := &in[i]
+			if lp.Value == "" {
+				continue
+			}
+			if n > 0 && lp.Name <= work[n-1].name {
+				sorted = false
+			}
+			wl := workLabel{name: lp.Name, value: lp.Value}
+			if useIDs {
+				wl.id = labelIDs[i]
+				wl.hasID = true
+			}
+			if canTrackBits {
+				wl.origIdx = uint8(i + 1) //nolint:gosec // i < len(in) <= 64
+			}
+			work[n] = wl
+			n++
+		}
+	}
+	ws.work = work[:n]
 
 	if !sorted {
 		slices.SortStableFunc(ws.work, func(a, b workLabel) int {
@@ -133,16 +234,20 @@ func (ws *evalWorkspace) load(in []pipeline.LabelPair, labelIDs []uint32) {
 		})
 		// Deduplicate keeping the last value for any duplicate label name,
 		// matching Prometheus labels.Builder.Set overwrite order.
-		n := 0
+		out := 0
 		for i := 0; i < len(ws.work); i++ {
 			if i+1 < len(ws.work) && ws.work[i].name == ws.work[i+1].name {
 				continue
 			}
-			ws.work[n] = ws.work[i]
-			n++
+			ws.work[out] = ws.work[i]
+			out++
 		}
-		ws.work = ws.work[:n]
+		ws.work = ws.work[:out]
+		ws.trackOrigBits = false
+		return
 	}
+
+	ws.trackOrigBits = canTrackBits
 }
 
 func (ws *evalWorkspace) eval(
@@ -154,109 +259,268 @@ func (ws *evalWorkspace) eval(
 	steps []CompiledStep,
 	memo *passMemo,
 ) evalOutcome {
+	// Fast path: evaluate leading metric-ID-memoisable drop/keep steps before
+	// loading label slices into ws.work so dropped metrics avoid label copy work.
+	startStep := 0
+	if memo != nil && hasMetricID {
+		for startStep < len(steps) {
+			step := &steps[startStep]
+			if (step.Action != ActionDrop && step.Action != ActionKeep) || !step.canMemoByMetric {
+				break
+			}
+			mm := &memo.metricMatches[startStep]
+			matched, ok := mm.get(metricID)
+			if !ok {
+				matched = step.Regex.MatchString(metricName)
+				mm.set(metricID, matched)
+			}
+			if (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched) {
+				return evalOutcome{
+					keep:            false,
+					droppedByRuleID: step.RuleID,
+				}
+			}
+			startStep++
+		}
+	}
+
 	ws.load(in, labelIDs)
 
 	var (
 		mutated               bool
+		droppedMask           uint64
+		droppedFallback       bool
 		lastMutatingRuleID    string
+		lastMutatingStep      uint32
 		lastClearedNameRuleID string
 	)
 
-	for stepIdx := range steps {
+	recordMutate := func(stepIdx int, ruleID string) {
+		mutated = true
+		lastMutatingRuleID = ruleID
+		if ruleID != "" {
+			lastMutatingStep = uint32(stepIdx + 1) //nolint:gosec // stepIdx bounded by len(steps)
+		} else {
+			lastMutatingStep = 0
+		}
+	}
+
+	for stepIdx := startStep; stepIdx < len(steps); stepIdx++ {
 		step := &steps[stepIdx]
 
 		switch step.Action {
 		case ActionDrop, ActionKeep:
 			var matched bool
 			if memo != nil && step.canMemoByMetric && hasMetricID {
-				mm := memo.metricMatches[stepIdx]
+				mm := &memo.metricMatches[stepIdx]
 				var ok bool
-				matched, ok = mm[metricID]
+				matched, ok = mm.get(metricID)
 				if !ok {
 					matched = step.Regex.MatchString(metricName)
-					mm[metricID] = matched
+					mm.set(metricID, matched)
 				}
 			} else {
-				val := ws.concatSourceLabels(step.SourceLabels, step.Separator)
-				matched = step.Regex.MatchString(val)
+				valStr, useStr := ws.concatSourceLabels(step.SourceLabels, step.Separator)
+				if memo != nil {
+					bc := &memo.boolVals[stepIdx]
+					if !bc.disabled {
+						var ok bool
+						if useStr {
+							matched, ok = bc.entries[valStr]
+						} else {
+							matched, ok = bc.entries[string(ws.joinBytes)]
+						}
+						if ok {
+							bc.hits++
+						} else {
+							bc.misses++
+							if useStr {
+								matched = step.Regex.MatchString(valStr)
+							} else {
+								matched = step.Regex.Match(ws.joinBytes)
+							}
+							if bc.misses == valMemoProbeWindow && bc.hits < valMemoMinHits {
+								bc.disabled = true
+								bc.entries = nil
+							} else if len(bc.entries) < maxValMemoEntries {
+								if bc.entries == nil {
+									bc.entries = make(map[string]bool, 64)
+								}
+								if useStr {
+									bc.entries[valStr] = matched
+								} else {
+									bc.entries[string(ws.joinBytes)] = matched
+								}
+							}
+						}
+					} else {
+						if useStr {
+							matched = step.Regex.MatchString(valStr)
+						} else {
+							matched = step.Regex.Match(ws.joinBytes)
+						}
+					}
+				} else {
+					if useStr {
+						matched = step.Regex.MatchString(valStr)
+					} else {
+						matched = step.Regex.Match(ws.joinBytes)
+					}
+				}
 			}
 
 			if (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched) {
 				return evalOutcome{
 					keep:               false,
 					mutated:            mutated,
+					droppedMask:        droppedMask,
+					droppedFallback:    droppedFallback,
 					droppedByRuleID:    step.RuleID,
 					lastMutatingRuleID: lastMutatingRuleID,
+					lastMutatingStep:   lastMutatingStep,
 				}
 			}
 
 		case ActionLabelDrop, ActionLabelKeep:
 			isDrop := step.Action == ActionLabelDrop
-			var lm map[uint32]bool
+			var lm *idMatchCache
+			var flat []uint8
+			var flatLen uint32
 			if memo != nil {
-				lm = memo.labelMatches[stepIdx]
+				lm = &memo.labelMatches[stepIdx]
+				flat = lm.flat
+				flatLen = uint32(len(flat)) //nolint:gosec // len(flat) <= maxFlatMemoID
 			}
 			n := 0
 			removed := false
-			for _, wl := range ws.work {
+			work := ws.work
+			for i := range work {
+				wl := &work[i]
 				var matched bool
 				if lm != nil && wl.hasID {
-					var ok bool
-					matched, ok = lm[wl.id]
-					if !ok {
-						matched = step.Regex.MatchString(wl.name)
-						lm[wl.id] = matched
+					if wl.id < flatLen {
+						if v := flat[wl.id]; v != 0 {
+							matched = v == 2
+						} else {
+							matched = step.Regex.MatchString(wl.name)
+							lm.set(wl.id, matched)
+							flat = lm.flat
+							flatLen = uint32(len(flat)) //nolint:gosec // len(flat) <= maxFlatMemoID
+						}
+					} else {
+						var ok bool
+						matched, ok = lm.get(wl.id)
+						if !ok {
+							matched = step.Regex.MatchString(wl.name)
+							lm.set(wl.id, matched)
+							flat = lm.flat
+							flatLen = uint32(len(flat)) //nolint:gosec // len(flat) <= maxFlatMemoID
+						}
 					}
 				} else {
 					matched = step.Regex.MatchString(wl.name)
 				}
 				if (isDrop && matched) || (!isDrop && !matched) {
 					removed = true
+					if ws.trackOrigBits && wl.origIdx > 0 {
+						droppedMask |= uint64(1) << (wl.origIdx - 1)
+					} else if !ws.trackOrigBits {
+						droppedFallback = true
+					}
 					if wl.name == MetricNameLabel {
 						lastClearedNameRuleID = step.RuleID
 					}
 					continue
 				}
-				ws.work[n] = wl
+				if removed {
+					work[n] = *wl
+				}
 				n++
 			}
-			ws.work = ws.work[:n]
 			if removed {
-				mutated = true
-				lastMutatingRuleID = step.RuleID
+				ws.work = work[:n]
+				recordMutate(stepIdx, step.RuleID)
 			}
 
 		case ActionReplace:
-			val := ws.concatSourceLabels(step.SourceLabels, step.Separator)
-			indexes := step.Regex.FindStringSubmatchIndex(val)
-			if indexes == nil {
-				continue
+			var out replaceMemoOutcome
+			if memo != nil && step.canMemoByMetric && hasMetricID {
+				if !step.staticTargetValid {
+					continue
+				}
+				mm := &memo.metricMatches[stepIdx]
+				matched, ok := mm.get(metricID)
+				if !ok {
+					matched = step.Regex.MatchString(metricName)
+					mm.set(metricID, matched)
+				}
+				if !matched {
+					continue
+				}
+				out = replaceMemoOutcome{
+					apply:       true,
+					target:      step.staticTargetVal,
+					replacement: step.staticReplacementVal,
+				}
+			} else {
+				valStr, useStr := ws.concatSourceLabels(step.SourceLabels, step.Separator)
+				if memo != nil {
+					rc := &memo.replaceVals[stepIdx]
+					if !rc.disabled {
+						var ok bool
+						if useStr {
+							out, ok = rc.entries[valStr]
+						} else {
+							out, ok = rc.entries[string(ws.joinBytes)]
+						}
+						if ok {
+							rc.hits++
+						} else {
+							rc.misses++
+							out = ws.evalReplace(step, valStr, useStr)
+							if rc.misses == valMemoProbeWindow && rc.hits < valMemoMinHits {
+								rc.disabled = true
+								rc.entries = nil
+							} else if len(rc.entries) < maxValMemoEntries {
+								if rc.entries == nil {
+									rc.entries = make(map[string]replaceMemoOutcome, 64)
+								}
+								if useStr {
+									rc.entries[valStr] = out
+								} else {
+									rc.entries[string(ws.joinBytes)] = out
+								}
+							}
+						}
+					} else {
+						out = ws.evalReplace(step, valStr, useStr)
+					}
+				} else {
+					out = ws.evalReplace(step, valStr, useStr)
+				}
+				if !out.apply {
+					continue
+				}
 			}
 
-			ws.expandBuf = step.Regex.ExpandString(ws.expandBuf[:0], step.TargetLabel, val, indexes)
-			target := string(ws.expandBuf)
-			// Match upstream model.UTF8Validation.IsValidLabelName(target).
-			if len(target) == 0 || !utf8.ValidString(target) {
-				continue
-			}
-
-			ws.expandBuf = step.Regex.ExpandString(ws.expandBuf[:0], step.Replacement, val, indexes)
-			if len(ws.expandBuf) == 0 {
-				if ws.delLabel(target) {
-					mutated = true
-					lastMutatingRuleID = step.RuleID
-					if target == MetricNameLabel {
+			if len(out.replacement) == 0 {
+				if removed, origIdx := ws.delLabel(out.target); removed {
+					recordMutate(stepIdx, step.RuleID)
+					if ws.trackOrigBits && origIdx > 0 {
+						droppedMask |= uint64(1) << (origIdx - 1)
+					} else if !ws.trackOrigBits {
+						droppedFallback = true
+					}
+					if out.target == MetricNameLabel {
 						lastClearedNameRuleID = step.RuleID
 					}
 				}
 				continue
 			}
 
-			newVal := string(ws.expandBuf)
-			if ws.setLabel(target, newVal) {
-				mutated = true
-				lastMutatingRuleID = step.RuleID
-				if target == MetricNameLabel {
+			if ws.setLabel(out.target, out.replacement, in, &droppedMask) {
+				recordMutate(stepIdx, step.RuleID)
+				if out.target == MetricNameLabel {
 					lastClearedNameRuleID = ""
 				}
 			}
@@ -273,8 +537,11 @@ func (ws *evalWorkspace) eval(
 		return evalOutcome{
 			keep:               false,
 			mutated:            mutated,
+			droppedMask:        droppedMask,
+			droppedFallback:    droppedFallback,
 			droppedByRuleID:    dropRuleID,
 			lastMutatingRuleID: lastMutatingRuleID,
+			lastMutatingStep:   lastMutatingStep,
 			clearedMetricName:  true,
 		}
 	}
@@ -282,29 +549,117 @@ func (ws *evalWorkspace) eval(
 	return evalOutcome{
 		keep:               true,
 		mutated:            mutated,
+		droppedMask:        droppedMask,
+		droppedFallback:    droppedFallback,
 		lastMutatingRuleID: lastMutatingRuleID,
+		lastMutatingStep:   lastMutatingStep,
 	}
 }
 
-func (ws *evalWorkspace) concatSourceLabels(sourceLabels []string, separator string) string {
+func (ws *evalWorkspace) evalReplace(step *CompiledStep, valStr string, useStr bool) replaceMemoOutcome {
+	if step.staticTarget && step.staticReplacement {
+		if !step.staticTargetValid {
+			return replaceMemoOutcome{}
+		}
+		var matched bool
+		if useStr {
+			matched = step.Regex.MatchString(valStr)
+		} else {
+			matched = step.Regex.Match(ws.joinBytes)
+		}
+		if !matched {
+			return replaceMemoOutcome{}
+		}
+		return replaceMemoOutcome{
+			apply:       true,
+			target:      step.staticTargetVal,
+			replacement: step.staticReplacementVal,
+		}
+	}
+
+	var indexes []int
+	if useStr {
+		indexes = step.Regex.FindStringSubmatchIndex(valStr)
+	} else {
+		indexes = step.Regex.FindSubmatchIndex(ws.joinBytes)
+	}
+	if indexes == nil {
+		return replaceMemoOutcome{}
+	}
+
+	var target string
+	if step.staticTarget {
+		if !step.staticTargetValid {
+			return replaceMemoOutcome{}
+		}
+		target = step.staticTargetVal
+	} else {
+		ws.expandBuf = expandStepTemplate(step.Regex, ws.expandBuf[:0], step.TargetLabel, step.targetBytes, valStr, ws.joinBytes, useStr, indexes)
+		// Match upstream model.UTF8Validation.IsValidLabelName(target).
+		if len(ws.expandBuf) == 0 || !utf8.Valid(ws.expandBuf) {
+			return replaceMemoOutcome{}
+		}
+		target = string(ws.expandBuf)
+	}
+
+	var repl string
+	if step.staticReplacement {
+		repl = step.staticReplacementVal
+	} else {
+		ws.expandBuf = expandStepTemplate(step.Regex, ws.expandBuf[:0], step.Replacement, step.replacementBytes, valStr, ws.joinBytes, useStr, indexes)
+		if len(ws.expandBuf) > 0 {
+			repl = string(ws.expandBuf)
+		}
+	}
+
+	return replaceMemoOutcome{
+		apply:       true,
+		target:      target,
+		replacement: repl,
+	}
+}
+
+func expandStepTemplate(
+	re *regexp.Regexp,
+	dst []byte,
+	tmpl string,
+	tmplBytes []byte,
+	valStr string,
+	valBytes []byte,
+	useStr bool,
+	indexes []int,
+) []byte {
+	if useStr {
+		return re.ExpandString(dst, tmpl, valStr, indexes)
+	}
+	if tmplBytes == nil && len(tmpl) > 0 {
+		tmplBytes = []byte(tmpl)
+	}
+	return re.Expand(dst, tmplBytes, valBytes, indexes)
+}
+
+func (ws *evalWorkspace) concatSourceLabels(sourceLabels []string, separator string) (valStr string, useStr bool) {
 	switch len(sourceLabels) {
 	case 0:
-		return ""
+		return "", true
 	case 1:
-		return ws.getLabel(sourceLabels[0])
+		return ws.getLabel(sourceLabels[0]), true
 	default:
-		ws.joinBuf.Reset()
+		ws.joinBytes = ws.joinBytes[:0]
 		for i, name := range sourceLabels {
 			if i > 0 {
-				ws.joinBuf.WriteString(separator)
+				ws.joinBytes = append(ws.joinBytes, separator...)
 			}
-			ws.joinBuf.WriteString(ws.getLabel(name))
+			ws.joinBytes = append(ws.joinBytes, ws.getLabel(name)...)
 		}
-		return ws.joinBuf.String()
+		return "", false
 	}
 }
 
 func (ws *evalWorkspace) findLabel(name string) int {
+	if len(ws.work) > 0 && ws.work[0].name == name {
+		return 0
+	}
 	lo, hi := 0, len(ws.work)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -327,17 +682,18 @@ func (ws *evalWorkspace) getLabel(name string) string {
 	return ""
 }
 
-func (ws *evalWorkspace) delLabel(name string) bool {
+func (ws *evalWorkspace) delLabel(name string) (removed bool, origIdx uint8) {
 	idx := ws.findLabel(name)
 	if idx < 0 {
-		return false
+		return false, 0
 	}
+	origIdx = ws.work[idx].origIdx
 	copy(ws.work[idx:], ws.work[idx+1:])
 	ws.work = ws.work[:len(ws.work)-1]
-	return true
+	return true, origIdx
 }
 
-func (ws *evalWorkspace) setLabel(name, value string) bool {
+func (ws *evalWorkspace) setLabel(name, value string, orig []pipeline.LabelPair, droppedMask *uint64) bool {
 	lo, hi := 0, len(ws.work)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -354,8 +710,21 @@ func (ws *evalWorkspace) setLabel(name, value string) bool {
 		ws.work[lo].value = value
 		return true
 	}
+
+	var restoredOrigIdx uint8
+	if ws.trackOrigBits && *droppedMask != 0 {
+		for m := *droppedMask; m != 0; m &= m - 1 {
+			bit := bits.TrailingZeros64(m)
+			if orig[bit].Name == name {
+				*droppedMask &^= uint64(1) << bit
+				restoredOrigIdx = uint8(bit + 1) //nolint:gosec // bit < 64
+				break
+			}
+		}
+	}
+
 	ws.work = append(ws.work, workLabel{})
 	copy(ws.work[lo+1:], ws.work[lo:])
-	ws.work[lo] = workLabel{name: name, value: value, hasID: false}
+	ws.work[lo] = workLabel{name: name, value: value, hasID: false, origIdx: restoredOrigIdx}
 	return true
 }

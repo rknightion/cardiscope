@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -82,9 +83,198 @@ func Predict(cat CatalogueReader, rs RuleSet, includedDPM float64, now time.Time
 	return PredictCompiled(cat, compiled, 0, includedDPM, now, obs), nil
 }
 
+const (
+	maxPredictSeenPrealloc = 1 << 20
+	minSeenTableSlots      = 64
+	minPooledSeenSlots     = 2048
+	maxPooledSeenSlots     = 1 << 20 // 1M slots (16 MiB cap for sync.Pool)
+)
+
+// seenSeriesEntry is a compact 8-byte pointer-free record stored in the
+// per-pass deduplication table so GC never scans per-series buckets.
 type seenSeriesEntry struct {
-	lastMutatingRuleID string
-	droppedLabels      []string
+	lastMutatingStep uint32 // 0 = none (or empty RuleID), otherwise stepIdx+1 into steps
+	droppedSetID     uint32 // 0 = none, otherwise index+1 into droppedSetInterner.sets
+}
+
+type seenSlot struct {
+	fp    uint64
+	entry seenSeriesEntry
+}
+
+// seenTable is an insert-only open-addressed hash table keyed by 64-bit
+// maphash fingerprints. It holds zero pointers, performs single-probe
+// lookup-or-insert, and can be reused across passes via seenTablePool.
+type seenTable struct {
+	slots     []seenSlot
+	mask      uint64
+	count     int
+	maxLoad   int
+	hasZero   bool
+	zeroEntry seenSeriesEntry
+}
+
+var seenTablePool sync.Pool
+
+func acquireSeenTable(hint int) *seenTable {
+	wantCap := minSeenTableSlots
+	if hint > 0 {
+		// Target <= 75% load factor at hint entries.
+		target := hint + hint/3 + 1
+		for wantCap < target && wantCap < (maxPredictSeenPrealloc<<1) {
+			wantCap <<= 1
+		}
+	}
+
+	if wantCap >= minPooledSeenSlots {
+		if raw := seenTablePool.Get(); raw != nil {
+			t := raw.(*seenTable)
+			if len(t.slots) >= wantCap && len(t.slots) <= max(wantCap*4, minPooledSeenSlots) {
+				clear(t.slots)
+				t.count = 0
+				t.hasZero = false
+				t.zeroEntry = seenSeriesEntry{}
+				return t
+			}
+		}
+	}
+
+	slots := make([]seenSlot, wantCap)
+	return &seenTable{
+		slots:   slots,
+		mask:    uint64(wantCap - 1), //nolint:gosec // wantCap >= minSeenTableSlots > 0
+		maxLoad: wantCap * 3 / 4,
+	}
+}
+
+func releaseSeenTable(t *seenTable) {
+	if t == nil {
+		return
+	}
+	if len(t.slots) >= minPooledSeenSlots && len(t.slots) <= maxPooledSeenSlots {
+		seenTablePool.Put(t)
+	}
+}
+
+func (t *seenTable) grow() {
+	old := t.slots
+	newCap := max(len(old)*2, minSeenTableSlots)
+	next := make([]seenSlot, newCap)
+	mask := uint64(newCap - 1) //nolint:gosec // newCap >= minSeenTableSlots > 0
+	for _, s := range old {
+		if s.fp == 0 {
+			continue
+		}
+		idx := s.fp & mask
+		for next[idx].fp != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = s
+	}
+	t.slots = next
+	t.mask = mask
+	t.maxLoad = newCap * 3 / 4
+}
+
+func (t *seenTable) lookupOrInsert(fp uint64, entry seenSeriesEntry) (*seenSeriesEntry, bool) {
+	if fp == 0 {
+		if t.hasZero {
+			return &t.zeroEntry, true
+		}
+		t.hasZero = true
+		t.zeroEntry = entry
+		return nil, false
+	}
+	if t.count >= t.maxLoad {
+		t.grow()
+	}
+	slots := t.slots
+	mask := t.mask
+	idx := fp & mask
+	for {
+		s := &slots[idx]
+		if s.fp == 0 {
+			s.fp = fp
+			s.entry = entry
+			t.count++
+			return nil, false
+		}
+		if s.fp == fp {
+			return &s.entry, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+type droppedSetInterner struct {
+	sets           [][]string
+	singleByName   map[string]uint32
+	lastSingleName string
+	lastSingleID   uint32
+	multiByKey     map[string]uint32
+	lastMulti      []string
+	lastMultiID    uint32
+	keyBuf         []byte
+}
+
+func (d *droppedSetInterner) internSingle(name string) uint32 {
+	if name == d.lastSingleName && d.lastSingleID != 0 {
+		return d.lastSingleID
+	}
+	if id, ok := d.singleByName[name]; ok {
+		d.lastSingleName = name
+		d.lastSingleID = id
+		return id
+	}
+	if d.singleByName == nil {
+		d.singleByName = make(map[string]uint32, 8)
+	}
+	d.sets = append(d.sets, []string{name})
+	id := uint32(len(d.sets)) //nolint:gosec // bounded by distinct dropped-label combinations
+	d.singleByName[name] = id
+	d.lastSingleName = name
+	d.lastSingleID = id
+	return id
+}
+
+func (d *droppedSetInterner) internSlice(names []string) uint32 {
+	if len(names) == 0 {
+		return 0
+	}
+	if len(names) == 1 {
+		return d.internSingle(names[0])
+	}
+	if d.lastMultiID != 0 && slices.Equal(names, d.lastMulti) {
+		return d.lastMultiID
+	}
+	d.keyBuf = d.keyBuf[:0]
+	for _, name := range names {
+		d.keyBuf = binary.LittleEndian.AppendUint64(d.keyBuf, uint64(len(name)))
+		d.keyBuf = append(d.keyBuf, name...)
+	}
+	if id, ok := d.multiByKey[string(d.keyBuf)]; ok {
+		d.lastMulti = d.sets[id-1]
+		d.lastMultiID = id
+		return id
+	}
+	if d.multiByKey == nil {
+		d.multiByKey = make(map[string]uint32, 8)
+	}
+	cp := make([]string, len(names))
+	copy(cp, names)
+	d.sets = append(d.sets, cp)
+	id := uint32(len(d.sets)) //nolint:gosec // bounded by distinct dropped-label combinations
+	d.multiByKey[string(d.keyBuf)] = id
+	d.lastMulti = cp
+	d.lastMultiID = id
+	return id
+}
+
+func (d *droppedSetInterner) get(id uint32) []string {
+	if id == 0 {
+		return nil
+	}
+	return d.sets[id-1]
 }
 
 type collisionAccum struct {
@@ -114,10 +304,10 @@ func PredictCompiled(
 		DroppedByRule:     make(map[string]int64),
 		CollapsedByRule:   make(map[string]int64),
 		CollisionWarnings: []CollisionWarning{},
-		Metrics:           make(map[uint32]MetricPrediction),
 	}
 
 	if cat == nil {
+		pred.Metrics = make(map[uint32]MetricPrediction)
 		if obs != nil {
 			obs.ObservePredict(time.Since(start))
 		}
@@ -129,23 +319,58 @@ func PredictCompiled(
 		steps = compiled.steps
 	}
 
+	totalSeriesHint, _ := cat.IngestDPM(now)
+	seenCap := 0
+	if totalSeriesHint > 0 {
+		seenCap = int(min(totalSeriesHint, maxPredictSeenPrealloc))
+	}
+
+	seen := acquireSeenTable(seenCap)
+	defer releaseSeenTable(seen)
+
 	var (
-		memo        = newPassMemo(steps)
-		ws          evalWorkspace
-		hashSeed    = maphash.MakeSeed()
-		seen        = make(map[uint64]seenSeriesEntry)
-		collisions  = make(map[string]*collisionAccum)
-		diffScratch []string
-		lastDropped []string
+		memo           = newPassMemo(steps)
+		ws             evalWorkspace
+		hashSeed       = maphash.MakeSeed()
+		hashBuf        = make([]byte, 0, 256)
+		collisions     = make(map[string]*collisionAccum)
+		droppedIntern  droppedSetInterner
+		diffScratch    []string
+		metricFlat     []MetricPrediction
+		metricFlatIDs  []uint32
+		metricOverflow map[uint32]*MetricPrediction
 	)
 
 	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
 		pred.BeforeSeries++
 
-		mp := pred.Metrics[metricID]
-		if mp.MetricID == 0 && mp.MetricName == "" {
-			mp.MetricID = metricID
-			mp.MetricName = metricName
+		var mp *MetricPrediction
+		if metricID < maxFlatMemoID {
+			idx := int(metricID)
+			if idx >= len(metricFlat) {
+				newLen := min(max(len(metricFlat)*2, idx+1, 256), maxFlatMemoID)
+				next := make([]MetricPrediction, newLen)
+				copy(next, metricFlat)
+				metricFlat = next
+			}
+			mp = &metricFlat[idx]
+			if mp.ActiveSeries == 0 {
+				mp.MetricID = metricID
+				mp.MetricName = metricName
+				metricFlatIDs = append(metricFlatIDs, metricID)
+			}
+		} else {
+			if metricOverflow == nil {
+				metricOverflow = make(map[uint32]*MetricPrediction)
+			}
+			mp = metricOverflow[metricID]
+			if mp == nil {
+				mp = &MetricPrediction{
+					MetricID:   metricID,
+					MetricName: metricName,
+				}
+				metricOverflow[metricID] = mp
+			}
 		}
 		mp.ActiveSeries++
 
@@ -165,45 +390,48 @@ func PredictCompiled(
 					pred.ClearedNameByRule[outcome.droppedByRuleID]++
 				}
 			}
-			pred.Metrics[metricID] = mp
 			return true
 		}
 
 		mp.SurvivingPreCollapse++
 
-		var dropped []string
-		if outcome.mutated {
+		var droppedSetID uint32
+		if outcome.droppedFallback {
 			diffScratch = diffDroppedLabels(labels, ws.work, diffScratch[:0])
-			if len(diffScratch) > 0 {
-				if slices.Equal(diffScratch, lastDropped) {
-					dropped = lastDropped
-				} else {
-					cp := make([]string, len(diffScratch))
-					copy(cp, diffScratch)
-					lastDropped = cp
-					dropped = cp
+			droppedSetID = droppedIntern.internSlice(diffScratch)
+		} else if mask := outcome.droppedMask; mask != 0 {
+			if mask&(mask-1) == 0 {
+				droppedSetID = droppedIntern.internSingle(labels[bits.TrailingZeros64(mask)].Name)
+			} else {
+				diffScratch = diffScratch[:0]
+				for m := mask; m != 0; m &= m - 1 {
+					diffScratch = append(diffScratch, labels[bits.TrailingZeros64(m)].Name)
 				}
+				droppedSetID = droppedIntern.internSlice(diffScratch)
 			}
 		}
 
-		fp := fingerprintWorkLabels(hashSeed, ws.work)
-		if existing, collided := seen[fp]; collided {
+		var fp uint64
+		fp, hashBuf = fingerprintWorkLabels(hashSeed, ws.work, hashBuf)
+		if existing, collided := seen.lookupOrInsert(fp, seenSeriesEntry{
+			lastMutatingStep: outcome.lastMutatingStep,
+			droppedSetID:     droppedSetID,
+		}); collided {
 			pred.CollapsedSeries++
 
-			// Attribute collapse to the colliding series' lastMutatingRuleID,
-			// falling back to the existing entry's lastMutatingRuleID when the
+			// Attribute collapse to the colliding series' lastMutatingStep,
+			// falling back to the existing entry's lastMutatingStep when the
 			// colliding series was unmutated.
-			attrRuleID := outcome.lastMutatingRuleID
-			if attrRuleID == "" {
-				attrRuleID = existing.lastMutatingRuleID
-			} else if existing.lastMutatingRuleID == "" {
-				// Backfill existing entry so a third unmutated series also
-				// attributes consistently regardless of visit order.
-				existing.lastMutatingRuleID = attrRuleID
-				seen[fp] = existing
+			attrStep := outcome.lastMutatingStep
+			if attrStep == 0 {
+				attrStep = existing.lastMutatingStep
+			} else if existing.lastMutatingStep == 0 {
+				// Backfill existing entry in place so a third unmutated series
+				// also attributes consistently regardless of visit order.
+				existing.lastMutatingStep = attrStep
 			}
-			if attrRuleID != "" {
-				pred.CollapsedByRule[attrRuleID]++
+			if attrStep != 0 {
+				pred.CollapsedByRule[steps[attrStep-1].RuleID]++
 			}
 
 			postMetric := ws.getLabel(MetricNameLabel)
@@ -219,24 +447,27 @@ func PredictCompiled(
 				collisions[postMetric] = acc
 			}
 			acc.seriesCount++
-			for _, ln := range existing.droppedLabels {
+			for _, ln := range droppedIntern.get(existing.droppedSetID) {
 				acc.droppedLabels[ln] = struct{}{}
 			}
-			for _, ln := range dropped {
+			for _, ln := range droppedIntern.get(droppedSetID) {
 				acc.droppedLabels[ln] = struct{}{}
 			}
 		} else {
-			seen[fp] = seenSeriesEntry{
-				lastMutatingRuleID: outcome.lastMutatingRuleID,
-				droppedLabels:      dropped,
-			}
 			pred.AfterSeries++
 			mp.AfterSeries++
 		}
 
-		pred.Metrics[metricID] = mp
 		return true
 	})
+
+	pred.Metrics = make(map[uint32]MetricPrediction, len(metricFlatIDs)+len(metricOverflow))
+	for _, id := range metricFlatIDs {
+		pred.Metrics[id] = metricFlat[id]
+	}
+	for id, mp := range metricOverflow {
+		pred.Metrics[id] = *mp
+	}
 
 	if pred.BeforeSeries > 0 {
 		pred.ReductionPercent = float64(pred.BeforeSeries-pred.AfterSeries) / float64(pred.BeforeSeries) * 100.0
@@ -327,21 +558,16 @@ func recomputeDPM(pred *Prediction, cat CatalogueReader, includedDPM float64, no
 	pred.AlloyBillableEquiv = math.Max(float64(pred.AfterSeries), alloyDPM/inc)
 }
 
-func fingerprintWorkLabels(seed maphash.Seed, labels []workLabel) uint64 {
-	var (
-		h      maphash.Hash
-		lenBuf [8]byte
-	)
-	h.SetSeed(seed)
-	for _, wl := range labels {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(wl.name)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.WriteString(wl.name)
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(wl.value)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.WriteString(wl.value)
+func fingerprintWorkLabels(seed maphash.Seed, labels []workLabel, buf []byte) (uint64, []byte) {
+	buf = buf[:0]
+	for i := range labels {
+		wl := &labels[i]
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(wl.name))) //nolint:gosec // Prometheus label lengths fit in uint32
+		buf = append(buf, wl.name...)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(wl.value))) //nolint:gosec // Prometheus label lengths fit in uint32
+		buf = append(buf, wl.value...)
 	}
-	return h.Sum64()
+	return maphash.Bytes(seed, buf), buf
 }
 
 // diffDroppedLabels returns the sorted names of labels present in orig that are

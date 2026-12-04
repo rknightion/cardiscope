@@ -462,6 +462,7 @@ type seriesEntry struct {
 	metric        *metricEntry
 	labels        []labelPairID // sorted lexicographically by label Name, including __name__
 	firstSeenNano int64
+	shardIdx      int        // dense index in seriesShard.entries; guarded by seriesShard.mu
 	mu            sync.Mutex // guards lastSeenNano, lastSampleTS, hasTimestamp
 	lastSeenNano  int64
 	lastSampleTS  int64
@@ -476,6 +477,7 @@ type seriesBucket struct {
 type seriesShard struct {
 	mu      sync.RWMutex
 	buckets map[uint64]seriesBucket
+	entries []*seriesEntry // dense slice of active entries for cache-friendly VisitSeries scans
 	count   int
 }
 
@@ -615,10 +617,11 @@ type familyMetaEntry struct {
 //
 // Strict acyclic lock hierarchy:
 //
-//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[j].mu | hllRing.mu} -> {stateMu | tieredPool.mu}
+//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[0].mu -> ... -> valueShard[15].mu | hllRing.mu} -> {stateMu | tieredPool.mu}
 //
-// Two seriesShard locks are never held simultaneously, and no leaf lock ever
-// acquires an outer lock.
+// Two seriesShard locks are never held simultaneously. Multiple valueShard
+// locks are acquired only in strict ascending index order via valueTable.rlockAll
+// (never nested with metaMu), and no leaf lock ever acquires an outer lock.
 type Catalogue struct {
 	activeWindow time.Duration
 	maxSeries    int
@@ -1481,7 +1484,25 @@ func insertIntoShardLocked(shard *seriesShard, entry *seriesEntry) {
 		b.extra = append(b.extra, entry)
 	}
 	shard.buckets[entry.hash] = b
+	entry.shardIdx = len(shard.entries)
+	shard.entries = append(shard.entries, entry)
 	shard.count++
+}
+
+func detachFromShardEntriesLocked(shard *seriesShard, target *seriesEntry) {
+	idx := target.shardIdx
+	lastIdx := len(shard.entries) - 1
+	if idx < 0 || idx > lastIdx || shard.entries[idx] != target {
+		return
+	}
+	if idx != lastIdx {
+		moved := shard.entries[lastIdx]
+		shard.entries[idx] = moved
+		moved.shardIdx = idx
+	}
+	shard.entries[lastIdx] = nil
+	shard.entries = shard.entries[:lastIdx]
+	target.shardIdx = -1
 }
 
 func (c *Catalogue) removeFromShardLocked(shard *seriesShard, target *seriesEntry) bool {
@@ -1499,6 +1520,7 @@ func (c *Catalogue) removeFromShardLocked(shard *seriesShard, target *seriesEntr
 			b.extra = b.extra[:last]
 			shard.buckets[target.hash] = b
 		}
+		detachFromShardEntriesLocked(shard, target)
 		shard.count--
 		return true
 	}
@@ -1509,6 +1531,7 @@ func (c *Catalogue) removeFromShardLocked(shard *seriesShard, target *seriesEntr
 			b.extra[last] = nil
 			b.extra = b.extra[:last]
 			shard.buckets[target.hash] = b
+			detachFromShardEntriesLocked(shard, target)
 			shard.count--
 			return true
 		}
@@ -1757,11 +1780,29 @@ func (c *Catalogue) IngestDPM(now time.Time) (int64, *float64) {
 	return captured, &total
 }
 
+const (
+	maxFlatVisitLabelID    = 65536
+	maxPooledVisitBatchCap = 65536
+	maxPooledVisitPairsCap = 512_000
+)
+
 type seriesVisitItem struct {
 	metricID   uint32
 	metricName string
-	labels     []pipeline.LabelPair
-	labelIDs   []uint32
+	start      int
+	length     int
+}
+
+type visitSeriesScratch struct {
+	batch    []seriesVisitItem
+	pairsBuf []pipeline.LabelPair
+	idsBuf   []uint32
+}
+
+var visitScratchPool = sync.Pool{
+	New: func() any {
+		return &visitSeriesScratch{}
+	},
 }
 
 // VisitSeries iterates every active series across all 16 shards, copying
@@ -1769,12 +1810,42 @@ type seriesVisitItem struct {
 // IDs under purgeMu, shard, and valueTable read locks before releasing ALL
 // locks (including purgeMu) and invoking fn. Iteration stops early if fn
 // returns false.
+//
+// The labels and labelIDs slices passed to fn are backed by reusable per-shard
+// buffers and are valid only until fn returns; callers that need to retain them
+// must copy them.
 func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
 	if fn == nil {
 		return
 	}
 
-	labelNames := make(map[uint32]string)
+	scratch, _ := visitScratchPool.Get().(*visitSeriesScratch)
+	if scratch == nil {
+		scratch = &visitSeriesScratch{}
+	}
+	batch := scratch.batch
+	pairsBuf := scratch.pairsBuf
+	idsBuf := scratch.idsBuf
+	defer func() {
+		// Zero string-bearing buffers before returning to sync.Pool so
+		// evicted or purged strings are never retained across calls.
+		clear(batch[:cap(batch)])
+		clear(pairsBuf[:cap(pairsBuf)])
+		if cap(batch) <= maxPooledVisitBatchCap && cap(pairsBuf) <= maxPooledVisitPairsCap {
+			scratch.batch = batch[:0]
+			scratch.pairsBuf = pairsBuf[:0]
+			scratch.idsBuf = idsBuf[:0]
+			visitScratchPool.Put(scratch)
+		}
+	}()
+
+	var (
+		labelNamesFlat []string
+		labelNamesMap  map[uint32]string
+		syncedLabelID  uint32
+	)
+
+	vt := c.values
 	for i := range c.shards {
 		c.purgeMu.RLock()
 		if c.closed {
@@ -1784,48 +1855,105 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 
 		shard := &c.shards[i]
 		shard.mu.RLock()
-		var batch []seriesVisitItem
-		if shard.count > 0 {
-			batch = make([]seriesVisitItem, 0, shard.count)
-			appendEntry := func(entry *seriesEntry) {
-				n := len(entry.labels)
-				pairs := make([]pipeline.LabelPair, n)
-				ids := make([]uint32, n)
-				for j, lp := range entry.labels {
-					name, ok := labelNames[lp.labelID]
-					if !ok {
-						c.metaMu.RLock()
-						if le := c.labelsByID[lp.labelID]; le != nil {
-							name = le.name
+		batch = batch[:0]
+		pairsBuf = pairsBuf[:0]
+		idsBuf = idsBuf[:0]
+
+		entries := shard.entries
+		if len(entries) > 0 {
+			// Sync immutable label names under metaMu.RLock() BEFORE acquiring
+			// valueTable locks so lock ordering stays strictly acyclic
+			// (seriesShard -> metaMu, then seriesShard -> valueShard[0..15]).
+			c.metaMu.RLock()
+			if c.nextLabelID != syncedLabelID {
+				needFlat := maxFlatVisitLabelID
+				if c.nextLabelID < maxFlatVisitLabelID {
+					needFlat = int(c.nextLabelID)
+				}
+				if needFlat > len(labelNamesFlat) {
+					next := make([]string, needFlat)
+					copy(next, labelNamesFlat)
+					labelNamesFlat = next
+				}
+				for id, le := range c.labelsByID {
+					if id < uint32(len(labelNamesFlat)) { //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
+						labelNamesFlat[id] = le.name
+					} else {
+						if labelNamesMap == nil {
+							labelNamesMap = make(map[uint32]string)
 						}
-						c.metaMu.RUnlock()
-						labelNames[lp.labelID] = name
+						labelNamesMap[id] = le.name
 					}
-					val := c.values.get(lp.valueID)
-					pairs[j] = pipeline.LabelPair{Name: name, Value: val}
-					ids[j] = lp.labelID
+				}
+				syncedLabelID = c.nextLabelID
+			}
+			c.metaMu.RUnlock()
+
+			// Pre-size reusable shard buffers once with modest shard-skew headroom.
+			targetSeriesCap := len(entries) + len(entries)/16
+			if cap(batch) < len(entries) {
+				batch = make([]seriesVisitItem, 0, targetSeriesCap)
+			}
+			if cap(pairsBuf) == 0 {
+				labelHint := max(len(entries[0].labels), 8)
+				initPairsCap := targetSeriesCap * labelHint
+				pairsBuf = make([]pipeline.LabelPair, 0, initPairsCap)
+				idsBuf = make([]uint32, 0, initPairsCap)
+			}
+
+			flatLen := uint32(len(labelNamesFlat)) //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
+
+			// Acquire all 16 value shard read locks once in ascending index order
+			// instead of locking/unlocking per label pair.
+			vt.rlockAll()
+			for _, entry := range entries {
+				lbls := entry.labels
+				n := len(lbls)
+				start := len(pairsBuf)
+				end := start + n
+				if end > cap(pairsBuf) {
+					newCap := max(cap(pairsBuf)*2, end)
+					nextPairs := make([]pipeline.LabelPair, end, newCap)
+					copy(nextPairs, pairsBuf)
+					pairsBuf = nextPairs
+					nextIDs := make([]uint32, end, newCap)
+					copy(nextIDs, idsBuf)
+					idsBuf = nextIDs
+				} else {
+					pairsBuf = pairsBuf[:end]
+					idsBuf = idsBuf[:end]
+				}
+				dstPairs := pairsBuf[start:end]
+				dstIDs := idsBuf[start:end]
+				for j, lp := range lbls {
+					var name string
+					if lp.labelID < flatLen {
+						name = labelNamesFlat[lp.labelID]
+					} else if labelNamesMap != nil {
+						name = labelNamesMap[lp.labelID]
+					}
+					dstPairs[j] = pipeline.LabelPair{
+						Name:  name,
+						Value: vt.getLocked(lp.valueID),
+					}
+					dstIDs[j] = lp.labelID
 				}
 				batch = append(batch, seriesVisitItem{
 					metricID:   entry.metric.id,
 					metricName: entry.metric.name,
-					labels:     pairs,
-					labelIDs:   ids,
+					start:      start,
+					length:     n,
 				})
 			}
-			for _, b := range shard.buckets {
-				if b.first != nil {
-					appendEntry(b.first)
-				}
-				for _, e := range b.extra {
-					appendEntry(e)
-				}
-			}
+			vt.runlockAll()
 		}
+
 		shard.mu.RUnlock()
 		c.purgeMu.RUnlock()
 
 		for _, item := range batch {
-			if !fn(item.metricID, item.metricName, item.labels, item.labelIDs) {
+			end := item.start + item.length
+			if !fn(item.metricID, item.metricName, pairsBuf[item.start:end:end], idsBuf[item.start:end:end]) {
 				return
 			}
 		}
@@ -2323,6 +2451,7 @@ func (c *Catalogue) Sweep(now time.Time) {
 		if len(expired) > 0 {
 			shard.count -= len(expired)
 			for _, entry := range expired {
+				detachFromShardEntriesLocked(shard, entry)
 				c.cleanupRemovedSeries(entry, now)
 			}
 			evictedAny = true
@@ -2361,6 +2490,7 @@ func (c *Catalogue) Sweep(now time.Time) {
 func (c *Catalogue) clearContentsLocked() {
 	for i := range c.shards {
 		c.shards[i].buckets = make(map[uint64]seriesBucket)
+		c.shards[i].entries = nil
 		c.shards[i].count = 0
 	}
 	c.values.clear()
