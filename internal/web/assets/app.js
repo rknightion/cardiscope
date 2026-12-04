@@ -51,6 +51,7 @@
       ruleMode: "before",
       rangeSec: 3600,
       chartHandle: null,
+      seriesSeq: 0,
       zoomed: false,
       seriesPage: 1,
       seriesLimit: 50,
@@ -609,19 +610,7 @@
     state.explore.chartHandle = null;
   }
 
-  function switchTab(name, updateHash) {
-    if (!validTab(name)) {
-      name = "overview";
-    }
-    if (state.activeTab === "metric" && name !== "metric") {
-      metricChartSeq++;
-      destroyMetricChart();
-    }
-    if (state.activeTab === "explore" && name !== "explore") {
-      exploreQuerySeq++;
-      destroyExploreChart();
-      stopExploreAutoRefresh();
-    }
+  function activateTabView(name, updateHash) {
     state.activeTab = name;
     var navHighlight = name === "metric" ? "overview" : name;
     document.querySelectorAll(".tab-btn").forEach(function (btn) {
@@ -637,6 +626,23 @@
     if (updateHash && name !== "metric") {
       window.location.hash = "#" + name;
     }
+  }
+
+  function switchTab(name, updateHash) {
+    if (!validTab(name)) {
+      name = "overview";
+    }
+    if (state.activeTab === "metric" && name !== "metric") {
+      metricChartSeq++;
+      state.metricDetail.seriesSeq++;
+      destroyMetricChart();
+    }
+    if (state.activeTab === "explore" && name !== "explore") {
+      exploreQuerySeq++;
+      destroyExploreChart();
+      stopExploreAutoRefresh();
+    }
+    activateTabView(name, updateHash);
     if (name === "explore") {
       populateExploreExamples();
       syncExploreAutoRefresh();
@@ -1002,11 +1008,22 @@
       "summary-output",
       "rule-dryrun-summary",
       "import-dryrun-summary",
-      "metric-labels-dryrun-out"
+      "metric-labels-dryrun-out",
+      "metric-detail-title",
+      "metric-detail-crumb",
+      "metric-chart-query",
+      "metric-chart-caption",
+      "metric-exemplar-body"
     ].forEach(function (id) {
       var node = byId(id);
       if (node) {
         node.textContent = "";
+      }
+    });
+    ["metric-histogram-section", "metric-exemplar-section", "metric-chart-stats-wrap"].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.hidden = true;
       }
     });
     var metricsCount = byId("metrics-count-label");
@@ -1027,6 +1044,7 @@
     state.sessionEpoch++;
     rulesMutationSeq++;
     metricChartSeq++;
+    state.metricDetail.seriesSeq++;
     exploreQuerySeq++;
     destroyMetricChart();
     destroyExploreChart();
@@ -1069,6 +1087,9 @@
     var eReset = byId("btn-explore-reset-zoom");
     if (eReset) {
       eReset.disabled = true;
+    }
+    if (state.activeTab === "metric") {
+      activateTabView("overview", true);
     }
     clearSessionViews();
     updateExportLinks();
@@ -2011,6 +2032,7 @@
     if (!detail || !state.sessionId) {
       return;
     }
+    var seq = ++state.metricDetail.seriesSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     var reqMetricId = state.metricDetail.metricId;
@@ -2035,7 +2057,12 @@
         method: "POST",
         json: body
       });
-      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+      if (
+        !isCurrentSession(reqEpoch, reqSession) ||
+        state.metricDetail.metricId !== reqMetricId ||
+        seq !== state.metricDetail.seriesSeq ||
+        state.activeTab !== "metric"
+      ) {
         return;
       }
       var items = (resp && resp.items) || [];
@@ -2143,7 +2170,12 @@
         exSection.hidden = true;
       }
     } catch (err) {
-      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+      if (
+        !isCurrentSession(reqEpoch, reqSession) ||
+        state.metricDetail.metricId !== reqMetricId ||
+        seq !== state.metricDetail.seriesSeq ||
+        state.activeTab !== "metric"
+      ) {
         return;
       }
       infoEl.textContent = "Unavailable";
@@ -2225,7 +2257,6 @@
         });
         var extraCount = Math.max(0, Number(ls.distinct_values || topVals.length) - previewParts.length);
         var summaryStr =
-          "Most common values: " +
           previewParts.join(" \u00b7 ") +
           (extraCount > 0 ? " \u00b7 +" + formatInt(extraCount) : "");
 
@@ -3306,16 +3337,43 @@
     if (!names || names.length === 0) {
       return Promise.resolve(false);
     }
+    var seen = Object.create(null);
+    var uniqueNames = [];
+    names.forEach(function (n) {
+      var name = String(n || "").trim();
+      if (name && !seen[name]) {
+        seen[name] = true;
+        uniqueNames.push(name);
+      }
+    });
+    uniqueNames.sort();
+    if (uniqueNames.length === 0) {
+      return Promise.resolve(false);
+    }
     return enqueueRuleEdit(function (next) {
-      next.rules.push({
-        kind: "keep_metrics",
-        enabled: true,
-        metrics: names.slice(),
-        comment: "Keep only selected metrics"
-      });
+      var existing = null;
+      for (var i = 0; i < next.rules.length; i++) {
+        if (next.rules[i] && next.rules[i].enabled && next.rules[i].kind === "keep_metrics") {
+          existing = next.rules[i];
+          break;
+        }
+      }
+      var toastMsg;
+      if (existing) {
+        existing.metrics = uniqueNames.slice();
+        toastMsg = "Updated keep_metrics allowlist with " + uniqueNames.length + " metric(s)";
+      } else {
+        next.rules.push({
+          kind: "keep_metrics",
+          enabled: true,
+          metrics: uniqueNames.slice(),
+          comment: "Keep only selected metrics"
+        });
+        toastMsg = "Added keep_metrics allowlist for " + uniqueNames.length + " metric(s)";
+      }
       return {
         ruleset: next,
-        toast: "Added keep_metrics allowlist for " + names.length + " metric(s)",
+        toast: toastMsg,
         onSuccess: function () {
           state.selectedMetrics = Object.create(null);
           var selectAll = byId("metrics-select-all");

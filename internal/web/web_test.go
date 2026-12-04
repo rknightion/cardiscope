@@ -4451,3 +4451,393 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		t.Errorf("label link click triggered %d fetches, want 1", res.FetchesDeltaOnLinkClick)
 	}
 }
+
+func TestAppJSM12CodexP2Regressions(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for Codex P2 regression test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) out += typeof ch === "string" ? ch : ch.textContent;
+    return out;
+  }
+  set textContent(v) { this.children = []; this._ownText = v == null ? "" : String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of (this.listeners[ev] || [])) fn(e);
+    return e;
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") { this.children.push(this._ownText); this._ownText = ""; }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._ownText = ""; this.append(...nodes); }
+  contains(t) { return this === t || this.children.some((ch) => ch && typeof ch.contains === "function" && ch.contains(t)); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel === "input[data-select-metric]" && ch.tagName === "INPUT" && ch.getAttribute("data-select-metric") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    {
+      id: "00000000-0000-4000-8000-000000000001",
+      kind: "keep_metrics",
+      enabled: true,
+      metrics: ["metric_alpha"],
+      comment: "Existing allowlist"
+    }
+  ]
+};
+let rulesRev = 1;
+let releaseStaleSeriesSuccess = null;
+let releaseStaleSeriesError = null;
+let seriesCallNum = 0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPred(rev) {
+  return {
+    rules_revision: rev, before_series: 3, dropped_series: 0, collapsed_series: 0, after_series: 3,
+    reduction_percent: 0, before_billable_series_equiv: 3, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 3, am_projected_series: 3, am_projected_dpm: null,
+    am_billable_series_equiv: 3, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const metricsList = [
+  { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 2, name: "metric_beta", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
+  { metric_id: 3, name: "metric_gamma", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 33.3, estimated_dpm: null, after_series: 1, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [
+        { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-04T20:01:00Z", expires_at: null, captured_series: 1, metric_count: 1 }
+      ]
+    });
+  }
+  if (path.endsWith("/summary")) {
+    const sid = path.includes("team-beta") ? "team-beta" : "default";
+    return jsonResp(200, {
+      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPred(rulesRev)
+    });
+  }
+  if (path.includes("/metrics?")) {
+    return jsonResp(200, { total: metricsList.length, page: 1, limit: 50, items: metricsList });
+  }
+  if (path.includes("/metrics/1?")) {
+    return jsonResp(200, {
+      metric: metricsList[0],
+      labels: [{ label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "prod", series_count: 1 }, { value: "staging", series_count: 1 }] }]
+    });
+  }
+  if (path.endsWith("/rules") && method === "GET") {
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    rulesState = JSON.parse(opts.body);
+    rulesRev++;
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: emptyPred(rulesRev) });
+  }
+  if (path.endsWith("/prom/api/v1/query_range") && method === "POST") {
+    return jsonResp(200, { status: "success", data: { resultType: "matrix", result: [] } });
+  }
+  if (path.endsWith("/history/series") && method === "POST") {
+    seriesCallNum++;
+    const n = seriesCallNum;
+    if (n === 1) {
+      return await new Promise((resolve) => {
+        releaseStaleSeriesSuccess = () => resolve(jsonResp(200, {
+          total: 1, page: 1, limit: 50,
+          items: [{ labels: { __name__: "metric_alpha", env: "stale-before" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 1, last_timestamp_ms: Date.now() }]
+        }));
+      });
+    }
+    if (n === 2) {
+      return jsonResp(200, {
+        total: 1, page: 1, limit: 50,
+        items: [{ labels: { __name__: "metric_alpha", env: "after-winner" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 2, last_timestamp_ms: Date.now() }]
+      });
+    }
+    if (n === 3) {
+      return await new Promise((resolve) => {
+        releaseStaleSeriesError = () => resolve(jsonResp(500, { error: { code: "internal", message: "stale boom" } }));
+      });
+    }
+    return jsonResp(200, {
+      total: 1, page: 1, limit: 50,
+      items: [{ labels: { __name__: "metric_alpha", env: "filter-winner" }, active_in_catalogue: true, rule_outcome: "kept", latest_value: 3, last_timestamp_ms: Date.now() }]
+    });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: () => ({ data: [[], []], series: [] }),
+    renderTimeSeries: () => ({ destroy() {}, resetZoom() {}, isolateSeries() {} }),
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Bulk Keep only selected when an enabled keep_metrics rule already exists must update it in place.
+  const checks = getOrCreate("metrics-tbody").querySelectorAll("input[data-select-metric]");
+  checks[1].checked = true;
+  checks[1].dispatch("change");
+  checks[2].checked = true;
+  checks[2].dispatch("change");
+  getOrCreate("btn-bulk-keep-only").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const rulesAfterBulkKeepOnly = JSON.parse(JSON.stringify(rulesState));
+
+  // 2. Superseded POST /history/series responses (both success and error) must be ignored.
+  const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+  links[0].dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  if (!releaseStaleSeriesSuccess) throw new Error("expected first history/series call to be pending");
+
+  // Trigger newer rule_mode=after call (n=2, resolves immediately with after-winner).
+  getOrCreate("metric-mode-after").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  // Release older call (n=1, stale-before) and verify it does NOT overwrite after-winner.
+  releaseStaleSeriesSuccess();
+  for (let i = 0; i < 10; i++) await flush();
+  const seriesTextAfterStaleSuccess = getOrCreate("metric-series-tbody").textContent;
+
+  // Now trigger filter call n=3 (pending error) followed by n=4 (fast filter-winner).
+  getOrCreate("metric-series-matcher").value = 'env="a"';
+  getOrCreate("metric-series-filter-form").dispatch("submit");
+  await flush();
+  if (!releaseStaleSeriesError) throw new Error("expected third history/series call to be pending");
+  getOrCreate("metric-series-matcher").value = 'env="b"';
+  getOrCreate("metric-series-filter-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+  releaseStaleSeriesError();
+  for (let i = 0; i < 10; i++) await flush();
+  const seriesTextAfterStaleError = getOrCreate("metric-series-tbody").textContent;
+
+  // Verify Metric Detail labels cell does NOT repeat "Most common values: " prefix.
+  const labelsCellText = getOrCreate("metric-detail-labels").textContent;
+
+  // 3. Switching session via sidebar selector while on Metric Detail leaves Metric Detail cleanly.
+  const selector = getOrCreate("session-selector");
+  selector.value = "team-beta";
+  selector.dispatch("change", { target: selector });
+  for (let i = 0; i < 15; i++) await flush();
+
+  process.stdout.write(JSON.stringify({
+    rulesAfterBulkKeepOnly,
+    seriesTextAfterStaleSuccess,
+    seriesTextAfterStaleError,
+    labelsCellText,
+    viewMetricHiddenAfterSessionSwitch: getOrCreate("view-metric").hidden,
+    viewOverviewHiddenAfterSessionSwitch: getOrCreate("view-overview").hidden,
+    hashAfterSessionSwitch: windowObj.location.hash,
+    metricDetailTitleAfterSwitch: getOrCreate("metric-detail-title").textContent
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Codex P2 regression harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		RulesAfterBulkKeepOnly               rules.RuleSet `json:"rulesAfterBulkKeepOnly"`
+		SeriesTextAfterStaleSuccess          string        `json:"seriesTextAfterStaleSuccess"`
+		SeriesTextAfterStaleError            string        `json:"seriesTextAfterStaleError"`
+		LabelsCellText                       string        `json:"labelsCellText"`
+		ViewMetricHiddenAfterSessionSwitch   bool          `json:"viewMetricHiddenAfterSessionSwitch"`
+		ViewOverviewHiddenAfterSessionSwitch bool          `json:"viewOverviewHiddenAfterSessionSwitch"`
+		HashAfterSessionSwitch               string        `json:"hashAfterSessionSwitch"`
+		MetricDetailTitleAfterSwitch         string        `json:"metricDetailTitleAfterSwitch"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode Codex P2 regression output %q: %v", outBuf.String(), err)
+	}
+
+	if _, err := rules.Compile(res.RulesAfterBulkKeepOnly); err != nil {
+		t.Errorf("ruleset after bulk Keep only selected failed rules.Compile: %v (rules=%+v)", err, res.RulesAfterBulkKeepOnly.Rules)
+	}
+	if len(res.RulesAfterBulkKeepOnly.Rules) != 1 {
+		t.Errorf("expected 1 keep_metrics rule updated in place, got %d: %+v", len(res.RulesAfterBulkKeepOnly.Rules), res.RulesAfterBulkKeepOnly.Rules)
+	} else {
+		r0 := res.RulesAfterBulkKeepOnly.Rules[0]
+		if r0.ID != "00000000-0000-4000-8000-000000000001" || r0.Comment != "Existing allowlist" || strings.Join(r0.Metrics, ",") != "metric_beta,metric_gamma" {
+			t.Errorf("updated keep_metrics rule = %+v, want preserved ID/comment and metrics [metric_beta metric_gamma]", r0)
+		}
+	}
+
+	if !strings.Contains(res.SeriesTextAfterStaleSuccess, "after-winner") || strings.Contains(res.SeriesTextAfterStaleSuccess, "stale-before") {
+		t.Errorf("stale history/series success overwrote newer table: %q", res.SeriesTextAfterStaleSuccess)
+	}
+	if !strings.Contains(res.SeriesTextAfterStaleError, "filter-winner") || strings.Contains(res.SeriesTextAfterStaleError, "stale boom") {
+		t.Errorf("stale history/series error overwrote newer table: %q", res.SeriesTextAfterStaleError)
+	}
+
+	if strings.Contains(res.LabelsCellText, "Most common values:") {
+		t.Errorf("Metric Detail labels row should not repeat 'Most common values:' prefix: %q", res.LabelsCellText)
+	}
+
+	if !res.ViewMetricHiddenAfterSessionSwitch || res.ViewOverviewHiddenAfterSessionSwitch {
+		t.Errorf("switching session while on Metric Detail did not return to Overview: viewMetricHidden=%v viewOverviewHidden=%v", res.ViewMetricHiddenAfterSessionSwitch, res.ViewOverviewHiddenAfterSessionSwitch)
+	}
+	if res.HashAfterSessionSwitch != "#overview" {
+		t.Errorf("hash after session switch from Metric Detail = %q, want #overview", res.HashAfterSessionSwitch)
+	}
+	if res.MetricDetailTitleAfterSwitch != "" {
+		t.Errorf("metric-detail-title not cleared on session switch: %q", res.MetricDetailTitleAfterSwitch)
+	}
+}

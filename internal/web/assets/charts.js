@@ -420,6 +420,7 @@
       var uOpts = {
         width: width,
         height: height,
+        padding: [10, 32, 0, 0],
         legend: { show: false },
         cursor: {
           show: true,
