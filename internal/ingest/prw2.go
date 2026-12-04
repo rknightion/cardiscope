@@ -773,5 +773,5 @@ func truncateUTF8(s string, maxBytes int) string {
 	for i > 0 && !utf8.RuneStart(s[i]) {
 		i--
 	}
-	return strings.Clone(s[:i])
+	return s[:i]
 }

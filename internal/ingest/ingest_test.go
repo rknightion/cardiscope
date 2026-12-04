@@ -2506,3 +2506,45 @@ func TestM9StructSizeEstimatesMatchUnsafeSizeof(t *testing.T) {
 		t.Fatalf("1-histogram MaxBatchBytes=%d err = %v, want ErrBatchTooLarge", minHistBytes-1, err)
 	}
 }
+
+func TestM9PRW2TruncatedMetadataSharesSymbolBacking(t *testing.T) {
+	longHelp := strings.Repeat("h", config.MaxHelpBytes+512)
+	longUnit := strings.Repeat("u", config.MaxUnitBytes+64)
+	syms := []string{"", "__name__", "m_a", "m_b", longHelp, longUnit}
+	raw := encodePRW2Request(syms, []testPRW2Series{
+		{
+			labelRefs: []uint32{1, 2},
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+			meta:      testPRW2Meta{present: true, typ: 1, helpRef: 4, unitRef: 5},
+		},
+		{
+			labelRefs: []uint32{1, 3},
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(2), timestamp: 1000}},
+			meta:      testPRW2Meta{present: true, typ: 1, helpRef: 4, unitRef: 5},
+		},
+	}, false)
+
+	res, err := DecodePRW2WithOptions(raw, PRW2ModeNone, DecodeOptions{RetainSamples: true})
+	if err != nil {
+		t.Fatalf("DecodePRW2WithOptions: %v", err)
+	}
+	if len(res.Batch.Series) != 2 {
+		t.Fatalf("len(Series) = %d, want 2", len(res.Batch.Series))
+	}
+	m0 := res.Batch.Series[0].Metadata
+	m1 := res.Batch.Series[1].Metadata
+	if m0 == nil || m1 == nil {
+		t.Fatalf("expected non-nil metadata on both series")
+	}
+	if len(m0.Help) != config.MaxHelpBytes || len(m0.Unit) != config.MaxUnitBytes {
+		t.Fatalf("unexpected truncated lengths: help=%d unit=%d", len(m0.Help), len(m0.Unit))
+	}
+	if unsafe.StringData(m0.Help) != unsafe.StringData(m1.Help) {
+		t.Fatalf("truncated PRW 2.0 Help strings do not share symbol backing array: %p != %p",
+			unsafe.StringData(m0.Help), unsafe.StringData(m1.Help))
+	}
+	if unsafe.StringData(m0.Unit) != unsafe.StringData(m1.Unit) {
+		t.Fatalf("truncated PRW 2.0 Unit strings do not share symbol backing array: %p != %p",
+			unsafe.StringData(m0.Unit), unsafe.StringData(m1.Unit))
+	}
+}
