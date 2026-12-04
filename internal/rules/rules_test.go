@@ -1484,3 +1484,97 @@ func TestPredictCompiledAllocationsBounded(t *testing.T) {
 		t.Fatalf("PredictCompiled(%d series) allocs/run = %.1f, want < 500", seriesCount, allocs)
 	}
 }
+
+func TestValidateErrorsAreContentFree(t *testing.T) {
+	const (
+		regexSentinel = "SENTINEL_VALUE_42"
+		kindSentinel  = "kind_SENTINEL_42"
+		aggSentinel   = "agg_SENTINEL_42"
+		ctrlSentinel  = "SENTINEL_CTRL_ID"
+		bigSentinel   = "SENTINEL_BIG_ID"
+	)
+
+	ctrlID := "bad\x00_" + ctrlSentinel
+	bigID := strings.Repeat("a", config.MaxRuleFieldBytes) + "_" + bigSentinel
+
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				ID:      "r-bad-regex",
+				Kind:    rules.KindDropSeries,
+				Enabled: true,
+				Label:   "env",
+				Regex:   "[unclosed_" + regexSentinel,
+			},
+			{
+				ID:      "r-bad-kind",
+				Kind:    kindSentinel,
+				Enabled: true,
+			},
+			{
+				ID:           "r-bad-agg",
+				Kind:         rules.KindDropMetricLabel,
+				Enabled:      true,
+				Metric:       "demo_requests_total",
+				MatchType:    rules.MatchExact,
+				Label:        "pod",
+				Aggregations: []string{aggSentinel},
+			},
+			{
+				ID:        ctrlID,
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				MatchType: rules.MatchExact,
+				Metric:    "", // also triggers per-kind helper error
+			},
+			{
+				ID:        ctrlID, // duplicate invalid control-char ID
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				MatchType: rules.MatchExact,
+				Metric:    "demo_ok_total",
+			},
+			{
+				ID:        bigID,
+				Kind:      rules.KindDropMetricLabel,
+				Enabled:   true,
+				Metric:    "demo_requests_total",
+				MatchType: rules.MatchExact,
+				Label:     rules.MetricNameLabel, // also triggers per-kind helper error
+			},
+		},
+	}
+
+	errs := rules.Validate(rs)
+	if !hasFieldError(errs, "regex", "missing closing ]") {
+		t.Errorf("expected regex syntax category 'missing closing ]', got %+v", errs)
+	}
+	if !hasFieldError(errs, "kind", "unsupported rule kind") {
+		t.Errorf("expected unsupported rule kind error, got %+v", errs)
+	}
+	if !hasFieldError(errs, "aggregations", "unsupported aggregation") {
+		t.Errorf("expected unsupported aggregation error, got %+v", errs)
+	}
+	if !hasFieldError(errs, "id", "control characters") {
+		t.Errorf("expected control-character id error, got %+v", errs)
+	}
+	if !hasFieldError(errs, "id", "exceeds") {
+		t.Errorf("expected oversized id error, got %+v", errs)
+	}
+	if !hasFieldError(errs, "id", "duplicate") {
+		t.Errorf("expected duplicate id error, got %+v", errs)
+	}
+
+	sentinels := []string{regexSentinel, kindSentinel, aggSentinel, ctrlSentinel, bigSentinel}
+	for _, fe := range errs {
+		for _, s := range sentinels {
+			if strings.Contains(fe.Message, s) {
+				t.Errorf("FieldError.Message leaked sentinel %q: %+v", s, fe)
+			}
+			if strings.Contains(fe.RuleID, s) {
+				t.Errorf("FieldError.RuleID leaked sentinel %q: %+v", s, fe)
+			}
+		}
+	}
+}

@@ -778,3 +778,123 @@ func TestPaginationOverflowDoesNotPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestRulesValidationResponsesAreContentFree(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	_, h := newTestAPI(t, now)
+
+	const (
+		regexSentinel = "SENTINEL_REGEX_VAL_99"
+		kindSentinel  = "kind_SENTINEL_99"
+		aggSentinel   = "agg_SENTINEL_99"
+		idSentinel    = "SENTINEL_CTRL_ID_99"
+	)
+
+	payload, err := json.Marshal(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				ID:      "rule-regex",
+				Kind:    rules.KindDropSeries,
+				Enabled: true,
+				Label:   "env",
+				Regex:   "[unclosed_" + regexSentinel,
+			},
+			{
+				ID:      "rule-kind",
+				Kind:    kindSentinel,
+				Enabled: true,
+			},
+			{
+				ID:           "rule-agg",
+				Kind:         rules.KindDropMetricLabel,
+				Enabled:      true,
+				Metric:       "demo_requests_total",
+				MatchType:    rules.MatchExact,
+				Label:        "pod",
+				Aggregations: []string{aggSentinel},
+			},
+			{
+				ID:        "bad\x00_" + idSentinel,
+				Kind:      rules.KindDropMetric,
+				Enabled:   true,
+				Metric:    "demo_requests_total",
+				MatchType: rules.MatchExact,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	sentinels := []string{regexSentinel, kindSentinel, aggSentinel, idSentinel}
+
+	checkErrors := func(t *testing.T, body string, fieldErrs []FieldError) {
+		t.Helper()
+		for _, s := range sentinels {
+			if strings.Contains(body, s) {
+				t.Errorf("HTTP response body leaked sentinel %q: %s", s, body)
+			}
+		}
+		var sawRegexCategory, sawKind, sawAgg, sawID bool
+		for _, fe := range fieldErrs {
+			switch fe.Field {
+			case "regex":
+				if strings.Contains(fe.Message, "missing closing ]") {
+					sawRegexCategory = true
+				}
+			case "kind":
+				if fe.Message == "unsupported rule kind" {
+					sawKind = true
+				}
+			case "aggregations":
+				if strings.Contains(fe.Message, "unsupported aggregation") {
+					sawAgg = true
+				}
+			case "id":
+				if fe.RuleID == "" {
+					sawID = true
+				}
+			}
+		}
+		if !sawRegexCategory || !sawKind || !sawAgg || !sawID {
+			t.Errorf("missing expected structured field errors (regex=%v kind=%v agg=%v id=%v): %+v",
+				sawRegexCategory, sawKind, sawAgg, sawID, fieldErrs)
+		}
+	}
+
+	t.Run("PUT /rules returns 422 without echoing sentinels", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("PUT /rules status = %d, want 422 (%s)", rec.Code, rec.Body.String())
+		}
+		var verr ValidationErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &verr); err != nil {
+			t.Fatalf("decode ValidationErrorResponse: %v", err)
+		}
+		checkErrors(t, rec.Body.String(), verr.FieldErrors)
+	})
+
+	t.Run("POST /rules/validate returns 200 valid=false without echoing sentinels", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/rules/validate", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /rules/validate status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		var resp RulesValidateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode RulesValidateResponse: %v", err)
+		}
+		if resp.Valid {
+			t.Fatal("expected valid=false")
+		}
+		checkErrors(t, rec.Body.String(), resp.FieldErrors)
+	})
+}
