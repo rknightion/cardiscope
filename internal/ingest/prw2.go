@@ -176,7 +176,10 @@ func DecodePRW2WithOptions(data []byte, mode PRW2Mode, opts DecodeOptions) (Deco
 		batch.Series = append(batch.Series, rec)
 	}
 
-	res.EstBatchBytes = budget.estBytes + finalizeBatchRetainedSlices(batch)
+	if err := budget.charge(finalizeBatchRetainedSlices(batch)); err != nil {
+		return DecodeResult{}, err
+	}
+	res.EstBatchBytes = budget.estBytes
 	return res, nil
 }
 

@@ -2117,4 +2117,73 @@ func TestM9InvalidSeriesRollbackRestoresBudget(t *testing.T) {
 			t.Fatalf("EstBatchBytes = %d, want >= %d to cover unused FloatSamples backing capacity", res.EstBatchBytes, wantMinBytes)
 		}
 	})
+
+	t.Run("final retained backing capacity enforces MaxBatchBytes and ReserveExtra in PRW 2.0 and PRW 1.0", func(t *testing.T) {
+		// PRW 2.0: 1 valid series + 255 empty invalid series preallocates 256 SeriesRecord
+		// slots (255 * 96 = 24,480 B unused backing capacity), exceeding MaxBatchBytes=1024.
+		prw2Series := make([]testPRW2Series, 256)
+		prw2Series[0] = testPRW2Series{
+			labelRefs: []uint32{1, 2},
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+		}
+		prw2Raw := encodePRW2Request([]string{"", "__name__", "m"}, prw2Series, false)
+
+		if _, err := DecodePRW2WithOptions(prw2Raw, PRW2ModeNone, DecodeOptions{
+			RetainSamples: true,
+			MaxBatchBytes: 1024,
+		}); !errors.Is(err, ErrBatchTooLarge) {
+			t.Fatalf("PRW2 backing-cap MaxBatchBytes err = %v, want ErrBatchTooLarge", err)
+		}
+
+		var prw2ExtraCalled bool
+		if _, err := DecodePRW2WithOptions(prw2Raw, PRW2ModeNone, DecodeOptions{
+			RetainSamples: true,
+			ReserveExtra: func(delta int64) error {
+				prw2ExtraCalled = true
+				return limit.ErrPoolExhausted
+			},
+		}); !errors.Is(err, limit.ErrPoolExhausted) || !prw2ExtraCalled {
+			t.Fatalf("PRW2 backing-cap ReserveExtra err = %v (called=%v), want limit.ErrPoolExhausted", err, prw2ExtraCalled)
+		}
+
+		// PRW 1.0: 1 valid series (1 sample, 164 B) + 1 invalid series (missing __name__,
+		// 32 samples = 768 B -> peak 932 B <= 1024 B mid-series, growing FloatSamples cap to 64
+		// so rolled-back unused backing capacity = 63 * 24 = 1,512 B => final 1,676 B > 1,024 B).
+		samples32 := make([]testPRW2Sample, 32)
+		for i := range samples32 {
+			samples32[i] = testPRW2Sample{valueBits: math.Float64bits(float64(i)), timestamp: int64(2000 + i)}
+		}
+		prw1Raw := encodePRW1Request([]testPRW1Series{
+			{
+				labels:  []pipeline.LabelPair{{Name: "__name__", Value: "m"}},
+				samples: []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+			},
+			{
+				labels:  nil, // missing __name__ -> rolls back after growing FloatSamples cap to 64
+				samples: samples32,
+			},
+		}, nil)
+
+		if _, err := DecodePRW1WithOptions(prw1Raw, DecodeOptions{
+			RetainSamples: true,
+			MaxBatchBytes: 1024,
+		}); !errors.Is(err, ErrBatchTooLarge) {
+			t.Fatalf("PRW1 backing-cap MaxBatchBytes err = %v, want ErrBatchTooLarge", err)
+		}
+
+		prw1Reserved := int64(len(prw1Raw))
+		if _, err := DecodePRW1WithOptions(prw1Raw, DecodeOptions{
+			RetainSamples: true,
+			ReserveExtra: func(delta int64) error {
+				// Allow mid-series peak (<= 1024 B) but reject final backing-cap overage (> 1024 B).
+				if prw1Reserved+delta > 1024 {
+					return limit.ErrPoolExhausted
+				}
+				prw1Reserved += delta
+				return nil
+			},
+		}); !errors.Is(err, limit.ErrPoolExhausted) {
+			t.Fatalf("PRW1 backing-cap ReserveExtra err = %v, want limit.ErrPoolExhausted", err)
+		}
+	})
 }
