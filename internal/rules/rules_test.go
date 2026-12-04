@@ -1212,3 +1212,275 @@ func TestPredictionCacheLifecycleAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPredictDroppedLabelTrackingAndAdaptiveMemoEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("drop then re-add clears dropped label attribution, re-drop restores it", func(t *testing.T) {
+		cat := &mockCatalogue{
+			gen: 1,
+			series: []mockSeries{
+				{
+					metricID: 1, metricName: "m",
+					labels:   []pipeline.LabelPair{{Name: "__name__", Value: "m"}, {Name: "env", Value: "prod"}, {Name: "pod", Value: "p1"}},
+					labelIDs: []uint32{1, 2, 3},
+				},
+				{
+					metricID: 1, metricName: "m",
+					labels:   []pipeline.LabelPair{{Name: "__name__", Value: "m"}, {Name: "env", Value: "prod"}, {Name: "pod", Value: "p2"}},
+					labelIDs: []uint32{1, 2, 3},
+				},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m", activeSeries: 2}},
+		}
+
+		// Step 1 drops pod; Step 2 re-adds pod="fixed" (causing collision without pod being absent).
+		rsReadd := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "r-drop-pod", Kind: rules.KindDropLabel, Enabled: true, Regex: "pod"},
+				{ID: "r-set-pod", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "(.*)", TargetLabel: "pod", Replacement: strPtr("fixed")},
+			},
+		}
+		predReadd, err := rules.Predict(cat, rsReadd, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("Predict re-add failed: %v", err)
+		}
+		if predReadd.CollapsedSeries != 1 || len(predReadd.CollisionWarnings) != 1 {
+			t.Fatalf("expected 1 collision warning, got collapsed=%d warnings=%+v", predReadd.CollapsedSeries, predReadd.CollisionWarnings)
+		}
+		if len(predReadd.CollisionWarnings[0].DroppedLabels) != 0 {
+			t.Fatalf("re-added label should not appear in DroppedLabels: got %v", predReadd.CollisionWarnings[0].DroppedLabels)
+		}
+
+		// Step 3 drops pod again -> pod MUST appear in DroppedLabels.
+		rsRedrop := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: append(rsReadd.Rules,
+				rules.Rule{ID: "r-drop-pod-again", Kind: rules.KindDropLabel, Enabled: true, Regex: "pod"},
+			),
+		}
+		predRedrop, err := rules.Predict(cat, rsRedrop, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("Predict re-drop failed: %v", err)
+		}
+		if len(predRedrop.CollisionWarnings) != 1 || len(predRedrop.CollisionWarnings[0].DroppedLabels) != 1 || predRedrop.CollisionWarnings[0].DroppedLabels[0] != "pod" {
+			t.Fatalf("expected DroppedLabels=[pod], got %+v", predRedrop.CollisionWarnings)
+		}
+	})
+
+	t.Run("more than 64 labels and unsorted input fall back to exact diff", func(t *testing.T) {
+		buildWide := func(pod string) ([]pipeline.LabelPair, []uint32) {
+			pairs := make([]pipeline.LabelPair, 0, 70)
+			ids := make([]uint32, 0, 70)
+			pairs = append(pairs, pipeline.LabelPair{Name: "__name__", Value: "wide_m"})
+			ids = append(ids, 1)
+			for i := 1; i <= 68; i++ {
+				pairs = append(pairs, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", i), Value: "same"})
+				ids = append(ids, uint32(i+1))
+			}
+			pairs = append(pairs, pipeline.LabelPair{Name: "z_pod", Value: pod})
+			ids = append(ids, 70)
+			return pairs, ids
+		}
+		p1, id1 := buildWide("pod-1")
+		p2, id2 := buildWide("pod-2")
+
+		catWide := &mockCatalogue{
+			gen: 1,
+			series: []mockSeries{
+				{metricID: 1, metricName: "wide_m", labels: p1, labelIDs: id1},
+				{metricID: 1, metricName: "wide_m", labels: p2, labelIDs: id2},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "wide_m", activeSeries: 2}},
+		}
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules:         []rules.Rule{{ID: "r-drop-zpod", Kind: rules.KindDropLabel, Enabled: true, Regex: "z_pod"}},
+		}
+		pred, err := rules.Predict(catWide, rs, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("Predict >64 labels failed: %v", err)
+		}
+		if pred.CollapsedSeries != 1 || len(pred.CollisionWarnings) != 1 ||
+			len(pred.CollisionWarnings[0].DroppedLabels) != 1 || pred.CollisionWarnings[0].DroppedLabels[0] != "z_pod" {
+			t.Fatalf("unexpected >64-label collision result: collapsed=%d warnings=%+v", pred.CollapsedSeries, pred.CollisionWarnings)
+		}
+
+		// Unsorted labels with a duplicate name.
+		catUnsorted := &mockCatalogue{
+			gen: 1,
+			series: []mockSeries{
+				{
+					metricID: 1, metricName: "u",
+					labels: []pipeline.LabelPair{
+						{Name: "z_pod", Value: "p1"},
+						{Name: "__name__", Value: "u"},
+						{Name: "env", Value: "old"},
+						{Name: "env", Value: "prod"},
+					},
+				},
+				{
+					metricID: 1, metricName: "u",
+					labels: []pipeline.LabelPair{
+						{Name: "z_pod", Value: "p2"},
+						{Name: "env", Value: "prod"},
+						{Name: "__name__", Value: "u"},
+					},
+				},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "u", activeSeries: 2}},
+		}
+		predU, err := rules.Predict(catUnsorted, rs, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("Predict unsorted failed: %v", err)
+		}
+		if predU.CollapsedSeries != 1 || len(predU.CollisionWarnings) != 1 ||
+			len(predU.CollisionWarnings[0].DroppedLabels) != 1 || predU.CollisionWarnings[0].DroppedLabels[0] != "z_pod" {
+			t.Fatalf("unexpected unsorted collision result: collapsed=%d warnings=%+v", predU.CollapsedSeries, predU.CollisionWarnings)
+		}
+	})
+
+	t.Run("drop_metric_label with dollar in UTF-8 label name and empty dry-run rule ID", func(t *testing.T) {
+		cat := &mockCatalogue{
+			gen: 1,
+			series: []mockSeries{
+				{
+					metricID: 1, metricName: "m_dollar",
+					labels:   []pipeline.LabelPair{{Name: "__name__", Value: "m_dollar"}, {Name: "cost$1", Value: "a"}},
+					labelIDs: []uint32{1, 2},
+				},
+				{
+					metricID: 1, metricName: "m_dollar",
+					labels:   []pipeline.LabelPair{{Name: "__name__", Value: "m_dollar"}, {Name: "cost$1", Value: "b"}},
+					labelIDs: []uint32{1, 2},
+				},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m_dollar", activeSeries: 2}},
+		}
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_dollar", MatchType: rules.MatchExact, Label: "cost$1"},
+			},
+		}
+		pred, err := rules.Predict(cat, rs, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("Predict dollar label failed: %v", err)
+		}
+		if pred.CollapsedSeries != 1 || len(pred.CollapsedByRule) != 0 {
+			t.Fatalf("unexpected dollar label collapse: collapsed=%d byRule=%v", pred.CollapsedSeries, pred.CollapsedByRule)
+		}
+		if len(pred.CollisionWarnings) != 1 || len(pred.CollisionWarnings[0].DroppedLabels) != 1 || pred.CollisionWarnings[0].DroppedLabels[0] != "cost$1" {
+			t.Fatalf("unexpected collision warnings: %+v", pred.CollisionWarnings)
+		}
+	})
+
+	t.Run("high-cardinality replace and drop_series remain exact past adaptive memo threshold and seenTable growth", func(t *testing.T) {
+		const n = 600 // exceeds valMemoProbeWindow (256) and triggers multiple seenTable.grow() calls
+		cat := &mockCatalogue{gen: 1}
+		for i := range n {
+			cat.series = append(cat.series, mockSeries{
+				metricID:   1,
+				metricName: "hc_metric",
+				labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: "hc_metric"},
+					{Name: "id", Value: fmt.Sprintf("item-%04d", i)},
+				},
+				labelIDs: []uint32{1, 2},
+			})
+		}
+		cat.metrics = []mockMetric{{metricID: 1, name: "hc_metric", activeSeries: n}}
+
+		// Zero hint from IngestDPM forces seenTable to grow from its minimum size.
+		zeroHintCat := &zeroHintCatalogue{mockCatalogue: cat}
+
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{ID: "r-drop-even-hundreds", Kind: rules.KindDropSeries, Enabled: true, Label: "id", Regex: "item-0[024].*"},
+				{ID: "r-copy-id", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"id"}, Regex: "item-(.*)", TargetLabel: "num", Replacement: strPtr("$1")},
+			},
+		}
+		pred, err := rules.Predict(zeroHintCat, rs, 1.0, now, nil)
+		if err != nil {
+			t.Fatalf("high-card Predict failed: %v", err)
+		}
+		// 0000..0099 (100), 0200..0299 (100), 0400..0499 (100) dropped => 300 dropped, 300 surviving.
+		if pred.DroppedSeries != 300 || pred.AfterSeries != 300 || pred.CollapsedSeries != 0 {
+			t.Fatalf("high-card counts mismatch: dropped=%d after=%d collapsed=%d", pred.DroppedSeries, pred.AfterSeries, pred.CollapsedSeries)
+		}
+	})
+}
+
+type zeroHintCatalogue struct {
+	*mockCatalogue
+}
+
+func (z *zeroHintCatalogue) IngestDPM(now time.Time) (int64, *float64) {
+	_, dpm := z.mockCatalogue.IngestDPM(now)
+	return 0, dpm
+}
+
+func TestPredictCompiledAllocationsBounded(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	const seriesCount = 2_000
+	regions := [...]string{"eu-west", "us-east", "ap-south"}
+	envs := [...]string{"prod", "staging", "dev"}
+
+	cat := &mockCatalogue{gen: 1}
+	for i := range seriesCount {
+		mIdx := i % 20
+		mName := fmt.Sprintf("svc_metric_%02d_total", mIdx)
+		if mIdx < 2 {
+			mName = fmt.Sprintf("debug_metric_%02d_total", mIdx)
+		}
+		cat.series = append(cat.series, mockSeries{
+			metricID:   uint32(mIdx + 1),
+			metricName: mName,
+			labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: mName},
+				{Name: "env", Value: envs[i%len(envs)]},
+				{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:8080", (i%200)+1)},
+				{Name: "pod", Value: fmt.Sprintf("pod-%04d", i)},
+				{Name: "region", Value: regions[i%len(regions)]},
+			},
+			labelIDs: []uint32{1, 2, 3, 4, 5},
+		})
+	}
+	for m := range 20 {
+		mName := fmt.Sprintf("svc_metric_%02d_total", m)
+		if m < 2 {
+			mName = fmt.Sprintf("debug_metric_%02d_total", m)
+		}
+		cat.metrics = append(cat.metrics, mockMetric{metricID: uint32(m + 1), name: mName, activeSeries: seriesCount / 20})
+	}
+
+	sep := "/"
+	repl := "$1-$2"
+	compiled, err := rules.Compile(rules.RuleSet{
+		SchemaVersion: 1,
+		Rules: []rules.Rule{
+			{ID: "r-drop-dbg", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_metric_", MatchType: rules.MatchPrefix},
+			{ID: "r-drop-pod", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "svc_metric_02_total", MatchType: rules.MatchExact, Label: "pod"},
+			{ID: "r-drop-inst", Kind: rules.KindDropLabel, Enabled: true, Regex: "instance"},
+			{ID: "r-zone", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"region", "env"}, Separator: &sep, Regex: "(.*)/(.*)", TargetLabel: "zone_env", Replacement: &repl},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	var last rules.Prediction
+	allocs := testing.AllocsPerRun(5, func() {
+		last = rules.PredictCompiled(cat, compiled, 1, config.DefaultIncludedDPM, now, nil)
+	})
+	if last.BeforeSeries != seriesCount || last.DroppedSeries != 200 || last.CollapsedSeries == 0 {
+		t.Fatalf("unexpected prediction counts: before=%d dropped=%d collapsed=%d", last.BeforeSeries, last.DroppedSeries, last.CollapsedSeries)
+	}
+	// Pre-sized pooled seen table, static/memoised relabel evaluation, and zero-alloc
+	// source joining keep allocations O(metrics + rules) instead of O(series).
+	if allocs >= 500 {
+		t.Fatalf("PredictCompiled(%d series) allocs/run = %.1f, want < 500", seriesCount, allocs)
+	}
+}

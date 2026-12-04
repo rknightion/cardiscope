@@ -126,7 +126,14 @@ type CompiledStep struct {
 	Replacement    string
 	ReplacementSet bool
 
-	canMemoByMetric bool
+	canMemoByMetric      bool
+	staticTarget         bool
+	staticTargetVal      string
+	staticTargetValid    bool
+	staticReplacement    bool
+	staticReplacementVal string
+	targetBytes          []byte
+	replacementBytes     []byte
 }
 
 // CompiledRuleSet holds the ordered relabel steps compiled from the enabled
@@ -590,12 +597,35 @@ func Compile(rs RuleSet) (*CompiledRuleSet, error) {
 			return nil, err
 		}
 
-		// A __name__-only drop/keep step before any __name__-mutating step can
-		// safely memoise RE2 outcomes per (stepIdx, metricID).
-		if (step.Action == ActionDrop || step.Action == ActionKeep) &&
-			len(step.SourceLabels) == 1 && step.SourceLabels[0] == MetricNameLabel &&
-			!priorMayMutateName {
-			step.canMemoByMetric = true
+		if step.Action == ActionReplace {
+			if lit, ok := parseStaticTemplate(step.TargetLabel); ok {
+				step.staticTarget = true
+				step.staticTargetVal = lit
+				step.staticTargetValid = len(lit) > 0 && utf8.ValidString(lit)
+			} else {
+				step.targetBytes = []byte(step.TargetLabel)
+			}
+			if lit, ok := parseStaticTemplate(step.Replacement); ok {
+				step.staticReplacement = true
+				step.staticReplacementVal = lit
+			} else {
+				step.replacementBytes = []byte(step.Replacement)
+			}
+		}
+
+		// A __name__-only drop/keep step, or a __name__-only replace step with
+		// constant target and replacement templates (such as drop_metric_label),
+		// before any __name__-mutating step can safely memoise RE2 outcomes
+		// per (stepIdx, metricID).
+		if len(step.SourceLabels) == 1 && step.SourceLabels[0] == MetricNameLabel && !priorMayMutateName {
+			switch step.Action {
+			case ActionDrop, ActionKeep:
+				step.canMemoByMetric = true
+			case ActionReplace:
+				if step.staticTarget && step.staticReplacement {
+					step.canMemoByMetric = true
+				}
+			}
 		}
 
 		if stepMayMutateName(&step) {
@@ -606,6 +636,30 @@ func Compile(rs RuleSet) (*CompiledRuleSet, error) {
 	}
 
 	return &CompiledRuleSet{steps: steps}, nil
+}
+
+// parseStaticTemplate reports whether tmpl contains no regexp capture
+// references (only literal bytes and $$ escapes) and returns its expanded
+// literal string. Any $ not followed by $ returns ("", false) so regexp.Expand
+// handles capture and malformed-$ semantics verbatim.
+func parseStaticTemplate(tmpl string) (string, bool) {
+	if !strings.Contains(tmpl, "$") {
+		return tmpl, true
+	}
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); i++ {
+		if tmpl[i] != '$' {
+			b.WriteByte(tmpl[i])
+			continue
+		}
+		if i+1 >= len(tmpl) || tmpl[i+1] != '$' {
+			return "", false
+		}
+		b.WriteByte('$')
+		i++
+	}
+	return b.String(), true
 }
 
 func compileRule(r *Rule) (CompiledStep, error) {

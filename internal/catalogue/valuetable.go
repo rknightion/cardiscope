@@ -31,8 +31,12 @@ type valueShard struct {
 // the moment their reference count reaches zero.
 //
 // Lock ordering: valueTable shard locks are strictly leaf locks (above only
-// tieredPool.mu). Callers holding a seriesShard RLock must copy immutable Go
-// string values before unlocking to prevent ABA slot reuse.
+// tieredPool.mu). When multiple valueTable shard locks are held simultaneously
+// (via rlockAll), they must be acquired strictly in ascending shard index order
+// (0..numValueShards-1) and no outer lock (seriesShard or metaMu) may be
+// acquired while any valueTable shard lock is held. Callers holding a
+// seriesShard RLock must copy immutable Go string values before unlocking to
+// prevent ABA slot reuse.
 type valueTable struct {
 	seed        maphash.Seed
 	stringPool  *tieredPool
@@ -160,6 +164,38 @@ func (vt *valueTable) get(id uint32) string {
 	}
 	s.mu.RUnlock()
 	return val
+}
+
+// rlockAll acquires every value shard read lock in strict ascending index order
+// (0..numValueShards-1) so bulk readers (such as Catalogue.VisitSeries) pay one
+// lock/unlock cycle per series shard rather than per label pair. Callers must
+// not acquire metaMu or any seriesShard lock while rlockAll is held.
+func (vt *valueTable) rlockAll() {
+	for i := range vt.shards {
+		vt.shards[i].mu.RLock()
+	}
+}
+
+// runlockAll releases all value shard read locks acquired by rlockAll.
+func (vt *valueTable) runlockAll() {
+	for i := len(vt.shards) - 1; i >= 0; i-- {
+		vt.shards[i].mu.RUnlock()
+	}
+}
+
+// getLocked copies the immutable string value for id. Callers must hold all
+// value shard read locks via rlockAll.
+func (vt *valueTable) getLocked(id uint32) string {
+	if id == 0 {
+		return ""
+	}
+	shardIdx := id >> valueShardShift
+	slotIdx := (id & valueSlotMask) - 1
+	s := &vt.shards[shardIdx]
+	if int(slotIdx) < len(s.slots) && s.slots[slotIdx].refCount > 0 {
+		return s.slots[slotIdx].val
+	}
+	return ""
 }
 
 // clear drops all shards without touching stringPool counters; callers must

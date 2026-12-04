@@ -1975,3 +1975,175 @@ func TestVisitCallbacksWithConcurrentPurgeDoNotDeadlock(t *testing.T) {
 		cat.Close()
 	})
 }
+
+func TestVisitSeriesConsistencyAcrossDeletesSweepAndPurge(t *testing.T) {
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 5 * time.Minute})
+	defer cat.Close()
+
+	ctx := context.Background()
+	t0 := baseTime
+	t1 := baseTime.Add(3 * time.Minute)
+	t2 := baseTime.Add(6 * time.Minute)
+
+	// Ingest 64 series at t0 across multiple metrics.
+	var initial []pipeline.SeriesRecord
+	for i := range 64 {
+		initial = append(initial, makeSeries(
+			fmt.Sprintf("visit_cons_%02d", i%4),
+			t0.UnixMilli(),
+			pipeline.LabelPair{Name: "env", Value: "prod"},
+			pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("s-%03d", i)},
+		))
+	}
+	if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t0, initial), acceptedFwd()); err != nil {
+		t.Fatalf("initial Record failed: %v", err)
+	}
+
+	// Delete 16 series via StaleNaN, refresh 24 series at t1, leave 24 series to expire on Sweep(t2).
+	var staleBatch []pipeline.SeriesRecord
+	for i := range 16 {
+		rec := makeSeries(
+			fmt.Sprintf("visit_cons_%02d", i%4),
+			t1.UnixMilli(),
+			pipeline.LabelPair{Name: "env", Value: "prod"},
+			pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("s-%03d", i)},
+		)
+		rec.LastIsStale = true
+		rec.HasNonStale = false
+		staleBatch = append(staleBatch, rec)
+	}
+	if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t1, staleBatch), acceptedFwd()); err != nil {
+		t.Fatalf("stale Record failed: %v", err)
+	}
+
+	var refreshBatch []pipeline.SeriesRecord
+	for i := 16; i < 40; i++ {
+		refreshBatch = append(refreshBatch, makeSeries(
+			fmt.Sprintf("visit_cons_%02d", i%4),
+			t1.UnixMilli(),
+			pipeline.LabelPair{Name: "env", Value: "prod"},
+			pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("s-%03d", i)},
+		))
+	}
+	if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t1, refreshBatch), acceptedFwd()); err != nil {
+		t.Fatalf("refresh Record failed: %v", err)
+	}
+
+	// Sweep at t2 evicts series 40..63 (last seen at t0 > 5m ago).
+	cat.Sweep(t2)
+
+	seenIDs := make(map[string]int)
+	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		if metricID == 0 || metricName == "" {
+			t.Errorf("invalid metric: id=%d name=%q", metricID, metricName)
+		}
+		if len(labels) != 3 || len(labelIDs) != 3 {
+			t.Errorf("unexpected label count: labels=%v ids=%v", labels, labelIDs)
+			return true
+		}
+		for i := range labels {
+			if i > 0 && labels[i-1].Name >= labels[i].Name {
+				t.Errorf("labels not strictly sorted: %v", labels)
+			}
+			if labelIDs[i] == 0 {
+				t.Errorf("zero labelID for %q", labels[i].Name)
+			}
+		}
+		seenIDs[labels[2].Value]++
+		return true
+	})
+
+	if len(seenIDs) != 24 {
+		t.Fatalf("VisitSeries saw %d unique series, want 24", len(seenIDs))
+	}
+	for i := 16; i < 40; i++ {
+		want := fmt.Sprintf("s-%03d", i)
+		if seenIDs[want] != 1 {
+			t.Fatalf("series %q visit count = %d, want 1", want, seenIDs[want])
+		}
+	}
+
+	// Concurrent Record introducing new label names while VisitSeries iterates.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			rec := makeSeries(
+				"visit_dynamic_lbl",
+				t2.Add(time.Duration(i)*time.Millisecond).UnixMilli(),
+				pipeline.LabelPair{Name: fmt.Sprintf("dyn_%02d", i), Value: fmt.Sprintf("v-%02d", i)},
+			)
+			if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, t2, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
+				t.Errorf("concurrent Record failed: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			cat.VisitSeries(func(_ uint32, _ string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+				for i, lp := range labels {
+					if lp.Name == "" || lp.Value == "" || labelIDs[i] == 0 {
+						t.Errorf("incomplete label pair in concurrent VisitSeries: %+v id=%d", lp, labelIDs[i])
+					}
+				}
+				return true
+			})
+		}
+	}()
+	wg.Wait()
+
+	// Purge clears all shard slices cleanly and re-ingest works from scratch.
+	cat.Purge()
+	visitedAfterPurge := 0
+	cat.VisitSeries(func(_ uint32, _ string, _ []pipeline.LabelPair, _ []uint32) bool {
+		visitedAfterPurge++
+		return true
+	})
+	if visitedAfterPurge != 0 {
+		t.Fatalf("VisitSeries after Purge visited %d series, want 0", visitedAfterPurge)
+	}
+}
+
+func TestVisitSeriesAllocationsBounded(t *testing.T) {
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute, MaxSeries: 4_000})
+	defer cat.Close()
+
+	ctx := context.Background()
+	const seriesCount = 2_000
+	batch := make([]pipeline.SeriesRecord, 0, seriesCount)
+	for i := range seriesCount {
+		batch = append(batch, makeSeries(
+			fmt.Sprintf("alloc_metric_%02d", i%20),
+			baseTime.UnixMilli(),
+			pipeline.LabelPair{Name: "cluster", Value: "eu-west-1"},
+			pipeline.LabelPair{Name: "env", Value: "prod"},
+			pipeline.LabelPair{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:8080", (i%200)+1)},
+			pipeline.LabelPair{Name: "job", Value: fmt.Sprintf("svc-%02d", i%10)},
+			pipeline.LabelPair{Name: "pod", Value: fmt.Sprintf("pod-%04d", i)},
+		))
+	}
+	if _, err := cat.Record(ctx, makeBatch(pipeline.ProtocolPRW2, baseTime, batch), acceptedFwd()); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+
+	var visited int
+	allocs := testing.AllocsPerRun(5, func() {
+		visited = 0
+		cat.VisitSeries(func(_ uint32, _ string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			if len(labels) != 6 || len(labelIDs) != 6 {
+				t.Fatalf("unexpected label count: %d / %d", len(labels), len(labelIDs))
+			}
+			visited++
+			return true
+		})
+	})
+	if visited != seriesCount {
+		t.Fatalf("visited = %d, want %d", visited, seriesCount)
+	}
+	// Flat reusable shard buffers keep allocations O(1) instead of O(series).
+	if allocs >= 100 {
+		t.Fatalf("VisitSeries(%d series) allocs/run = %.1f, want < 100", seriesCount, allocs)
+	}
+}
