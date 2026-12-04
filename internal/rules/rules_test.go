@@ -2609,4 +2609,104 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 			t.Fatalf("cached AffectingRules mutated by caller: got %+v, want %+v", pred2.Metrics[1].AffectingRules, want)
 		}
 	})
+
+	t.Run("cross-metric __name__ plain rename vs rename-merge full collision", func(t *testing.T) {
+		// a. Plain __name__ rename (no collision) -> kept + action "mutated".
+		plainCat := &mockCatalogue{
+			series: []mockSeries{
+				{metricID: 1, metricName: "m_plain_old", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_plain_old"}, {Name: "job", Value: "a"}}},
+				{metricID: 1, metricName: "m_plain_old", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_plain_old"}, {Name: "job", Value: "b"}}},
+			},
+			metrics: []mockMetric{{metricID: 1, name: "m_plain_old", activeSeries: 2}},
+		}
+		plainRS := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "r-plain-rename",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__"},
+					Regex:        "m_plain_old",
+					TargetLabel:  "__name__",
+					Replacement:  strPtr("m_plain_new"),
+				},
+			},
+		}
+		plainPred, err := rules.Predict(plainCat, plainRS, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict plainRS failed: %v", err)
+		}
+		wantPlainRefs := []rules.AffectingRuleRef{{ID: "r-plain-rename", Order: 1, Kind: rules.KindReplace, Action: "mutated"}}
+		if mp := plainPred.Metrics[1]; mp.RuleOutcome != rules.RuleOutcomeKept || mp.ActiveSeries != 2 || mp.SurvivingPreCollapse != 2 || mp.AfterSeries != 2 || !slices.Equal(mp.AffectingRules, wantPlainRefs) {
+			t.Errorf("plain rename = %+v, want outcome=kept active=2 surviving=2 after=2 refs=%+v", mp, wantPlainRefs)
+		}
+
+		// b. Cross-metric __name__ rename-merge where every series of metric B
+		// collides with metric A: the metric losing all post-rule slots has
+		// SurvivingPreCollapse > 0 and AfterSeries == 0, so it MUST be classified
+		// as "collapsed" (never "dropped") with action "collapsed" in both visit orders.
+		seriesA := []mockSeries{
+			{metricID: 1, metricName: "m_a", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_a"}, {Name: "job", Value: "web"}}},
+			{metricID: 1, metricName: "m_a", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_a"}, {Name: "job", Value: "api"}}},
+		}
+		seriesB := []mockSeries{
+			{metricID: 2, metricName: "m_b", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_b"}, {Name: "job", Value: "web"}}},
+			{metricID: 2, metricName: "m_b", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_b"}, {Name: "job", Value: "api"}}},
+		}
+		mergeRS := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID:           "r-rename-merge",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"__name__"},
+					Regex:        "m_b",
+					TargetLabel:  "__name__",
+					Replacement:  strPtr("m_a"),
+				},
+			},
+		}
+		wantCollapsedRefs := []rules.AffectingRuleRef{{ID: "r-rename-merge", Order: 1, Kind: rules.KindReplace, Action: "collapsed"}}
+		wantMutatedRefs := []rules.AffectingRuleRef{{ID: "r-rename-merge", Order: 1, Kind: rules.KindReplace, Action: "mutated"}}
+
+		// Order 1: A first, then B -> B loses all post-rule slots to collision.
+		catAB := &mockCatalogue{
+			series: append(append([]mockSeries(nil), seriesA...), seriesB...),
+			metrics: []mockMetric{
+				{metricID: 1, name: "m_a", activeSeries: 2},
+				{metricID: 2, name: "m_b", activeSeries: 2},
+			},
+		}
+		predAB, err := rules.Predict(catAB, mergeRS, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict AB failed: %v", err)
+		}
+		if mpA := predAB.Metrics[1]; mpA.RuleOutcome != rules.RuleOutcomeKept || mpA.AfterSeries != 2 || len(mpA.AffectingRules) != 0 {
+			t.Errorf("order A-then-B m_a = %+v, want kept after=2 refs=[]", mpA)
+		}
+		if mpB := predAB.Metrics[2]; mpB.RuleOutcome != rules.RuleOutcomeCollapsed || mpB.DroppedSeries != 0 || mpB.SurvivingPreCollapse != 2 || mpB.AfterSeries != 0 || !slices.Equal(mpB.AffectingRules, wantCollapsedRefs) {
+			t.Errorf("order A-then-B m_b = %+v, want collapsed dropped=0 surviving=2 after=0 refs=%+v", mpB, wantCollapsedRefs)
+		}
+
+		// Order 2: B first, then A -> A loses all post-rule slots to collision.
+		catBA := &mockCatalogue{
+			series: append(append([]mockSeries(nil), seriesB...), seriesA...),
+			metrics: []mockMetric{
+				{metricID: 1, name: "m_a", activeSeries: 2},
+				{metricID: 2, name: "m_b", activeSeries: 2},
+			},
+		}
+		predBA, err := rules.Predict(catBA, mergeRS, config.DefaultIncludedDPM, now, nil)
+		if err != nil {
+			t.Fatalf("Predict BA failed: %v", err)
+		}
+		if mpB := predBA.Metrics[2]; mpB.RuleOutcome != rules.RuleOutcomeKept || mpB.AfterSeries != 2 || !slices.Equal(mpB.AffectingRules, wantMutatedRefs) {
+			t.Errorf("order B-then-A m_b = %+v, want kept after=2 refs=%+v", mpB, wantMutatedRefs)
+		}
+		if mpA := predBA.Metrics[1]; mpA.RuleOutcome != rules.RuleOutcomeCollapsed || mpA.DroppedSeries != 0 || mpA.SurvivingPreCollapse != 2 || mpA.AfterSeries != 0 || !slices.Equal(mpA.AffectingRules, wantCollapsedRefs) {
+			t.Errorf("order B-then-A m_a = %+v, want collapsed dropped=0 surviving=2 after=0 refs=%+v", mpA, wantCollapsedRefs)
+		}
+	})
 }

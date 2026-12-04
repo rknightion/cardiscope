@@ -2203,3 +2203,102 @@ func TestMetricsOutcomeFilterAndAffectingRules(t *testing.T) {
 		t.Errorf("absentRow JSON = %s, want \"affecting_rules\":[]", rawAbsent)
 	}
 }
+
+func TestMetricsOutcomeFilterCrossMetricRenameAndMerge(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 30, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		// Plain rename source (no collision): 2 series -> kept with action "mutated".
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_plain_old"}, {Name: "job", Value: "a"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_plain_old"}, {Name: "job", Value: "b"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		// Cross-metric rename-merge pair: 1 series each so whichever metric is
+		// visited second loses 100% of its post-rule slots to the collision
+		// (AfterSeries == 0, SurvivingPreCollapse == 1 -> must be "collapsed",
+		// never "dropped").
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_merge_a"}, {Name: "job", Value: "web"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m_merge_b"}, {Name: "job", Value: "web"}},
+			Metadata:    &pipeline.MetricMetadata{Type: pipeline.MetricTypeCounter},
+			SampleCount: 1, HasNonStale: true,
+		},
+	})
+
+	putBody := `{
+		"schema_version": 1,
+		"rules": [
+			{"id": "r-plain-rename", "kind": "replace", "enabled": true, "source_labels": ["__name__"], "regex": "m_plain_old", "target_label": "__name__", "replacement": "m_plain_new"},
+			{"id": "r-rename-merge", "kind": "replace", "enabled": true, "source_labels": ["__name__"], "regex": "m_merge_b", "target_label": "__name__", "replacement": "m_merge_a"}
+		]
+	}`
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(putBody))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set(session.HeaderCSRF, "1")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /rules status = %d, want 200 (body=%s)", recPut.Code, recPut.Body.String())
+	}
+
+	fetchOutcome := func(outcome string) MetricsResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/metrics?outcome="+outcome+"&sort=name_asc", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics?outcome=%s status = %d (body=%s)", outcome, rec.Code, rec.Body.String())
+		}
+		var resp MetricsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode MetricsResponse (%s): %v", outcome, err)
+		}
+		return resp
+	}
+
+	dropped := fetchOutcome("dropped")
+	if dropped.Total != 0 || len(dropped.Items) != 0 {
+		t.Fatalf("outcome=dropped = %+v, want 0 items (rename-merge must never classify as dropped)", dropped)
+	}
+
+	collapsed := fetchOutcome("collapsed")
+	if collapsed.Total != 1 || len(collapsed.Items) != 1 {
+		t.Fatalf("outcome=collapsed = %+v, want 1 collapsed metric", collapsed)
+	}
+	colRow := collapsed.Items[0]
+	if (colRow.Name != "m_merge_a" && colRow.Name != "m_merge_b") || colRow.AfterSeries != 0 || colRow.RuleOutcome != rules.RuleOutcomeCollapsed {
+		t.Errorf("collapsed row = %+v, want m_merge_a or m_merge_b with after=0 outcome=collapsed", colRow)
+	}
+	wantColRef := rules.AffectingRuleRef{ID: "r-rename-merge", Order: 2, Kind: rules.KindReplace, Action: rules.AffectingActionCollapsed}
+	if len(colRow.AffectingRules) != 1 || colRow.AffectingRules[0] != wantColRef {
+		t.Errorf("collapsed row AffectingRules = %+v, want [%+v]", colRow.AffectingRules, wantColRef)
+	}
+
+	kept := fetchOutcome("kept")
+	if kept.Total != 2 || len(kept.Items) != 2 {
+		t.Fatalf("outcome=kept = %+v, want 2 kept metrics", kept)
+	}
+	var foundPlain bool
+	wantPlainRef := rules.AffectingRuleRef{ID: "r-plain-rename", Order: 1, Kind: rules.KindReplace, Action: rules.AffectingActionMutated}
+	for _, row := range kept.Items {
+		if row.Name == "m_plain_old" {
+			foundPlain = true
+			if row.AfterSeries != 2 || row.RuleOutcome != rules.RuleOutcomeKept || len(row.AffectingRules) != 1 || row.AffectingRules[0] != wantPlainRef {
+				t.Errorf("m_plain_old row = %+v, want kept after=2 refs=[%+v]", row, wantPlainRef)
+			}
+		}
+	}
+	if !foundPlain {
+		t.Errorf("m_plain_old missing from outcome=kept: %+v", kept.Items)
+	}
+}

@@ -313,11 +313,11 @@ type metricAccum struct {
 	mutatedSteps   [stepBitsetWords]uint64
 }
 
-func classifyRuleOutcome(activeSeries, afterSeries int64) string {
+func classifyRuleOutcome(activeSeries, survivingPreCollapse, afterSeries int64) string {
 	switch {
-	case activeSeries > 0 && afterSeries == 0:
+	case activeSeries > 0 && survivingPreCollapse == 0:
 		return RuleOutcomeDropped
-	case activeSeries > 0 && afterSeries > 0 && afterSeries < activeSeries:
+	case activeSeries > 0 && survivingPreCollapse > 0 && afterSeries < activeSeries:
 		return RuleOutcomeCollapsed
 	default:
 		return RuleOutcomeKept
@@ -561,12 +561,12 @@ func PredictCompiled(
 	pred.Metrics = make(map[uint32]MetricPrediction, len(metricFlatIDs)+len(metricOverflow))
 	for _, id := range metricFlatIDs {
 		acc := &metricFlat[id]
-		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.AfterSeries)
+		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.SurvivingPreCollapse, acc.pred.AfterSeries)
 		acc.pred.AffectingRules = materialiseAffectingRules(steps, acc.droppedSteps, acc.collapsedSteps, acc.mutatedSteps)
 		pred.Metrics[id] = acc.pred
 	}
 	for id, acc := range metricOverflow {
-		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.AfterSeries)
+		acc.pred.RuleOutcome = classifyRuleOutcome(acc.pred.ActiveSeries, acc.pred.SurvivingPreCollapse, acc.pred.AfterSeries)
 		acc.pred.AffectingRules = materialiseAffectingRules(steps, acc.droppedSteps, acc.collapsedSteps, acc.mutatedSteps)
 		pred.Metrics[id] = acc.pred
 	}
