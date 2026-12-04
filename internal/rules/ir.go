@@ -168,6 +168,77 @@ func (c *CompiledRuleSet) StepCount() int {
 	return len(c.steps)
 }
 
+// MutatesAllLabels reports whether any compiled step can target an arbitrary
+// label name dynamically (an ActionReplace step with a non-static TargetLabel).
+func (c *CompiledRuleSet) MutatesAllLabels() bool {
+	if c == nil {
+		return false
+	}
+	for i := range c.steps {
+		step := &c.steps[i]
+		if step.Action == ActionReplace && !step.staticTarget {
+			return true
+		}
+	}
+	return false
+}
+
+// MayMutateMetricName reports whether any compiled step can add, modify, or
+// delete __name__.
+func (c *CompiledRuleSet) MayMutateMetricName() bool {
+	if c == nil {
+		return false
+	}
+	for i := range c.steps {
+		if stepMayMutateName(&c.steps[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// MutatesLabel reports whether any compiled step can add, modify, or delete the
+// given label name.
+func (c *CompiledRuleSet) MutatesLabel(name string) bool {
+	if c == nil {
+		return false
+	}
+	for i := range c.steps {
+		if stepMutatesLabel(&c.steps[i], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// DropsMetricByNameOnly reports whether a series with pre-rule __name__ equal
+// to name is guaranteed to be dropped by a __name__-only drop or keep step
+// before any step that may mutate __name__.
+func (c *CompiledRuleSet) DropsMetricByNameOnly(name string) bool {
+	if c == nil {
+		return false
+	}
+	for i := range c.steps {
+		step := &c.steps[i]
+		if stepMayMutateName(step) {
+			return false
+		}
+		if len(step.SourceLabels) == 1 && step.SourceLabels[0] == MetricNameLabel {
+			switch step.Action {
+			case ActionDrop:
+				if step.Regex != nil && step.Regex.MatchString(name) {
+					return true
+				}
+			case ActionKeep:
+				if step.Regex != nil && !step.Regex.MatchString(name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // NewRuleID generates a random RFC 9562 UUIDv4 string using crypto/rand.
 func NewRuleID() (string, error) {
 	var b [16]byte
@@ -821,15 +892,19 @@ func metricMatchRegex(metric, matchType string) string {
 	}
 }
 
-func stepMayMutateName(step *CompiledStep) bool {
+func stepMutatesLabel(step *CompiledStep, name string) bool {
 	switch step.Action {
 	case ActionReplace:
-		return step.TargetLabel == MetricNameLabel || strings.Contains(step.TargetLabel, "$")
+		return !step.staticTarget || step.staticTargetVal == name
 	case ActionLabelDrop:
-		return step.Regex != nil && step.Regex.MatchString(MetricNameLabel)
+		return step.Regex != nil && step.Regex.MatchString(name)
 	case ActionLabelKeep:
-		return step.Regex != nil && !step.Regex.MatchString(MetricNameLabel)
+		return step.Regex != nil && !step.Regex.MatchString(name)
 	default:
 		return false
 	}
+}
+
+func stepMayMutateName(step *CompiledStep) bool {
+	return stepMutatesLabel(step, MetricNameLabel)
 }
