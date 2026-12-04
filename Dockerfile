@@ -14,11 +14,13 @@ ARG BUILD_DATE=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X github.com/rknightion/cardiscope/internal/version.Version=${VERSION} -X github.com/rknightion/cardiscope/internal/version.Commit=${COMMIT} -X github.com/rknightion/cardiscope/internal/version.Date=${BUILD_DATE}" \
-    -o /out/cardiscope ./cmd/cardiscope
+    -o /out/cardiscope ./cmd/cardiscope && \
+    mkdir -m 0700 /out/data
 
 # ---- runtime ----
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/cardiscope /usr/local/bin/cardiscope
+COPY --from=build --chown=65532:65532 /out/data /var/lib/cardiscope
 COPY --from=build /src/LICENSE /licenses/LICENSE
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 USER 65532:65532
