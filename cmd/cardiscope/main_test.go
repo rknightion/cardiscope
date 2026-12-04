@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -16,7 +17,11 @@ import (
 	"github.com/klauspost/compress/snappy"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/rknightion/cardiscope/internal/api"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/web"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -267,5 +272,259 @@ func TestRunLoopbackBannerHostGuardIngestAndDrain503(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "cardiscope listening") {
 		t.Errorf("stderr missing startup log: %q", stderr.String())
+	}
+}
+
+func makeMultiSeriesPRW2Snappy() []byte {
+	// Symbols: 0="", 1="__name__", 2="app_requests_total", 3="pod", 4="web-1",
+	// 5="web-2", 6="http/slash?a#b%c", 7="instance", 8="192.0.2.42:9100"
+	syms := []string{
+		"",
+		"__name__",
+		"app_requests_total",
+		"pod",
+		"web-1",
+		"web-2",
+		"http/slash?a#b%c",
+		"instance",
+		"192.0.2.42:9100",
+	}
+	var raw []byte
+	for _, sym := range syms {
+		raw = protowire.AppendTag(raw, 4, protowire.BytesType)
+		raw = protowire.AppendString(raw, sym)
+	}
+
+	appendTS := func(refs []uint64, ts int64) {
+		var packed []byte
+		for _, r := range refs {
+			packed = protowire.AppendVarint(packed, r)
+		}
+		var sb []byte
+		sb = protowire.AppendTag(sb, 1, protowire.Fixed64Type)
+		sb = protowire.AppendFixed64(sb, math.Float64bits(10))
+		sb = protowire.AppendTag(sb, 2, protowire.VarintType)
+		sb = protowire.AppendVarint(sb, uint64(ts))
+
+		var tsb []byte
+		tsb = protowire.AppendTag(tsb, 1, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, packed)
+		tsb = protowire.AppendTag(tsb, 2, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, sb)
+
+		raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, tsb)
+	}
+
+	appendTS([]uint64{1, 2, 3, 4}, 1700000000000)
+	appendTS([]uint64{1, 2, 3, 5}, 1700000000000)
+	appendTS([]uint64{1, 6, 7, 8}, 1700000000000)
+	return snappy.Encode(nil, raw)
+}
+
+func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{"-listen", "127.0.0.1:0"},
+			envMap(nil),
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("server exited early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to bind")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	baseURL := "http://" + boundAddr
+
+	// 1. Web UI & static assets with strict CSP.
+	uiResp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET / error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, uiResp.Body)
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", uiResp.StatusCode)
+	}
+	if got := uiResp.Header.Get("Content-Security-Policy"); got != web.ContentSecurityPolicy {
+		t.Errorf("GET / CSP = %q, want %q", got, web.ContentSecurityPolicy)
+	}
+
+	for _, asset := range []string{"/assets/app.css", "/assets/app.js"} {
+		resp, err := client.Get(baseURL + asset)
+		if err != nil {
+			t.Fatalf("GET %s error = %v", asset, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", asset, resp.StatusCode)
+		}
+	}
+
+	// 2. Ingest PRW 2.0 batch into live session store catalogue.
+	writeReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makeMultiSeriesPRW2Snappy()))
+	writeReq.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	writeReq.Header.Set("Content-Encoding", "snappy")
+	writeResp, err := client.Do(writeReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, writeResp.Body)
+	writeResp.Body.Close()
+	if writeResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/write status = %d, want 204", writeResp.StatusCode)
+	}
+	if got := writeResp.Header.Get(ingest.HeaderSamplesWritten); got != "3" {
+		t.Errorf("Samples-Written = %q, want 3", got)
+	}
+
+	// 3. Query summary & opaque UTF-8 metric detail showing raw label value.
+	sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+	if err != nil {
+		t.Fatalf("GET /summary error = %v", err)
+	}
+	var sum api.SummaryResponse
+	if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	sumResp.Body.Close()
+	if sum.Ingest.CapturedSeries != 3 || sum.Ingest.MetricCount != 2 {
+		t.Fatalf("summary ingest = %+v, want 3 series / 2 metrics", sum.Ingest)
+	}
+
+	metricsResp, err := client.Get(baseURL + "/api/v1/sessions/default/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics error = %v", err)
+	}
+	var mList api.MetricsResponse
+	if err := json.NewDecoder(metricsResp.Body).Decode(&mList); err != nil {
+		t.Fatalf("decode metrics: %v", err)
+	}
+	metricsResp.Body.Close()
+
+	var slashID uint64
+	for _, m := range mList.Items {
+		if m.Name == "http/slash?a#b%c" {
+			slashID = m.MetricID
+		}
+	}
+	if slashID == 0 {
+		t.Fatalf("UTF-8 slash metric not found in %+v", mList.Items)
+	}
+
+	detailResp, err := client.Get(fmt.Sprintf("%s/api/v1/sessions/default/metrics/%d", baseURL, slashID))
+	if err != nil {
+		t.Fatalf("GET /metrics/%d error = %v", slashID, err)
+	}
+	var mDetail api.MetricDetailResponse
+	if err := json.NewDecoder(detailResp.Body).Decode(&mDetail); err != nil {
+		t.Fatalf("decode metric detail: %v", err)
+	}
+	detailResp.Body.Close()
+	if len(mDetail.Labels) != 1 || mDetail.Labels[0].Name != "instance" || mDetail.Labels[0].TopValues[0].Value != "192.0.2.42:9100" {
+		t.Errorf("metric detail labels = %+v, want raw instance=192.0.2.42:9100", mDetail.Labels)
+	}
+
+	// 4. CSRF & Basic Auth guards on management API, then PUT rules -> prediction -> Alloy emit.
+	rsBody, _ := json.Marshal(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetric, Enabled: true, Metric: "http/slash?a#b%c", MatchType: rules.MatchExact},
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "app_requests_total", MatchType: rules.MatchExact, Label: "pod"},
+		},
+	})
+
+	reqNoCSRF, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, baseURL+"/api/v1/sessions/default/rules", bytes.NewReader(rsBody))
+	reqNoCSRF.Header.Set("Content-Type", "application/json")
+	respNoCSRF, err := client.Do(reqNoCSRF)
+	if err != nil {
+		t.Fatalf("PUT /rules without CSRF error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respNoCSRF.Body)
+	respNoCSRF.Body.Close()
+	if respNoCSRF.StatusCode != http.StatusForbidden {
+		t.Errorf("PUT /rules without CSRF status = %d, want 403", respNoCSRF.StatusCode)
+	}
+
+	reqBasic, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/sessions/default/summary", nil)
+	reqBasic.SetBasicAuth("default", "synthetic-token")
+	respBasic, err := client.Do(reqBasic)
+	if err != nil {
+		t.Fatalf("GET /summary with Basic Auth error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respBasic.Body)
+	respBasic.Body.Close()
+	if respBasic.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET /summary with Basic Auth status = %d, want 401", respBasic.StatusCode)
+	}
+
+	reqPut, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, baseURL+"/api/v1/sessions/default/rules", bytes.NewReader(rsBody))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set(session.HeaderCSRF, "1")
+	respPut, err := client.Do(reqPut)
+	if err != nil {
+		t.Fatalf("PUT /rules error = %v", err)
+	}
+	var putOut api.RulesPutResponse
+	if err := json.NewDecoder(respPut.Body).Decode(&putOut); err != nil {
+		t.Fatalf("decode PUT /rules: %v", err)
+	}
+	respPut.Body.Close()
+	if respPut.StatusCode != http.StatusOK || putOut.Prediction.DroppedSeries != 1 || putOut.Prediction.CollapsedSeries != 1 || putOut.Prediction.AfterSeries != 1 {
+		t.Fatalf("PUT /rules status=%d resp=%+v", respPut.StatusCode, putOut)
+	}
+
+	alloyResp, err := client.Get(baseURL + "/api/v1/sessions/default/emit/alloy?download=true")
+	if err != nil {
+		t.Fatalf("GET /emit/alloy error = %v", err)
+	}
+	alloyBytes, _ := io.ReadAll(alloyResp.Body)
+	alloyResp.Body.Close()
+	if alloyResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /emit/alloy status = %d", alloyResp.StatusCode)
+	}
+	if !strings.Contains(string(alloyBytes), `prometheus.relabel "cardiscope_drop"`) || !strings.Contains(string(alloyBytes), `target_label  = "pod"`) {
+		t.Errorf("unexpected emitted Alloy config:\n%s", string(alloyBytes))
+	}
+
+	// 5. Purge clears catalogue while leaving server healthy.
+	reqPurge, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/purge", nil)
+	reqPurge.Header.Set(session.HeaderCSRF, "1")
+	respPurge, err := client.Do(reqPurge)
+	if err != nil {
+		t.Fatalf("POST /purge error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respPurge.Body)
+	respPurge.Body.Close()
+	if respPurge.StatusCode != http.StatusOK {
+		t.Errorf("POST /purge status = %d, want 200", respPurge.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("server shutdown error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server shutdown")
 	}
 }

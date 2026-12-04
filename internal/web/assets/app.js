@@ -1,0 +1,1474 @@
+(function () {
+  "use strict";
+
+  var POLL_INTERVAL_MS = 5000;
+  var LEGACY_LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+  var state = {
+    sessionId: "default",
+    scope: "loopback",
+    authEnabled: false,
+    activeTab: "overview",
+    paused: false,
+    pollTimer: null,
+    summary: null,
+    ruleset: { schema_version: 1, rules: [] },
+    rulesRevision: 0,
+    metrics: { q: "", type: "", sort: "series_desc", page: 1, limit: 50, total: 0, items: [] },
+    labels: { q: "", sort: "values_desc", page: 1, limit: 50, total: 0, items: [] },
+    openMetricDetail: null,
+    openLabelDetail: null,
+    toastTimer: null
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  function escapeRE2(str) {
+    return String(str).replace(/[\\.+*?()|[\]{}^$]/g, "\\$&");
+  }
+
+  function formatInt(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  function formatFloat(n) {
+    if (n === null || n === undefined || Number.isNaN(Number(n))) {
+      return "N/A";
+    }
+    return Number(n).toFixed(1);
+  }
+
+  function showToast(msg) {
+    var toast = byId("toast");
+    toast.textContent = msg;
+    toast.hidden = false;
+    if (state.toastTimer) {
+      window.clearTimeout(state.toastTimer);
+    }
+    state.toastTimer = window.setTimeout(function () {
+      toast.hidden = true;
+    }, 3500);
+  }
+
+  function setErrorBanner(msg) {
+    var banner = byId("banner-error");
+    var text = byId("banner-error-text");
+    if (!msg) {
+      banner.hidden = true;
+      text.textContent = "";
+      return;
+    }
+    text.textContent = msg;
+    banner.hidden = false;
+  }
+
+  function setPollStatus(mode) {
+    var badge = byId("poll-status");
+    badge.replaceChildren();
+    badge.className = "status-badge";
+    var sym = el("span");
+    sym.setAttribute("aria-hidden", "true");
+    if (mode === "paused") {
+      badge.classList.add("status-warn");
+      sym.textContent = "\u25B2";
+      badge.append(sym, " Paused");
+    } else if (mode === "error") {
+      badge.classList.add("status-fail");
+      sym.textContent = "\u25CF";
+      badge.append(sym, " Error");
+    } else {
+      badge.classList.add("status-ok");
+      sym.textContent = "\u25A0";
+      badge.append(sym, " Live (5s)");
+    }
+  }
+
+  function sessionBase() {
+    return "/api/v1/sessions/" + encodeURIComponent(state.sessionId);
+  }
+
+  async function apiFetch(path, options) {
+    var opts = Object.assign({}, options || {});
+    var method = (opts.method || "GET").toUpperCase();
+    var headers = Object.assign({}, opts.headers || {});
+    if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
+      headers["X-Cardiscope-CSRF"] = "1";
+    }
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+      delete opts.json;
+    }
+    opts.method = method;
+    opts.headers = headers;
+
+    var resp = await window.fetch(path, opts);
+    var ct = resp.headers.get("Content-Type") || "";
+    var payload = null;
+    if (ct.indexOf("application/json") !== -1) {
+      payload = await resp.json();
+    } else {
+      payload = await resp.text();
+    }
+    if (!resp.ok) {
+      var err = new Error(
+        payload && payload.error && payload.error.message
+          ? payload.error.message
+          : "HTTP " + resp.status
+      );
+      err.status = resp.status;
+      err.payload = payload;
+      throw err;
+    }
+    return payload;
+  }
+
+  /* Theme management */
+  function initTheme() {
+    var root = document.documentElement;
+    var saved = window.localStorage.getItem("cardiscope-theme");
+    if (saved === "light" || saved === "dark") {
+      root.setAttribute("data-theme", saved);
+    }
+    byId("theme-toggle").addEventListener("click", function () {
+      var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      var current = root.getAttribute("data-theme") || (prefersDark ? "dark" : "light");
+      var next = current === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      window.localStorage.setItem("cardiscope-theme", next);
+    });
+  }
+
+  /* Tab navigation via URL hash */
+  function validTab(name) {
+    return name === "overview" || name === "labels" || name === "rules" || name === "output" || name === "sessions";
+  }
+
+  function switchTab(name, updateHash) {
+    if (!validTab(name)) {
+      name = "overview";
+    }
+    state.activeTab = name;
+    var tabs = document.querySelectorAll(".tab-btn");
+    tabs.forEach(function (btn) {
+      var selected = btn.getAttribute("data-tab") === name;
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+    });
+    ["overview", "labels", "rules", "output", "sessions"].forEach(function (t) {
+      var sec = byId("view-" + t);
+      if (sec) {
+        sec.hidden = t !== name;
+      }
+    });
+    if (updateHash) {
+      window.location.hash = "#" + name;
+    }
+    refreshActiveTab();
+  }
+
+  function updateExportLinks() {
+    byId("btn-export-rules").setAttribute("href", sessionBase() + "/rules?download=true");
+    byId("btn-download-alloy").setAttribute("href", buildAlloyURL(true));
+  }
+
+  /* Render summary stat strip */
+  function renderSummary(data) {
+    state.summary = data;
+    var ingest = data.ingest;
+    var pred = data.prediction;
+
+    byId("session-badge").textContent = "session: " + data.session.id;
+    var dpmInput = byId("included-dpm-input");
+    if (document.activeElement !== dpmInput) {
+      dpmInput.value = String(data.session.included_dpm);
+    }
+
+    byId("stat-series").textContent = formatInt(pred.before_series) + " -> " + formatInt(pred.after_series);
+    byId("stat-series-sub").textContent = formatInt(ingest.metric_count) + " metrics captured";
+
+    byId("stat-reduction").textContent = Number(pred.reduction_percent || 0).toFixed(1) + "%";
+    byId("stat-reduction-sub").textContent =
+      formatInt(pred.dropped_series) + " dropped, " + formatInt(pred.collapsed_series) + " collapsed";
+
+    if (ingest.estimated_dpm === null || ingest.estimated_dpm === undefined) {
+      byId("stat-dpm").textContent = "N/A";
+      byId("stat-dpm-sub").textContent = "Single scrape or idle";
+    } else {
+      byId("stat-dpm").textContent = formatFloat(ingest.estimated_dpm);
+      byId("stat-dpm-sub").textContent = "Alloy projected: " + formatFloat(pred.alloy_projected_dpm);
+    }
+
+    byId("stat-billable").textContent =
+      formatFloat(pred.before_billable_series_equiv) + " -> " + formatFloat(pred.alloy_billable_series_equiv);
+    if (pred.am_billable_series_equiv === null || pred.am_billable_series_equiv === undefined) {
+      byId("stat-am-sub").textContent = "Adaptive Metrics: M6";
+    } else {
+      byId("stat-am-sub").textContent = "Adaptive Metrics: " + formatFloat(pred.am_billable_series_equiv);
+    }
+
+    var overflowBanner = byId("banner-overflow");
+    if (ingest.cap_reached) {
+      byId("banner-overflow-text").textContent =
+        "Cardinality cap reached (" +
+        (ingest.cap_reason || "limit") +
+        "): +" +
+        formatInt(ingest.overflow_estimated_series) +
+        " estimated overflow series. Predictions cover captured series only.";
+      overflowBanner.hidden = false;
+    } else {
+      overflowBanner.hidden = true;
+    }
+
+    renderRulesSummaryBadges();
+    renderCollisions(pred.collision_warnings || []);
+  }
+
+  function renderRulesSummaryBadges() {
+    var rules = (state.ruleset && state.ruleset.rules) || [];
+    var enabledCount = 0;
+    var hasAllowlist = false;
+    for (var i = 0; i < rules.length; i++) {
+      if (rules[i].enabled) {
+        enabledCount++;
+        if (rules[i].kind === "keep_metrics") {
+          hasAllowlist = true;
+        }
+      }
+    }
+    byId("stat-rules").textContent = enabledCount + " / " + rules.length;
+    byId("stat-rules-sub").textContent = "revision " + state.rulesRevision;
+    byId("rules-tab-count").textContent = String(enabledCount);
+    byId("rules-rev-label").textContent = "Revision " + state.rulesRevision;
+    byId("banner-allowlist").hidden = !hasAllowlist;
+  }
+
+  function renderCollisions(warnings) {
+    var box = byId("rules-collisions");
+    var list = byId("rules-collisions-list");
+    list.replaceChildren();
+    if (!warnings || warnings.length === 0) {
+      box.hidden = true;
+      return;
+    }
+    warnings.forEach(function (cw) {
+      var line = el(
+        "div",
+        "helper-note",
+        cw.metric +
+          ": " +
+          formatInt(cw.series_count) +
+          " collapsed series after dropping [" +
+          (cw.dropped_labels || []).join(", ") +
+          "]"
+      );
+      list.append(line);
+    });
+    box.hidden = false;
+  }
+
+  /* Overview metrics table */
+  function metricRuleStatus(metricName) {
+    var rules = (state.ruleset && state.ruleset.rules) || [];
+    var dropped = false;
+    var kept = false;
+    for (var i = 0; i < rules.length; i++) {
+      var r = rules[i];
+      if (!r.enabled) {
+        continue;
+      }
+      if (r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
+        dropped = true;
+      }
+      if (r.kind === "keep_metrics" && Array.isArray(r.metrics) && r.metrics.indexOf(metricName) !== -1) {
+        kept = true;
+      }
+    }
+    return { dropped: dropped, kept: kept };
+  }
+
+  function renderMetricsTable(resp) {
+    state.metrics.total = resp.total;
+    state.metrics.items = resp.items || [];
+
+    var empty = byId("metrics-empty");
+    var wrap = byId("metrics-table-wrap");
+    var hasFilters = Boolean(state.metrics.q || state.metrics.type);
+    var totalCaptured = state.summary ? state.summary.ingest.metric_count : resp.total;
+    if (totalCaptured === 0 && !hasFilters) {
+      empty.hidden = false;
+      wrap.hidden = true;
+    } else {
+      empty.hidden = true;
+      wrap.hidden = false;
+    }
+
+    byId("metrics-count-label").textContent = formatInt(resp.total) + " metrics";
+
+    var tbody = byId("metrics-tbody");
+    tbody.replaceChildren();
+    if (state.metrics.items.length === 0) {
+      var emptyRow = el("tr");
+      var td = el("td", "meta", "No metrics match the current filter.");
+      td.setAttribute("colspan", "9");
+      emptyRow.append(td);
+      tbody.append(emptyRow);
+    } else {
+      state.metrics.items.forEach(function (m) {
+        var tr = el("tr");
+        var status = metricRuleStatus(m.name);
+
+        var nameTd = el("td", "mono-cell", m.name);
+        var typeTd = el("td");
+        typeTd.append(el("span", "type-badge", m.type));
+
+        var helpTd = el("td", "help-cell", m.help || "-");
+        if (m.help) {
+          helpTd.title = m.help;
+        }
+
+        var seriesTd = el("td", "col-num", formatInt(m.active_series));
+        var pctTd = el("td", "col-num", Number(m.percent_of_total || 0).toFixed(1) + "%");
+        var dpmTd = el("td", "col-num", m.estimated_dpm === null ? "N/A" : formatFloat(m.estimated_dpm));
+        var afterTd = el("td", "col-num", formatInt(m.after_series));
+
+        var sigTd = el("td");
+        var badges = el("div", "badge-group");
+        if (m.has_native_histogram) {
+          badges.append(el("span", "mini-badge mini-badge-accent", "NH"));
+        }
+        if (m.out_of_order_samples > 0) {
+          badges.append(el("span", "mini-badge mini-badge-warn", "OOO:" + m.out_of_order_samples));
+        }
+        if (m.duplicate_timestamp_samples > 0) {
+          badges.append(el("span", "mini-badge mini-badge-warn", "DUP:" + m.duplicate_timestamp_samples));
+        }
+        if (m.overflow_samples > 0) {
+          badges.append(el("span", "mini-badge mini-badge-warn", "OVF:" + m.overflow_samples));
+        }
+        if (status.dropped) {
+          badges.append(el("span", "mini-badge mini-badge-warn", "DROPPED"));
+        }
+        if (status.kept) {
+          badges.append(el("span", "mini-badge mini-badge-ok", "KEPT"));
+        }
+        sigTd.append(badges);
+
+        var actTd = el("td", "actions-cell");
+        var dropBtn = el("button", "btn btn-sm", "Drop");
+        dropBtn.type = "button";
+        dropBtn.addEventListener("click", function () {
+          actionDropMetric(m.name);
+        });
+        var keepBtn = el("button", "btn btn-sm", "Keep");
+        keepBtn.type = "button";
+        keepBtn.addEventListener("click", function () {
+          actionKeepMetric(m.name);
+        });
+        var inspectBtn = el("button", "btn btn-sm btn-primary", "Inspect");
+        inspectBtn.type = "button";
+        inspectBtn.addEventListener("click", function () {
+          openMetricDetail(m.metric_id);
+        });
+        actTd.append(dropBtn, keepBtn, inspectBtn);
+
+        tr.append(nameTd, typeTd, helpTd, seriesTd, pctTd, dpmTd, afterTd, sigTd, actTd);
+        tbody.append(tr);
+      });
+    }
+
+    var totalPages = Math.max(1, Math.ceil(resp.total / state.metrics.limit));
+    byId("metrics-page-info").textContent = "Page " + state.metrics.page + " of " + totalPages;
+    byId("metrics-prev").disabled = state.metrics.page <= 1;
+    byId("metrics-next").disabled = state.metrics.page >= totalPages;
+  }
+
+  /* Metric Detail Drawer */
+  async function openMetricDetail(metricId) {
+    try {
+      var detail = await apiFetch(sessionBase() + "/metrics/" + metricId + "?top_k=20");
+      state.openMetricDetail = detail;
+      renderMetricDrawer(detail);
+      byId("metric-drawer-backdrop").hidden = false;
+    } catch (err) {
+      showToast("Failed to load metric detail: " + err.message);
+    }
+  }
+
+  function closeMetricDrawer() {
+    byId("metric-drawer-backdrop").hidden = true;
+    state.openMetricDetail = null;
+  }
+
+  function renderMetricDrawer(detail) {
+    var m = detail.metric;
+    byId("metric-drawer-title").textContent = m.name;
+
+    var meta = byId("metric-drawer-meta");
+    meta.replaceChildren(
+      el("span", "type-badge", m.type),
+      el("span", "meta", "Series: " + formatInt(m.active_series) + " -> " + formatInt(m.after_series)),
+      el("span", "meta", "DPM: " + (m.estimated_dpm === null ? "N/A" : formatFloat(m.estimated_dpm)))
+    );
+    if (m.unit) {
+      meta.append(el("span", "meta", "Unit: " + m.unit));
+    }
+
+    byId("metric-drawer-help").textContent = m.help || "No help text reported.";
+
+    var container = byId("metric-drawer-labels");
+    container.replaceChildren();
+    if (!detail.labels || detail.labels.length === 0) {
+      container.append(el("p", "meta", "No labels other than __name__ observed on active series."));
+      return;
+    }
+
+    detail.labels.forEach(function (ls) {
+      var card = el("div", "label-card");
+      var head = el("div", "label-card-head");
+
+      var checkWrap = el("label", "label-check");
+      var cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = true;
+      cb.setAttribute("data-keep-label", ls.name);
+      checkWrap.append(cb, ls.name);
+
+      var right = el("div", "toolbar-group");
+      right.append(el("span", "meta", formatInt(ls.distinct_values) + " distinct"));
+
+      var dropLabelBtn = el("button", "btn btn-sm btn-danger", "Drop label on this metric");
+      dropLabelBtn.type = "button";
+      dropLabelBtn.addEventListener("click", function () {
+        actionDropMetricLabel(m.name, ls.name);
+      });
+      right.append(dropLabelBtn);
+
+      head.append(checkWrap, right);
+      card.append(head);
+
+      var tableWrap = el("div", "table-wrap");
+      var table = el("table", "data-table");
+      var thead = el("thead");
+      var htr = el("tr");
+      htr.append(el("th", "", "Top value"), el("th", "col-num", "Series"), el("th", "", "Action"));
+      thead.append(htr);
+
+      var tbody = el("tbody");
+      (ls.top_values || []).forEach(function (tv) {
+        var tr = el("tr");
+        tr.append(el("td", "mono-cell", tv.value));
+        tr.append(el("td", "col-num", formatInt(tv.series_count)));
+        var actTd = el("td", "actions-cell");
+        var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
+        dropValBtn.type = "button";
+        dropValBtn.addEventListener("click", function () {
+          actionDropSeriesValue(ls.name, tv.value);
+        });
+        actTd.append(dropValBtn);
+        tr.append(actTd);
+        tbody.append(tr);
+      });
+
+      table.append(thead, tbody);
+      tableWrap.append(table);
+      card.append(tableWrap);
+      container.append(card);
+    });
+  }
+
+  /* Labels View & Drawer */
+  function renderLabelsTable(resp) {
+    state.labels.total = resp.total;
+    state.labels.items = resp.items || [];
+    byId("labels-count-label").textContent = formatInt(resp.total) + " labels";
+
+    var tbody = byId("labels-tbody");
+    tbody.replaceChildren();
+    if (state.labels.items.length === 0) {
+      var tr = el("tr");
+      var td = el("td", "meta", "No labels observed yet.");
+      td.setAttribute("colspan", "4");
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      state.labels.items.forEach(function (lr) {
+        var tr = el("tr");
+        tr.append(
+          el("td", "mono-cell", lr.name),
+          el("td", "col-num", formatInt(lr.distinct_values)),
+          el("td", "col-num", formatInt(lr.metric_count))
+        );
+        var actTd = el("td", "actions-cell");
+        var inspectBtn = el("button", "btn btn-sm btn-primary", "Inspect");
+        inspectBtn.type = "button";
+        inspectBtn.addEventListener("click", function () {
+          openLabelDetail(lr.label_id);
+        });
+        var dropBtn = el("button", "btn btn-sm btn-danger", "Drop globally");
+        dropBtn.type = "button";
+        dropBtn.addEventListener("click", function () {
+          actionDropLabelGlobally(lr.name);
+        });
+        actTd.append(inspectBtn, dropBtn);
+        tr.append(actTd);
+        tbody.append(tr);
+      });
+    }
+
+    var totalPages = Math.max(1, Math.ceil(resp.total / state.labels.limit));
+    byId("labels-page-info").textContent = "Page " + state.labels.page + " of " + totalPages;
+    byId("labels-prev").disabled = state.labels.page <= 1;
+    byId("labels-next").disabled = state.labels.page >= totalPages;
+  }
+
+  async function openLabelDetail(labelId) {
+    try {
+      var detail = await apiFetch(sessionBase() + "/labels/" + labelId + "?top_k=20");
+      state.openLabelDetail = detail;
+      renderLabelDrawer(detail);
+      byId("label-drawer-backdrop").hidden = false;
+    } catch (err) {
+      showToast("Failed to load label detail: " + err.message);
+    }
+  }
+
+  function closeLabelDrawer() {
+    byId("label-drawer-backdrop").hidden = true;
+    state.openLabelDetail = null;
+  }
+
+  function renderLabelDrawer(detail) {
+    byId("label-drawer-title").textContent = detail.label.name;
+    byId("label-drawer-meta").textContent =
+      formatInt(detail.label.distinct_values) +
+      " distinct values across " +
+      formatInt(detail.label.metric_count) +
+      " metrics";
+
+    var body = byId("label-drawer-body");
+    body.replaceChildren();
+
+    var dropBtn = el("button", "btn btn-danger btn-sm", "Drop label globally");
+    dropBtn.type = "button";
+    dropBtn.addEventListener("click", function () {
+      actionDropLabelGlobally(detail.label.name);
+    });
+    body.append(dropBtn);
+
+    var tableWrap = el("div", "table-wrap");
+    var table = el("table", "data-table");
+    var thead = el("thead");
+    var htr = el("tr");
+    htr.append(el("th", "", "Top value"), el("th", "col-num", "Series"), el("th", "", "Action"));
+    thead.append(htr);
+
+    var tbody = el("tbody");
+    (detail.top_values || []).forEach(function (tv) {
+      var tr = el("tr");
+      tr.append(el("td", "mono-cell", tv.value), el("td", "col-num", formatInt(tv.series_count)));
+      var actTd = el("td", "actions-cell");
+      var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
+      dropValBtn.type = "button";
+      dropValBtn.addEventListener("click", function () {
+        actionDropSeriesValue(detail.label.name, tv.value);
+      });
+      actTd.append(dropValBtn);
+      tr.append(actTd);
+      tbody.append(tr);
+    });
+    table.append(thead, tbody);
+    tableWrap.append(table);
+    body.append(el("p", "stat-label", "Top values"), tableWrap);
+
+    var chips = el("div", "metrics-chip-list");
+    (detail.metrics || []).forEach(function (name) {
+      chips.append(el("span", "metric-chip", name));
+    });
+    body.append(el("p", "stat-label", "Affected metrics (up to 100)"), chips);
+  }
+
+  /* Rules Workbench */
+  function ruleUsesNonLegacyName(r) {
+    var names = [];
+    if (r.metric && r.match_type !== "regex") {
+      names.push(r.metric);
+    }
+    if (Array.isArray(r.metrics)) {
+      names = names.concat(r.metrics);
+    }
+    if (r.label) {
+      names.push(r.label);
+    }
+    if (Array.isArray(r.source_labels)) {
+      names = names.concat(r.source_labels);
+    }
+    if (r.target_label && r.target_label.indexOf("$") === -1) {
+      names.push(r.target_label);
+    }
+    for (var i = 0; i < names.length; i++) {
+      if (names[i] && !LEGACY_LABEL_RE.test(names[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function describeRule(r) {
+    switch (r.kind) {
+      case "drop_metric":
+        return r.match_type + ": " + r.metric;
+      case "keep_metrics":
+        return "metrics (" + (r.metrics || []).length + "): " + (r.metrics || []).join(", ");
+      case "drop_metric_label":
+        return r.match_type + ": " + r.metric + " -> drop label " + r.label;
+      case "drop_label":
+      case "keep_labels":
+        return "regex: " + r.regex;
+      case "drop_series":
+      case "keep_series":
+        return r.label + " =~ /" + r.regex + "/";
+      case "replace":
+        return (
+          "[" +
+          (r.source_labels || []).join(", ") +
+          "] =~ /" +
+          r.regex +
+          "/ -> " +
+          r.target_label +
+          " = " +
+          (r.replacement === undefined || r.replacement === null ? "$1" : JSON.stringify(r.replacement))
+        );
+      default:
+        return r.kind;
+    }
+  }
+
+  function renderValidationErrors(fieldErrors) {
+    var list = byId("rules-errors");
+    list.replaceChildren();
+    if (!fieldErrors || fieldErrors.length === 0) {
+      list.hidden = true;
+      return;
+    }
+    fieldErrors.forEach(function (fe) {
+      var prefix = fe.rule_id ? "[" + fe.rule_id + "] " : "";
+      list.append(el("li", "", prefix + fe.field + ": " + fe.message));
+    });
+    list.hidden = false;
+  }
+
+  function renderRulesList() {
+    renderRulesSummaryBadges();
+    var container = byId("rules-list");
+    container.replaceChildren();
+    var rules = (state.ruleset && state.ruleset.rules) || [];
+    var pred = state.summary ? state.summary.prediction : null;
+
+    if (rules.length === 0) {
+      container.append(el("p", "meta", "No rules configured yet. Use Overview actions, Metric Detail, or Add rule."));
+      return;
+    }
+
+    rules.forEach(function (r, idx) {
+      var row = el("div", r.enabled ? "rule-item" : "rule-item rule-disabled");
+      var main = el("div", "rule-main");
+      var head = el("div", "rule-head");
+
+      var toggle = el("input");
+      toggle.type = "checkbox";
+      toggle.checked = Boolean(r.enabled);
+      toggle.setAttribute("aria-label", "Toggle rule " + (idx + 1));
+      toggle.addEventListener("change", function () {
+        var next = cloneRules();
+        next.rules[idx].enabled = toggle.checked;
+        saveRules(next, toggle.checked ? "Rule enabled" : "Rule disabled");
+      });
+
+      head.append(toggle, el("span", "type-badge", r.kind));
+      if (pred && pred.dropped_by_rule && pred.dropped_by_rule[r.id]) {
+        head.append(el("span", "mini-badge mini-badge-ok", "-" + formatInt(pred.dropped_by_rule[r.id]) + " dropped"));
+      }
+      if (pred && pred.collapsed_by_rule && pred.collapsed_by_rule[r.id]) {
+        head.append(el("span", "mini-badge mini-badge-warn", formatInt(pred.collapsed_by_rule[r.id]) + " collapsed"));
+      }
+      if (ruleUsesNonLegacyName(r)) {
+        head.append(el("span", "mini-badge mini-badge-accent", "UTF-8 (Prom 3.x+)"));
+      }
+      main.append(head, el("div", "rule-desc", describeRule(r)));
+      if (r.comment) {
+        main.append(el("div", "helper-note", r.comment));
+      }
+
+      var controls = el("div", "toolbar-group");
+      var upBtn = el("button", "btn btn-sm", "Up");
+      upBtn.type = "button";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", function () {
+        var next = cloneRules();
+        var tmp = next.rules[idx - 1];
+        next.rules[idx - 1] = next.rules[idx];
+        next.rules[idx] = tmp;
+        saveRules(next, "Rule moved up");
+      });
+
+      var downBtn = el("button", "btn btn-sm", "Down");
+      downBtn.type = "button";
+      downBtn.disabled = idx === rules.length - 1;
+      downBtn.addEventListener("click", function () {
+        var next = cloneRules();
+        var tmp = next.rules[idx + 1];
+        next.rules[idx + 1] = next.rules[idx];
+        next.rules[idx] = tmp;
+        saveRules(next, "Rule moved down");
+      });
+
+      var delBtn = el("button", "btn btn-sm btn-danger", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        var next = cloneRules();
+        next.rules.splice(idx, 1);
+        saveRules(next, "Rule deleted");
+      });
+
+      controls.append(upBtn, downBtn, delBtn);
+      row.append(main, controls);
+      container.append(row);
+    });
+  }
+
+  function cloneRules() {
+    var copy = JSON.parse(JSON.stringify(state.ruleset || { schema_version: 1, rules: [] }));
+    copy.schema_version = 1;
+    if (!Array.isArray(copy.rules)) {
+      copy.rules = [];
+    }
+    return copy;
+  }
+
+  async function saveRules(ruleset, toastMsg) {
+    renderValidationErrors([]);
+    try {
+      var resp = await apiFetch(sessionBase() + "/rules", {
+        method: "PUT",
+        json: ruleset
+      });
+      state.ruleset = resp.ruleset;
+      state.rulesRevision = resp.revision;
+      if (state.summary) {
+        state.summary.prediction = resp.prediction;
+        renderSummary(state.summary);
+      }
+      renderRulesList();
+      if (toastMsg) {
+        showToast(toastMsg);
+      }
+      await refreshAll();
+      if (state.openMetricDetail) {
+        await openMetricDetail(state.openMetricDetail.metric.metric_id);
+      }
+      return true;
+    } catch (err) {
+      if (err.status === 422 && err.payload && err.payload.field_errors) {
+        renderValidationErrors(err.payload.field_errors);
+        showToast("Rule validation failed");
+      } else {
+        showToast("Failed to save rules: " + err.message);
+      }
+      return false;
+    }
+  }
+
+  /* Interactive rule actions */
+  function actionDropMetric(metricName) {
+    var next = cloneRules();
+    var already = next.rules.some(function (r) {
+      return r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName;
+    });
+    if (already) {
+      showToast("Drop rule already exists for " + metricName);
+      return;
+    }
+    next.rules.push({
+      kind: "drop_metric",
+      enabled: true,
+      metric: metricName,
+      match_type: "exact",
+      comment: "Drop metric " + metricName
+    });
+    saveRules(next, "Added drop rule for " + metricName);
+  }
+
+  function actionKeepMetric(metricName) {
+    var next = cloneRules();
+    // If an enabled exact drop_metric targets this metric, remove it first.
+    var removedDrop = false;
+    next.rules = next.rules.filter(function (r) {
+      if (r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
+        removedDrop = true;
+        return false;
+      }
+      return true;
+    });
+    if (removedDrop) {
+      saveRules(next, "Removed drop rule for " + metricName);
+      return;
+    }
+
+    // Otherwise create or append to the single enabled keep_metrics rule.
+    var keepRule = null;
+    for (var i = 0; i < next.rules.length; i++) {
+      if (next.rules[i].enabled && next.rules[i].kind === "keep_metrics") {
+        keepRule = next.rules[i];
+        break;
+      }
+    }
+    if (keepRule) {
+      if (!Array.isArray(keepRule.metrics)) {
+        keepRule.metrics = [];
+      }
+      if (keepRule.metrics.indexOf(metricName) === -1) {
+        keepRule.metrics.push(metricName);
+      } else {
+        showToast(metricName + " is already in keep_metrics allowlist");
+        return;
+      }
+    } else {
+      next.rules.push({
+        kind: "keep_metrics",
+        enabled: true,
+        metrics: [metricName],
+        comment: "Keep selected metrics"
+      });
+    }
+    saveRules(next, "Added " + metricName + " to keep_metrics allowlist");
+  }
+
+  function actionDropMetricLabel(metricName, labelName) {
+    var next = cloneRules();
+    var exists = next.rules.some(function (r) {
+      return (
+        r.enabled &&
+        r.kind === "drop_metric_label" &&
+        r.match_type === "exact" &&
+        r.metric === metricName &&
+        r.label === labelName
+      );
+    });
+    if (exists) {
+      showToast("Label " + labelName + " is already dropped on " + metricName);
+      return;
+    }
+    next.rules.push({
+      kind: "drop_metric_label",
+      enabled: true,
+      metric: metricName,
+      match_type: "exact",
+      label: labelName,
+      comment: "Drop label " + labelName + " on " + metricName
+    });
+    saveRules(next, "Added drop_metric_label for " + labelName);
+  }
+
+  function actionKeepOnlySelectedLabels() {
+    if (!state.openMetricDetail) {
+      return;
+    }
+    var metricName = state.openMetricDetail.metric.name;
+    var checks = byId("metric-drawer-labels").querySelectorAll("input[data-keep-label]");
+    var unselected = [];
+    checks.forEach(function (cb) {
+      if (!cb.checked) {
+        var name = cb.getAttribute("data-keep-label");
+        if (name && name !== "__name__") {
+          unselected.push(name);
+        }
+      }
+    });
+    if (unselected.length === 0) {
+      showToast("Uncheck at least one label to drop unselected labels");
+      return;
+    }
+    var next = cloneRules();
+    var added = 0;
+    unselected.forEach(function (labelName) {
+      var exists = next.rules.some(function (r) {
+        return (
+          r.enabled &&
+          r.kind === "drop_metric_label" &&
+          r.match_type === "exact" &&
+          r.metric === metricName &&
+          r.label === labelName
+        );
+      });
+      if (!exists) {
+        next.rules.push({
+          kind: "drop_metric_label",
+          enabled: true,
+          metric: metricName,
+          match_type: "exact",
+          label: labelName,
+          comment: "Keep only selected labels on " + metricName
+        });
+        added++;
+      }
+    });
+    if (added === 0) {
+      showToast("All unchecked labels already have drop rules");
+      return;
+    }
+    saveRules(
+      next,
+      "Added " + added + " drop_metric_label rule(s). Future labels are not dropped automatically."
+    );
+  }
+
+  function actionDropSeriesValue(labelName, value) {
+    var next = cloneRules();
+    var escaped = escapeRE2(value);
+    next.rules.push({
+      kind: "drop_series",
+      enabled: true,
+      label: labelName,
+      regex: escaped,
+      comment: "Drop series matching " + labelName + " value"
+    });
+    saveRules(next, "Added drop_series rule for " + labelName);
+  }
+
+  function actionDropLabelGlobally(labelName) {
+    if (labelName === "__name__") {
+      showToast("Cannot drop __name__");
+      return;
+    }
+    var next = cloneRules();
+    next.rules.push({
+      kind: "drop_label",
+      enabled: true,
+      regex: escapeRE2(labelName),
+      comment: "Drop label " + labelName + " globally"
+    });
+    saveRules(next, "Added global drop_label rule for " + labelName);
+  }
+
+  /* Add-rule form helpers */
+  function updateRuleFormFields() {
+    var kind = byId("rule-kind").value;
+    byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
+    byId("field-match-type").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
+    byId("field-metrics").hidden = kind !== "keep_metrics";
+    byId("field-label").hidden = !(kind === "drop_metric_label" || kind === "drop_series" || kind === "keep_series");
+    byId("field-regex").hidden = !(
+      kind === "drop_label" ||
+      kind === "keep_labels" ||
+      kind === "drop_series" ||
+      kind === "keep_series" ||
+      kind === "replace"
+    );
+    byId("field-source-labels").hidden = kind !== "replace";
+    byId("field-separator").hidden = kind !== "replace";
+    byId("field-target-label").hidden = kind !== "replace";
+    byId("field-replacement").hidden = kind !== "replace";
+
+    var matchSelect = byId("rule-match-type");
+    var regexOpt = matchSelect.querySelector('option[value="regex"]');
+    if (regexOpt) {
+      regexOpt.disabled = kind === "drop_metric_label";
+      if (kind === "drop_metric_label" && matchSelect.value === "regex") {
+        matchSelect.value = "exact";
+      }
+    }
+  }
+
+  function buildRuleFromForm() {
+    var kind = byId("rule-kind").value;
+    var r = { kind: kind, enabled: true };
+    var comment = byId("rule-comment").value.trim();
+    if (comment) {
+      r.comment = comment;
+    }
+    if (kind === "drop_metric" || kind === "drop_metric_label") {
+      r.metric = byId("rule-metric").value.trim();
+      r.match_type = byId("rule-match-type").value;
+    }
+    if (kind === "keep_metrics") {
+      r.metrics = byId("rule-metrics")
+        .value.split(/\r?\n/)
+        .map(function (s) {
+          return s.trim();
+        })
+        .filter(Boolean);
+    }
+    if (kind === "drop_metric_label" || kind === "drop_series" || kind === "keep_series") {
+      r.label = byId("rule-label").value.trim();
+    }
+    if (
+      kind === "drop_label" ||
+      kind === "keep_labels" ||
+      kind === "drop_series" ||
+      kind === "keep_series" ||
+      kind === "replace"
+    ) {
+      r.regex = byId("rule-regex").value;
+    }
+    if (kind === "replace") {
+      r.source_labels = byId("rule-source-labels")
+        .value.split(",")
+        .map(function (s) {
+          return s.trim();
+        })
+        .filter(Boolean);
+      var sep = byId("rule-separator").value;
+      if (sep !== "") {
+        r.separator = sep;
+      }
+      r.target_label = byId("rule-target-label").value.trim();
+      var rep = byId("rule-replacement").value;
+      if (rep !== "") {
+        r.replacement = rep;
+      }
+    }
+    return r;
+  }
+
+  async function dryRunValidate(ruleset, targetSummaryId) {
+    renderValidationErrors([]);
+    var target = byId(targetSummaryId);
+    try {
+      var res = await apiFetch(sessionBase() + "/rules/validate", {
+        method: "POST",
+        json: ruleset
+      });
+      if (!res.valid) {
+        renderValidationErrors(res.field_errors);
+        target.textContent = "Invalid (" + res.field_errors.length + " error(s))";
+        return false;
+      }
+      target.textContent =
+        "Valid: " +
+        formatInt(res.prediction.before_series) +
+        " -> " +
+        formatInt(res.prediction.after_series) +
+        " series (" +
+        Number(res.prediction.reduction_percent || 0).toFixed(1) +
+        "% reduction)";
+      return true;
+    } catch (err) {
+      target.textContent = "Error: " + err.message;
+      return false;
+    }
+  }
+
+  /* Alloy Output View */
+  function buildAlloyURL(download) {
+    var params = new URLSearchParams();
+    var comp = byId("alloy-component-label").value.trim();
+    var fwd = byId("alloy-forward-to").value.trim();
+    var fleet = byId("alloy-fleet-pipeline").checked;
+    var pipeName = byId("alloy-pipeline-name").value.trim();
+    var matchers = byId("alloy-matchers")
+      .value.split(/\r?\n/)
+      .map(function (s) {
+        return s.trim();
+      })
+      .filter(Boolean);
+
+    if (comp) {
+      params.set("component_label", comp);
+    }
+    if (fwd) {
+      params.set("forward_to", fwd);
+    }
+    if (fleet) {
+      params.set("fleet_pipeline", "true");
+      if (pipeName) {
+        params.set("pipeline_name", pipeName);
+      }
+      matchers.forEach(function (m) {
+        params.append("matcher", m);
+      });
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    var qs = params.toString();
+    return sessionBase() + "/emit/alloy" + (qs ? "?" + qs : "");
+  }
+
+  async function loadAlloyOutput() {
+    updateExportLinks();
+    var out = byId("alloy-output");
+    try {
+      var resp = await apiFetch(buildAlloyURL(false));
+      out.textContent = resp.content || "";
+    } catch (err) {
+      out.textContent = "// Error generating Alloy configuration: " + err.message;
+    }
+  }
+
+  /* Data fetching & polling */
+  async function loadSummary() {
+    var data = await apiFetch(sessionBase() + "/summary");
+    renderSummary(data);
+  }
+
+  async function loadRules() {
+    var data = await apiFetch(sessionBase() + "/rules");
+    state.ruleset = data.ruleset || { schema_version: 1, rules: [] };
+    state.rulesRevision = data.revision || 0;
+    renderRulesList();
+  }
+
+  async function loadMetrics() {
+    var p = new URLSearchParams();
+    if (state.metrics.q) {
+      p.set("q", state.metrics.q);
+    }
+    if (state.metrics.type) {
+      p.set("type", state.metrics.type);
+    }
+    p.set("sort", state.metrics.sort);
+    p.set("page", String(state.metrics.page));
+    p.set("limit", String(state.metrics.limit));
+    var resp = await apiFetch(sessionBase() + "/metrics?" + p.toString());
+    renderMetricsTable(resp);
+  }
+
+  async function loadLabels() {
+    var p = new URLSearchParams();
+    if (state.labels.q) {
+      p.set("q", state.labels.q);
+    }
+    p.set("sort", state.labels.sort);
+    p.set("page", String(state.labels.page));
+    p.set("limit", String(state.labels.limit));
+    var resp = await apiFetch(sessionBase() + "/labels?" + p.toString());
+    renderLabelsTable(resp);
+  }
+
+  async function refreshActiveTab() {
+    try {
+      if (state.activeTab === "overview") {
+        await loadMetrics();
+      } else if (state.activeTab === "labels") {
+        await loadLabels();
+      } else if (state.activeTab === "rules") {
+        await loadRules();
+      } else if (state.activeTab === "output") {
+        await loadAlloyOutput();
+      }
+    } catch (err) {
+      setErrorBanner("Refresh failed: " + err.message);
+      setPollStatus("error");
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      await Promise.all([loadSummary(), loadRules()]);
+      await refreshActiveTab();
+      setErrorBanner("");
+      setPollStatus(state.paused ? "paused" : "live");
+    } catch (err) {
+      setErrorBanner("API poll failed: " + err.message);
+      setPollStatus("error");
+    }
+  }
+
+  function startPolling() {
+    if (state.pollTimer) {
+      window.clearInterval(state.pollTimer);
+    }
+    state.pollTimer = window.setInterval(function () {
+      if (document.hidden || state.paused) {
+        return;
+      }
+      refreshAll();
+    }, POLL_INTERVAL_MS);
+
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && !state.paused) {
+        refreshAll();
+      }
+    });
+  }
+
+  /* Bind DOM listeners */
+  function bindEvents() {
+    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchTab(btn.getAttribute("data-tab"), true);
+      });
+    });
+
+    window.addEventListener("hashchange", function () {
+      var hashTab = window.location.hash.replace(/^#/, "");
+      if (validTab(hashTab) && hashTab !== state.activeTab) {
+        switchTab(hashTab, false);
+      }
+    });
+
+    byId("btn-poll-toggle").addEventListener("click", function () {
+      state.paused = !state.paused;
+      byId("btn-poll-toggle").textContent = state.paused ? "Resume" : "Pause";
+      setPollStatus(state.paused ? "paused" : "live");
+      if (!state.paused) {
+        refreshAll();
+      }
+    });
+
+    byId("btn-refresh").addEventListener("click", function () {
+      refreshAll();
+    });
+
+    byId("btn-purge").addEventListener("click", async function () {
+      try {
+        await apiFetch(sessionBase() + "/purge", { method: "POST" });
+        closeMetricDrawer();
+        closeLabelDrawer();
+        showToast("Catalogue purged (rules preserved)");
+        await refreshAll();
+      } catch (err) {
+        showToast("Purge failed: " + err.message);
+      }
+    });
+
+    byId("included-dpm-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      var val = Number(byId("included-dpm-input").value);
+      try {
+        await apiFetch(sessionBase(), {
+          method: "PATCH",
+          json: { included_dpm: val }
+        });
+        showToast("Updated included_dpm to " + val);
+        await refreshAll();
+      } catch (err) {
+        showToast("Update failed: " + err.message);
+      }
+    });
+
+    /* Overview filters & paging */
+    function safeLoadMetrics() {
+      loadMetrics().catch(function (err) {
+        setErrorBanner("Failed to load metrics: " + err.message);
+      });
+    }
+    byId("metrics-search").addEventListener("input", function (ev) {
+      state.metrics.q = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-type").addEventListener("change", function (ev) {
+      state.metrics.type = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-sort").addEventListener("change", function (ev) {
+      state.metrics.sort = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-prev").addEventListener("click", function () {
+      if (state.metrics.page > 1) {
+        state.metrics.page--;
+        safeLoadMetrics();
+      }
+    });
+    byId("metrics-next").addEventListener("click", function () {
+      state.metrics.page++;
+      safeLoadMetrics();
+    });
+
+    /* Labels filters & paging */
+    function safeLoadLabels() {
+      loadLabels().catch(function (err) {
+        setErrorBanner("Failed to load labels: " + err.message);
+      });
+    }
+    byId("labels-search").addEventListener("input", function (ev) {
+      state.labels.q = ev.target.value;
+      state.labels.page = 1;
+      safeLoadLabels();
+    });
+    byId("labels-sort").addEventListener("change", function (ev) {
+      state.labels.sort = ev.target.value;
+      state.labels.page = 1;
+      safeLoadLabels();
+    });
+    byId("labels-prev").addEventListener("click", function () {
+      if (state.labels.page > 1) {
+        state.labels.page--;
+        safeLoadLabels();
+      }
+    });
+    byId("labels-next").addEventListener("click", function () {
+      state.labels.page++;
+      safeLoadLabels();
+    });
+
+    /* Drawers */
+    byId("btn-close-metric-drawer").addEventListener("click", closeMetricDrawer);
+    byId("metric-drawer-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("metric-drawer-backdrop")) {
+        closeMetricDrawer();
+      }
+    });
+    byId("btn-keep-selected-labels").addEventListener("click", actionKeepOnlySelectedLabels);
+
+    byId("btn-close-label-drawer").addEventListener("click", closeLabelDrawer);
+    byId("label-drawer-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("label-drawer-backdrop")) {
+        closeLabelDrawer();
+      }
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        closeMetricDrawer();
+        closeLabelDrawer();
+      }
+    });
+
+    /* Rules workbench forms */
+    byId("rule-kind").addEventListener("change", updateRuleFormFields);
+    updateRuleFormFields();
+
+    byId("btn-toggle-add-rule").addEventListener("click", function () {
+      byId("import-rules-panel").hidden = true;
+      var form = byId("add-rule-form");
+      form.hidden = !form.hidden;
+    });
+    byId("btn-cancel-add-rule").addEventListener("click", function () {
+      byId("add-rule-form").hidden = true;
+      renderValidationErrors([]);
+    });
+
+    byId("btn-validate-rule").addEventListener("click", function () {
+      var candidate = cloneRules();
+      candidate.rules.push(buildRuleFromForm());
+      dryRunValidate(candidate, "rule-dryrun-summary");
+    });
+
+    byId("add-rule-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      var candidate = cloneRules();
+      candidate.rules.push(buildRuleFromForm());
+      var ok = await saveRules(candidate, "Rule added");
+      if (ok) {
+        byId("add-rule-form").hidden = true;
+        byId("rule-dryrun-summary").textContent = "";
+      }
+    });
+
+    byId("btn-toggle-import-rules").addEventListener("click", function () {
+      byId("add-rule-form").hidden = true;
+      var panel = byId("import-rules-panel");
+      panel.hidden = !panel.hidden;
+    });
+    byId("btn-cancel-import").addEventListener("click", function () {
+      byId("import-rules-panel").hidden = true;
+      renderValidationErrors([]);
+    });
+
+    byId("import-rules-file").addEventListener("change", function (ev) {
+      var file = ev.target.files && ev.target.files[0];
+      if (!file) {
+        return;
+      }
+      var reader = new window.FileReader();
+      reader.onload = function () {
+        byId("import-rules-text").value = String(reader.result || "");
+      };
+      reader.readAsText(file);
+    });
+
+    byId("btn-validate-import").addEventListener("click", function () {
+      try {
+        var parsed = JSON.parse(byId("import-rules-text").value);
+        dryRunValidate(parsed, "import-dryrun-summary");
+      } catch (err) {
+        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+      }
+    });
+
+    byId("btn-apply-import").addEventListener("click", async function () {
+      try {
+        var parsed = JSON.parse(byId("import-rules-text").value);
+        var ok = await saveRules(parsed, "Imported rules applied");
+        if (ok) {
+          byId("import-rules-panel").hidden = true;
+          byId("import-dryrun-summary").textContent = "";
+        }
+      } catch (err) {
+        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+      }
+    });
+
+    byId("btn-clear-rules").addEventListener("click", function () {
+      saveRules({ schema_version: 1, rules: [] }, "All rules cleared");
+    });
+
+    /* Alloy output form */
+    byId("alloy-options-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      loadAlloyOutput();
+    });
+    byId("alloy-fleet-pipeline").addEventListener("change", loadAlloyOutput);
+    byId("btn-copy-alloy").addEventListener("click", async function () {
+      var text = byId("alloy-output").textContent || "";
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast("Copied Alloy configuration to clipboard");
+        } else {
+          showToast("Clipboard unavailable; use Download relabel.alloy");
+        }
+      } catch (err) {
+        showToast("Clipboard copy failed: " + err.message);
+      }
+    });
+  }
+
+  /* Bootstrap */
+  async function bootstrap() {
+    initTheme();
+    bindEvents();
+    try {
+      var me = await apiFetch("/api/v1/auth/me");
+      state.authEnabled = Boolean(me.auth_enabled);
+      state.scope = me.scope || "loopback";
+      state.sessionId = me.session_id || "default";
+      if (state.scope === "admin") {
+        byId("tab-sessions").hidden = false;
+      }
+    } catch (err) {
+      setErrorBanner("Failed to initialise session: " + err.message);
+      setPollStatus("error");
+    }
+
+    updateExportLinks();
+    var initialHash = window.location.hash.replace(/^#/, "");
+    switchTab(validTab(initialHash) ? initialHash : "overview", false);
+    await refreshAll();
+    startPolling();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+})();
