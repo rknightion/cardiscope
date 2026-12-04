@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("# HELP svc_requests_total Total \"HTTP\" requests\\nwith newline and \\\\ backslash\n# TYPE svc_requests_total counter\nsvc_requests_total{host=\"metrics.example.com\",instance=\"192.0.2.10:8080\",method=\"GET\"} 42 1700000000123\nsvc_requests_total{method=\"POST\",empty=\"\"} NaN\nsvc_gauge{env=\"staging\"} +Inf\nsvc_gauge{env=\"dev\"} -Inf")

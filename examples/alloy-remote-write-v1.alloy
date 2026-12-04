@@ -1,0 +1,33 @@
+// Example Grafana Alloy configuration sending Prometheus Remote-Write 1.0
+// streams to cardiscope for cardinality preview.
+
+prometheus.scrape "example_service" {
+	targets = [
+		{
+			__address__ = "198.51.100.20:9090",
+			job         = "checkout-api",
+			env         = "staging",
+		},
+		{
+			__address__ = "service.example.com:9090",
+			job         = "payments-api",
+			env         = "staging",
+		},
+	]
+
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.cardiscope_v1.receiver]
+}
+
+prometheus.remote_write "cardiscope_v1" {
+	endpoint {
+		url              = "http://127.0.0.1:8080/api/v1/write"
+		protobuf_message = "prometheus.WriteRequest"
+
+		// Uncomment when multi-session auth is enabled on cardiscope:
+		// basic_auth {
+		// 	username = sys.env("CARDISCOPE_SESSION_ID")
+		// 	password = sys.env("CARDISCOPE_INGEST_TOKEN")
+		// }
+	}
+}

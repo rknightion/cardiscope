@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("# TYPE \"http.server.duration\" gauge\n{\"http.server.duration\", \"k8s.pod/日本語\"=\"api-1\", env=\"prod\", path=\"/api\\\"v1\\\"\\nline\\\\end\"} 1.25 1700000001.5")

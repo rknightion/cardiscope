@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("# TYPE rpc_duration summary\n# HELP rpc_duration RPC latency\n# UNIT rpc_duration seconds\nrpc_duration_sum{service=\"auth\"} 12.5 1700000000.250 # {trace_id=\"abc123\"} 0.42 1700000000.250\nrpc_duration_count{service=\"auth\"} 3 1700000001\n# TYPE build_info info\nbuild_info{version=\"1.0\"} 1\n# EOF\n")

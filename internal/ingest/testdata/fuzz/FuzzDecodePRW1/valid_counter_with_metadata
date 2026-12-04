@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\n\\\n\x1e\n\b__name__\x12\x12svc_requests_total\n\v\n\x03env\x12\x04prod\n\x1b\n\binstance\x12\x0f192.0.2.10:8080\x12\x10\t\x00\x00\x00\x00\x00\x00\x1c@\x10\x80Е\xff\xbc1\x1a#\b\x01\x12\fsvc_requests\"\x0eTotal requests*\x011")

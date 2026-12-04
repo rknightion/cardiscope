@@ -66,6 +66,20 @@ test filter="":
 tools-check:
     cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...
 
+# Run load-budget tests and throughput benchmarks without the race detector
+[group('check')]
+[no-exit-message]
+bench-load:
+    go test -tags=loadbudget -v -run TestBudget100k -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2' -benchmem ./internal/rules ./internal/ingest
+
+# Run the three ingest fuzz targets sequentially (15s each)
+[group('check')]
+[no-exit-message]
+fuzz:
+    go test -run=^$ -fuzz=^FuzzDecodePRW2$ -fuzztime=15s ./internal/ingest
+    go test -run=^$ -fuzz=^FuzzDecodePRW1$ -fuzztime=15s ./internal/ingest
+    go test -run=^$ -fuzz=^FuzzParseExposition$ -fuzztime=15s ./internal/ingest
+
 # Fail if go.mod or go.sum need tidying
 [group('check')]
 [no-exit-message]
