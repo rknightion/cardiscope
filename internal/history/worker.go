@@ -94,8 +94,8 @@ func (m *Manager) runWorker() {
 		}
 
 		if job, ok := m.claimCoalesceRun(); ok {
-			m.notifyWorkers()
 			if m.coalesceSessionRun(job) {
+				m.notifyWorkers()
 				didWork = true
 				continue
 			}

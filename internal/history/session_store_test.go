@@ -1963,3 +1963,170 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 		t.Fatalf("okPool.GlobalUsed() after Release = %d, want 0", got)
 	}
 }
+
+func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	const uid = "sess-reopen-drain"
+	s1, err := mgr.OpenSession(uid)
+	if err != nil {
+		t.Fatalf("OpenSession #1: %v", err)
+	}
+
+	b1 := makeTestFloatBatch(uid, now, []pipeline.LabelPair{{Name: "__name__", Value: "old_metric"}}, []pipeline.FloatSample{{TimestampMs: nowMs - 10_000, Value: 1}})
+	s1.Record(context.Background(), pipeline.EvaluatedBatch{Input: b1}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+	if err := s1.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal #1: %v", err)
+	}
+
+	snap1, err := s1.Snapshot(nowMs-60_000, nowMs+60_000)
+	if err != nil {
+		t.Fatalf("Snapshot #1: %v", err)
+	}
+	s1.Close()
+
+	// While snap1 is pinned, reopening the same UID must fail cleanly without
+	// touching the draining directory or clobbering seg-1024.csg.
+	if sBad, err := mgr.OpenSession(uid); err == nil {
+		sBad.Close()
+		snap1.Release()
+		t.Fatalf("OpenSession(%s) succeeded while previous session still draining pinned snapshot, want error", uid)
+	}
+
+	// Old snapshot must remain readable cleanly.
+	names1, err := snap1.MetricNames(context.Background(), nil, nil, uid)
+	if err != nil || !slices.Equal(names1, []string{"old_metric"}) {
+		snap1.Release()
+		t.Fatalf("snap1 MetricNames = (%v, %v), want [old_metric]", names1, err)
+	}
+
+	// Releasing snap1 completes directory removal synchronously via dirRemoveOnce.
+	snap1.Release()
+
+	// Reopening the same UID now succeeds and operates completely cleanly.
+	s2, err := mgr.OpenSession(uid)
+	if err != nil {
+		t.Fatalf("OpenSession #2 after Release: %v", err)
+	}
+	defer s2.Close()
+
+	b2 := makeTestFloatBatch(uid, now, []pipeline.LabelPair{{Name: "__name__", Value: "new_metric"}}, []pipeline.FloatSample{{TimestampMs: nowMs, Value: 2}})
+	s2.Record(context.Background(), pipeline.EvaluatedBatch{Input: b2}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+	if err := s2.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal #2: %v", err)
+	}
+
+	snap2, err := s2.Snapshot(nowMs-60_000, nowMs+60_000)
+	if err != nil {
+		t.Fatalf("Snapshot #2: %v", err)
+	}
+	defer snap2.Release()
+
+	names2, err := snap2.MetricNames(context.Background(), nil, nil, uid)
+	if err != nil || !slices.Equal(names2, []string{"new_metric"}) {
+		t.Fatalf("snap2 MetricNames = (%v, %v), want [new_metric]", names2, err)
+	}
+}
+
+func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
+	const epochID int64 = 3000
+	epochStart := time.UnixMilli(epochID * config.HistoryCoalesceSpan.Milliseconds()).UTC()
+	var clockNs atomic.Int64
+	clockNs.Store(epochStart.Add(10 * time.Second).UnixNano())
+
+	obs := newRecordingHistoryObserver()
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = 2 * time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config:   cfg,
+		Observer: obs,
+		Now:      func() time.Time { return time.Unix(0, clockNs.Load()).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// Create 2 sessions (matching HistoryMaxConcurrentSeals = 2), each with
+	// 2 sealed L0 segments in the same epoch so both workers claim runs
+	// concurrently and any pre-attempt self-notify leaves queued wakeups behind.
+	sessions := make([]*SessionStore, config.HistoryMaxConcurrentSeals)
+	for sIdx := range sessions {
+		sess, err := mgr.OpenSession(fmt.Sprintf("sess-coalesce-nospin-%d", sIdx))
+		if err != nil {
+			t.Fatalf("OpenSession %d: %v", sIdx, err)
+		}
+		defer sess.Close()
+		sessions[sIdx] = sess
+
+		for i := range 2 {
+			cur := epochStart.Add(time.Duration(i+1) * 15 * time.Second)
+			clockNs.Store(cur.UnixNano())
+			b := makeTestFloatBatch(sess.uid, cur, []pipeline.LabelPair{{Name: "__name__", Value: "c_metric"}}, []pipeline.FloatSample{{TimestampMs: cur.UnixMilli(), Value: float64(i + 1)}})
+			sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+			if err := sess.ForceSeal(context.Background()); err != nil {
+				t.Fatalf("ForceSeal %d/%d: %v", sIdx, i, err)
+			}
+		}
+	}
+
+	// Inject an unclassified non-ENOSPC/non-EIO/non-corrupt error (os.ErrPermission)
+	// on L1 rename and advance clock past epoch close.
+	var renameAttempts atomic.Int64
+	origRename := renameCoalescedSegmentFn
+	renameCoalescedSegmentFn = func(*os.Root, string, string) error {
+		renameAttempts.Add(1)
+		return os.ErrPermission
+	}
+	defer func() { renameCoalescedSegmentFn = origRename }()
+
+	clockNs.Store(time.UnixMilli(epochCloseTimeMs(epochID) + 5_000).UnixNano())
+	mgr.notifyWorkers()
+	mgr.notifyWorkers()
+
+	// Wait 80ms; without the fix, self-notifying before coalesceSessionRun causes
+	// an unbounded tight retry loop across the 2 workers.
+	time.Sleep(80 * time.Millisecond)
+
+	got := renameAttempts.Load()
+	if got == 0 {
+		t.Fatalf("expected at least 1 coalesce attempt, got 0")
+	}
+	if got > 4 {
+		t.Fatalf("worker spun on unclassified coalesce failure: renameAttempts = %d, want <= 4", got)
+	}
+
+	// Verify all original L0 segments remain intact and un-coalescing.
+	for _, sess := range sessions {
+		sess.metaMu.RLock()
+		segCount := len(sess.sealedSegments)
+		anyCoalescing := false
+		for _, seg := range sess.sealedSegments {
+			if seg.coalescing {
+				anyCoalescing = true
+			}
+		}
+		sess.metaMu.RUnlock()
+		if segCount != 2 || anyCoalescing {
+			t.Fatalf("L0 segments after failed coalesce (%s): count=%d anyCoalescing=%v, want 2, false", sess.uid, segCount, anyCoalescing)
+		}
+	}
+}

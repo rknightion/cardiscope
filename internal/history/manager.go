@@ -48,6 +48,7 @@ var (
 	errLockContended      = errors.New("history scratch directory is locked by another process")
 	errInvalidSessionUID  = errors.New("history: invalid session uid")
 	errSessionAlreadyOpen = errors.New("history: session already open")
+	errSessionDraining    = errors.New("history: session still draining")
 	errManagerClosed      = errors.New("history: manager closed")
 
 	// Injectable hooks for deterministic unit tests of free-space clamping,
@@ -922,6 +923,16 @@ func (m *Manager) OpenSession(uid string) (*SessionStore, error) {
 		m.sessionsMu.Unlock()
 		return nil, errManagerClosed
 	}
+	for ds := range m.draining {
+		if ds == nil || !ds.isDraining() {
+			delete(m.draining, ds)
+			continue
+		}
+		if ds.uid == uid {
+			m.sessionsMu.Unlock()
+			return nil, errSessionDraining
+		}
+	}
 	if _, exists := m.sessions[uid]; exists {
 		m.sessionsMu.Unlock()
 		return nil, errSessionAlreadyOpen
@@ -972,10 +983,11 @@ func (m *Manager) OpenSession(uid string) (*SessionStore, error) {
 	}
 	sess.onZeroLive = func() {
 		if sess.closedAtomic.Load() && sess.liveRefs.Load() == 0 {
-			if sess.dirRemoved.CompareAndSwap(false, true) {
+			sess.dirRemoveOnce.Do(func() {
 				_ = root.Remove(dirRelPath)
-			}
-			sess.signalZeroLive()
+				sess.dirRemoved.Store(true)
+				sess.signalZeroLive()
+			})
 		}
 	}
 
@@ -1000,14 +1012,14 @@ func (m *Manager) unregisterSession(s *SessionStore) {
 	}
 	m.sessionsMu.Lock()
 	for ds := range m.draining {
-		if ds == nil || ds.liveRefs.Load() == 0 {
+		if ds == nil || !ds.isDraining() {
 			delete(m.draining, ds)
 		}
 	}
 	if cur, ok := m.sessions[s.uid]; ok && cur == s {
 		delete(m.sessions, s.uid)
 	}
-	if s.liveRefs.Load() > 0 {
+	if s.isDraining() {
 		m.draining[s] = struct{}{}
 	}
 	m.sessionsMu.Unlock()
@@ -1019,7 +1031,7 @@ func (m *Manager) pruneDrainingSessions() {
 	}
 	m.sessionsMu.Lock()
 	for ds := range m.draining {
-		if ds == nil || ds.liveRefs.Load() == 0 {
+		if ds == nil || !ds.isDraining() {
 			delete(m.draining, ds)
 		}
 	}
@@ -1157,7 +1169,7 @@ func (m *Manager) Close() error {
 	drainingSet := make(map[*SessionStore]struct{}, len(openSessions))
 	m.sessionsMu.Lock()
 	for sess := range m.draining {
-		if sess != nil && sess.liveRefs.Load() > 0 {
+		if sess != nil && sess.isDraining() {
 			drainingSet[sess] = struct{}{}
 		}
 	}
@@ -1165,7 +1177,7 @@ func (m *Manager) Close() error {
 	m.sessionsMu.Unlock()
 
 	for _, sess := range openSessions {
-		if sess != nil && sess.liveRefs.Load() > 0 {
+		if sess != nil && sess.isDraining() {
 			drainingSet[sess] = struct{}{}
 		}
 	}
@@ -1173,7 +1185,7 @@ func (m *Manager) Close() error {
 	if len(drainingSet) > 0 {
 		timer := time.NewTimer(closeDrainGraceTimeout)
 		for sess := range drainingSet {
-			if sess.liveRefs.Load() == 0 {
+			if !sess.isDraining() {
 				continue
 			}
 			select {
@@ -1183,7 +1195,7 @@ func (m *Manager) Close() error {
 					m.logger.Warn("history manager closing with pinned session snapshot references still active")
 				}
 			}
-			if sess.liveRefs.Load() > 0 {
+			if sess.isDraining() {
 				break
 			}
 		}

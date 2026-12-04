@@ -47,12 +47,13 @@ type SessionStore struct {
 	staggerInterval time.Duration
 	seriesQuota     *spoolSessionQuota
 
-	liveRefs     atomic.Int64
-	closedAtomic atomic.Bool
-	dirRemoved   atomic.Bool
-	zeroLiveOnce sync.Once
-	zeroLiveCh   chan struct{}
-	onZeroLive   func()
+	liveRefs      atomic.Int64
+	closedAtomic  atomic.Bool
+	dirRemoveOnce sync.Once
+	dirRemoved    atomic.Bool
+	zeroLiveOnce  sync.Once
+	zeroLiveCh    chan struct{}
+	onZeroLive    func()
 
 	metaMu                 sync.RWMutex
 	closed                 bool
@@ -80,6 +81,10 @@ func (s *SessionStore) signalZeroLive() {
 			close(s.zeroLiveCh)
 		}
 	})
+}
+
+func (s *SessionStore) isDraining() bool {
+	return s != nil && (s.liveRefs.Load() > 0 || !s.dirRemoved.Load())
 }
 
 func (s *SessionStore) sessionUID() string {
@@ -1026,12 +1031,16 @@ func (s *SessionStore) Close() {
 		s.mgr.seriesBudget.closeSession(s.seriesQuota)
 	}
 
-	// Release session-owned refs before unregistering/checking liveRefs so that
-	// if no external snapshots remain, liveRefs drops to 0 immediately.
+	// Release session-owned refs and remove the session directory immediately
+	// if no external snapshots remain before unregistering, so immediate
+	// OpenSession(uid) calls see a clean state while pinned sessions stay in
+	// Manager.draining until liveRefs == 0 && dirRemoved == true.
 	s.mgr.releaseFileRefs(toRelease...)
-	s.mgr.unregisterSession(s)
-
 	if s.liveRefs.Load() == 0 && s.onZeroLive != nil {
+		s.onZeroLive()
+	}
+	s.mgr.unregisterSession(s)
+	if s.liveRefs.Load() == 0 && !s.dirRemoved.Load() && s.onZeroLive != nil {
 		s.onZeroLive()
 	}
 }
