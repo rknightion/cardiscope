@@ -253,6 +253,11 @@
     if (!container) {
       return null;
     }
+    Array.from(activeHandles).forEach(function (existing) {
+      if (existing && existing.container === container) {
+        destroy(existing);
+      }
+    });
     container.replaceChildren();
 
     var hasData =
@@ -310,16 +315,21 @@
       }
       var ts = formatted.data[0][idx];
       var parts = [formatShortTime(ts, true)];
-      var maxShow = Math.min(formatted.series.length, 4);
-      for (var i = 0; i < maxShow; i++) {
-        if (handle.isolatedIndex !== null && handle.isolatedIndex !== i) {
-          continue;
+      if (handle.isolatedIndex !== null) {
+        var isoIdx = handle.isolatedIndex;
+        if (isoIdx >= 0 && isoIdx < formatted.series.length) {
+          var isoVal = formatted.data[isoIdx + 1][idx];
+          parts.push(formatted.series[isoIdx].label + ": " + formatChartValue(isoVal, unit));
         }
-        var v = formatted.data[i + 1][idx];
-        parts.push(formatted.series[i].label + ": " + formatChartValue(v, unit));
-      }
-      if (formatted.series.length > maxShow && handle.isolatedIndex === null) {
-        parts.push("+" + (formatted.series.length - maxShow) + " more");
+      } else {
+        var maxShow = Math.min(formatted.series.length, 4);
+        for (var i = 0; i < maxShow; i++) {
+          var v = formatted.data[i + 1][idx];
+          parts.push(formatted.series[i].label + ": " + formatChartValue(v, unit));
+        }
+        if (formatted.series.length > maxShow) {
+          parts.push("+" + (formatted.series.length - maxShow) + " more");
+        }
       }
       readoutEl.textContent = parts.join("  |  ");
       if (typeof opts.onHover === "function") {
@@ -378,11 +388,34 @@
       }
 
       var axisFont = "10.5px " + theme.mono;
-      var spanSec =
-        formatted.minTs !== null && formatted.maxTs !== null
-          ? formatted.maxTs - formatted.minTs
-          : 0;
-      var showSeconds = spanSec > 0 && spanSec <= 300;
+
+      function formatXTicks(ticks) {
+        if (!Array.isArray(ticks) || ticks.length === 0) {
+          return [];
+        }
+        var minGap = Infinity;
+        for (var ti = 1; ti < ticks.length; ti++) {
+          var diff = Math.abs(ticks[ti] - ticks[ti - 1]);
+          if (diff > 0 && diff < minGap) {
+            minGap = diff;
+          }
+        }
+        var useSeconds = minGap < 60;
+        if (!useSeconds) {
+          var prevLabel = null;
+          for (var tj = 0; tj < ticks.length; tj++) {
+            var lbl = formatShortTime(ticks[tj], false);
+            if (lbl && lbl === prevLabel) {
+              useSeconds = true;
+              break;
+            }
+            prevLabel = lbl;
+          }
+        }
+        return ticks.map(function (t) {
+          return formatShortTime(t, useSeconds);
+        });
+      }
 
       var uOpts = {
         width: width,
@@ -402,12 +435,11 @@
             scale: "x",
             stroke: theme.fgMuted,
             font: axisFont,
+            space: 64,
             grid: { show: true, stroke: theme.line, width: 1 },
             ticks: { show: true, stroke: theme.lineStrong, width: 1, size: 5 },
             values: function (_u, ticks) {
-              return ticks.map(function (t) {
-                return formatShortTime(t, showSeconds);
-              });
+              return formatXTicks(ticks);
             }
           },
           {

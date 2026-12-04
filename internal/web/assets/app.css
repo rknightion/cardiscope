@@ -567,7 +567,7 @@ a:hover {
   border-color: var(--t2o-ok);
 }
 
-/* Inline banners (States.dc.html style) */
+/* Inline banners */
 .banner {
   display: flex;
   gap: 12px;
@@ -1089,11 +1089,29 @@ tr.series-row-dimmed {
 }
 
 /* Metric Detail label top values expansion */
+.rule-keep-inline {
+  margin-left: 8px;
+}
+
+.label-values-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.label-values-summary-text {
+  font-family: var(--t2o-mono);
+  font-size: var(--t2o-fs-xs);
+  color: var(--t2o-fg-muted);
+  word-break: break-word;
+}
+
 .top-values-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 .top-value-row {
@@ -1320,7 +1338,7 @@ tr.series-row-dimmed {
   z-index: 80;
 }
 
-/* Login view (matches States.dc.html Log in card, zero uPlot/charts) */
+/* Login view (zero uPlot/charts) */
 .login-page-shell {
   min-height: 100vh;
   display: flex;

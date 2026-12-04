@@ -79,6 +79,9 @@
     toastTimer: null
   };
 
+  var metricChartSeq = 0;
+  var exploreQuerySeq = 0;
+
   function byId(id) {
     return document.getElementById(id);
   }
@@ -611,7 +614,13 @@
       name = "overview";
     }
     if (state.activeTab === "metric" && name !== "metric") {
+      metricChartSeq++;
       destroyMetricChart();
+    }
+    if (state.activeTab === "explore" && name !== "explore") {
+      exploreQuerySeq++;
+      destroyExploreChart();
+      stopExploreAutoRefresh();
     }
     state.activeTab = name;
     var navHighlight = name === "metric" ? "overview" : name;
@@ -630,6 +639,7 @@
     }
     if (name === "explore") {
       populateExploreExamples();
+      syncExploreAutoRefresh();
     }
     if (name !== "metric") {
       refreshActiveTab();
@@ -1016,6 +1026,11 @@
   function resetSessionContext(nextSessionId, nextIncarnation) {
     state.sessionEpoch++;
     rulesMutationSeq++;
+    metricChartSeq++;
+    exploreQuerySeq++;
+    destroyMetricChart();
+    destroyExploreChart();
+    stopExploreAutoRefresh();
     state.sessionId = nextSessionId || "";
     state.sessionIncarnation = nextIncarnation || "";
     state.ruleset = { schema_version: 1, rules: [] };
@@ -1028,10 +1043,12 @@
     state.openLabelDetail = null;
     state.metricDetail.metricId = null;
     state.metricDetail.data = null;
+    state.metricDetail.zoomed = false;
     state.metricDetail.seriesPage = 1;
     state.metricDetail.seriesItems = [];
     state.metricDetail.histogramItems = [];
     state.metricDetail.expandedLabels = Object.create(null);
+    state.explore.zoomed = false;
     state.amDraftAggs = Object.create(null);
     state.lastAMExpressibilityKey = "";
     state.metrics.page = 1;
@@ -1041,6 +1058,18 @@
     state.labels.total = 0;
     state.labels.items = [];
     needsPostEditRefresh = false;
+    var selectAll = byId("metrics-select-all");
+    if (selectAll) {
+      selectAll.checked = false;
+    }
+    var mReset = byId("btn-metric-reset-zoom");
+    if (mReset) {
+      mReset.disabled = true;
+    }
+    var eReset = byId("btn-explore-reset-zoom");
+    if (eReset) {
+      eReset.disabled = true;
+    }
     clearSessionViews();
     updateExportLinks();
     renderSessionSelector();
@@ -1120,7 +1149,9 @@
     }
     var statSeriesSub = byId("stat-series-sub");
     if (statSeriesSub) {
-      statSeriesSub.textContent = formatInt(ingest.metric_count) + " metrics before rules";
+      statSeriesSub.textContent =
+        formatInt(ingest.metric_count) +
+        (ingest.metric_count === 1 ? " metric before rules" : " metrics before rules");
     }
     var statAfter = byId("stat-series-after");
     if (statAfter) {
@@ -1367,6 +1398,10 @@
     });
     if (selected.length === 0) {
       bar.hidden = true;
+      var selectAll = byId("metrics-select-all");
+      if (selectAll) {
+        selectAll.checked = false;
+      }
       return;
     }
     countEl.textContent =
@@ -1400,7 +1435,7 @@
 
     var countLbl = byId("metrics-count-label");
     if (countLbl) {
-      countLbl.textContent = formatInt(resp.total) + " metrics";
+      countLbl.textContent = formatInt(resp.total) + (resp.total === 1 ? " metric" : " metrics");
     }
     renderSeriesShareBar(state.metrics.items, totalCaptured);
 
@@ -1409,7 +1444,7 @@
     if (state.metrics.items.length === 0) {
       var emptyRow = el("tr");
       var td = el("td", "meta", "No metrics match the current filter.");
-      td.setAttribute("colspan", "9");
+      td.setAttribute("colspan", "8");
       emptyRow.append(td);
       tbody.append(emptyRow);
     } else {
@@ -1506,23 +1541,32 @@
         if (affText) {
           rulesTd.append(el("span", "rule-ref-text", affText));
         }
+        var hasDropRule =
+          outcome === "dropped" ||
+          (Array.isArray(m.affecting_rules) &&
+            m.affecting_rules.some(function (ar) {
+              return ar && ar.kind === "drop_metric";
+            })) ||
+          ((state.ruleset && state.ruleset.rules) || []).some(function (r) {
+            return (
+              r &&
+              r.enabled &&
+              r.kind === "drop_metric" &&
+              r.match_type === "exact" &&
+              r.metric === m.name
+            );
+          });
+        if (hasDropRule) {
+          var keepBtn = el("button", "btn btn-sm rule-keep-inline", "Keep");
+          keepBtn.type = "button";
+          keepBtn.addEventListener("click", function (ev) {
+            stopEv(ev);
+            actionKeepMetric(m.name);
+          });
+          rulesTd.append(keepBtn);
+        }
 
-        var actTd = el("td", "actions-cell");
-        var dropBtn = el("button", "btn btn-sm", "Drop");
-        dropBtn.type = "button";
-        dropBtn.addEventListener("click", function (ev) {
-          stopEv(ev);
-          actionDropMetric(m.name);
-        });
-        var keepBtn = el("button", "btn btn-sm", "Keep");
-        keepBtn.type = "button";
-        keepBtn.addEventListener("click", function (ev) {
-          stopEv(ev);
-          actionKeepMetric(m.name);
-        });
-        actTd.append(dropBtn, keepBtn);
-
-        tr.append(checkTd, nameTd, typeTd, seriesTd, shareTd, dpmTd, afterTd, rulesTd, actTd);
+        tr.append(checkTd, nameTd, typeTd, seriesTd, shareTd, dpmTd, afterTd, rulesTd);
         tbody.append(tr);
       });
     }
@@ -1782,6 +1826,7 @@
     if (!detail || !state.sessionId) {
       return;
     }
+    var seq = ++metricChartSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     var reqMetricId = state.metricDetail.metricId;
@@ -1830,7 +1875,12 @@
         step: step,
         rule_mode: state.metricDetail.ruleMode
       });
-      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+      if (
+        !isCurrentSession(reqEpoch, reqSession) ||
+        state.metricDetail.metricId !== reqMetricId ||
+        seq !== metricChartSeq ||
+        state.activeTab !== "metric"
+      ) {
         return;
       }
       var result = (resp && resp.data && resp.data.result) || [];
@@ -1843,7 +1893,12 @@
           step: step,
           rule_mode: state.metricDetail.ruleMode
         });
-        if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+        if (
+          !isCurrentSession(reqEpoch, reqSession) ||
+          state.metricDetail.metricId !== reqMetricId ||
+          seq !== metricChartSeq ||
+          state.activeTab !== "metric"
+        ) {
           return;
         }
         var fbRes = (fbResp && fbResp.data && fbResp.data.result) || [];
@@ -1875,6 +1930,7 @@
 
       if (window.CardiscopeCharts && result.length > 0) {
         var formatted = window.CardiscopeCharts.formatPromMatrixToUPlot(result);
+        destroyMetricChart();
         var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
           height: 240,
           onZoom: function () {
@@ -1887,13 +1943,19 @@
         state.metricDetail.chartHandle = handle;
         renderStatsTable("metric-chart-stats-tbody", "metric-chart-stats-wrap", formatted, handle);
       } else {
+        destroyMetricChart();
         container.replaceChildren(
           el("div", "chart-empty-note", "No time-series points available in this window.")
         );
         byId("metric-chart-stats-wrap").hidden = true;
       }
     } catch (err) {
-      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+      if (
+        !isCurrentSession(reqEpoch, reqSession) ||
+        state.metricDetail.metricId !== reqMetricId ||
+        seq !== metricChartSeq ||
+        state.activeTab !== "metric"
+      ) {
         return;
       }
       warnText.textContent = "Chart query failed: " + err.message;
@@ -2001,7 +2063,10 @@
           var latestText = "-";
           if (it.latest_histogram) {
             latestText =
-              "count=" + it.latest_histogram.count + " sum=" + it.latest_histogram.sum;
+              "count=" +
+              formatBucketBound(it.latest_histogram.count) +
+              " sum=" +
+              formatBucketBound(it.latest_histogram.sum);
           } else if (it.latest_value !== null && it.latest_value !== undefined) {
             latestText = String(it.latest_value);
           }
@@ -2110,7 +2175,7 @@
       el("th", "col-check", "Keep"),
       el("th", "", "Label"),
       el("th", "col-num", "Distinct"),
-      el("th", "", "Top values"),
+      el("th", "", "Most common values"),
       el("th", "col-num", "Action")
     );
     thead.append(htr);
@@ -2131,43 +2196,73 @@
       var distTd = el("td", "col-num", formatInt(ls.distinct_values));
 
       var valsTd = el("td");
+      var topVals = ls.top_values || [];
+      var expanded = Boolean(state.metricDetail.expandedLabels[ls.name]);
       var isOneToOne =
         m.active_series >= 20 &&
         ls.distinct_values >= m.active_series &&
-        !state.metricDetail.expandedLabels[ls.name];
+        !expanded;
 
       if (isOneToOne) {
-        valsTd.append(
-          statusBadge("warn", "\u25C6", "WARN"),
-          " One series per value. Samples hidden \u00b7 "
-        );
-        var showBtn = el("button", "btn btn-sm btn-ghost", "show 20");
-        showBtn.type = "button";
-        showBtn.addEventListener("click", function () {
+        var warnSummary = el("div", "label-values-summary");
+        var warnLeft = el("span", "");
+        warnLeft.append(statusBadge("warn", "\u25C6", "WARN"), " One series per value. Samples hidden");
+        var showOneBtn = el("button", "btn btn-sm btn-ghost", "Show 20");
+        showOneBtn.type = "button";
+        showOneBtn.setAttribute("data-expand-label", ls.name);
+        showOneBtn.setAttribute("aria-expanded", "false");
+        showOneBtn.addEventListener("click", function () {
           state.metricDetail.expandedLabels[ls.name] = true;
           renderMetricDetailLabels(detail);
         });
-        valsTd.append(showBtn);
+        warnSummary.append(warnLeft, showOneBtn);
+        valsTd.append(warnSummary);
+      } else if (topVals.length === 0) {
+        valsTd.append(el("span", "meta", "-"));
       } else {
-        var topList = el("div", "top-values-list");
-        (ls.top_values || []).forEach(function (tv) {
-          var vRow = el("div", "top-value-row");
-          var vLeft = el(
-            "span",
-            "",
-            (tv.value === "" ? '"" (empty)' : tv.value) + " (" + formatInt(tv.series_count) + ")"
-          );
-          var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
-          dropValBtn.type = "button";
-          dropValBtn.addEventListener("click", function () {
-            actionDropSeriesValue(ls.name, tv.value);
-          });
-          vRow.append(vLeft, dropValBtn);
-          topList.append(vRow);
+        var previewParts = topVals.slice(0, 3).map(function (tv) {
+          return tv.value === "" ? '"" (empty)' : tv.value;
         });
-        if (topList.children.length === 0) {
-          valsTd.append(el("span", "meta", "-"));
-        } else {
+        var extraCount = Math.max(0, Number(ls.distinct_values || topVals.length) - previewParts.length);
+        var summaryStr =
+          "Most common values: " +
+          previewParts.join(" \u00b7 ") +
+          (extraCount > 0 ? " \u00b7 +" + formatInt(extraCount) : "");
+
+        var summaryRow = el("div", "label-values-summary");
+        summaryRow.append(el("span", "label-values-summary-text", summaryStr));
+        var toggleBtn = el("button", "btn btn-sm btn-ghost", expanded ? "Hide values" : "Show values");
+        toggleBtn.type = "button";
+        toggleBtn.setAttribute("data-expand-label", ls.name);
+        toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        toggleBtn.addEventListener("click", function () {
+          if (state.metricDetail.expandedLabels[ls.name]) {
+            delete state.metricDetail.expandedLabels[ls.name];
+          } else {
+            state.metricDetail.expandedLabels[ls.name] = true;
+          }
+          renderMetricDetailLabels(detail);
+        });
+        summaryRow.append(toggleBtn);
+        valsTd.append(summaryRow);
+
+        if (expanded) {
+          var topList = el("div", "top-values-list");
+          topVals.forEach(function (tv) {
+            var vRow = el("div", "top-value-row");
+            var vLeft = el(
+              "span",
+              "",
+              (tv.value === "" ? '"" (empty)' : tv.value) + " (" + formatInt(tv.series_count) + ")"
+            );
+            var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
+            dropValBtn.type = "button";
+            dropValBtn.addEventListener("click", function () {
+              actionDropSeriesValue(ls.name, tv.value);
+            });
+            vRow.append(vLeft, dropValBtn);
+            topList.append(vRow);
+          });
           valsTd.append(topList);
         }
       }
@@ -2345,6 +2440,7 @@
     if (!state.sessionId) {
       return;
     }
+    var seq = ++exploreQuerySeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     var queryStr = (byId("explore-query-input").value || "").trim();
@@ -2389,7 +2485,7 @@
         step: step,
         rule_mode: state.explore.ruleMode
       });
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== exploreQuerySeq || state.activeTab !== "explore") {
         return;
       }
       var durMs = Date.now() - t0;
@@ -2414,6 +2510,7 @@
         var stepsCount = formatted.data[0] ? formatted.data[0].length : 0;
         metaEl.textContent =
           stepsCount + " steps \u00b7 " + durMs + " ms \u00b7 drag to zoom";
+        destroyExploreChart();
         var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
           height: 300,
           onZoom: function () {
@@ -2425,6 +2522,7 @@
         state.explore.chartHandle = handle;
         renderStatsTable("explore-stats-tbody", "explore-stats-wrap", formatted, handle);
       } else if (histSeries.length > 0) {
+        destroyExploreChart();
         container.replaceChildren(
           el("div", "chart-empty-note", "Raw native histogram matrix returned; latest buckets shown below.")
         );
@@ -2456,9 +2554,10 @@
           time: nowSec,
           rule_mode: state.explore.ruleMode
         });
-        if (!isCurrentSession(reqEpoch, reqSession)) {
+        if (!isCurrentSession(reqEpoch, reqSession) || seq !== exploreQuerySeq || state.activeTab !== "explore") {
           return;
         }
+        destroyExploreChart();
         var instData = inst && inst.data;
         instantBody.replaceChildren();
         if (instData && instData.resultType === "scalar" && Array.isArray(instData.result)) {
@@ -2484,9 +2583,9 @@
       }
 
       // Load matching exemplars cleanly (best effort, never fails main chart)
-      loadExploreExemplars(queryStr, startSec, nowSec, reqEpoch, reqSession);
+      loadExploreExemplars(queryStr, startSec, nowSec, reqEpoch, reqSession, seq);
     } catch (err) {
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== exploreQuerySeq || state.activeTab !== "explore") {
         return;
       }
       errText.textContent = err.message || "Query execution failed";
@@ -2496,7 +2595,7 @@
     }
   }
 
-  async function loadExploreExemplars(queryStr, startSec, endSec, reqEpoch, reqSession) {
+  async function loadExploreExemplars(queryStr, startSec, endSec, reqEpoch, reqSession, seq) {
     var tbody = byId("explore-exemplars-tbody");
     if (!tbody) {
       return;
@@ -2508,7 +2607,7 @@
         end: endSec,
         rule_mode: state.explore.ruleMode
       });
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== exploreQuerySeq || state.activeTab !== "explore") {
         return;
       }
       var list = (resp && resp.data) || [];
@@ -2538,7 +2637,7 @@
         tbody.append(emptyTr);
       }
     } catch (_err) {
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== exploreQuerySeq || state.activeTab !== "explore") {
         return;
       }
       tbody.replaceChildren();
@@ -2563,7 +2662,10 @@
     if (countLbl) {
       var mCount = state.summary ? state.summary.ingest.metric_count : 0;
       countLbl.textContent =
-        formatInt(resp.total) + " labels across " + formatInt(mCount) + " metrics";
+        formatInt(resp.total) +
+        (resp.total === 1 ? " label across " : " labels across ") +
+        formatInt(mCount) +
+        (mCount === 1 ? " metric" : " metrics");
     }
 
     var tbody = byId("labels-tbody");
@@ -2571,7 +2673,7 @@
     if (state.labels.items.length === 0) {
       var tr = el("tr");
       var td = el("td", "meta", "No labels observed yet.");
-      td.setAttribute("colspan", "5");
+      td.setAttribute("colspan", "4");
       tr.append(td);
       tbody.append(tr);
     } else {
@@ -2585,12 +2687,13 @@
 
       state.labels.items.forEach(function (lr) {
         var row = el("tr", "row-clickable");
+        row.setAttribute("data-label-id", String(lr.label_id));
         if (state.selectedLabelId === lr.label_id) {
           row.classList.add("row-selected");
         }
         row.addEventListener("click", function (ev) {
           var t = ev && ev.target;
-          if (t && t.tagName === "BUTTON") {
+          if (t && (t.tagName === "BUTTON" || t.tagName === "A")) {
             return;
           }
           openLabelDetail(lr.label_id);
@@ -2601,6 +2704,7 @@
         link.setAttribute("href", "#labels");
         link.addEventListener("click", function (ev) {
           ev.preventDefault();
+          stopEv(ev);
           openLabelDetail(lr.label_id);
         });
         nameTd.append(link);
@@ -2620,16 +2724,7 @@
           noteTd.append(statusBadge("warn", "\u25C6", "WARN"), " one series per value");
         }
 
-        var actTd = el("td", "actions-cell");
-        var dropBtn = el("button", "btn btn-sm btn-danger", "Drop globally");
-        dropBtn.type = "button";
-        dropBtn.addEventListener("click", function (ev) {
-          stopEv(ev);
-          actionDropLabelGlobally(lr.name);
-        });
-        actTd.append(dropBtn);
-
-        row.append(nameTd, distTd, metricsTd, noteTd, actTd);
+        row.append(nameTd, distTd, metricsTd, noteTd);
         tbody.append(row);
       });
 
@@ -2651,6 +2746,16 @@
       return;
     }
     state.selectedLabelId = labelId;
+    var tbody = byId("labels-tbody");
+    if (tbody) {
+      tbody.querySelectorAll("tr").forEach(function (tr) {
+        if (tr.getAttribute("data-label-id") === String(labelId)) {
+          tr.classList.add("row-selected");
+        } else {
+          tr.classList.remove("row-selected");
+        }
+      });
+    }
     try {
       var detail = await apiFetch(sessionBase() + "/labels/" + labelId + "?top_k=20");
       if (!isCurrentSession(reqEpoch, reqSession)) {
@@ -2675,11 +2780,16 @@
     }
 
     titleEl.textContent = detail.label.name;
+    var valWord = detail.label.distinct_values === 1 ? " value across " : " values across ";
+    var metricTail =
+      detail.label.metric_count === 1
+        ? " metric. Dropping it everywhere affects the metric below."
+        : " metrics. Dropping it everywhere affects every metric below.";
     metaEl.textContent =
       formatInt(detail.label.distinct_values) +
-      " values across " +
+      valWord +
       formatInt(detail.label.metric_count) +
-      " metrics. Dropping it everywhere affects every metric below.";
+      metricTail;
     if (dropBtn) {
       dropBtn.hidden = false;
     }
@@ -3182,6 +3292,10 @@
         toast: "Added " + added + " drop_metric rule(s)",
         onSuccess: function () {
           state.selectedMetrics = Object.create(null);
+          var selectAll = byId("metrics-select-all");
+          if (selectAll) {
+            selectAll.checked = false;
+          }
           updateSelectionBar();
         }
       };
@@ -3204,6 +3318,10 @@
         toast: "Added keep_metrics allowlist for " + names.length + " metric(s)",
         onSuccess: function () {
           state.selectedMetrics = Object.create(null);
+          var selectAll = byId("metrics-select-all");
+          if (selectAll) {
+            selectAll.checked = false;
+          }
           updateSelectionBar();
         }
       };
@@ -3431,6 +3549,23 @@
         matchSelect.value = "exact";
       }
     }
+  }
+
+  function mergeEditedRule(existing, draft) {
+    if (!existing || !draft) {
+      return draft;
+    }
+    if (typeof existing.enabled === "boolean") {
+      draft.enabled = existing.enabled;
+    }
+    if (
+      draft.kind === "drop_metric_label" &&
+      Array.isArray(existing.aggregations) &&
+      existing.aggregations.length > 0
+    ) {
+      draft.aggregations = existing.aggregations.slice();
+    }
+    return draft;
   }
 
   function buildRuleFromForm() {
@@ -4494,7 +4629,7 @@
       if (state.editingRuleId) {
         var idx = findRuleIndex(candidate.rules, state.editingRuleId, -1);
         if (idx >= 0) {
-          candidate.rules[idx] = draft;
+          candidate.rules[idx] = mergeEditedRule(candidate.rules[idx], draft);
         }
       } else {
         candidate.rules.push(draft);
@@ -4510,7 +4645,7 @@
         if (editId) {
           var idx = findRuleIndex(next.rules, editId, -1);
           if (idx >= 0) {
-            next.rules[idx] = newRule;
+            next.rules[idx] = mergeEditedRule(next.rules[idx], newRule);
             return { ruleset: next, toast: "Rule updated" };
           }
         }
