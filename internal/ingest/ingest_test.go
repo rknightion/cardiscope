@@ -2187,3 +2187,263 @@ func TestM9InvalidSeriesRollbackRestoresBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestM9NestedSliceSpareCapacityEnforcesBudget(t *testing.T) {
+	t.Run("SeriesRecord.Labels spare capacity enforced for PRW 2.0 and PRW 1.0 regardless of RetainSamples", func(t *testing.T) {
+		// 9 labels (__name__ + k0..k7) appended one by one grow Labels cap to 16
+		// (7 spare LabelPair slots = 224 B). Without spare cap: ~410-441 B; with spare: ~634-665 B.
+		syms := []string{"", "__name__", "m", "v"}
+		var labelRefs []uint32
+		labelRefs = append(labelRefs, 1, 2)
+		prw1Labels := []pipeline.LabelPair{{Name: "__name__", Value: "m"}}
+		for i := range 8 {
+			k := fmt.Sprintf("k%d", i)
+			syms = append(syms, k)
+			labelRefs = append(labelRefs, uint32(4+i), 3)
+			prw1Labels = append(prw1Labels, pipeline.LabelPair{Name: k, Value: "v"})
+		}
+
+		prw2Raw := encodePRW2Request(syms, []testPRW2Series{{
+			labelRefs: labelRefs,
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+		}}, false)
+		prw1Raw := encodePRW1Request([]testPRW1Series{{
+			labels:  prw1Labels,
+			samples: []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+		}}, nil)
+
+		for _, retain := range []bool{false, true} {
+			if _, err := DecodePRW2WithOptions(prw2Raw, PRW2ModeNone, DecodeOptions{
+				RetainSamples: retain,
+				MaxBatchBytes: 500,
+			}); !errors.Is(err, ErrBatchTooLarge) {
+				t.Fatalf("PRW2 retain=%v Labels spare cap MaxBatchBytes=500 err = %v, want ErrBatchTooLarge", retain, err)
+			}
+			res2 := int64(len(prw2Raw))
+			if _, err := DecodePRW2WithOptions(prw2Raw, PRW2ModeNone, DecodeOptions{
+				RetainSamples: retain,
+				ReserveExtra: func(delta int64) error {
+					if res2+delta > 500 {
+						return limit.ErrPoolExhausted
+					}
+					res2 += delta
+					return nil
+				},
+			}); !errors.Is(err, limit.ErrPoolExhausted) {
+				t.Fatalf("PRW2 retain=%v Labels spare cap ReserveExtra err = %v, want limit.ErrPoolExhausted", retain, err)
+			}
+
+			if _, err := DecodePRW1WithOptions(prw1Raw, DecodeOptions{
+				RetainSamples: retain,
+				MaxBatchBytes: 500,
+			}); !errors.Is(err, ErrBatchTooLarge) {
+				t.Fatalf("PRW1 retain=%v Labels spare cap MaxBatchBytes=500 err = %v, want ErrBatchTooLarge", retain, err)
+			}
+			res1 := int64(len(prw1Raw))
+			if _, err := DecodePRW1WithOptions(prw1Raw, DecodeOptions{
+				RetainSamples: retain,
+				ReserveExtra: func(delta int64) error {
+					if res1+delta > 500 {
+						return limit.ErrPoolExhausted
+					}
+					res1 += delta
+					return nil
+				},
+			}); !errors.Is(err, limit.ErrPoolExhausted) {
+				t.Fatalf("PRW1 retain=%v Labels spare cap ReserveExtra err = %v, want limit.ErrPoolExhausted", retain, err)
+			}
+		}
+	})
+
+	wrapPRW2Hist := func(hb []byte) []byte {
+		var refs []byte
+		refs = protowire.AppendVarint(refs, 1)
+		refs = protowire.AppendVarint(refs, 2)
+		var tsb []byte
+		tsb = protowire.AppendTag(tsb, 1, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, refs)
+		tsb = protowire.AppendTag(tsb, 3, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, hb)
+		var raw []byte
+		for _, sym := range []string{"", "__name__", "m"} {
+			raw = protowire.AppendTag(raw, 4, protowire.BytesType)
+			raw = protowire.AppendString(raw, sym)
+		}
+		raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+		return protowire.AppendBytes(raw, tsb)
+	}
+
+	wrapPRW1Hist := func(hb []byte) []byte {
+		var lb []byte
+		lb = protowire.AppendTag(lb, 1, protowire.BytesType)
+		lb = protowire.AppendString(lb, "__name__")
+		lb = protowire.AppendTag(lb, 2, protowire.BytesType)
+		lb = protowire.AppendString(lb, "m")
+		var tsb []byte
+		tsb = protowire.AppendTag(tsb, 1, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, lb)
+		tsb = protowire.AppendTag(tsb, 4, protowire.BytesType)
+		tsb = protowire.AppendBytes(tsb, hb)
+		var raw []byte
+		raw = protowire.AppendTag(raw, 1, protowire.BytesType)
+		return protowire.AppendBytes(raw, tsb)
+	}
+
+	appendSpan := func(dst []byte, fieldNum protowire.Number, offset int32, length uint32) []byte {
+		var sb []byte
+		sb = protowire.AppendTag(sb, 1, protowire.VarintType)
+		sb = protowire.AppendVarint(sb, protowire.EncodeZigZag(int64(offset)))
+		sb = protowire.AppendTag(sb, 2, protowire.VarintType)
+		sb = protowire.AppendVarint(sb, uint64(length))
+		dst = protowire.AppendTag(dst, fieldNum, protowire.BytesType)
+		return protowire.AppendBytes(dst, sb)
+	}
+
+	// Build exponential int & float histograms: 5 pos spans + 5 neg spans (each cap 8 => 6*8=48 B spare)
+	// and 9 pos buckets + 9 neg buckets (each cap 16 => 14*16=224 B spare) => 272 B nested spare.
+	// Base ~665 B, total with nested spare ~937 B => cap 750 B separates base from spare!
+	buildExpHist := func(isFloat bool) []byte {
+		var hb []byte
+		if isFloat {
+			hb = protowire.AppendTag(hb, 2, protowire.Fixed64Type)
+			hb = protowire.AppendFixed64(hb, math.Float64bits(18))
+		} else {
+			hb = protowire.AppendTag(hb, 1, protowire.VarintType)
+			hb = protowire.AppendVarint(hb, 18)
+		}
+		hb = protowire.AppendTag(hb, 3, protowire.Fixed64Type)
+		hb = protowire.AppendFixed64(hb, math.Float64bits(9.0))
+		// 5 spans totaling 9 buckets: lengths [2, 2, 2, 2, 1].
+		lengths := []uint32{2, 2, 2, 2, 1}
+		for i, l := range lengths {
+			off := int32(1)
+			if i == 0 {
+				off = 0
+			}
+			hb = appendSpan(hb, 8, off, l)  // negative_spans
+			hb = appendSpan(hb, 11, off, l) // positive_spans
+		}
+		if isFloat {
+			for range 9 {
+				hb = protowire.AppendTag(hb, 10, protowire.Fixed64Type) // unpacked negative_counts
+				hb = protowire.AppendFixed64(hb, math.Float64bits(1))
+				hb = protowire.AppendTag(hb, 13, protowire.Fixed64Type) // unpacked positive_counts
+				hb = protowire.AppendFixed64(hb, math.Float64bits(1))
+			}
+		} else {
+			for i := range 9 {
+				delta := int64(0)
+				if i == 0 {
+					delta = 1
+				}
+				hb = protowire.AppendTag(hb, 9, protowire.VarintType) // negative_deltas
+				hb = protowire.AppendVarint(hb, protowire.EncodeZigZag(delta))
+				hb = protowire.AppendTag(hb, 12, protowire.VarintType) // positive_deltas
+				hb = protowire.AppendVarint(hb, protowire.EncodeZigZag(delta))
+			}
+		}
+		hb = protowire.AppendTag(hb, 15, protowire.VarintType)
+		return appendSignedVarint(hb, 1000)
+	}
+
+	// Build custom-bucket (-53) int & float histograms: 5 pos spans (cap 8 => 24 B spare),
+	// 9 pos buckets (cap 16 => 112 B spare), 9 unpacked CustomValues (cap 16 => 56 B spare)
+	// => 192 B nested spare. Base ~553 B, total ~745 B => cap 620 B separates base from spare!
+	buildCustomHist := func(isFloat bool) []byte {
+		var hb []byte
+		if isFloat {
+			hb = protowire.AppendTag(hb, 2, protowire.Fixed64Type)
+			hb = protowire.AppendFixed64(hb, math.Float64bits(9))
+		} else {
+			hb = protowire.AppendTag(hb, 1, protowire.VarintType)
+			hb = protowire.AppendVarint(hb, 9)
+		}
+		hb = protowire.AppendTag(hb, 3, protowire.Fixed64Type)
+		hb = protowire.AppendFixed64(hb, math.Float64bits(4.5))
+		hb = protowire.AppendTag(hb, 4, protowire.VarintType)
+		hb = protowire.AppendVarint(hb, protowire.EncodeZigZag(-53))
+		lengths := []uint32{2, 2, 2, 2, 1}
+		for _, l := range lengths {
+			hb = appendSpan(hb, 11, 0, l)
+		}
+		if isFloat {
+			for range 9 {
+				hb = protowire.AppendTag(hb, 13, protowire.Fixed64Type)
+				hb = protowire.AppendFixed64(hb, math.Float64bits(1))
+			}
+		} else {
+			for i := range 9 {
+				delta := int64(0)
+				if i == 0 {
+					delta = 1
+				}
+				hb = protowire.AppendTag(hb, 12, protowire.VarintType)
+				hb = protowire.AppendVarint(hb, protowire.EncodeZigZag(delta))
+			}
+		}
+		for i := range 9 {
+			hb = protowire.AppendTag(hb, 16, protowire.Fixed64Type) // unpacked custom_values
+			hb = protowire.AppendFixed64(hb, math.Float64bits(float64(i+1)*0.1))
+		}
+		hb = protowire.AppendTag(hb, 15, protowire.VarintType)
+		return appendSignedVarint(hb, 1000)
+	}
+
+	cases := []struct {
+		name  string
+		hb    []byte
+		limit int64
+	}{
+		{"exponential int histogram", buildExpHist(false), 750},
+		{"exponential float histogram", buildExpHist(true), 750},
+		{"custom-bucket int histogram", buildCustomHist(false), 620},
+		{"custom-bucket float histogram", buildCustomHist(true), 620},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw2 := wrapPRW2Hist(tc.hb)
+			raw1 := wrapPRW1Hist(tc.hb)
+
+			if _, err := DecodePRW2WithOptions(raw2, PRW2ModeNone, DecodeOptions{
+				RetainSamples: true,
+				MaxBatchBytes: tc.limit,
+			}); !errors.Is(err, ErrBatchTooLarge) {
+				t.Fatalf("PRW2 %s MaxBatchBytes=%d err = %v, want ErrBatchTooLarge", tc.name, tc.limit, err)
+			}
+			res2 := int64(len(raw2))
+			if _, err := DecodePRW2WithOptions(raw2, PRW2ModeNone, DecodeOptions{
+				RetainSamples: true,
+				ReserveExtra: func(delta int64) error {
+					if res2+delta > tc.limit {
+						return limit.ErrPoolExhausted
+					}
+					res2 += delta
+					return nil
+				},
+			}); !errors.Is(err, limit.ErrPoolExhausted) {
+				t.Fatalf("PRW2 %s ReserveExtra cap=%d err = %v, want limit.ErrPoolExhausted", tc.name, tc.limit, err)
+			}
+
+			if _, err := DecodePRW1WithOptions(raw1, DecodeOptions{
+				RetainSamples: true,
+				MaxBatchBytes: tc.limit,
+			}); !errors.Is(err, ErrBatchTooLarge) {
+				t.Fatalf("PRW1 %s MaxBatchBytes=%d err = %v, want ErrBatchTooLarge", tc.name, tc.limit, err)
+			}
+			res1 := int64(len(raw1))
+			if _, err := DecodePRW1WithOptions(raw1, DecodeOptions{
+				RetainSamples: true,
+				ReserveExtra: func(delta int64) error {
+					if res1+delta > tc.limit {
+						return limit.ErrPoolExhausted
+					}
+					res1 += delta
+					return nil
+				},
+			}); !errors.Is(err, limit.ErrPoolExhausted) {
+				t.Fatalf("PRW1 %s ReserveExtra cap=%d err = %v, want limit.ErrPoolExhausted", tc.name, tc.limit, err)
+			}
+		})
+	}
+}

@@ -126,10 +126,71 @@ func rollbackBatchPayloads(batch *pipeline.Batch, snapSamples, snapHistograms, s
 	}
 }
 
+func spareSliceBytes(length, capacity int, elemBytes int64) int64 {
+	if capacity <= length || elemBytes <= 0 {
+		return 0
+	}
+	return int64(capacity-length) * elemBytes
+}
+
+func finalizeIntHistogramSlices(h *histogram.Histogram) int64 {
+	if len(h.PositiveSpans) == 0 {
+		h.PositiveSpans = nil
+	}
+	if len(h.NegativeSpans) == 0 {
+		h.NegativeSpans = nil
+	}
+	if len(h.PositiveBuckets) == 0 {
+		h.PositiveBuckets = nil
+	}
+	if len(h.NegativeBuckets) == 0 {
+		h.NegativeBuckets = nil
+	}
+	if len(h.CustomValues) == 0 {
+		h.CustomValues = nil
+	}
+	var unused int64
+	unused += spareSliceBytes(len(h.PositiveSpans), cap(h.PositiveSpans), estBytesPerHistogramSpan)
+	unused += spareSliceBytes(len(h.NegativeSpans), cap(h.NegativeSpans), estBytesPerHistogramSpan)
+	unused += spareSliceBytes(len(h.PositiveBuckets), cap(h.PositiveBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(h.NegativeBuckets), cap(h.NegativeBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(h.CustomValues), cap(h.CustomValues), estBytesPerCustomValue)
+	return unused
+}
+
+func finalizeFloatHistogramSlices(fh *histogram.FloatHistogram) int64 {
+	if len(fh.PositiveSpans) == 0 {
+		fh.PositiveSpans = nil
+	}
+	if len(fh.NegativeSpans) == 0 {
+		fh.NegativeSpans = nil
+	}
+	if len(fh.PositiveBuckets) == 0 {
+		fh.PositiveBuckets = nil
+	}
+	if len(fh.NegativeBuckets) == 0 {
+		fh.NegativeBuckets = nil
+	}
+	if len(fh.CustomValues) == 0 {
+		fh.CustomValues = nil
+	}
+	var unused int64
+	unused += spareSliceBytes(len(fh.PositiveSpans), cap(fh.PositiveSpans), estBytesPerHistogramSpan)
+	unused += spareSliceBytes(len(fh.NegativeSpans), cap(fh.NegativeSpans), estBytesPerHistogramSpan)
+	unused += spareSliceBytes(len(fh.PositiveBuckets), cap(fh.PositiveBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(fh.NegativeBuckets), cap(fh.NegativeBuckets), estBytesPerHistogramBucket)
+	unused += spareSliceBytes(len(fh.CustomValues), cap(fh.CustomValues), estBytesPerCustomValue)
+	return unused
+}
+
 // finalizeBatchRetainedSlices drops references to empty slice backing arrays
-// (making discarded allocations GC-eligible immediately) and returns the
-// estimated bytes of unused backing capacity remaining on non-empty slices.
+// across batch and every nested SeriesRecord / HistogramSample (making
+// discarded allocations GC-eligible immediately) and returns the estimated
+// bytes of unused backing capacity remaining on all non-empty retained slices.
 func finalizeBatchRetainedSlices(batch *pipeline.Batch) int64 {
+	if batch == nil {
+		return 0
+	}
 	if len(batch.Series) == 0 {
 		batch.Series = nil
 	}
@@ -150,12 +211,28 @@ func finalizeBatchRetainedSlices(batch *pipeline.Batch) int64 {
 	}
 
 	var unused int64
-	unused += int64(cap(batch.Series)-len(batch.Series)) * estBytesPerSeriesRecord
-	unused += int64(cap(batch.Metadata)-len(batch.Metadata)) * estBytesPerMetadata
-	unused += int64(cap(batch.FloatSamples)-len(batch.FloatSamples)) * estBytesPerFloatSample
-	unused += int64(cap(batch.Histograms)-len(batch.Histograms)) * estBytesPerHistogramSlot
-	unused += int64(cap(batch.Exemplars)-len(batch.Exemplars)) * estBytesPerExemplarSlot
-	unused += int64(cap(batch.ExemplarLabels)-len(batch.ExemplarLabels)) * estBytesPerLabelPair
+	unused += spareSliceBytes(len(batch.Series), cap(batch.Series), estBytesPerSeriesRecord)
+	unused += spareSliceBytes(len(batch.Metadata), cap(batch.Metadata), estBytesPerMetadata)
+	unused += spareSliceBytes(len(batch.FloatSamples), cap(batch.FloatSamples), estBytesPerFloatSample)
+	unused += spareSliceBytes(len(batch.Histograms), cap(batch.Histograms), estBytesPerHistogramSlot)
+	unused += spareSliceBytes(len(batch.Exemplars), cap(batch.Exemplars), estBytesPerExemplarSlot)
+	unused += spareSliceBytes(len(batch.ExemplarLabels), cap(batch.ExemplarLabels), estBytesPerLabelPair)
+
+	for i := range batch.Series {
+		if len(batch.Series[i].Labels) == 0 {
+			batch.Series[i].Labels = nil
+			continue
+		}
+		unused += spareSliceBytes(len(batch.Series[i].Labels), cap(batch.Series[i].Labels), estBytesPerLabelPair)
+	}
+	for i := range batch.Histograms {
+		if h := batch.Histograms[i].Int; h != nil {
+			unused += finalizeIntHistogramSlices(h)
+		}
+		if fh := batch.Histograms[i].Float; fh != nil {
+			unused += finalizeFloatHistogramSlices(fh)
+		}
+	}
 	return unused
 }
 

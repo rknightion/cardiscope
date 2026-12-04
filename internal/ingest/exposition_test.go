@@ -539,5 +539,31 @@ func TestParseExpositionWithOptionsExemplarsAndBudget(t *testing.T) {
 		}); !errors.Is(err, limit.ErrPoolExhausted) {
 			t.Fatalf("exposition backing-cap ReserveExtra err = %v, want limit.ErrPoolExhausted", err)
 		}
+
+		// Nested SeriesRecord.Labels spare capacity: 9 labels (__name__ + k0..k7) grow
+		// Labels cap to 16 (7 spare slots * 32 B = 224 B). Base is 417 B (retain=false)
+		// or 441 B (retain=true); with spare cap: 641 B / 665 B (> 500 B).
+		nineLabels := []byte(`m{k0="v",k1="v",k2="v",k3="v",k4="v",k5="v",k6="v",k7="v"} 1` + "\n")
+		for _, retain := range []bool{false, true} {
+			if _, _, err := ingest.ParseExpositionWithOptions(nineLabels, "text/plain", receivedAt, ingest.DecodeOptions{
+				RetainSamples: retain,
+				MaxBatchBytes: 500,
+			}); !errors.Is(err, ingest.ErrBatchTooLarge) {
+				t.Fatalf("exposition retain=%v Labels spare cap MaxBatchBytes=500 err = %v, want ErrBatchTooLarge", retain, err)
+			}
+			resEx := int64(len(nineLabels))
+			if _, _, err := ingest.ParseExpositionWithOptions(nineLabels, "text/plain", receivedAt, ingest.DecodeOptions{
+				RetainSamples: retain,
+				ReserveExtra: func(delta int64) error {
+					if resEx+delta > 500 {
+						return limit.ErrPoolExhausted
+					}
+					resEx += delta
+					return nil
+				},
+			}); !errors.Is(err, limit.ErrPoolExhausted) {
+				t.Fatalf("exposition retain=%v Labels spare cap ReserveExtra err = %v, want limit.ErrPoolExhausted", retain, err)
+			}
+		}
 	})
 }
