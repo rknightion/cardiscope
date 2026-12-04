@@ -1351,3 +1351,188 @@ func TestHistorySeriesAfterCollapseExemplarOnlyWinnerPreservesSample(t *testing.
 		t.Errorf("ambiguous collapse LatestExemplar = %+v, want tr-newest", resB.Items[0].LatestExemplar)
 	}
 }
+
+func TestHistorySeriesAfterCollapseMidChunkEndMsPicksTrueLatestSample(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	base := now.Add(-5 * time.Minute).UnixMilli()
+	t10 := base + 10_000
+	t20 := base + 20_000
+	t25 := base + 25_000
+	t30 := base + 30_000
+
+	// Series A has samples at 10s and 30s in a single sealed chunk; with end_ms=25s,
+	// its chunk header bound is min(30s, 25s) = 25s even though its true latest
+	// sample in-window is at 10s.
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "mid_chunk_metric"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "a"},
+	}, []pipeline.FloatSample{
+		{TimestampMs: t10, Value: 11},
+		{TimestampMs: t30, Value: 33},
+	})
+	// Series B has a sample at 20s (chunk header bound 20s < 25s, but true latest 20s > 10s!).
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "mid_chunk_metric"},
+		{Name: "env", Value: "prod"},
+		{Name: "pod", Value: "b"},
+	}, []pipeline.FloatSample{
+		{TimestampMs: t20, Value: 22},
+	})
+	if err := store.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+
+	compiled := mustCompileRules(t, rules.RuleSet{
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "mid_chunk_metric", MatchType: rules.MatchExact, Label: "pod"},
+		},
+	})
+
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
+		SessionID:     "sess-1",
+		Store:         store,
+		CompiledRules: compiled,
+		RuleMode:      RuleModeAfter,
+		StartMs:       i64Ptr(base),
+		EndMs:         i64Ptr(t25),
+	})
+	if err != nil {
+		t.Fatalf("HistorySeries after mid-chunk end_ms: %v", err)
+	}
+	if res.Total != 1 || len(res.Items) != 1 || res.CollapsedSeriesCount != 1 {
+		t.Fatalf("unexpected collapse summary: total=%d len=%d collapsed=%d", res.Total, len(res.Items), res.CollapsedSeriesCount)
+	}
+	item := res.Items[0]
+	if item.LatestValue == nil || float64(*item.LatestValue) != 22 {
+		t.Fatalf("LatestValue = %v (ts=%d), want 22 (ts=%d from contributor B, not stale 10s sample from A)", item.LatestValue, item.LastTimestampMs, t20)
+	}
+	if item.LastTimestampMs != t20 {
+		t.Errorf("LastTimestampMs = %d, want %d", item.LastTimestampMs, t20)
+	}
+}
+
+func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	t1 := now.Add(-2 * time.Minute).UnixMilli()
+	t2 := now.Add(-1 * time.Minute).UnixMilli()
+
+	// Valid UTF-8 label value containing NUL bytes that collides with a 2-label
+	// series under naive \x00 delimiter encoding:
+	//   {__name__="nul_m", a="x\x00b\x00y"} vs {__name__="nul_m", a="x", b="y"}
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "nul_m"},
+		{Name: "a", Value: "x\x00b\x00y"},
+		{Name: "extra", Value: "dropme"},
+	}, []pipeline.FloatSample{
+		{TimestampMs: t1, Value: 100},
+		{TimestampMs: t2, Value: 110},
+	}, struct {
+		ts     int64
+		val    float64
+		labels []pipeline.LabelPair
+	}{ts: t2, val: 1.0, labels: []pipeline.LabelPair{{Name: "trace_id", Value: "tr-nul"}}})
+
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: "nul_m"},
+		{Name: "a", Value: "x"},
+		{Name: "b", Value: "y"},
+		{Name: "extra", Value: "dropme"},
+	}, []pipeline.FloatSample{
+		{TimestampMs: t1, Value: 200},
+		{TimestampMs: t2, Value: 220},
+	}, struct {
+		ts     int64
+		val    float64
+		labels []pipeline.LabelPair
+	}{ts: t2, val: 2.0, labels: []pipeline.LabelPair{{Name: "trace_id", Value: "tr-two"}}})
+
+	if err := store.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+
+	// Mutating rule drops `extra`, forcing post-rule key deduplication across
+	// RuleOverlayQueryable, Series, Exemplars, and HistorySeries.
+	compiled := mustCompileRules(t, rules.RuleSet{
+		Rules: []rules.Rule{
+			{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "nul_m", MatchType: rules.MatchExact, Label: "extra"},
+		},
+	})
+
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	for _, mode := range []string{RuleModeBefore, RuleModeAfter} {
+		// 1. Series must keep both series distinct.
+		serRes, err := eng.Series(context.Background(), SeriesRequest{
+			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Match: []string{"nul_m"},
+		})
+		if err != nil {
+			t.Fatalf("[%s] Series: %v", mode, err)
+		}
+		if len(serRes.Series) != 2 {
+			t.Fatalf("[%s] Series len = %d, want 2 (NUL-byte collision dropped a series): %+v", mode, len(serRes.Series), serRes.Series)
+		}
+
+		// 2. InstantQuery must return both series with distinct values and zero collapse warnings.
+		iqRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
+			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Query: "nul_m", Time: time.UnixMilli(t2),
+		})
+		if err != nil {
+			t.Fatalf("[%s] InstantQuery: %v", mode, err)
+		}
+		if len(iqRes.Vector) != 2 {
+			t.Fatalf("[%s] InstantQuery len = %d, want 2: %+v", mode, len(iqRes.Vector), iqRes.Vector)
+		}
+		if len(iqRes.Warnings) != 0 {
+			t.Errorf("[%s] InstantQuery unexpected warnings (spurious collapse?): %v", mode, iqRes.Warnings)
+		}
+
+		// 3. RangeQuery must return both series.
+		rqRes, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
+			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Query: "nul_m", Start: time.UnixMilli(t1), End: time.UnixMilli(t2), Step: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("[%s] RangeQuery: %v", mode, err)
+		}
+		if len(rqRes.Matrix) != 2 {
+			t.Fatalf("[%s] RangeQuery len = %d, want 2: %+v", mode, len(rqRes.Matrix), rqRes.Matrix)
+		}
+
+		// 4. Exemplars must keep both series distinct.
+		exRes, err := eng.Exemplars(context.Background(), ExemplarsRequest{
+			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Query: "nul_m",
+		})
+		if err != nil {
+			t.Fatalf("[%s] Exemplars: %v", mode, err)
+		}
+		if len(exRes.Series) != 2 {
+			t.Fatalf("[%s] Exemplars len = %d, want 2: %+v", mode, len(exRes.Series), exRes.Series)
+		}
+
+		// 5. HistorySeries must keep both series distinct with CollapsedSeriesCount == 0.
+		hsRes, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
+			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Metric: "nul_m",
+		})
+		if err != nil {
+			t.Fatalf("[%s] HistorySeries: %v", mode, err)
+		}
+		if hsRes.Total != 2 || len(hsRes.Items) != 2 || hsRes.CollapsedSeriesCount != 0 {
+			t.Fatalf("[%s] HistorySeries total=%d len=%d collapsed=%d, want 2, 2, 0", mode, hsRes.Total, len(hsRes.Items), hsRes.CollapsedSeriesCount)
+		}
+	}
+}

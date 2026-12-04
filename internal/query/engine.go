@@ -977,7 +977,7 @@ func (e *Engine) Exemplars(ctx context.Context, req ExemplarsRequest) (out *Exem
 			}
 
 			key := canonicalLabelPairsKey(lbls)
-			preKey := canonicalLabelPairsKey(hdr.Labels)
+			preKey := pairsToPromLabels(hdr.Labels).String()
 			if idx, exists := byKey[key]; exists {
 				cur := &accs[idx]
 				if ex.TimestampMs > cur.ex.TimestampMs || (ex.TimestampMs == cur.ex.TimestampMs && preKey < cur.preKey) {
@@ -1138,20 +1138,15 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	}
 
 	type pageCandidate struct {
-		labels             []pipeline.LabelPair
-		postKey            string
-		ref                history.ChunkRef
-		lastTS             int64
-		sampleRef          history.ChunkRef
-		sampleLastTS       int64
-		samplePreKey       string
-		hasSampleRef       bool
-		hasAmbiguousHigher bool
-		collapsed          bool
-		bestEx             *history.Exemplar
-		ruleOutcome        string
-		activeInCatalogue  bool
-		preKey             string
+		labels            []pipeline.LabelPair
+		postKey           string
+		ref               history.ChunkRef
+		lastTS            int64
+		collapsed         bool
+		bestEx            *history.Exemplar
+		ruleOutcome       string
+		activeInCatalogue bool
+		preKey            string
 	}
 
 	applyAfter := ruleMode == RuleModeAfter && req.CompiledRules != nil && req.CompiledRules.StepCount() > 0
@@ -1258,7 +1253,6 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 
 				active := req.HasSeries != nil && req.HasSeries(hdr.Labels)
 				postKey := canonicalLabelPairsKey(postPairs)
-				guaranteedSample := hdr.LatestExemplar == nil || hdr.LastTimestampMs > hdr.LatestExemplar.TimestampMs
 
 				if idx, exists := byPostKey[postKey]; exists {
 					cur := &allPost[idx]
@@ -1279,22 +1273,6 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 						cur.lastTS = hdr.LastTimestampMs
 						cur.ref = ref
 						cur.preKey = preKey
-					}
-					if guaranteedSample {
-						if !cur.hasSampleRef || hdr.LastTimestampMs > cur.sampleLastTS ||
-							(hdr.LastTimestampMs == cur.sampleLastTS && preKey < cur.samplePreKey) {
-							if len(preKey) > len(cur.samplePreKey) {
-								if err := lease.acquire(int64(len(preKey) - len(cur.samplePreKey))); err != nil {
-									return err
-								}
-							}
-							cur.hasSampleRef = true
-							cur.sampleLastTS = hdr.LastTimestampMs
-							cur.sampleRef = ref
-							cur.samplePreKey = preKey
-						}
-					} else if !cur.hasSampleRef || hdr.LastTimestampMs >= cur.sampleLastTS {
-						cur.hasAmbiguousHigher = true
 					}
 					if hdr.LatestExemplar != nil {
 						if cur.bestEx == nil || hdr.LatestExemplar.TimestampMs > cur.bestEx.TimestampMs {
@@ -1338,12 +1316,6 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 					activeInCatalogue: active,
 					preKey:            preKey,
 				}
-				if guaranteedSample {
-					cand.hasSampleRef = true
-					cand.sampleLastTS = hdr.LastTimestampMs
-					cand.sampleRef = ref
-					cand.samplePreKey = preKey
-				}
 				byPostKey[postKey] = len(allPost)
 				allPost = append(allPost, cand)
 				return nil
@@ -1379,33 +1351,22 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
 		}
-		if !payload.HasValue && cand.collapsed {
-			// Primary contributor was exemplar-only; fall back to the newest
-			// guaranteed-sample contributor, and if an ambiguous higher-TS
-			// contributor exists, resolve the newest real sample lazily.
-			if cand.hasSampleRef {
-				alt, altErr := snap.ReadLatestPayload(qctx, cand.sampleRef, effMint, endMs)
-				if altErr != nil {
-					return nil, mapError(qctx, altErr)
-				}
-				if alt.HasValue {
-					payload = alt
-				}
+		if cand.collapsed && (!payload.HasValue || payload.TimestampMs < cand.lastTS) {
+			// ScanSeries LastTimestampMs is an upper bound min(chunk.maxTS, endMs)
+			// (or an exemplar-only timestamp), so another collapsed contributor may
+			// hold a strictly newer actual sample inside [effMint, endMs]. Reconcile
+			// lazily across contributors for this rendered page item.
+			alt, altErr := resolveCollapsedLatestSample(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, cand.postKey, effMint, endMs, payload, cand.preKey)
+			if altErr != nil {
+				return nil, mapError(qctx, altErr)
 			}
-			if !payload.HasValue || (cand.hasAmbiguousHigher && (!payload.HasValue || payload.TimestampMs < cand.lastTS)) {
-				alt, altErr := resolveCollapsedLatestSample(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, cand.postKey, effMint, endMs, payload)
-				if altErr != nil {
-					return nil, mapError(qctx, altErr)
-				}
-				payload = alt
-			}
+			payload = alt
 		}
 
 		item := HistorySeriesItem{
 			Labels:            labelPairsToMap(cand.labels),
 			ActiveInCatalogue: cand.activeInCatalogue,
 			RuleOutcome:       cand.ruleOutcome,
-			LastTimestampMs:   cand.lastTS,
 		}
 
 		if payload.HasValue {
@@ -1445,7 +1406,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 			}
 		}
 		if bestEx != nil {
-			if bestEx.TimestampMs > item.LastTimestampMs {
+			if !payload.HasValue || bestEx.TimestampMs > item.LastTimestampMs {
 				item.LastTimestampMs = bestEx.TimestampMs
 			}
 			item.LatestExemplar = &ExemplarView{
@@ -1453,6 +1414,8 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 				Value:       JSONFloat(bestEx.Value),
 				TimestampMs: bestEx.TimestampMs,
 			}
+		} else if !payload.HasValue {
+			item.LastTimestampMs = cand.lastTS
 		}
 
 		items = append(items, item)
@@ -1478,9 +1441,12 @@ func resolveCollapsedLatestSample(
 	targetPostKey string,
 	effMint, endMs int64,
 	best history.LatestPayload,
+	bestPreKey string,
 ) (history.LatestPayload, error) {
 	ws := compiled.NewEvalWorkspace()
-	var bestPreKey string
+	if !best.HasValue {
+		bestPreKey = ""
+	}
 	err := snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
 		if err := ctx.Err(); err != nil {
 			return err

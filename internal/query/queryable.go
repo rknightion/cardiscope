@@ -5,6 +5,7 @@ package query
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -140,22 +141,22 @@ func matchesAllPromMatchers(ls []pipeline.LabelPair, matchers []*labels.Matcher)
 	return true
 }
 
-// canonicalLabelPairsKey builds an unambiguous binary key for deduplicating
-// sorted canonical label slices (avoiding separator collisions on UTF-8 values).
+// canonicalLabelPairsKey builds an unambiguous, collision-free binary key for
+// deduplicating sorted canonical label slices using uvarint length prefixes
+// for every label name and value (safe for arbitrary UTF-8 including NUL bytes).
 func canonicalLabelPairsKey(ls []pipeline.LabelPair) string {
 	n := 0
 	for _, lp := range ls {
-		n += len(lp.Name) + len(lp.Value) + 2
+		n += len(lp.Name) + len(lp.Value) + 4
 	}
-	var b strings.Builder
-	b.Grow(n)
+	buf := make([]byte, 0, n)
 	for _, lp := range ls {
-		b.WriteString(lp.Name)
-		b.WriteByte(0)
-		b.WriteString(lp.Value)
-		b.WriteByte(0)
+		buf = binary.AppendUvarint(buf, uint64(len(lp.Name)))
+		buf = append(buf, lp.Name...)
+		buf = binary.AppendUvarint(buf, uint64(len(lp.Value)))
+		buf = append(buf, lp.Value...)
 	}
-	return b.String()
+	return string(buf)
 }
 
 func hasMutatingStep(compiled *rules.CompiledRuleSet) bool {
