@@ -81,17 +81,39 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 
 	cssLinkRe := regexp.MustCompile(`href="/assets/app\.css\?v=([0-9a-f]{8})"`)
+	uplotCSSRe := regexp.MustCompile(`href="/assets/vendor/uplot\.min\.css\?v=([0-9a-f]{8})"`)
+	uplotJSRe := regexp.MustCompile(`src="/assets/vendor/uplot\.iife\.min\.js\?v=([0-9a-f]{8})"`)
+	chartsJSRe := regexp.MustCompile(`src="/assets/charts\.js\?v=([0-9a-f]{8})"`)
 	jsLinkRe := regexp.MustCompile(`src="/assets/app\.js\?v=([0-9a-f]{8})"`)
 	cssMatch := cssLinkRe.FindStringSubmatch(body)
+	uplotCSSMatch := uplotCSSRe.FindStringSubmatch(body)
+	uplotJSMatch := uplotJSRe.FindStringSubmatch(body)
+	chartsJSMatch := chartsJSRe.FindStringSubmatch(body)
 	jsMatch := jsLinkRe.FindStringSubmatch(body)
 	if len(cssMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/app.css?v=<8-hex> link")
 	}
+	if len(uplotCSSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/vendor/uplot.min.css?v=<8-hex> link")
+	}
+	if len(uplotJSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/vendor/uplot.iife.min.js?v=<8-hex> script tag")
+	}
+	if len(chartsJSMatch) != 2 {
+		t.Fatalf("index page missing content-hashed /assets/charts.js?v=<8-hex> script tag")
+	}
 	if len(jsMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/app.js?v=<8-hex> script tag")
 	}
-	if cssMatch[1] != jsMatch[1] {
-		t.Errorf("CSS hash %q != JS hash %q", cssMatch[1], jsMatch[1])
+	for name, hVal := range map[string]string{
+		"uplot.min.css":     uplotCSSMatch[1],
+		"uplot.iife.min.js": uplotJSMatch[1],
+		"charts.js":         chartsJSMatch[1],
+		"app.js":            jsMatch[1],
+	} {
+		if cssMatch[1] != hVal {
+			t.Errorf("CSS hash %q != %s hash %q", cssMatch[1], name, hVal)
+		}
 	}
 
 	// Ensure strict CSP compliance: zero inline <style>, zero inline <script>, zero on*= handlers.
@@ -103,10 +125,22 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		t.Error("index HTML must not contain inline on*= event handler attributes")
 	}
 	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	allowedScripts := []string{
+		`src="/assets/vendor/uplot.iife.min.js?v=`,
+		`src="/assets/charts.js?v=`,
+		`src="/assets/app.js?v=`,
+	}
 	for _, m := range scriptTagRe.FindAllStringSubmatch(body, -1) {
 		attrs := m[1]
 		inner := strings.TrimSpace(m[2])
-		if !strings.Contains(attrs, `src="/assets/app.js?v=`) || inner != "" {
+		allowed := false
+		for _, prefix := range allowedScripts {
+			if strings.Contains(attrs, prefix) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed || inner != "" {
 			t.Errorf("index HTML contains non-external or inline <script> tag: attrs=%q inner=%q", attrs, inner)
 		}
 	}
@@ -328,6 +362,7 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
         else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
         else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
         walk(ch);
@@ -526,15 +561,15 @@ function flush() {
   const rulesAfterRecovery = serverRules.rules.slice();
 
   // 3. Empty label value emits ^$ and non-empty escapes RE2 metacharacters.
-  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Inspect");
+  const inspectAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("a")[0];
   inspectAlpha.dispatch("click");
   for (let i = 0; i < 15; i++) await flush();
 
-  const drawerButtons = byIdMap.get("metric-drawer-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
-  if (drawerButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + drawerButtons.length);
+  const detailButtons = byIdMap.get("metric-detail-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
+  if (detailButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + detailButtons.length);
 
-  drawerButtons[0].dispatch("click"); // value === ""
-  drawerButtons[1].dispatch("click"); // value === "prod.eu+1"
+  detailButtons[0].dispatch("click"); // value === ""
+  detailButtons[1].dispatch("click"); // value === "prod.eu+1"
   for (let i = 0; i < 25; i++) await flush();
 
   process.stdout.write(JSON.stringify({
@@ -1409,6 +1444,7 @@ class FakeElement {
     const walk = (node) => {
       for (const ch of node.children) {
         if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
         else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
         walk(ch);
       }
@@ -3140,7 +3176,7 @@ func TestVendoredJSStaticCSPAudit(t *testing.T) {
 	})
 
 	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:8080"}))
-	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js"} {
+	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js", "/assets/app.js"} {
 		t.Run(route, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
@@ -3179,7 +3215,7 @@ const fs = require("fs");
 const vm = require("vm");
 const code = fs.readFileSync(0, "utf8");
 const win = {};
-const ctx = vm.createContext({ window: win, Object });
+const ctx = vm.createContext({ window: win, Object, Array, Number, String, Boolean, Math, Date, Map, Set, Error });
 vm.runInContext(code, ctx);
 if (!win.CardiscopeCharts || typeof win.CardiscopeCharts !== "object") {
   throw new Error("expected window.CardiscopeCharts object");
@@ -3191,4 +3227,762 @@ if (!win.CardiscopeCharts || typeof win.CardiscopeCharts !== "object") {
 			t.Fatalf("charts.js vm execution failed: %v\n%s", err, string(out))
 		}
 	})
+}
+
+func TestChartsJSModuleAndMatrixFormatting(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for charts.js test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	chartsBody := mustReadEmbedded("assets/charts.js")
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(0, "utf8");
+
+let styleAttrWrites = 0;
+let uplotInstances = [];
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.className = "";
+    this.textContent = "";
+    this.clientWidth = 720;
+    this.children = [];
+    this.attrs = Object.create(null);
+    this.style = {};
+  }
+  setAttribute(k, v) {
+    if (String(k).toLowerCase() === "style") styleAttrWrites++;
+    this.attrs[k] = String(v);
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
+}
+
+class FakeUPlot {
+  constructor(opts, data, container) {
+    this.opts = opts;
+    this.data = data;
+    this.container = container;
+    this.destroyed = false;
+    this.scaleCalls = [];
+    this.sizeCalls = [];
+    this.seriesHidden = {};
+    this.select = { left: 0, width: 0, top: 0, height: 0 };
+    this.cursor = { idx: null };
+    uplotInstances.push(this);
+  }
+  posToVal(px, scale) {
+    return 1000 + Math.round(px);
+  }
+  setSelect(v) { this.select = v; }
+  setScale(k, bounds) { this.scaleCalls.push({ k, bounds }); }
+  setSize(sz) { this.sizeCalls.push(sz); }
+  setSeries(idx, cfg) { this.seriesHidden[idx] = cfg.show; }
+  destroy() { this.destroyed = true; }
+}
+
+const cssVars = {
+  "--t2o-accent": "#1d6a8a",
+  "--t2o-ok": "#2f7d4f",
+  "--t2o-warn": "#8f6410",
+  "--t2o-fail": "#a83a2e",
+  "--t2o-fg": "#192124",
+  "--t2o-fg-muted": "#59666b",
+  "--t2o-line": "#d9dfe2",
+  "--t2o-line-strong": "#bec5c9",
+  "--t2o-surface": "#f6fafb",
+  "--t2o-mono": "JetBrains Mono"
+};
+
+const win = {
+  uPlot: FakeUPlot,
+  getComputedStyle: () => ({
+    getPropertyValue: (k) => cssVars[k] || ""
+  }),
+  ResizeObserver: class {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() {}
+  }
+};
+const doc = {
+  documentElement: new FakeEl("html"),
+  createElement: (tag) => new FakeEl(tag)
+};
+win.document = doc;
+
+vm.runInContext(code, vm.createContext({
+  window: win, document: doc,
+  Object, Array, Number, String, Boolean, Math, Date, Map, Set, Error, isFinite, parseFloat
+}));
+
+const C = win.CardiscopeCharts;
+if (!C || typeof C.formatPromMatrixToUPlot !== "function" || typeof C.renderTimeSeries !== "function") {
+  throw new Error("CardiscopeCharts missing required API methods");
+}
+
+const matrix = [
+  { metric: { route: "/v1/orders", method: "GET" }, values: [[1000, "10.5"], [1015, "NaN"], [1030, "20.5"]] },
+  { metric: { route: "/v1/checkout", method: "POST" }, values: [[1000, "5"], [1015, "+Inf"], [1045, "15"]] }
+];
+
+const formatted = C.formatPromMatrixToUPlot(matrix);
+const container = new FakeEl("div");
+let zoomEvent = null;
+const handle = C.renderTimeSeries(container, formatted, {
+  height: 240,
+  onZoom: (z) => { zoomEvent = z; }
+});
+
+// Trigger brush zoom via uPlot setSelect hook.
+const u0 = uplotInstances[0];
+u0.select = { left: 10, width: 30, top: 0, height: 200 };
+u0.opts.hooks.setSelect[0](u0);
+
+// Isolate series 1 (0-based series index 0 -> uPlot series index 1).
+handle.isolateSeries(0);
+
+// Toggle dark theme token and applyTheme.
+cssVars["--t2o-accent"] = "#66aecb";
+C.applyTheme();
+const recreatedAfterTheme = uplotInstances.length === 2 && u0.destroyed === true;
+const darkStroke = uplotInstances[1].opts.series[1].stroke;
+
+// Reset zoom & destroy.
+handle.resetZoom();
+C.destroy(handle);
+const destroyedCleanly = uplotInstances[1].destroyed === true;
+
+process.stdout.write(JSON.stringify({
+  timestamps: formatted.data[0],
+  series0: formatted.data[1],
+  series1: formatted.data[2],
+  labels: formatted.series.map((s) => s.label),
+  stats0: formatted.series[0].stats,
+  stats1: formatted.series[1].stats,
+  zoomEvent,
+  isolatedHidden: u0.seriesHidden,
+  recreatedAfterTheme,
+  darkStroke,
+  destroyedCleanly,
+  styleAttrWrites
+}));
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(chartsBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("charts.js harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		Timestamps []float64  `json:"timestamps"`
+		Series0    []*float64 `json:"series0"`
+		Series1    []*float64 `json:"series1"`
+		Labels     []string   `json:"labels"`
+		Stats0     struct {
+			Min    *float64 `json:"min"`
+			Avg    *float64 `json:"avg"`
+			Max    *float64 `json:"max"`
+			Latest *float64 `json:"latest"`
+		} `json:"stats0"`
+		Stats1 struct {
+			Min    *float64 `json:"min"`
+			Avg    *float64 `json:"avg"`
+			Max    *float64 `json:"max"`
+			Latest *float64 `json:"latest"`
+		} `json:"stats1"`
+		ZoomEvent *struct {
+			StartSec float64 `json:"startSec"`
+			EndSec   float64 `json:"endSec"`
+		} `json:"zoomEvent"`
+		IsolatedHidden      map[string]bool `json:"isolatedHidden"`
+		RecreatedAfterTheme bool            `json:"recreatedAfterTheme"`
+		DarkStroke          string          `json:"darkStroke"`
+		DestroyedCleanly    bool            `json:"destroyedCleanly"`
+		StyleAttrWrites     int             `json:"styleAttrWrites"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode charts.js harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.StyleAttrWrites != 0 {
+		t.Errorf("styleAttrWrites = %d, want 0", res.StyleAttrWrites)
+	}
+	wantTS := []float64{1000, 1015, 1030, 1045}
+	if len(res.Timestamps) != len(wantTS) {
+		t.Fatalf("timestamps = %v, want %v", res.Timestamps, wantTS)
+	}
+	for i := range wantTS {
+		if res.Timestamps[i] != wantTS[i] {
+			t.Errorf("timestamps[%d] = %v, want %v", i, res.Timestamps[i], wantTS[i])
+		}
+	}
+	if res.Series0[1] != nil || res.Series0[3] != nil {
+		t.Errorf("series0 gaps/NaN must be null, got %+v", res.Series0)
+	}
+	if res.Series1[1] != nil || res.Series1[2] != nil {
+		t.Errorf("series1 +Inf/missing must be null, got %+v", res.Series1)
+	}
+	if res.Stats0.Min == nil || *res.Stats0.Min != 10.5 || res.Stats0.Max == nil || *res.Stats0.Max != 20.5 || res.Stats0.Avg == nil || *res.Stats0.Avg != 15.5 || res.Stats0.Latest == nil || *res.Stats0.Latest != 20.5 {
+		t.Errorf("stats0 = %+v, want min=10.5 avg=15.5 max=20.5 latest=20.5", res.Stats0)
+	}
+	if res.ZoomEvent == nil || res.ZoomEvent.StartSec != 1010 || res.ZoomEvent.EndSec != 1040 {
+		t.Errorf("zoomEvent = %+v, want {1010, 1040}", res.ZoomEvent)
+	}
+	if res.IsolatedHidden["1"] != true || res.IsolatedHidden["2"] != false {
+		t.Errorf("isolatedHidden = %+v, want series 1 shown and series 2 hidden", res.IsolatedHidden)
+	}
+	if !res.RecreatedAfterTheme || res.DarkStroke != "#66aecb" {
+		t.Errorf("theme redraw failed: recreated=%v darkStroke=%q", res.RecreatedAfterTheme, res.DarkStroke)
+	}
+	if !res.DestroyedCleanly {
+		t.Error("destroy() did not destroy active uPlot instance")
+	}
+}
+
+func TestAppJSM12WorkbenchFlows(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js M12 flow test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+let styleAttrWrites = 0;
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this._ownText = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.style = {};
+    this.classList = {
+      add: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter(Boolean) : [];
+        if (!parts.includes(c)) parts.push(c);
+        this.className = parts.join(" ");
+      },
+      remove: (c) => {
+        const parts = this.className ? this.className.split(/\s+/).filter((p) => p !== c) : [];
+        this.className = parts.join(" ");
+      }
+    };
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._ownText;
+    let out = this._ownText;
+    for (const ch of this.children) {
+      if (typeof ch === "string") out += ch;
+      else if (ch) out += ch.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    this.children = [];
+    this._ownText = v === null || v === undefined ? "" : String(v);
+  }
+  setAttribute(k, v) {
+    if (String(k).toLowerCase() === "style") styleAttrWrites++;
+    this.attrs[k] = String(v);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    const e = payload || { target: this, preventDefault() {}, stopPropagation() {} };
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of list) fn(e);
+  }
+  focus() {}
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") {
+        if (this.children.length === 0) this._ownText += n;
+        else this.children.push(n);
+      } else if (n) {
+        if (this._ownText !== "") {
+          this.children.push(this._ownText);
+          this._ownText = "";
+        }
+        this.children.push(n);
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._ownText = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (!ch || typeof ch === "string") continue;
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === "tr" && ch.tagName === "TR") out.push(ch);
+        else if (sel.startsWith(".") && ch.className.split(/\s+/).includes(sel.slice(1))) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        else if (sel === "input[data-select-metric]" && ch.tagName === "INPUT" && ch.getAttribute("data-select-metric") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id.startsWith("outcome-btn-")) {
+      node.className = "seg-btn";
+      node.setAttribute("data-outcome", id.replace("outcome-btn-", ""));
+    }
+    if (id.startsWith("tab-")) {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", id.replace("tab-", ""));
+    }
+    if (id.startsWith("subtab-")) {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", id.replace("subtab-", ""));
+    }
+    if (id.startsWith("metric-mode-")) {
+      node.className = "metric-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("metric-mode-", ""));
+    }
+    if (id.startsWith("explore-mode-")) {
+      node.className = "explore-mode-btn";
+      node.setAttribute("data-rule-mode", id.replace("explore-mode-", ""));
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const outcomeBtns = ["all", "kept", "collapsed", "dropped"].map((o) => getOrCreate("outcome-btn-" + o));
+const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const subtabBtns = ["alloy", "adaptive", "summary"].map((t) => getOrCreate("subtab-" + t));
+const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
+const exploreModeBtns = ["before", "after"].map((m) => getOrCreate("explore-mode-" + m));
+
+const bodyEl = new FakeElement("body", "body");
+bodyEl.setAttribute("data-page", "workbench");
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: bodyEl,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return tabBtns;
+    if (sel === ".subtab-btn") return subtabBtns;
+    if (sel === ".seg-btn[data-outcome]") return outcomeBtns;
+    if (sel === ".metric-mode-btn") return metricModeBtns;
+    if (sel === ".explore-mode-btn") return exploreModeBtns;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+const fetchLog = [];
+let rulesState = {
+  schema_version: 1,
+  rules: [
+    { id: "r1", kind: "drop_metric", enabled: true, metric: "debug_events_total", match_type: "exact", comment: "Drop debug" },
+    { id: "r2", kind: "drop_metric_label", enabled: true, metric: "app_http_requests_total", match_type: "exact", label: "request_id", comment: "Drop req id" }
+  ]
+};
+let rulesRev = 2;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+const allMetrics = [
+  {
+    metric_id: 1, name: "app_http_requests_total", type: "counter", help: "HTTP requests", unit: "",
+    active_series: 1000, percent_of_total: 70.0, estimated_dpm: null, after_series: 100,
+    rule_outcome: "collapsed", affecting_rules: [{ id: "r2", order: 2, kind: "drop_metric_label", action: "collapsed" }],
+    has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 3, overflow_samples: 2
+  },
+  {
+    metric_id: 2, name: "http_request_duration_seconds", type: "histogram", help: "Latency", unit: "seconds",
+    active_series: 300, percent_of_total: 20.0, estimated_dpm: 1200.0, after_series: 300,
+    rule_outcome: "kept", affecting_rules: [],
+    has_native_histogram: true, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0
+  },
+  {
+    metric_id: 3, name: "debug_events_total", type: "counter", help: "Debug", unit: "",
+    active_series: 150, percent_of_total: 10.0, estimated_dpm: 600.0, after_series: 0,
+    rule_outcome: "dropped", affecting_rules: [{ id: "r1", order: 1, kind: "drop_metric", action: "dropped" }],
+    has_native_histogram: false, out_of_order_samples: 4, duplicate_timestamp_samples: 0, overflow_samples: 0
+  }
+];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  const csrf = opts && opts.headers ? opts.headers["X-Cardiscope-CSRF"] : "";
+  fetchLog.push({ method, path, csrf, body: opts && opts.body ? String(opts.body) : "" });
+
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "session", session_id: "team-s1" });
+  }
+  if (path === "/api/v1/sessions/team-s1" && method === "PATCH") {
+    const b = JSON.parse(opts.body);
+    return jsonResp(200, { id: "team-s1", included_dpm: b.included_dpm, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 });
+  }
+  if (path === "/api/v1/sessions/team-s1/summary") {
+    return jsonResp(200, {
+      session: { id: "team-s1", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 },
+      ingest: { active_window_seconds: 1200, cap_reached: true, cap_reason: "session_series_cap", captured_series: 1450, overflow_estimated_series: 42, metric_count: 3, estimated_dpm: null, out_of_order_samples: 4, duplicate_timestamp_samples: 3 },
+      prediction: {
+        rules_revision: rulesRev, before_series: 1450, dropped_series: 150, collapsed_series: 900, after_series: 400,
+        reduction_percent: 72.4, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 400,
+        am_projected_series: 400, am_projected_dpm: null, am_billable_series_equiv: 400,
+        dropped_by_rule: { r1: 150 }, collapsed_by_rule: { r2: 900 },
+        collision_warnings: [{ metric: "app_http_requests_total", dropped_labels: ["request_id"], series_count: 900 }]
+      },
+      history: {
+        enabled: true, storage_mode: "disk", configured_retention_seconds: 3600,
+        effective_retention_start_ms: Date.now() - 3600000, effective_retention_seconds: 3600,
+        disk_used_bytes: 1048576, disk_cap_bytes: 1073741824, disk_cap_evictions_total: 0,
+        truncated_by_disk_cap: false, degraded_disk_error: "", segment_count: 2
+      }
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/metrics?")) {
+    const qs = new URLSearchParams(path.split("?")[1]);
+    const outcome = qs.get("outcome") || "all";
+    const items = outcome === "all" ? allMetrics : allMetrics.filter((m) => m.rule_outcome === outcome);
+    return jsonResp(200, { total: items.length, page: 1, limit: 50, items });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/metrics/2?")) {
+    return jsonResp(200, {
+      metric: allMetrics[1],
+      labels: [{ label_id: 21, name: "route", distinct_values: 2, top_values: [{ value: "/v1/orders", series_count: 200 }] }]
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/labels?")) {
+    return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ label_id: 21, name: "route", distinct_values: 2, metric_count: 2 }] });
+  }
+  if (path.startsWith("/api/v1/sessions/team-s1/labels/21?")) {
+    return jsonResp(200, {
+      label: { label_id: 21, name: "route", distinct_values: 2, metric_count: 2 },
+      top_values: [{ value: "/v1/orders", series_count: 200 }],
+      metrics: ["app_http_requests_total", "http_request_duration_seconds"]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/rules" && method === "GET") {
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+  }
+  if (path === "/api/v1/sessions/team-s1/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    rulesRev++;
+    rulesState = body;
+    return jsonResp(200, {
+      ruleset: rulesState, revision: rulesRev,
+      prediction: { rules_revision: rulesRev, before_series: 1450, dropped_series: 450, collapsed_series: 900, after_series: 100, reduction_percent: 93.1, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 100, am_projected_series: 100, am_projected_dpm: null, am_billable_series_equiv: 100, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_range" && method === "POST") {
+    return jsonResp(200, {
+      status: "success",
+      data: {
+        resultType: "matrix",
+        result: [{ metric: { route: "/v1/orders" }, values: [[1700000000, "0.042"], [1700000060, "0.055"]] }]
+      },
+      warnings: ["collapsed series warning"]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_exemplars" && method === "POST") {
+    return jsonResp(200, {
+      status: "success",
+      data: [{ seriesLabels: { route: "/v1/orders" }, exemplars: [{ labels: { trace_id: "trace-abc-1" }, value: "0.042", timestamp: 1700000060 }] }]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/history/series" && method === "POST") {
+    return jsonResp(200, {
+      total: 1, page: 1, limit: 50, rules_revision: rulesRev, collapsed_series_count: 0, cap_reached: false, overflow_estimated_series: 0,
+      history: { enabled: true, storage_mode: "disk", configured_retention_seconds: 3600, effective_retention_start_ms: Date.now() - 3600000, effective_retention_seconds: 3600, disk_used_bytes: 1024, disk_cap_bytes: 1073741824, disk_cap_evictions_total: 0, truncated_by_disk_cap: false, degraded_disk_error: "", segment_count: 1 },
+      items: [{
+        labels: { __name__: "http_request_duration_seconds", route: "/v1/orders" },
+        active_in_catalogue: true, rule_outcome: "kept", last_timestamp_ms: Date.now() - 5000,
+        latest_histogram: { timestamp_ms: Date.now() - 5000, schema: 2, count: "120", sum: "4.8", buckets: [[3, "0.01", "0.02", "80"], [3, "0.02", "0.04", "40"]] },
+        buckets_truncated: true,
+        latest_exemplar: { labels: { trace_id: "trace-hist-1" }, value: "0.031", timestamp_ms: Date.now() - 5000 }
+      }]
+    });
+  }
+  if (path === "/api/v1/sessions/team-s1/ingest/exposition" && method === "POST") {
+    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: 2 });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+let chartRenderCalls = 0;
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {},
+  CardiscopeCharts: {
+    formatPromMatrixToUPlot: (res) => ({
+      data: [[1700000000, 1700000060], [0.042, 0.055]],
+      series: [{ label: '{route="/v1/orders"}', colorToken: "--t2o-accent", dashGlyph: "━", stats: { min: 0.042, avg: 0.0485, max: 0.055, latest: 0.055 } }]
+    }),
+    renderTimeSeries: () => { chartRenderCalls++; return { destroy() {}, resetZoom() {}, isolateSeries() {} }; },
+    destroy: () => {},
+    applyTheme: () => {}
+  }
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, Date, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, isFinite, parseFloat
+}));
+
+function flush() { return new Promise((r) => setImmediate(r)); }
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. Session-access scope hides Sessions tab, preserves Included DPM PATCH.
+  const sessionsTabHidden = getOrCreate("tab-sessions").hidden;
+  getOrCreate("included-dpm-input").value = "2.5";
+  getOrCreate("included-dpm-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+
+  // 2. Overview rows show affecting rules, anomaly badges, null DPM N/A, overflow banner.
+  const overviewText = getOrCreate("metrics-tbody").textContent;
+  const overflowHidden = getOrCreate("banner-overflow").hidden;
+
+  // 3. Outcome segmented filter sends ?outcome=collapsed.
+  getOrCreate("outcome-btn-collapsed").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const collapsedFetch = fetchLog.find((f) => f.path.includes("outcome=collapsed"));
+
+  // Switch back to all and select a row checkbox -> bulk drop.
+  getOrCreate("outcome-btn-all").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const rowChecks = getOrCreate("metrics-tbody").querySelectorAll("input[data-select-metric]");
+  rowChecks[1].checked = true;
+  rowChecks[1].dispatch("change");
+  const bulkBarHidden = getOrCreate("metrics-selection-bar").hidden;
+  getOrCreate("btn-bulk-drop").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 4. Open native histogram full-page Metric Detail (#metric/2).
+  const links = getOrCreate("metrics-tbody").querySelectorAll("a");
+  links[1].dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+  const metricDetailHidden = getOrCreate("view-metric").hidden;
+  const histBucketText = getOrCreate("metric-histogram-tbody").textContent;
+  const histExemplarText = getOrCreate("metric-exemplar-body").textContent;
+  const seriesTableText = getOrCreate("metric-series-tbody").textContent;
+
+  // Toggle After rules on Metric Detail.
+  getOrCreate("metric-mode-after").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  const afterQueryCall = fetchLog.find((f) => f.path.includes("/prom/api/v1/query_range") && f.body.includes("rule_mode=after"));
+
+  // 5. Explore view query execution.
+  getOrCreate("tab-explore").dispatch("click");
+  getOrCreate("explore-query-input").value = "rate(app_http_requests_total[5m])";
+  getOrCreate("btn-explore-run").dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+  const exploreExemplarsText = getOrCreate("explore-exemplars-tbody").textContent;
+  const exploreWarningsHidden = getOrCreate("explore-warnings").hidden;
+
+  // 6. Labels split-pane sort & inline detail.
+  getOrCreate("tab-labels").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  getOrCreate("labels-sort").value = "metrics_desc";
+  getOrCreate("labels-sort").dispatch("change");
+  for (let i = 0; i < 15; i++) await flush();
+  const labelsSortFetch = fetchLog.find((f) => f.path.includes("/labels?") && f.path.includes("sort=metrics_desc"));
+  const labelDetailText = getOrCreate("label-detail-body").textContent;
+
+  // 7. Paste exposition reports dropped OOW samples.
+  getOrCreate("exposition-text").value = "test_metric 1 1000";
+  getOrCreate("exposition-form").dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+  const expositionFeedback = getOrCreate("exposition-feedback").textContent;
+
+  process.stdout.write(JSON.stringify({
+    sessionsTabHidden,
+    dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/sessions/team-s1" && f.csrf === "1"),
+    overviewText,
+    overflowHidden,
+    hasCollapsedFetch: Boolean(collapsedFetch),
+    bulkBarHidden,
+    bulkDroppedMetric: rulesState.rules.some((r) => r.kind === "drop_metric" && r.metric === "http_request_duration_seconds"),
+    metricDetailHidden,
+    histBucketText,
+    histExemplarText,
+    seriesTableText,
+    hasAfterQueryWithCSRF: Boolean(afterQueryCall && afterQueryCall.csrf === "1"),
+    chartRenderCalls,
+    exploreExemplarsText,
+    exploreWarningsHidden,
+    hasLabelsSortFetch: Boolean(labelsSortFetch),
+    labelDetailText,
+    expositionFeedback,
+    styleAttrWrites
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("M12 workbench flow harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		SessionsTabHidden     bool   `json:"sessionsTabHidden"`
+		DPMPatched            bool   `json:"dpmPatched"`
+		OverviewText          string `json:"overviewText"`
+		OverflowHidden        bool   `json:"overflowHidden"`
+		HasCollapsedFetch     bool   `json:"hasCollapsedFetch"`
+		BulkBarHidden         bool   `json:"bulkBarHidden"`
+		BulkDroppedMetric     bool   `json:"bulkDroppedMetric"`
+		MetricDetailHidden    bool   `json:"metricDetailHidden"`
+		HistBucketText        string `json:"histBucketText"`
+		HistExemplarText      string `json:"histExemplarText"`
+		SeriesTableText       string `json:"seriesTableText"`
+		HasAfterQueryWithCSRF bool   `json:"hasAfterQueryWithCSRF"`
+		ChartRenderCalls      int    `json:"chartRenderCalls"`
+		ExploreExemplarsText  string `json:"exploreExemplarsText"`
+		ExploreWarningsHidden bool   `json:"exploreWarningsHidden"`
+		HasLabelsSortFetch    bool   `json:"hasLabelsSortFetch"`
+		LabelDetailText       string `json:"labelDetailText"`
+		ExpositionFeedback    string `json:"expositionFeedback"`
+		StyleAttrWrites       int    `json:"styleAttrWrites"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode M12 harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.StyleAttrWrites != 0 {
+		t.Errorf("styleAttrWrites = %d, want 0", res.StyleAttrWrites)
+	}
+	if !res.SessionsTabHidden {
+		t.Error("session scope must hide Sessions tab")
+	}
+	if !res.DPMPatched {
+		t.Error("session scope must be able to PATCH included_dpm with CSRF header")
+	}
+	for _, tok := range []string{"by rule 2", "by rule 1", "COLLAPSED", "DROPPED", "N/A", "DUP:3", "OVF:2"} {
+		if !strings.Contains(res.OverviewText, tok) {
+			t.Errorf("Overview table text missing %q in %q", tok, res.OverviewText)
+		}
+	}
+	if res.OverflowHidden {
+		t.Error("overflow banner must be visible when cap_reached is true")
+	}
+	if !res.HasCollapsedFetch {
+		t.Error("outcome segmented control did not request ?outcome=collapsed")
+	}
+	if res.BulkBarHidden || !res.BulkDroppedMetric {
+		t.Errorf("bulk selection failed: bulkBarHidden=%v bulkDroppedMetric=%v", res.BulkBarHidden, res.BulkDroppedMetric)
+	}
+	if res.MetricDetailHidden {
+		t.Error("clicking metric link did not show full-page #view-metric")
+	}
+	if !strings.Contains(res.HistBucketText, "0.01") || !strings.Contains(res.HistBucketText, "80") {
+		t.Errorf("native histogram bucket table missing bucket data: %q", res.HistBucketText)
+	}
+	if !strings.Contains(res.HistExemplarText, "trace-hist-1") {
+		t.Errorf("native histogram exemplar missing trace_id: %q", res.HistExemplarText)
+	}
+	if !strings.Contains(res.SeriesTableText, "/v1/orders") {
+		t.Errorf("Metric Detail series table missing series labels: %q", res.SeriesTableText)
+	}
+	if !res.HasAfterQueryWithCSRF {
+		t.Error("Metric Detail After rules toggle did not POST query_range with rule_mode=after and CSRF header")
+	}
+	if res.ChartRenderCalls < 2 {
+		t.Errorf("chartRenderCalls = %d, want >= 2 (Metric Detail + Explore)", res.ChartRenderCalls)
+	}
+	if !strings.Contains(res.ExploreExemplarsText, "trace-abc-1") {
+		t.Errorf("Explore exemplars table missing trace-abc-1: %q", res.ExploreExemplarsText)
+	}
+	if res.ExploreWarningsHidden {
+		t.Error("Explore warnings banner must be visible when query returns warnings")
+	}
+	if !res.HasLabelsSortFetch {
+		t.Error("Labels sort control did not request sort=metrics_desc")
+	}
+	if !strings.Contains(res.LabelDetailText, "app_http_requests_total") {
+		t.Errorf("Labels split-pane detail missing affected metric: %q", res.LabelDetailText)
+	}
+	if !strings.Contains(res.ExpositionFeedback, "2") {
+		t.Errorf("Exposition ingest feedback missing dropped OOW sample count: %q", res.ExpositionFeedback)
+	}
 }

@@ -5,149 +5,207 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cardiscope - metric preview workbench</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%231d6a8a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/vendor/uplot.min.css?v={{.AssetHash}}">
 <link rel="stylesheet" href="/assets/app.css?v={{.AssetHash}}">
+<script src="/assets/vendor/uplot.iife.min.js?v={{.AssetHash}}" defer></script>
+<script src="/assets/charts.js?v={{.AssetHash}}" defer></script>
 <script src="/assets/app.js?v={{.AssetHash}}" defer></script>
 </head>
 <body data-page="workbench" data-listen-addr="{{.ListenAddr}}">
-<header class="topbar">
-  <div class="brand">
-    <h1>cardiscope</h1>
-    <span class="meta">{{.Version}}</span>
-    <span class="meta">{{.ListenAddr}}</span>
-    <span class="session-pill" id="session-badge">session: default</span>
-    <select class="session-select" id="session-selector" aria-label="Active session" hidden></select>
-  </div>
-  <div class="topbar-controls">
-    <form class="dpm-form" id="included-dpm-form">
-      <label for="included-dpm-input">Inc DPM</label>
-      <input id="included-dpm-input" type="number" min="0.01" max="1000" step="0.01" value="1.0">
-      <button class="btn btn-sm" type="submit">Apply</button>
-    </form>
-    <span class="status-badge status-ok" id="poll-status"><span aria-hidden="true">&#9632;</span> Live (5s)</span>
-    <button class="btn" id="btn-poll-toggle" type="button">Pause</button>
-    <button class="btn" id="btn-refresh" type="button">Refresh</button>
-    <button class="btn btn-danger" id="btn-purge" type="button">Purge</button>
-    <button class="btn" id="btn-logout" type="button" hidden>Log out</button>
-    <button class="btn" id="theme-toggle" type="button">Theme</button>
-  </div>
-</header>
-
-<nav class="tabbar" role="tablist" aria-label="Workbench views">
-  <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">Overview</button>
-  <button class="tab-btn" type="button" role="tab" id="tab-labels" data-tab="labels" aria-selected="false" aria-controls="view-labels">Labels</button>
-  <button class="tab-btn" type="button" role="tab" id="tab-rules" data-tab="rules" aria-selected="false" aria-controls="view-rules">Rules <span class="tab-count" id="rules-tab-count">0</span></button>
-  <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">Output</button>
-  <button class="tab-btn" type="button" role="tab" id="tab-sessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions" hidden>Sessions</button>
-</nav>
-
-<main class="workspace">
-  <section class="stat-strip" aria-label="Session summary">
-    <div class="stat-card">
-      <p class="stat-label">Active series (before -&gt; after)</p>
-      <div class="stat-value" id="stat-series">0 -&gt; 0</div>
-      <div class="stat-sub" id="stat-series-sub">0 metrics captured</div>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Workbench navigation">
+    <div class="sidebar-brand">
+      <div class="sidebar-brand-title">cardiscope</div>
+      <div class="sidebar-brand-meta">{{.ListenAddr}}</div>
+      <div class="sidebar-brand-meta" title="{{.Version}}">{{.Version}}</div>
     </div>
-    <div class="stat-card">
-      <p class="stat-label">Reduction</p>
-      <div class="stat-value" id="stat-reduction">0.0%</div>
-      <div class="stat-sub" id="stat-reduction-sub">0 dropped, 0 collapsed</div>
-    </div>
-    <div class="stat-card">
-      <p class="stat-label">Estimated DPM</p>
-      <div class="stat-value" id="stat-dpm">N/A</div>
-      <div class="stat-sub" id="stat-dpm-sub">Alloy projected: N/A</div>
-    </div>
-    <div class="stat-card">
-      <p class="stat-label">Billable series equiv (Alloy)</p>
-      <div class="stat-value" id="stat-billable">0.0 -&gt; 0.0</div>
-      <div class="stat-sub" id="stat-am-sub">Adaptive Metrics: &mdash;</div>
-    </div>
-    <div class="stat-card">
-      <p class="stat-label">Active rules</p>
-      <div class="stat-value" id="stat-rules">0 / 0</div>
-      <div class="stat-sub" id="stat-rules-sub">revision 0</div>
-    </div>
-    <div class="stat-card">
-      <p class="stat-label">Sample history</p>
-      <div class="stat-value" id="stat-history">Off</div>
-      <div class="stat-sub" id="stat-history-sub">Disabled</div>
-    </div>
-  </section>
 
-  <div class="banner banner-warn" id="banner-overflow" role="status" hidden>
-    <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> WARN</span>
-    <span id="banner-overflow-text"></span>
-  </div>
+    <div class="sidebar-controls">
+      <div class="sidebar-field">
+        <label class="micro-label" for="session-selector">Session</label>
+        <span class="session-pill" id="session-badge">session: default</span>
+        <select class="mono" id="session-selector" aria-label="Active session" hidden></select>
+      </div>
+      <form class="sidebar-field" id="included-dpm-form">
+        <label class="micro-label" for="included-dpm-input">Included DPM / series</label>
+        <div class="dpm-input-row">
+          <input id="included-dpm-input" type="number" min="0.01" max="1000" step="0.01" value="1.0">
+          <button class="btn btn-sm" type="submit">Apply</button>
+        </div>
+      </form>
+    </div>
 
-  <div class="banner banner-info" id="banner-allowlist" role="status" hidden>
-    <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> ALLOWLIST</span>
-    <span>A keep_metrics rule is enabled: only explicitly listed metrics survive.</span>
-  </div>
+    <nav class="sidebar-nav" role="tablist" aria-label="Workbench views">
+      <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">
+        <span>Overview</span>
+        <span class="tab-count" id="nav-count-overview">0</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-explore" data-tab="explore" aria-selected="false" aria-controls="view-explore">
+        <span>Explore</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-labels" data-tab="labels" aria-selected="false" aria-controls="view-labels">
+        <span>Labels</span>
+        <span class="tab-count" id="nav-count-labels"></span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-rules" data-tab="rules" aria-selected="false" aria-controls="view-rules">
+        <span>Rules</span>
+        <span class="tab-count" id="rules-tab-count">0</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">
+        <span>Output</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-sessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions" hidden>
+        <span>Sessions</span>
+        <span class="tab-count" id="nav-count-sessions"></span>
+      </button>
+    </nav>
 
-  <div class="banner banner-fail" id="banner-error" role="alert" hidden>
-    <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> ERROR</span>
-    <span id="banner-error-text"></span>
-  </div>
+    <div class="sidebar-footer">
+      <div class="sidebar-status-line">
+        <span class="status-badge status-ok" id="poll-status"><span aria-hidden="true">&#9632;</span> OK Live</span>
+      </div>
+      <div class="sidebar-muted" id="poll-interval-note">Refreshes every 5s</div>
 
-  <!-- View 1: Overview & Metric Catalogue -->
-  <section id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="sidebar-status-line" id="sidebar-history-line">
+        <span class="status-badge status-ok" id="sidebar-history-badge"><span aria-hidden="true">&#9632;</span> OK</span>
+        <span class="meta">History</span>
+        <span class="meta" id="stat-history">Off</span>
+      </div>
+      <div class="sidebar-muted" id="stat-history-sub">Disabled</div>
+
+      <div class="sidebar-btn-row">
+        <button class="btn btn-sm" id="btn-poll-toggle" type="button">Pause</button>
+        <button class="btn btn-sm" id="btn-refresh" type="button">Refresh</button>
+      </div>
+      <div class="sidebar-btn-row">
+        <button class="btn btn-sm" id="theme-toggle" type="button">Theme</button>
+        <button class="btn btn-sm" id="btn-logout" type="button" hidden>Log out</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="workspace-main">
+    <!-- Global inline problem-state notices -->
+    <div class="banner banner-fail" id="banner-error" role="alert" hidden>
+      <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> FAIL</span>
+      <span class="banner-text" id="banner-error-text"></span>
+      <button class="btn btn-sm" id="btn-retry-refresh" type="button">Try again</button>
+    </div>
+
+    <div class="banner banner-warn" id="banner-overflow" role="status" hidden>
+      <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+      <span class="banner-text" id="banner-overflow-text"></span>
+    </div>
+
+    <div class="banner banner-info" id="banner-allowlist" role="status" hidden>
+      <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> ALLOWLIST</span>
+      <span class="banner-text">A keep_metrics rule is enabled: only explicitly listed metrics survive.</span>
+    </div>
+
     <div class="banner banner-compact" id="history-status-banner" role="status" hidden></div>
-    <div class="panel">
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <input class="search-input" id="metrics-search" type="search" placeholder="Filter metrics by name..." aria-label="Filter metrics">
-          <select id="metrics-type" aria-label="Metric type filter">
-            <option value="">All types</option>
-            <option value="counter">counter</option>
-            <option value="gauge">gauge</option>
-            <option value="histogram">histogram</option>
-            <option value="gauge_histogram">gauge_histogram</option>
-            <option value="summary">summary</option>
-            <option value="info">info</option>
-            <option value="stateset">stateset</option>
-            <option value="unknown">unknown</option>
-          </select>
-          <select id="metrics-sort" aria-label="Sort metrics">
-            <option value="series_desc">Series (high to low)</option>
-            <option value="series_asc">Series (low to high)</option>
-            <option value="dpm_desc">DPM (high to low)</option>
-            <option value="name_asc">Name (A-Z)</option>
-          </select>
+
+    <!-- View 1: Overview & Metric Catalogue -->
+    <section id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <header class="view-header">
+        <h1>Overview</h1>
+        <span class="view-header-sub" id="metrics-count-label">0 metrics</span>
+        <button class="btn" id="btn-open-exposition-modal" type="button">Paste metrics</button>
+        <button class="btn btn-danger" id="btn-purge" type="button">Purge data</button>
+        <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button">Copy Alloy rules</button>
+      </header>
+
+      <div class="stat-strip-4" aria-label="Session summary">
+        <div class="stat-cell">
+          <div class="stat-label">Active series now</div>
+          <div class="stat-value" id="stat-series-before">0</div>
+          <div class="stat-sub" id="stat-series-sub">Before any rules</div>
         </div>
-        <div class="toolbar-group">
-          <button class="btn btn-primary btn-sm" id="btn-open-exposition-modal" type="button">Paste exposition</button>
-          <span class="meta" id="metrics-count-label">0 metrics</span>
+        <div class="stat-cell">
+          <div class="stat-label">Series after rules</div>
+          <div class="stat-value" id="stat-series-after">0</div>
+          <div class="stat-sub" id="stat-reduction-sub">0.0% fewer · 0 dropped, 0 collapsed</div>
         </div>
+        <div class="stat-cell">
+          <div class="stat-label">Billable series, Alloy rules</div>
+          <div class="stat-value" id="stat-billable">0.0 -&gt; 0.0</div>
+          <div class="stat-sub" id="stat-dpm-sub">Estimated DPM: N/A</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Billable, Adaptive Metrics</div>
+          <div class="stat-value" id="stat-am">N/A</div>
+          <div class="stat-sub" id="stat-am-sub">No Adaptive Metrics estimate yet</div>
+        </div>
+      </div>
+
+      <section class="section-band" id="series-share-section" aria-label="Where series come from" hidden>
+        <div class="micro-label">Where series come from</div>
+        <div class="share-bar-track" id="series-share-bar"></div>
+        <div class="share-legend" id="series-share-legend"></div>
+      </section>
+
+      <div class="filter-bar">
+        <input class="search-input" id="metrics-search" type="search" placeholder="Search metrics   /" aria-label="Search metrics">
+        <div class="seg-group" role="group" aria-label="Filter by rule outcome">
+          <button class="seg-btn" type="button" id="outcome-btn-all" data-outcome="all" aria-pressed="true">All</button>
+          <button class="seg-btn" type="button" id="outcome-btn-kept" data-outcome="kept" aria-pressed="false">Kept</button>
+          <button class="seg-btn" type="button" id="outcome-btn-collapsed" data-outcome="collapsed" aria-pressed="false">Collapsed</button>
+          <button class="seg-btn" type="button" id="outcome-btn-dropped" data-outcome="dropped" aria-pressed="false">Dropped</button>
+        </div>
+        <select id="metrics-type" aria-label="Metric type filter">
+          <option value="">All types</option>
+          <option value="counter">counter</option>
+          <option value="gauge">gauge</option>
+          <option value="histogram">histogram</option>
+          <option value="gauge_histogram">gauge_histogram</option>
+          <option value="summary">summary</option>
+          <option value="info">info</option>
+          <option value="stateset">stateset</option>
+          <option value="unknown">unknown</option>
+        </select>
+        <select id="metrics-sort" aria-label="Sort metrics">
+          <option value="series_desc">Most series first</option>
+          <option value="series_asc">Fewest series first</option>
+          <option value="dpm_desc">Highest DPM first</option>
+          <option value="name_asc">Name (A-Z)</option>
+        </select>
+        <span class="spacer"></span>
+        <span class="meta" id="metrics-toolbar-hint">Click a row for detail</span>
       </div>
 
       <div class="empty-state" id="metrics-empty" hidden>
-        <h2>Waiting for remote-write traffic</h2>
-        <p>Point Grafana Alloy at this local receiver or paste Prometheus/OpenMetrics exposition text to populate the metric catalogue:</p>
-        <pre class="code-block">prometheus.remote_write "cardiscope" {
-	endpoint {
-		url              = "http://{{.ListenAddr}}/api/v1/write"
-		protobuf_message = "io.prometheus.write.v2.Request"
-	}
+        <h2>Waiting for samples</h2>
+        <p class="helper-note">Point Grafana Alloy at this local receiver, or paste Prometheus/OpenMetrics text to populate the catalogue.</p>
+        <pre class="code-block" id="empty-alloy-snippet">prometheus.remote_write "cardiscope" {
+  endpoint {
+    url              = "http://{{.ListenAddr}}/api/v1/write"
+    protobuf_message = "io.prometheus.write.v2.Request"
+  }
 }</pre>
+        <div class="toolbar-group">
+          <button class="btn" id="btn-copy-empty-alloy" type="button">Copy snippet</button>
+          <button class="btn btn-primary" id="btn-empty-paste" type="button">Paste metrics</button>
+        </div>
       </div>
 
-      <div class="table-wrap" id="metrics-table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Metric</th>
-              <th>Type</th>
-              <th>Help</th>
-              <th class="col-num">Series</th>
-              <th class="col-num">% Total</th>
-              <th class="col-num">DPM</th>
-              <th class="col-num">After</th>
-              <th>Signals</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="metrics-tbody"></tbody>
-        </table>
+      <div class="table-pad" id="metrics-table-wrap">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="metrics-select-all" aria-label="Select all visible metrics"></th>
+                <th>Metric</th>
+                <th>Type</th>
+                <th class="col-num">Series</th>
+                <th class="col-num">Share</th>
+                <th class="col-num">Samples/min</th>
+                <th class="col-num">After rules</th>
+                <th>Rules</th>
+                <th class="col-num">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="metrics-tbody"></tbody>
+          </table>
+        </div>
       </div>
 
       <div class="pager" id="metrics-pager">
@@ -157,390 +215,767 @@
           <button class="btn btn-sm" id="metrics-next" type="button">Next</button>
         </div>
       </div>
-    </div>
-  </section>
 
-  <!-- View 3: Labels View -->
-  <section id="view-labels" role="tabpanel" aria-labelledby="tab-labels" hidden>
-    <div class="panel">
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <input class="search-input" id="labels-search" type="search" placeholder="Filter labels by name..." aria-label="Filter labels">
-          <select id="labels-sort" aria-label="Sort labels">
-            <option value="values_desc">Distinct values (high to low)</option>
-            <option value="metrics_desc">Affected metrics (high to low)</option>
-            <option value="name_asc">Name (A-Z)</option>
-          </select>
+      <div class="selection-bar" id="metrics-selection-bar" role="region" aria-label="Bulk metric selection" hidden>
+        <strong id="metrics-selection-count">0 metrics selected</strong>
+        <span class="selection-bar-note">Adds rules for selected metrics. Nothing already captured is deleted.</span>
+        <button class="btn btn-primary" id="btn-bulk-drop" type="button">Drop selected</button>
+        <button class="btn" id="btn-bulk-keep-only" type="button">Keep only selected</button>
+        <button class="btn btn-sm" id="btn-bulk-clear" type="button">Clear</button>
+      </div>
+    </section>
+
+    <!-- View 2: Full-Page Metric Detail (Counter/Gauge & Native Histogram) -->
+    <section id="view-metric" hidden>
+      <header class="view-header">
+        <h1 class="mono-title" id="metric-detail-title"></h1>
+        <span class="view-header-sub">
+          <a href="#overview" id="btn-metric-back">Overview</a>
+          <span> / </span>
+          <span id="metric-detail-crumb"></span>
+        </span>
+        <button class="btn" id="btn-metric-explore" type="button">Open in Explore</button>
+        <button class="btn btn-danger" id="btn-metric-toggle-drop" type="button">Drop metric</button>
+        <button class="btn btn-primary" id="btn-metric-drop-top-label" type="button" hidden></button>
+      </header>
+
+      <div class="stat-strip-4" aria-label="Metric summary">
+        <div class="stat-cell">
+          <div class="stat-label">Active series</div>
+          <div class="stat-value" id="md-stat-active">0</div>
+          <div class="stat-sub" id="md-stat-active-sub">0.0% of all series</div>
         </div>
-        <div class="toolbar-group">
-          <span class="meta" id="labels-count-label">0 labels</span>
+        <div class="stat-cell">
+          <div class="stat-label">After rules</div>
+          <div class="stat-value" id="md-stat-after">0</div>
+          <div class="stat-sub" id="md-stat-after-sub">No rule touches this metric</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Samples per minute</div>
+          <div class="stat-value" id="md-stat-dpm">N/A</div>
+          <div class="stat-sub" id="md-stat-dpm-sub">Single scrape or idle</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label" id="md-stat-fourth-label">Labels</div>
+          <div class="stat-value" id="md-stat-fourth-val">0</div>
+          <div class="stat-sub" id="md-stat-fourth-sub">Observed on active series</div>
         </div>
       </div>
 
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Label name</th>
-              <th class="col-num">Distinct values</th>
-              <th class="col-num">Affected metrics</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="labels-tbody"></tbody>
-        </table>
-      </div>
-
-      <div class="pager" id="labels-pager">
-        <span id="labels-page-info">Page 1 of 1</span>
-        <div class="toolbar-group">
-          <button class="btn btn-sm" id="labels-prev" type="button">Previous</button>
-          <button class="btn btn-sm" id="labels-next" type="button">Next</button>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- View 4: Rules Workbench -->
-  <section id="view-rules" role="tabpanel" aria-labelledby="tab-rules" hidden>
-    <div class="panel">
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <button class="btn btn-primary" id="btn-toggle-add-rule" type="button">Add rule</button>
-          <a class="btn" id="btn-export-rules" href="/api/v1/sessions/default/rules?download=true">Export JSON</a>
-          <button class="btn" id="btn-toggle-import-rules" type="button">Import JSON</button>
-          <button class="btn btn-danger" id="btn-clear-rules" type="button">Clear all</button>
-        </div>
-        <div class="toolbar-group">
-          <span class="meta" id="rules-rev-label">Revision 0</span>
-        </div>
-      </div>
-
-      <div class="banner banner-warn" id="rules-collisions" hidden>
-        <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> COLLISIONS</span>
-        <div id="rules-collisions-list"></div>
-      </div>
-
-      <ul class="error-list" id="rules-errors" hidden></ul>
-
-      <form class="panel" id="add-rule-form" hidden>
-        <div class="form-grid">
-          <div class="field">
-            <label for="rule-kind">Rule kind</label>
-            <select id="rule-kind">
-              <option value="drop_metric">drop_metric</option>
-              <option value="keep_metrics">keep_metrics</option>
-              <option value="drop_metric_label">drop_metric_label</option>
-              <option value="drop_label">drop_label</option>
-              <option value="keep_labels">keep_labels</option>
-              <option value="drop_series">drop_series</option>
-              <option value="keep_series">keep_series</option>
-              <option value="replace">replace</option>
-            </select>
+      <!-- Time-series chart -->
+      <section class="section-band" id="metric-chart-section">
+        <div class="section-head">
+          <h2 id="metric-chart-title">Time series</h2>
+          <span class="spacer"></span>
+          <div class="seg-group" role="group" aria-label="Rule overlay mode">
+            <button class="seg-btn metric-mode-btn" type="button" id="metric-mode-before" data-rule-mode="before" aria-pressed="true">Before rules</button>
+            <button class="seg-btn metric-mode-btn" type="button" id="metric-mode-after" data-rule-mode="after" aria-pressed="false">After rules</button>
           </div>
-          <div class="field" id="field-metric">
-            <label for="rule-metric">Metric</label>
-            <input class="mono" id="rule-metric" type="text" placeholder="app_debug_total">
+          <div class="seg-group" id="metric-range-group" role="group" aria-label="Time range">
+            <button class="seg-btn metric-range-btn" type="button" data-range="900" aria-pressed="false">15m</button>
+            <button class="seg-btn metric-range-btn" type="button" data-range="3600" aria-pressed="true">1h</button>
+            <button class="seg-btn metric-range-btn" type="button" data-range="21600" aria-pressed="false">6h</button>
+            <button class="seg-btn metric-range-btn" type="button" data-range="86400" aria-pressed="false">24h</button>
           </div>
-          <div class="field" id="field-match-type">
-            <label for="rule-match-type">Match type</label>
-            <select id="rule-match-type">
-              <option value="exact">exact</option>
-              <option value="prefix">prefix</option>
-              <option value="suffix">suffix</option>
-              <option value="regex">regex</option>
-            </select>
-          </div>
-          <div class="field" id="field-metrics" hidden>
-            <label for="rule-metrics">Metrics (one per line)</label>
-            <textarea class="mono" id="rule-metrics" rows="3" placeholder="app_http_requests_total"></textarea>
-          </div>
-          <div class="field" id="field-label" hidden>
-            <label for="rule-label">Label</label>
-            <input class="mono" id="rule-label" type="text" placeholder="pod">
-          </div>
-          <div class="field" id="field-regex" hidden>
-            <label for="rule-regex">Regex (RE2)</label>
-            <input class="mono" id="rule-regex" type="text" placeholder="debug_.*">
-          </div>
-          <div class="field" id="field-source-labels" hidden>
-            <label for="rule-source-labels">Source labels (comma-separated)</label>
-            <input class="mono" id="rule-source-labels" type="text" placeholder="env,region">
-          </div>
-          <div class="field" id="field-separator" hidden>
-            <label for="rule-separator">Separator (optional, default ;)</label>
-            <input class="mono" id="rule-separator" type="text" placeholder=";">
-          </div>
-          <div class="field" id="field-target-label" hidden>
-            <label for="rule-target-label">Target label</label>
-            <input class="mono" id="rule-target-label" type="text" placeholder="deployment">
-          </div>
-          <div class="field" id="field-replacement" hidden>
-            <label for="rule-replacement">Replacement (optional, default $1)</label>
-            <input class="mono" id="rule-replacement" type="text" placeholder="$1">
-          </div>
-          <div class="field">
-            <label for="rule-comment">Comment (optional)</label>
-            <input id="rule-comment" type="text" placeholder="Reason for rule">
-          </div>
-        </div>
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <button class="btn" id="btn-validate-rule" type="button">Dry-run validate</button>
-            <button class="btn btn-primary" type="submit">Add rule</button>
-            <button class="btn" id="btn-cancel-add-rule" type="button">Cancel</button>
-          </div>
-          <span class="meta" id="rule-dryrun-summary"></span>
-        </div>
-      </form>
-
-      <div class="panel" id="import-rules-panel" hidden>
-        <div class="field">
-          <label for="import-rules-file">Load cardiscope-rules.v1.json file</label>
-          <input id="import-rules-file" type="file" accept=".json,application/json">
-        </div>
-        <div class="field">
-          <label for="import-rules-text">RuleSet JSON</label>
-          <textarea class="mono" id="import-rules-text" rows="8" placeholder='{"schema_version": 1, "rules": []}'></textarea>
-        </div>
-        <div class="toolbar">
-          <div class="toolbar-group">
-            <button class="btn" id="btn-validate-import" type="button">Dry-run validate</button>
-            <button class="btn btn-primary" id="btn-apply-import" type="button">Apply imported rules</button>
-            <button class="btn" id="btn-cancel-import" type="button">Cancel</button>
-          </div>
-          <span class="meta" id="import-dryrun-summary"></span>
-        </div>
-      </div>
-
-      <div id="rules-list"></div>
-    </div>
-  </section>
-
-  <!-- View 5: Output View -->
-  <section id="view-output" role="tabpanel" aria-labelledby="tab-output" hidden>
-    <div class="panel">
-      <div class="subtab-bar" role="tablist" aria-label="Output formats">
-        <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
-        <button class="subtab-btn" type="button" role="tab" id="subtab-adaptive" data-output-tab="adaptive" aria-selected="false" aria-controls="output-panel-adaptive">Adaptive Metrics JSON</button>
-        <button class="subtab-btn" type="button" role="tab" id="subtab-summary" data-output-tab="summary" aria-selected="false" aria-controls="output-panel-summary">Markdown Summary</button>
-      </div>
-
-      <div id="output-panel-alloy" role="tabpanel" aria-labelledby="subtab-alloy">
-        <form id="alloy-options-form">
-          <div class="form-grid">
-            <div class="field">
-              <label for="alloy-component-label">Component label</label>
-              <input class="mono" id="alloy-component-label" type="text" value="cardiscope_drop">
-            </div>
-            <div class="field">
-              <label for="alloy-forward-to">Forward to receiver</label>
-              <input class="mono" id="alloy-forward-to" type="text" value="prometheus.remote_write.default.receiver">
-            </div>
-            <div class="field">
-              <label for="alloy-pipeline-name">Fleet pipeline name</label>
-              <input class="mono" id="alloy-pipeline-name" type="text" value="cardiscope-onboarding">
-            </div>
-            <div class="field">
-              <label for="alloy-matchers">Fleet matchers (one per line)</label>
-              <textarea class="mono" id="alloy-matchers" rows="2">collector.os="linux"</textarea>
-            </div>
-          </div>
-          <div class="toolbar">
-            <label class="field-check">
-              <input id="alloy-fleet-pipeline" type="checkbox">
-              Wrap with Fleet Management header comment
-            </label>
-            <div class="toolbar-group">
-              <button class="btn" type="submit">Regenerate</button>
-              <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
-              <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
-            </div>
-          </div>
-        </form>
-
-        <pre class="code-block" id="alloy-output"></pre>
-      </div>
-
-      <div id="output-panel-adaptive" role="tabpanel" aria-labelledby="subtab-adaptive" hidden>
-        <div class="toolbar">
-          <span class="meta">Grafana Cloud Adaptive Metrics rules and rule-by-rule expressibility report</span>
-          <div class="toolbar-group">
-            <button class="btn" id="btn-refresh-am" type="button">Refresh</button>
-            <button class="btn btn-primary" id="btn-copy-am" type="button">Copy JSON</button>
-            <a class="btn" id="btn-download-am" href="/api/v1/sessions/default/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
-          </div>
+          <button class="btn btn-sm" id="btn-metric-reset-zoom" type="button" disabled>Reset zoom</button>
         </div>
 
+        <div class="query-preview" id="metric-chart-query"></div>
+        <p class="helper-note" id="metric-chart-caption"></p>
+
+        <div class="banner banner-warn" id="metric-chart-warning" role="status" hidden>
+          <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+          <span class="banner-text" id="metric-chart-warning-text"></span>
+        </div>
+
+        <div class="chart-container" id="metric-chart-container"></div>
+
+        <div class="table-wrap" id="metric-chart-stats-wrap" hidden>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Series (click row to isolate)</th>
+                <th class="col-num">Min</th>
+                <th class="col-num">Average</th>
+                <th class="col-num">Max</th>
+                <th class="col-num">Latest</th>
+              </tr>
+            </thead>
+            <tbody id="metric-chart-stats-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Native Histogram Bucket Distribution (shown for histograms) -->
+      <section class="section-band" id="metric-histogram-section" hidden>
+        <div class="section-head">
+          <h2>Latest bucket distribution</h2>
+          <span class="spacer"></span>
+          <select class="mono" id="metric-histogram-series" aria-label="Series for bucket view"></select>
+        </div>
+        <p class="helper-note" id="metric-histogram-meta"></p>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>Rule</th>
-                <th>Status</th>
-                <th>Details</th>
-                <th>Aggregation Choice</th>
+                <th>Bucket</th>
+                <th>Observations</th>
+                <th class="col-num">Count</th>
               </tr>
             </thead>
-            <tbody id="am-expressibility-tbody"></tbody>
+            <tbody id="metric-histogram-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Latest Exemplar -->
+      <section class="section-band" id="metric-exemplar-section" hidden>
+        <div class="section-head">
+          <h2>Latest exemplar</h2>
+        </div>
+        <div class="mono" id="metric-exemplar-body"></div>
+      </section>
+
+      <!-- Metric Labels -->
+      <section class="section-band" id="metric-labels-section">
+        <div class="section-head">
+          <h2>Labels</h2>
+          <span class="spacer"></span>
+          <span class="meta" id="metric-labels-dryrun-out"></span>
+          <button class="btn btn-primary" id="btn-keep-selected-labels" type="button">Keep only ticked labels</button>
+          <button class="btn" id="btn-metric-labels-dryrun" type="button">Dry run</button>
+        </div>
+        <p class="helper-note">Untick labels to preview or create explicit drop_metric_label rules for currently observed labels. Labels added by future exporter releases are not dropped automatically.</p>
+        <div id="metric-detail-labels"></div>
+      </section>
+
+      <!-- Paginated Matcher-Filtered Series Table -->
+      <section class="section-band" id="metric-series-section">
+        <div class="section-head">
+          <h2>Series</h2>
+          <span class="spacer"></span>
+          <span class="meta" id="metric-series-info">0 series</span>
+          <button class="btn btn-sm" id="metric-series-prev" type="button">Previous</button>
+          <button class="btn btn-sm" id="metric-series-next" type="button">Next</button>
+        </div>
+        <form class="form-row" id="metric-series-filter-form">
+          <div class="field">
+            <input class="mono" id="metric-series-matcher" type="text" placeholder='Filter by label matchers, e.g. status_code=~"5..", method="POST"' aria-label="Series label matchers">
+          </div>
+          <button class="btn" type="submit">Filter</button>
+        </form>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Labels</th>
+                <th>State</th>
+                <th>Rules</th>
+                <th class="col-num">Latest</th>
+                <th class="col-num">Last sample</th>
+              </tr>
+            </thead>
+            <tbody id="metric-series-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- View 3: Explore (PromQL Workbench) -->
+    <section id="view-explore" role="tabpanel" aria-labelledby="tab-explore" hidden>
+      <header class="view-header">
+        <h1>Explore</h1>
+        <span class="view-header-sub">PromQL over local received samples. Nothing here queries your remote backend.</span>
+        <button class="btn btn-primary" id="btn-explore-run" type="button">Run query</button>
+      </header>
+
+      <div class="explore-controls">
+        <label class="field explore-query-field">
+          <span class="micro-label">Query (Ctrl+Enter runs)</span>
+          <textarea id="explore-query-input" rows="2" placeholder="sum by (route) (rate(app_http_requests_total[5m]))"></textarea>
+        </label>
+
+        <label class="field">
+          <span class="micro-label">Examples</span>
+          <select id="explore-examples">
+            <option value="">Choose an example query...</option>
+          </select>
+        </label>
+
+        <label class="field field-narrow">
+          <span class="micro-label">Range</span>
+          <select id="explore-range">
+            <option value="300">Last 5m</option>
+            <option value="900">Last 15m</option>
+            <option value="3600" selected>Last 1h</option>
+            <option value="21600">Last 6h</option>
+            <option value="86400">Last 24h</option>
+          </select>
+        </label>
+
+        <label class="field field-narrow">
+          <span class="micro-label">Step</span>
+          <select id="explore-step">
+            <option value="auto" selected>Auto</option>
+            <option value="15s">15s</option>
+            <option value="30s">30s</option>
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+          </select>
+        </label>
+
+        <div class="field field-narrow">
+          <span class="micro-label">Rules</span>
+          <div class="seg-group" role="group" aria-label="Explore rule mode">
+            <button class="seg-btn explore-mode-btn" type="button" id="explore-mode-before" data-rule-mode="before" aria-pressed="true">Before</button>
+            <button class="seg-btn explore-mode-btn" type="button" id="explore-mode-after" data-rule-mode="after" aria-pressed="false">After</button>
+          </div>
+        </div>
+
+        <label class="field-check">
+          <input id="explore-autorefresh" type="checkbox">
+          Auto-refresh 15s (pauses when zoomed)
+        </label>
+      </div>
+
+      <div class="banner banner-warn" id="explore-warnings" role="status" hidden>
+        <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+        <span class="banner-text" id="explore-warnings-text"></span>
+      </div>
+
+      <div class="banner banner-fail" id="explore-error" role="alert" hidden>
+        <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> FAIL</span>
+        <span class="banner-text" id="explore-error-text"></span>
+      </div>
+
+      <section class="section-band">
+        <div class="section-head">
+          <h2>Result</h2>
+          <span class="spacer"></span>
+          <span class="meta" id="explore-result-meta">Run a PromQL query to inspect samples</span>
+          <button class="btn btn-sm" id="btn-explore-reset-zoom" type="button" disabled>Reset zoom</button>
+        </div>
+
+        <div class="chart-container" id="explore-chart-container">
+          <div class="chart-empty-note">Enter a PromQL expression and press Ctrl+Enter or click Run query.</div>
+        </div>
+
+        <div class="table-wrap" id="explore-instant-wrap" hidden>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Series / Result</th>
+                <th class="col-num">Value</th>
+              </tr>
+            </thead>
+            <tbody id="explore-instant-tbody"></tbody>
           </table>
         </div>
 
-        <pre class="code-block" id="am-output"></pre>
+        <div class="table-wrap" id="explore-stats-wrap" hidden>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Series (click row to isolate)</th>
+                <th class="col-num">Min</th>
+                <th class="col-num">Average</th>
+                <th class="col-num">Max</th>
+                <th class="col-num">Latest</th>
+              </tr>
+            </thead>
+            <tbody id="explore-stats-tbody"></tbody>
+          </table>
+        </div>
+        <p class="helper-note">No unit is assumed on query axes. Select a series row to isolate its line.</p>
+      </section>
+
+      <section class="section-band" id="explore-histogram-section" hidden>
+        <div class="section-head">
+          <h2>Histogram buckets</h2>
+        </div>
+        <p class="helper-note" id="explore-histogram-meta"></p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Bucket</th>
+                <th>Observations</th>
+                <th class="col-num">Count</th>
+              </tr>
+            </thead>
+            <tbody id="explore-histogram-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section-band" id="explore-exemplars-section">
+        <div class="section-head">
+          <h2>Latest exemplars</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Series</th>
+                <th class="col-num">Value</th>
+                <th>Exemplar labels</th>
+                <th class="col-num">Age</th>
+              </tr>
+            </thead>
+            <tbody id="explore-exemplars-tbody">
+              <tr><td colspan="4" class="meta">Run a query to load matching exemplars.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- View 4: Labels Split-Pane Explorer -->
+    <section id="view-labels" role="tabpanel" aria-labelledby="tab-labels" hidden>
+      <header class="view-header">
+        <h1>Labels</h1>
+        <span class="view-header-sub" id="labels-count-label">0 labels</span>
+        <button class="btn btn-primary" id="btn-labels-copy-alloy" type="button">Copy Alloy rules</button>
+      </header>
+
+      <div class="filter-bar">
+        <input class="search-input" id="labels-search" type="search" placeholder="Search labels   /" aria-label="Filter labels">
+        <select id="labels-sort" aria-label="Sort labels">
+          <option value="values_desc">Most distinct values first</option>
+          <option value="metrics_desc">Most affected metrics first</option>
+          <option value="name_asc">Name (A-Z)</option>
+        </select>
+      </div>
+
+      <div class="labels-split">
+        <div class="labels-master">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Label</th>
+                  <th class="col-num">Distinct values</th>
+                  <th class="col-num">Metrics</th>
+                  <th>Notes</th>
+                  <th class="col-num">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="labels-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="pager" id="labels-pager">
+            <span id="labels-page-info">Page 1 of 1</span>
+            <div class="toolbar-group">
+              <button class="btn btn-sm" id="labels-prev" type="button">Previous</button>
+              <button class="btn btn-sm" id="labels-next" type="button">Next</button>
+            </div>
+          </div>
+        </div>
+
+        <aside class="labels-detail" id="label-detail-pane" aria-label="Label detail">
+          <section class="section-band">
+            <div class="section-head">
+              <h2 class="mono" id="label-detail-title">Select a label</h2>
+              <span class="spacer"></span>
+              <button class="btn btn-danger btn-sm" id="btn-label-drop-everywhere" type="button" hidden>Drop everywhere</button>
+            </div>
+            <p class="helper-note" id="label-detail-meta">Click a label row on the left to inspect its top values and affected metrics.</p>
+            <div id="label-detail-body"></div>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <!-- View 5: Rules Workbench -->
+    <section id="view-rules" role="tabpanel" aria-labelledby="tab-rules" hidden>
+      <header class="view-header">
+        <h1>Rules</h1>
+        <span class="view-header-sub">Applied top to bottom · <span id="rules-rev-label">Revision 0</span></span>
+        <button class="btn" id="btn-toggle-add-rule" type="button">Add rule</button>
+        <button class="btn" id="btn-toggle-import-rules" type="button">Import JSON</button>
+        <a class="btn" id="btn-export-rules" href="/api/v1/sessions/default/rules?download=true">Export JSON</a>
+        <button class="btn btn-danger" id="btn-clear-rules" type="button">Clear all</button>
+        <button class="btn btn-primary" id="btn-rules-copy-alloy" type="button">Copy Alloy rules</button>
+      </header>
+
+      <div class="stat-strip-4" aria-label="Rules impact">
+        <div class="stat-cell">
+          <div class="stat-label">Before</div>
+          <div class="stat-value" id="rules-stat-before">0</div>
+          <div class="stat-sub">Active series</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Dropped</div>
+          <div class="stat-value" id="rules-stat-dropped">0</div>
+          <div class="stat-sub" id="rules-stat-dropped-sub">0 rules</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">Collapsed</div>
+          <div class="stat-value" id="rules-stat-collapsed">0</div>
+          <div class="stat-sub" id="rules-stat-collapsed-sub">0 rules</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-label">After</div>
+          <div class="stat-value" id="rules-stat-after">0</div>
+          <div class="stat-sub" id="rules-stat-after-sub">0.0% fewer</div>
+        </div>
+      </div>
+
+      <div class="banner banner-warn" id="rules-collisions" hidden>
+        <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+        <div class="banner-text" id="rules-collisions-list"></div>
+      </div>
+
+      <ul class="error-list" id="rules-errors" hidden></ul>
+
+      <div class="table-pad">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Kind</th>
+                <th>Matches</th>
+                <th>Comment</th>
+                <th>Effect</th>
+                <th>On</th>
+                <th class="col-num">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rules-list"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <section class="section-band" id="add-rule-section">
+        <div class="section-head">
+          <h2 id="add-rule-heading">Add rule</h2>
+        </div>
+        <form id="add-rule-form">
+          <div class="form-row">
+            <label class="field field-narrow">
+              <span class="micro-label">Rule kind</span>
+              <select class="mono" id="rule-kind">
+                <option value="drop_metric">drop_metric</option>
+                <option value="keep_metrics">keep_metrics</option>
+                <option value="drop_metric_label">drop_metric_label</option>
+                <option value="drop_label">drop_label</option>
+                <option value="keep_labels">keep_labels</option>
+                <option value="drop_series">drop_series</option>
+                <option value="keep_series">keep_series</option>
+                <option value="replace">replace</option>
+              </select>
+            </label>
+            <label class="field" id="field-metric">
+              <span class="micro-label">Metric</span>
+              <input class="mono" id="rule-metric" type="text" placeholder="app_debug_total">
+            </label>
+            <label class="field field-narrow" id="field-match-type">
+              <span class="micro-label">Match type</span>
+              <select class="mono" id="rule-match-type">
+                <option value="exact">exact</option>
+                <option value="prefix">prefix</option>
+                <option value="suffix">suffix</option>
+                <option value="regex">regex</option>
+              </select>
+            </label>
+            <label class="field field-full" id="field-metrics" hidden>
+              <span class="micro-label">Metrics (one per line)</span>
+              <textarea class="mono" id="rule-metrics" rows="3" placeholder="app_http_requests_total"></textarea>
+            </label>
+            <label class="field" id="field-label" hidden>
+              <span class="micro-label">Label</span>
+              <input class="mono" id="rule-label" type="text" placeholder="pod">
+            </label>
+            <label class="field" id="field-source-labels" hidden>
+              <span class="micro-label">Source labels (comma-separated)</span>
+              <input class="mono" id="rule-source-labels" type="text" placeholder="env,region">
+            </label>
+            <label class="field field-narrow" id="field-separator" hidden>
+              <span class="micro-label">Separator (default ;)</span>
+              <input class="mono" id="rule-separator" type="text" placeholder=";">
+            </label>
+            <label class="field" id="field-regex" hidden>
+              <span class="micro-label">Regex (RE2)</span>
+              <input class="mono" id="rule-regex" type="text" placeholder="debug_.*">
+            </label>
+            <label class="field" id="field-target-label" hidden>
+              <span class="micro-label">Target label</span>
+              <input class="mono" id="rule-target-label" type="text" placeholder="deployment">
+            </label>
+            <label class="field field-narrow" id="field-replacement" hidden>
+              <span class="micro-label">Replacement ($1)</span>
+              <input class="mono" id="rule-replacement" type="text" placeholder="$1">
+            </label>
+            <label class="field">
+              <span class="micro-label">Comment</span>
+              <input id="rule-comment" type="text" placeholder="Why this rule exists">
+            </label>
+          </div>
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <button class="btn btn-primary" id="btn-submit-rule" type="submit">Add rule</button>
+              <button class="btn" id="btn-validate-rule" type="button">Dry run</button>
+              <button class="btn" id="btn-cancel-add-rule" type="button" hidden>Cancel edit</button>
+            </div>
+            <span class="meta" id="rule-dryrun-summary"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="section-band" id="import-rules-panel" hidden>
+        <div class="section-head">
+          <h2>Import rules</h2>
+        </div>
+        <label class="field">
+          <span class="micro-label">Load cardiscope-rules.v1.json file</span>
+          <input id="import-rules-file" type="file" accept=".json,application/json">
+        </label>
+        <label class="field">
+          <span class="micro-label">Or paste RuleSet JSON</span>
+          <textarea class="mono" id="import-rules-text" rows="5" placeholder='{"schema_version": 1, "rules": []}'></textarea>
+        </label>
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <button class="btn" id="btn-validate-import" type="button">Dry run</button>
+            <button class="btn btn-primary" id="btn-apply-import" type="button">Replace rules with import</button>
+            <button class="btn" id="btn-cancel-import" type="button">Cancel</button>
+          </div>
+          <span class="meta" id="import-dryrun-summary"></span>
+        </div>
+      </section>
+    </section>
+
+    <!-- View 6: Output (Alloy, Adaptive Metrics, Markdown Summary) -->
+    <section id="view-output" role="tabpanel" aria-labelledby="tab-output" hidden>
+      <header class="view-header">
+        <h1>Output</h1>
+        <span class="view-header-sub" id="output-rev-sub">Generated from rules revision 0</span>
+      </header>
+
+      <div class="subtab-bar" role="tablist" aria-label="Output format">
+        <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-adaptive" data-output-tab="adaptive" aria-selected="false" aria-controls="output-panel-adaptive">Adaptive Metrics JSON</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-summary" data-output-tab="summary" aria-selected="false" aria-controls="output-panel-summary">Markdown summary</button>
+      </div>
+
+      <div id="output-panel-alloy" role="tabpanel" aria-labelledby="subtab-alloy">
+        <div class="alloy-split">
+          <form class="alloy-options" id="alloy-options-form">
+            <label class="field">
+              <span class="micro-label">Component label</span>
+              <input class="mono" id="alloy-component-label" type="text" value="cardiscope_drop">
+            </label>
+            <label class="field">
+              <span class="micro-label">Forward to receiver</span>
+              <input class="mono" id="alloy-forward-to" type="text" value="prometheus.remote_write.default.receiver">
+            </label>
+            <label class="field-check">
+              <input id="alloy-fleet-pipeline" type="checkbox">
+              Wrap as Fleet Management pipeline
+            </label>
+            <label class="field">
+              <span class="micro-label">Pipeline name</span>
+              <input class="mono" id="alloy-pipeline-name" type="text" value="cardiscope-onboarding">
+            </label>
+            <label class="field">
+              <span class="micro-label">Matchers (one per line)</span>
+              <textarea class="mono" id="alloy-matchers" rows="2">collector.os="linux"</textarea>
+            </label>
+            <div class="toolbar-group">
+              <button class="btn" id="btn-regenerate-alloy" type="submit">Regenerate</button>
+            </div>
+          </form>
+
+          <div class="alloy-code-pane">
+            <div class="toolbar-group">
+              <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
+              <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
+            </div>
+            <pre class="code-block" id="alloy-output"></pre>
+          </div>
+        </div>
+      </div>
+
+      <div id="output-panel-adaptive" role="tabpanel" aria-labelledby="subtab-adaptive" hidden>
+        <div class="banner banner-warn" id="am-choice-banner" role="status" hidden>
+          <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+          <span class="banner-text" id="am-choice-banner-text"></span>
+        </div>
+
+        <section class="section-band">
+          <div class="section-head">
+            <h2>Rule expressibility</h2>
+            <span class="spacer"></span>
+            <button class="btn" id="btn-refresh-am" type="button">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Status</th>
+                  <th>Details</th>
+                  <th>Aggregation</th>
+                </tr>
+              </thead>
+              <tbody id="am-expressibility-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="section-band">
+          <div class="section-head">
+            <h2>adaptive-metrics-rules.json</h2>
+            <span class="spacer"></span>
+            <button class="btn btn-primary" id="btn-copy-am" type="button">Copy JSON</button>
+            <a class="btn" id="btn-download-am" href="/api/v1/sessions/default/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
+          </div>
+          <pre class="code-block" id="am-output"></pre>
+        </section>
       </div>
 
       <div id="output-panel-summary" role="tabpanel" aria-labelledby="subtab-summary" hidden>
-        <div class="toolbar">
-          <span class="meta">Shareable Markdown change summary</span>
-          <div class="toolbar-group">
+        <section class="section-band">
+          <div class="section-head">
+            <h2>Change summary</h2>
+            <span class="spacer"></span>
             <button class="btn" id="btn-refresh-summary" type="button">Refresh</button>
             <button class="btn btn-primary" id="btn-copy-summary" type="button">Copy Markdown</button>
             <a class="btn" id="btn-download-summary" href="/api/v1/sessions/default/emit/summary?download=true">Download cardiscope-summary.md</a>
           </div>
-        </div>
-
-        <pre class="code-block summary-block" id="summary-output"></pre>
+          <pre class="code-block summary-block" id="summary-output"></pre>
+        </section>
       </div>
-    </div>
-  </section>
+    </section>
 
-  <!-- View 6: Sessions Management -->
-  <section id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
-    <div class="panel">
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <span class="meta" id="sessions-count-label">0 sessions</span>
-        </div>
-        <div class="toolbar-group">
-          <button class="btn btn-sm" id="btn-refresh-sessions" type="button">Refresh sessions</button>
+    <!-- View 7: Sessions Management -->
+    <section id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+      <header class="view-header">
+        <h1>Sessions</h1>
+        <span class="view-header-sub" id="sessions-count-label">0 sessions</span>
+        <button class="btn" id="btn-refresh-sessions" type="button">Refresh</button>
+      </header>
+
+      <div class="table-pad">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Session</th>
+                <th class="col-num">Active series</th>
+                <th class="col-num">Metrics</th>
+                <th class="col-num">Included DPM</th>
+                <th>Created</th>
+                <th>Expires</th>
+                <th class="col-num">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-tbody"></tbody>
+          </table>
         </div>
       </div>
 
-      <form class="panel" id="create-session-form">
-        <div class="form-grid">
-          <div class="field">
-            <label for="create-session-id">Session ID</label>
-            <input class="mono" id="create-session-id" type="text" required placeholder="team-alpha-net">
+      <section class="section-band">
+        <div class="section-head">
+          <h2>Create session</h2>
+        </div>
+        <form id="create-session-form">
+          <div class="form-row">
+            <label class="field">
+              <span class="micro-label">Session ID</span>
+              <input class="mono" id="create-session-id" type="text" required placeholder="team-alpha-net">
+            </label>
+            <label class="field field-narrow">
+              <span class="micro-label">TTL seconds</span>
+              <input class="mono" id="create-session-ttl" type="number" min="900" max="86400" step="60" value="14400">
+            </label>
+            <label class="field field-narrow">
+              <span class="micro-label">Included DPM</span>
+              <input class="mono" id="create-session-dpm" type="number" min="0.01" max="1000" step="0.01" value="1.0">
+            </label>
+            <button class="btn btn-primary" id="btn-create-session" type="submit">Create session</button>
           </div>
-          <div class="field">
-            <label for="create-session-ttl">TTL seconds (900-86400)</label>
-            <input class="mono" id="create-session-ttl" type="number" min="900" max="86400" step="60" value="14400">
-          </div>
-          <div class="field">
-            <label for="create-session-dpm">Included DPM (0.01-1000)</label>
-            <input class="mono" id="create-session-dpm" type="number" min="0.01" max="1000" step="0.01" value="1.0">
-          </div>
-        </div>
-        <ul class="error-list" id="sessions-errors" hidden></ul>
-        <div class="toolbar">
-          <button class="btn btn-primary" id="btn-create-session" type="submit">Create session</button>
-        </div>
-      </form>
-
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Session ID</th>
-              <th class="col-num">Captured series</th>
-              <th class="col-num">Metrics</th>
-              <th class="col-num">Included DPM</th>
-              <th>Created</th>
-              <th>Expires</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="sessions-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-</main>
-
-<!-- View 2: Metric Detail Drawer -->
-<div class="drawer-backdrop" id="metric-drawer-backdrop" hidden>
-  <aside class="drawer" id="metric-drawer" role="dialog" aria-modal="true" aria-labelledby="metric-drawer-title">
-    <div class="drawer-header">
-      <div>
-        <h2 class="drawer-title" id="metric-drawer-title"></h2>
-        <div class="badge-group" id="metric-drawer-meta"></div>
-      </div>
-      <button class="btn" id="btn-close-metric-drawer" type="button">Close</button>
-    </div>
-    <p class="helper-note" id="metric-drawer-help"></p>
-    <div class="keep-helper-bar">
-      <div>
-        <button class="btn btn-primary btn-sm" id="btn-keep-selected-labels" type="button">Keep only selected labels</button>
-      </div>
-      <p class="helper-note">Expands into explicit drop_metric_label rules for unchecked labels currently observed; labels added by future exporter releases will not be dropped automatically.</p>
-    </div>
-    <div id="metric-drawer-labels"></div>
-  </aside>
+          <ul class="error-list" id="sessions-errors" hidden></ul>
+        </form>
+      </section>
+    </section>
+  </main>
 </div>
 
-<!-- Label Detail Drawer -->
-<div class="drawer-backdrop" id="label-drawer-backdrop" hidden>
-  <aside class="drawer" id="label-drawer" role="dialog" aria-modal="true" aria-labelledby="label-drawer-title">
-    <div class="drawer-header">
-      <div>
-        <h2 class="drawer-title" id="label-drawer-title"></h2>
-        <div class="meta" id="label-drawer-meta"></div>
-      </div>
-      <button class="btn" id="btn-close-label-drawer" type="button">Close</button>
-    </div>
-    <div id="label-drawer-body"></div>
-  </aside>
-</div>
-
-<!-- Paste Exposition Modal -->
+<!-- Paste Metrics Modal -->
 <div class="modal-backdrop" id="exposition-modal-backdrop" hidden>
   <section class="modal" id="exposition-modal" role="dialog" aria-modal="true" aria-labelledby="exposition-modal-title">
-    <div class="drawer-header">
-      <h2 class="drawer-title" id="exposition-modal-title">Paste Exposition Text</h2>
-      <button class="btn" id="btn-close-exposition-modal" type="button">Close</button>
+    <div class="modal-head">
+      <h2 class="modal-title" id="exposition-modal-title">Paste metrics</h2>
+      <button class="btn btn-sm" id="btn-close-exposition-modal" type="button">Close</button>
     </div>
     <form id="exposition-form">
       <div class="field">
-        <label for="exposition-content-type">Exposition format</label>
-        <select id="exposition-content-type">
+        <label class="micro-label" for="exposition-content-type">Format</label>
+        <select class="mono" id="exposition-content-type">
           <option value="text/plain">Prometheus text exposition (0.0.4)</option>
           <option value="application/openmetrics-text">OpenMetrics text exposition (1.0.0)</option>
         </select>
       </div>
       <div class="field">
-        <label for="exposition-text">Metrics payload</label>
-        <textarea class="mono" id="exposition-text" rows="12" placeholder="# TYPE http_requests_total counter&#10;http_requests_total{method=&quot;GET&quot;} 42"></textarea>
+        <label class="micro-label" for="exposition-text">Exposition text (up to 8 MiB)</label>
+        <textarea class="mono" id="exposition-text" rows="10" placeholder="# TYPE app_http_requests_total counter&#10;app_http_requests_total{method=&quot;GET&quot;} 42"></textarea>
       </div>
+      <p class="helper-note">Esc closes. Focus starts in the text box and stays inside the dialog.</p>
       <div class="banner banner-info" id="exposition-feedback" role="status" hidden></div>
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <button class="btn btn-primary" id="btn-submit-exposition" type="submit">Ingest exposition</button>
-          <button class="btn" id="btn-cancel-exposition" type="button">Cancel</button>
-        </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btn-cancel-exposition" type="button">Cancel</button>
+        <button class="btn btn-primary" id="btn-submit-exposition" type="submit">Add metrics</button>
       </div>
     </form>
+  </section>
+</div>
+
+<!-- Purge Data Confirmation Dialog -->
+<div class="modal-backdrop" id="purge-modal-backdrop" hidden>
+  <section class="modal modal-sm" id="purge-modal" role="dialog" aria-modal="true" aria-labelledby="purge-modal-title">
+    <h2 class="modal-title" id="purge-modal-title">Purge data for <span class="mono" id="purge-modal-session">default</span>?</h2>
+    <p class="helper-note" id="purge-modal-desc">Removes all captured series and stored samples. Rules and tokens are kept. This cannot be undone.</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-cancel-purge" type="button">Cancel</button>
+      <button class="btn btn-danger" id="btn-confirm-purge" type="button">Purge data</button>
+    </div>
+  </section>
+</div>
+
+<!-- Delete Session Confirmation Dialog -->
+<div class="modal-backdrop" id="delete-session-modal-backdrop" hidden>
+  <section class="modal modal-sm" id="delete-session-modal" role="dialog" aria-modal="true" aria-labelledby="delete-session-modal-title">
+    <h2 class="modal-title" id="delete-session-modal-title">Delete <span class="mono" id="delete-session-modal-id"></span>?</h2>
+    <p class="helper-note" id="delete-session-modal-desc">Removes its series, samples, and rules, and revokes its tokens. Senders using them will be refused.</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-cancel-delete-session" type="button">Cancel</button>
+      <button class="btn btn-danger" id="btn-confirm-delete-session" type="button">Delete session</button>
+    </div>
   </section>
 </div>
 
 <!-- One-Time Session Tokens Modal -->
 <div class="modal-backdrop" id="session-tokens-modal-backdrop" hidden>
   <section class="modal" id="session-tokens-modal" role="dialog" aria-modal="true" aria-labelledby="session-tokens-modal-title">
-    <div class="drawer-header">
+    <div class="modal-head">
       <div>
-        <h2 class="drawer-title" id="session-tokens-modal-title">Session Created</h2>
+        <h2 class="modal-title" id="session-tokens-modal-title">Tokens created</h2>
         <span class="meta" id="created-session-id"></span>
       </div>
-      <button class="btn" id="btn-close-session-tokens-modal" type="button">Close</button>
+      <button class="btn btn-sm" id="btn-close-session-tokens-modal" type="button">Close</button>
     </div>
 
     <div class="banner banner-warn" role="status">
-      <span class="status-badge status-warn"><span aria-hidden="true">&#9650;</span> ONCE ONLY</span>
-      <span>Copy these tokens now. They are stored only as SHA-256 digests and cannot be shown again.</span>
+      <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> ONCE ONLY</span>
+      <span class="banner-text">Copy these tokens now. They are stored only as SHA-256 digests and cannot be shown again.</span>
     </div>
 
     <div class="token-block">
       <div class="toolbar">
-        <span class="stat-label">Ingest token (write-only for Alloy / exposition)</span>
+        <span class="micro-label">Ingest token (remote write password)</span>
         <button class="btn btn-sm btn-primary" id="btn-copy-ingest-token" type="button">Copy</button>
       </div>
       <pre class="code-block token-value" id="created-ingest-token"></pre>
@@ -548,7 +983,7 @@
 
     <div class="token-block" id="created-session-token-row" hidden>
       <div class="toolbar">
-        <span class="stat-label">Session access token (team workbench login)</span>
+        <span class="micro-label">Session access token (workbench log in)</span>
         <button class="btn btn-sm btn-primary" id="btn-copy-session-token" type="button">Copy</button>
       </div>
       <pre class="code-block token-value" id="created-session-token"></pre>
@@ -556,8 +991,8 @@
 
     <div class="token-block">
       <div class="toolbar">
-        <span class="stat-label">Alloy prometheus.remote_write snippet</span>
-        <button class="btn btn-sm" id="btn-copy-created-alloy" type="button">Copy snippet</button>
+        <span class="micro-label">Alloy prometheus.remote_write snippet</span>
+        <button class="btn btn-sm" id="btn-copy-created-alloy" type="button">Copy Alloy block</button>
       </div>
       <pre class="code-block" id="created-alloy-snippet"></pre>
     </div>

@@ -1,7 +1,9 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 (function () {
   "use strict";
 
   var POLL_INTERVAL_MS = 5000;
+  var EXPLORE_REFRESH_MS = 15000;
   var LEGACY_LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
   var AM_AGGREGATION_CHOICES = ["sum:counter", "sum", "min", "max", "count"];
 
@@ -16,14 +18,62 @@
     outputSubTab: "alloy",
     paused: false,
     pollTimer: null,
+    lastRefreshAt: null,
     summary: null,
     ruleset: { schema_version: 1, rules: [] },
     rulesRevision: 0,
     rulesLoaded: false,
-    metrics: { q: "", type: "", sort: "series_desc", page: 1, limit: 50, total: 0, items: [] },
-    labels: { q: "", sort: "values_desc", page: 1, limit: 50, total: 0, items: [] },
-    openMetricDetail: null,
+    editingRuleId: null,
+    metrics: {
+      q: "",
+      type: "",
+      outcome: "all",
+      sort: "series_desc",
+      page: 1,
+      limit: 50,
+      total: 0,
+      items: []
+    },
+    selectedMetrics: Object.create(null),
+    labels: {
+      q: "",
+      sort: "values_desc",
+      page: 1,
+      limit: 50,
+      total: 0,
+      items: []
+    },
+    selectedLabelId: null,
     openLabelDetail: null,
+    metricDetail: {
+      metricId: null,
+      data: null,
+      ruleMode: "before",
+      rangeSec: 3600,
+      chartHandle: null,
+      zoomed: false,
+      seriesPage: 1,
+      seriesLimit: 50,
+      seriesTotal: 0,
+      seriesMatcher: "",
+      seriesItems: [],
+      histogramItems: [],
+      selectedHistIdx: 0,
+      expandedLabels: Object.create(null)
+    },
+    explore: {
+      query: "",
+      rangeSec: 3600,
+      step: "auto",
+      ruleMode: "before",
+      autoRefresh: false,
+      refreshTimer: null,
+      zoomed: false,
+      chartHandle: null,
+      lastFormatted: null
+    },
+    pendingPurgeSessionId: null,
+    pendingDeleteSessionId: null,
     amDraftAggs: Object.create(null),
     lastAMExpressibilityKey: "",
     toastTimer: null
@@ -44,6 +94,18 @@
     return node;
   }
 
+  function setStyleProp(node, prop, val) {
+    if (node && node.style) {
+      node.style[prop] = val;
+    }
+  }
+
+  function stopEv(ev) {
+    if (ev && typeof ev.stopPropagation === "function") {
+      ev.stopPropagation();
+    }
+  }
+
   function escapeRE2(str) {
     return String(str).replace(/[\\.+*?()|[\]{}^$]/g, "\\$&");
   }
@@ -62,6 +124,16 @@
       return "N/A";
     }
     return Number(n).toFixed(1);
+  }
+
+  function formatStatValue(v) {
+    if (v === null || v === undefined || !isFinite(v)) {
+      return "-";
+    }
+    if (window.CardiscopeCharts && typeof window.CardiscopeCharts.formatChartValue === "function") {
+      return window.CardiscopeCharts.formatChartValue(v, "");
+    }
+    return Number(v).toFixed(2);
   }
 
   function formatDurationSeconds(sec) {
@@ -107,6 +179,90 @@
     return (n / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
   }
 
+  function formatAgeMs(tsMs) {
+    var n = Number(tsMs);
+    if (!isFinite(n) || n <= 0) {
+      return "";
+    }
+    var diffSec = Math.max(0, Math.floor((Date.now() - n) / 1000));
+    if (diffSec < 60) {
+      return diffSec + "s ago";
+    }
+    if (diffSec < 3600) {
+      return Math.floor(diffSec / 60) + "m ago";
+    }
+    return Math.floor(diffSec / 3600) + "h ago";
+  }
+
+  function formatTimestamp(iso) {
+    if (!iso) {
+      return "Never";
+    }
+    var d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+      return String(iso);
+    }
+    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
+  }
+
+  function formatMetricSelector(name) {
+    if (LEGACY_LABEL_RE.test(name)) {
+      return name;
+    }
+    return '{"' + String(name).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"}';
+  }
+
+  function formatLabelMap(labelsObj, omitName) {
+    if (!labelsObj || typeof labelsObj !== "object") {
+      return "{}";
+    }
+    var keys = Object.keys(labelsObj)
+      .filter(function (k) {
+        return !omitName || k !== "__name__";
+      })
+      .sort();
+    if (keys.length === 0) {
+      return omitName ? "{}" : labelsObj.__name__ || "{}";
+    }
+    return (
+      "{" +
+      keys
+        .map(function (k) {
+          return k + '="' + String(labelsObj[k]) + '"';
+        })
+        .join(", ") +
+      "}"
+    );
+  }
+
+  function statusBadge(level, symbol, word) {
+    var badge = el("span", "status-badge");
+    if (level === "ok") {
+      badge.classList.add("status-ok");
+    } else if (level === "warn") {
+      badge.classList.add("status-warn");
+    } else {
+      badge.classList.add("status-fail");
+    }
+    var sym = el("span", "", symbol);
+    sym.setAttribute("aria-hidden", "true");
+    badge.append(sym, " " + word);
+    return badge;
+  }
+
+  function outcomeBadge(outcome) {
+    if (outcome === "dropped") {
+      return statusBadge("fail", "\u25CF", "DROPPED");
+    }
+    if (outcome === "collapsed") {
+      return statusBadge("warn", "\u25C6", "COLLAPSED");
+    }
+    if (outcome === "mutated") {
+      return statusBadge("warn", "\u25C6", "MUTATED");
+    }
+    return statusBadge("ok", "\u25A0", "KEPT");
+  }
+
   function describeHistoryDiskError(errCode, enabled, diskSummary) {
     var usage = diskSummary ? " (" + diskSummary + ")" : "";
     if (errCode === "dir_unwritable") {
@@ -124,6 +280,24 @@
     return "Sample history degraded (" + errCode + "): scratch disk storage unavailable" + usage + ". Live catalogue and rule preview continue unaffected.";
   }
 
+  function setSidebarHistoryBadge(level, sym, word) {
+    var sb = byId("sidebar-history-badge");
+    if (!sb) {
+      return;
+    }
+    sb.className = "status-badge";
+    if (level === "ok") {
+      sb.classList.add("status-ok");
+    } else if (level === "warn") {
+      sb.classList.add("status-warn");
+    } else {
+      sb.classList.add("status-fail");
+    }
+    var icon = el("span", "", sym);
+    icon.setAttribute("aria-hidden", "true");
+    sb.replaceChildren(icon, " " + word);
+  }
+
   function renderHistoryStatus(history) {
     var banner = byId("history-status-banner");
     var statVal = byId("stat-history");
@@ -137,6 +311,7 @@
     if (!h || (!h.enabled && errCode === "")) {
       statVal.textContent = "Off";
       statSub.textContent = "Disabled";
+      setSidebarHistoryBadge("warn", "\u25C6", "OFF");
       banner.hidden = true;
       banner.className = "banner banner-compact";
       banner.setAttribute("role", "status");
@@ -160,6 +335,7 @@
     }
 
     if (errCode !== "") {
+      setSidebarHistoryBadge("fail", "\u25CF", "FAIL");
       banner.className = "banner banner-compact";
       banner.classList.add("banner-fail");
       banner.setAttribute("role", "alert");
@@ -177,6 +353,7 @@
     }
 
     if (h.truncated_by_disk_cap) {
+      setSidebarHistoryBadge("warn", "\u25C6", "WARN");
       banner.className = "banner banner-compact";
       banner.classList.add("banner-warn");
       banner.setAttribute("role", "status");
@@ -203,6 +380,7 @@
       return;
     }
 
+    setSidebarHistoryBadge("ok", "\u25A0", "OK");
     banner.hidden = true;
     banner.className = "banner banner-compact";
     banner.setAttribute("role", "status");
@@ -211,6 +389,9 @@
 
   function showToast(msg) {
     var toast = byId("toast");
+    if (!toast) {
+      return;
+    }
     toast.textContent = msg;
     toast.hidden = false;
     if (state.toastTimer) {
@@ -224,6 +405,9 @@
   function setErrorBanner(msg) {
     var banner = byId("banner-error");
     var text = byId("banner-error-text");
+    if (!banner || !text) {
+      return;
+    }
     if (!msg) {
       banner.hidden = true;
       text.textContent = "";
@@ -235,22 +419,25 @@
 
   function setPollStatus(mode) {
     var badge = byId("poll-status");
+    if (!badge) {
+      return;
+    }
     badge.replaceChildren();
     badge.className = "status-badge";
     var sym = el("span");
     sym.setAttribute("aria-hidden", "true");
     if (mode === "paused") {
       badge.classList.add("status-warn");
-      sym.textContent = "\u25B2";
-      badge.append(sym, " Paused");
+      sym.textContent = "\u25C6";
+      badge.append(sym, " WARN Paused");
     } else if (mode === "error") {
       badge.classList.add("status-fail");
       sym.textContent = "\u25CF";
-      badge.append(sym, " Error");
+      badge.append(sym, " FAIL Error");
     } else {
       badge.classList.add("status-ok");
       sym.textContent = "\u25A0";
-      badge.append(sym, " Live (5s)");
+      badge.append(sym, " OK Live");
     }
   }
 
@@ -287,16 +474,40 @@
       if (resp.status === 401 && state.authEnabled && path !== "/api/v1/auth/login") {
         window.location.reload();
       }
-      var err = new Error(
-        payload && payload.error && payload.error.message
-          ? payload.error.message
-          : "HTTP " + resp.status
-      );
+      var errMsg =
+        payload && payload.error && typeof payload.error === "string"
+          ? payload.error
+          : payload && payload.error && payload.error.message
+            ? payload.error.message
+            : "HTTP " + resp.status;
+      var err = new Error(errMsg);
       err.status = resp.status;
       err.payload = payload;
       throw err;
     }
     return payload;
+  }
+
+  async function promPost(endpoint, paramsObj) {
+    var form = new URLSearchParams();
+    Object.keys(paramsObj || {}).forEach(function (k) {
+      var v = paramsObj[k];
+      if (v === undefined || v === null || v === "") {
+        return;
+      }
+      if (Array.isArray(v)) {
+        v.forEach(function (item) {
+          form.append(k, String(item));
+        });
+      } else {
+        form.set(k, String(v));
+      }
+    });
+    return apiFetch(sessionBase() + "/prom/api/v1/" + endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString()
+    });
   }
 
   /* Theme management */
@@ -314,11 +525,14 @@
         var next = current === "dark" ? "light" : "dark";
         root.setAttribute("data-theme", next);
         window.localStorage.setItem("cardiscope-theme", next);
+        if (window.CardiscopeCharts && typeof window.CardiscopeCharts.applyTheme === "function") {
+          window.CardiscopeCharts.applyTheme();
+        }
       });
     }
   }
 
-  /* Login view (unauthenticated auth mode) */
+  /* Login view */
   function initLoginPage() {
     var form = byId("login-form");
     var tokenInput = byId("login-token");
@@ -358,66 +572,115 @@
     });
   }
 
-  /* Tab navigation via URL hash */
+  /* Routing & navigation */
+  function canManageSessions() {
+    return state.scope === "admin" || state.scope === "loopback";
+  }
+
   function validTab(name) {
     if (name === "sessions" && state.scope === "session") {
       return false;
     }
-    return name === "overview" || name === "labels" || name === "rules" || name === "output" || name === "sessions";
+    return (
+      name === "overview" ||
+      name === "metric" ||
+      name === "explore" ||
+      name === "labels" ||
+      name === "rules" ||
+      name === "output" ||
+      name === "sessions"
+    );
+  }
+
+  function destroyMetricChart() {
+    if (state.metricDetail.chartHandle && window.CardiscopeCharts) {
+      window.CardiscopeCharts.destroy(state.metricDetail.chartHandle);
+    }
+    state.metricDetail.chartHandle = null;
+  }
+
+  function destroyExploreChart() {
+    if (state.explore.chartHandle && window.CardiscopeCharts) {
+      window.CardiscopeCharts.destroy(state.explore.chartHandle);
+    }
+    state.explore.chartHandle = null;
   }
 
   function switchTab(name, updateHash) {
     if (!validTab(name)) {
       name = "overview";
     }
+    if (state.activeTab === "metric" && name !== "metric") {
+      destroyMetricChart();
+    }
     state.activeTab = name;
-    var tabs = document.querySelectorAll(".tab-btn");
-    tabs.forEach(function (btn) {
-      var selected = btn.getAttribute("data-tab") === name;
+    var navHighlight = name === "metric" ? "overview" : name;
+    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+      var selected = btn.getAttribute("data-tab") === navHighlight;
       btn.setAttribute("aria-selected", selected ? "true" : "false");
     });
-    ["overview", "labels", "rules", "output", "sessions"].forEach(function (t) {
+    ["overview", "metric", "explore", "labels", "rules", "output", "sessions"].forEach(function (t) {
       var sec = byId("view-" + t);
       if (sec) {
         sec.hidden = t !== name;
       }
     });
-    if (updateHash) {
+    if (updateHash && name !== "metric") {
       window.location.hash = "#" + name;
     }
-    refreshActiveTab();
+    if (name === "explore") {
+      populateExploreExamples();
+    }
+    if (name !== "metric") {
+      refreshActiveTab();
+    }
+  }
+
+  function navigateFromHash() {
+    var raw = (window.location.hash || "").replace(/^#/, "");
+    var metricMatch = raw.match(/^metric\/(\d+)$/);
+    if (metricMatch) {
+      openMetricDetail(Number(metricMatch[1]), false);
+      return;
+    }
+    var target = validTab(raw) && raw !== "metric" ? raw : "overview";
+    if (!state.sessionId && canManageSessions()) {
+      target = "sessions";
+    }
+    switchTab(target, false);
   }
 
   function updateExportLinks() {
     if (!state.sessionId) {
       return;
     }
-    byId("btn-export-rules").setAttribute("href", sessionBase() + "/rules?download=true");
-    byId("btn-download-alloy").setAttribute("href", buildAlloyURL(true));
-    byId("btn-download-am").setAttribute("href", sessionBase() + "/emit/adaptive-metrics?download=true");
-    byId("btn-download-summary").setAttribute("href", sessionBase() + "/emit/summary?download=true");
-  }
-
-  function formatTimestamp(iso) {
-    if (!iso) {
-      return "Never (loopback)";
+    var expRules = byId("btn-export-rules");
+    if (expRules) {
+      expRules.setAttribute("href", sessionBase() + "/rules?download=true");
     }
-    var d = new Date(iso);
-    if (Number.isNaN(d.getTime())) {
-      return String(iso);
+    var dlAlloy = byId("btn-download-alloy");
+    if (dlAlloy) {
+      dlAlloy.setAttribute("href", buildAlloyURL(true));
     }
-    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
-  }
-
-  function canManageSessions() {
-    return state.scope === "admin" || state.scope === "loopback";
+    var dlAM = byId("btn-download-am");
+    if (dlAM) {
+      dlAM.setAttribute("href", sessionBase() + "/emit/adaptive-metrics?download=true");
+    }
+    var dlSum = byId("btn-download-summary");
+    if (dlSum) {
+      dlSum.setAttribute("href", sessionBase() + "/emit/summary?download=true");
+    }
   }
 
   function renderSessionSelector() {
     var sel = byId("session-selector");
     var badge = byId("session-badge");
+    if (!sel || !badge) {
+      return;
+    }
     if (!canManageSessions()) {
       sel.hidden = true;
+      badge.hidden = false;
       badge.textContent = "session: " + (state.sessionId || "-");
       return;
     }
@@ -430,12 +693,17 @@
       }
       sel.append(opt);
     });
-    sel.hidden = state.sessions.length === 0;
+    var hasList = state.sessions.length > 0;
+    sel.hidden = !hasList;
+    badge.hidden = hasList;
     badge.textContent = state.sessionId ? "session: " + state.sessionId : "no active session";
   }
 
   function renderSessionErrors(fieldErrors) {
     var list = byId("sessions-errors");
+    if (!list) {
+      return;
+    }
     list.replaceChildren();
     if (!fieldErrors || fieldErrors.length === 0) {
       list.hidden = true;
@@ -447,6 +715,7 @@
     list.hidden = false;
   }
 
+  /* Modals & focus management */
   function openSessionTokensModal(created) {
     byId("created-session-id").textContent = "Session ID: " + created.session.id;
     byId("created-ingest-token").textContent = created.ingest_token || "";
@@ -461,37 +730,163 @@
       sessRow.hidden = true;
     }
 
-    var origin = window.location.origin || ("http://" + (document.body.getAttribute("data-listen-addr") || "127.0.0.1:8080"));
+    var origin =
+      window.location.origin ||
+      "http://" + (document.body.getAttribute("data-listen-addr") || "127.0.0.1:8080");
     var snippet =
       'prometheus.remote_write "cardiscope" {\n' +
-      '\tendpoint {\n' +
-      '\t\turl              = "' + origin + '/api/v1/write"\n' +
-      '\t\tprotobuf_message = "io.prometheus.write.v2.Request"\n' +
-      '\t\tbasic_auth {\n' +
-      '\t\t\tusername = "' + created.session.id + '"\n' +
-      '\t\t\tpassword = "' + (created.ingest_token || "") + '"\n' +
-      '\t\t}\n' +
-      '\t}\n' +
-      '}';
+      "  endpoint {\n" +
+      '    url              = "' +
+      origin +
+      '/api/v1/write"\n' +
+      '    protobuf_message = "io.prometheus.write.v2.Request"\n' +
+      "    basic_auth {\n" +
+      '      username = "' +
+      created.session.id +
+      '"\n' +
+      '      password = "' +
+      (created.ingest_token || "") +
+      '"\n' +
+      "    }\n" +
+      "  }\n" +
+      "}";
     byId("created-alloy-snippet").textContent = snippet;
     byId("session-tokens-modal-backdrop").hidden = false;
   }
 
   function closeSessionTokensModal() {
-    byId("session-tokens-modal-backdrop").hidden = true;
-    byId("created-ingest-token").textContent = "";
-    byId("created-session-token").textContent = "";
-    byId("created-alloy-snippet").textContent = "";
+    var bd = byId("session-tokens-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+    ["created-ingest-token", "created-session-token", "created-alloy-snippet"].forEach(function (id) {
+      var n = byId(id);
+      if (n) {
+        n.textContent = "";
+      }
+    });
   }
 
+  function openPurgeModal(targetSessionId, capturedCount) {
+    state.pendingPurgeSessionId = targetSessionId || state.sessionId;
+    if (!state.pendingPurgeSessionId) {
+      showToast("No active session selected");
+      return;
+    }
+    byId("purge-modal-session").textContent = state.pendingPurgeSessionId;
+    var countText =
+      capturedCount !== undefined && capturedCount !== null
+        ? formatInt(capturedCount) + " series and all stored samples"
+        : "all captured series and stored samples";
+    byId("purge-modal-desc").textContent =
+      "Removes " + countText + ". Rules and tokens are kept. This cannot be undone.";
+    byId("purge-modal-backdrop").hidden = false;
+    var cancelBtn = byId("btn-cancel-purge");
+    if (cancelBtn && typeof cancelBtn.focus === "function") {
+      cancelBtn.focus();
+    }
+  }
+
+  function closePurgeModal() {
+    state.pendingPurgeSessionId = null;
+    var bd = byId("purge-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+  }
+
+  async function confirmPurgeSession() {
+    var targetId = state.pendingPurgeSessionId || state.sessionId;
+    if (!targetId) {
+      closePurgeModal();
+      return;
+    }
+    try {
+      await apiFetch("/api/v1/sessions/" + encodeURIComponent(targetId) + "/purge", { method: "POST" });
+      closePurgeModal();
+      showToast("Purged session " + targetId + " (rules preserved)");
+      if (canManageSessions()) {
+        await loadSessions();
+      }
+      await refreshAll();
+    } catch (err) {
+      showToast("Purge failed: " + err.message);
+    }
+  }
+
+  function openDeleteSessionModal(sess) {
+    state.pendingDeleteSessionId = sess.id;
+    byId("delete-session-modal-id").textContent = sess.id;
+    byId("delete-session-modal-desc").textContent =
+      "Removes its " +
+      formatInt(sess.captured_series) +
+      " series, samples, and rules, and revokes its tokens. Senders using them will be refused.";
+    byId("delete-session-modal-backdrop").hidden = false;
+    var cancelBtn = byId("btn-cancel-delete-session");
+    if (cancelBtn && typeof cancelBtn.focus === "function") {
+      cancelBtn.focus();
+    }
+  }
+
+  function closeDeleteSessionModal() {
+    state.pendingDeleteSessionId = null;
+    var bd = byId("delete-session-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+  }
+
+  async function confirmDeleteSession() {
+    var targetId = state.pendingDeleteSessionId;
+    if (!targetId) {
+      closeDeleteSessionModal();
+      return;
+    }
+    try {
+      await apiFetch("/api/v1/sessions/" + encodeURIComponent(targetId), { method: "DELETE" });
+      closeDeleteSessionModal();
+      showToast("Deleted session " + targetId);
+      if (state.sessionId === targetId) {
+        resetSessionContext("");
+      }
+      await loadSessions();
+      await refreshAll();
+    } catch (err) {
+      showToast("Delete failed: " + err.message);
+    }
+  }
+
+  function closeAllModals() {
+    closeExpositionModal();
+    closeSessionTokensModal();
+    closePurgeModal();
+    closeDeleteSessionModal();
+  }
+
+  /* Sessions management */
   function renderSessionsTable() {
     renderSessionSelector();
-    byId("sessions-count-label").textContent = formatInt(state.sessions.length) + " session(s)";
+    var navCount = byId("nav-count-sessions");
+    if (navCount) {
+      navCount.textContent = String(state.sessions.length);
+    }
+    var countLbl = byId("sessions-count-label");
+    if (countLbl) {
+      countLbl.textContent =
+        formatInt(state.sessions.length) + " session(s) · " + (state.scope || "loopback");
+    }
     var tbody = byId("sessions-tbody");
+    if (!tbody) {
+      return;
+    }
     tbody.replaceChildren();
     if (state.sessions.length === 0) {
       var emptyTr = el("tr");
-      var emptyTd = el("td", "meta", "No active sessions. Create a session above to mint scoped ingest and workbench tokens.");
+      var emptyTd = el(
+        "td",
+        "meta",
+        "No active sessions. Create a session below to mint scoped ingest and workbench tokens."
+      );
       emptyTd.setAttribute("colspan", "7");
       emptyTr.append(emptyTd);
       tbody.append(emptyTr);
@@ -501,7 +896,7 @@
       var tr = el("tr");
       var idCell = el("td", "mono-cell", s.id);
       if (s.id === state.sessionId) {
-        idCell.append(" ", el("span", "mini-badge mini-badge-accent", "ACTIVE"));
+        idCell.append(" ", el("span", "mini-badge mini-badge-accent", "open"));
       }
       tr.append(
         idCell,
@@ -513,40 +908,21 @@
       );
 
       var actTd = el("td", "actions-cell");
-      var openBtn = el("button", "btn btn-sm btn-primary", "Open");
+      var openBtn = el("button", "btn btn-sm btn-ghost", "Open");
       openBtn.type = "button";
       openBtn.addEventListener("click", function () {
         selectSession(s.id, true);
       });
       var purgeBtn = el("button", "btn btn-sm", "Purge");
       purgeBtn.type = "button";
-      purgeBtn.addEventListener("click", async function () {
-        try {
-          await apiFetch("/api/v1/sessions/" + encodeURIComponent(s.id) + "/purge", { method: "POST" });
-          showToast("Purged session " + s.id);
-          var changed = await loadSessions();
-          if (changed || state.sessionId === s.id) {
-            await refreshAll();
-          }
-        } catch (err) {
-          showToast("Purge failed: " + err.message);
-        }
+      purgeBtn.addEventListener("click", function () {
+        openPurgeModal(s.id, s.captured_series);
       });
       var delBtn = el("button", "btn btn-sm btn-danger", "Delete");
       delBtn.type = "button";
       delBtn.disabled = !state.authEnabled && s.id === "default";
-      delBtn.addEventListener("click", async function () {
-        try {
-          await apiFetch("/api/v1/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-          showToast("Deleted session " + s.id);
-          if (state.sessionId === s.id) {
-            resetSessionContext("");
-          }
-          await loadSessions();
-          await refreshAll();
-        } catch (err) {
-          showToast("Delete failed: " + err.message);
-        }
+      delBtn.addEventListener("click", function () {
+        openDeleteSessionModal(s);
       });
       actTd.append(openBtn, purgeBtn, delBtn);
       tr.append(actTd);
@@ -591,13 +967,19 @@
   }
 
   function clearSessionViews() {
+    destroyMetricChart();
+    destroyExploreChart();
     [
       "metrics-tbody",
       "labels-tbody",
       "rules-list",
       "am-expressibility-tbody",
-      "metric-drawer-labels",
-      "label-drawer-body"
+      "metric-detail-labels",
+      "metric-series-tbody",
+      "metric-histogram-tbody",
+      "label-detail-body",
+      "series-share-bar",
+      "series-share-legend"
     ].forEach(function (id) {
       var node = byId(id);
       if (node) {
@@ -609,7 +991,8 @@
       "am-output",
       "summary-output",
       "rule-dryrun-summary",
-      "import-dryrun-summary"
+      "import-dryrun-summary",
+      "metric-labels-dryrun-out"
     ].forEach(function (id) {
       var node = byId(id);
       if (node) {
@@ -627,6 +1010,7 @@
     renderCollisions([]);
     renderValidationErrors([]);
     renderHistoryStatus(null);
+    updateSelectionBar();
   }
 
   function resetSessionContext(nextSessionId, nextIncarnation) {
@@ -637,9 +1021,17 @@
     state.ruleset = { schema_version: 1, rules: [] };
     state.rulesRevision = 0;
     state.rulesLoaded = false;
+    state.editingRuleId = null;
     state.summary = null;
-    state.openMetricDetail = null;
+    state.selectedMetrics = Object.create(null);
+    state.selectedLabelId = null;
     state.openLabelDetail = null;
+    state.metricDetail.metricId = null;
+    state.metricDetail.data = null;
+    state.metricDetail.seriesPage = 1;
+    state.metricDetail.seriesItems = [];
+    state.metricDetail.histogramItems = [];
+    state.metricDetail.expandedLabels = Object.create(null);
     state.amDraftAggs = Object.create(null);
     state.lastAMExpressibilityKey = "";
     state.metrics.page = 1;
@@ -649,8 +1041,6 @@
     state.labels.total = 0;
     state.labels.items = [];
     needsPostEditRefresh = false;
-    closeMetricDrawer();
-    closeLabelDrawer();
     clearSessionViews();
     updateExportLinks();
     renderSessionSelector();
@@ -705,57 +1095,139 @@
     return changed;
   }
 
-  /* Render summary stat strip */
+  /* Summary rendering */
   function renderSummary(data) {
     state.summary = data;
     var ingest = data.ingest;
     var pred = data.prediction;
 
-    byId("session-badge").textContent = "session: " + data.session.id;
+    var badge = byId("session-badge");
+    if (badge) {
+      badge.textContent = "session: " + data.session.id;
+    }
     var dpmInput = byId("included-dpm-input");
-    if (document.activeElement !== dpmInput) {
+    if (dpmInput && document.activeElement !== dpmInput) {
       dpmInput.value = String(data.session.included_dpm);
     }
-
-    byId("stat-series").textContent = formatInt(pred.before_series) + " -> " + formatInt(pred.after_series);
-    byId("stat-series-sub").textContent = formatInt(ingest.metric_count) + " metrics captured";
-
-    byId("stat-reduction").textContent = Number(pred.reduction_percent || 0).toFixed(1) + "%";
-    byId("stat-reduction-sub").textContent =
-      formatInt(pred.dropped_series) + " dropped, " + formatInt(pred.collapsed_series) + " collapsed";
-
-    if (ingest.estimated_dpm === null || ingest.estimated_dpm === undefined) {
-      byId("stat-dpm").textContent = "N/A";
-      byId("stat-dpm-sub").textContent = "Single scrape or idle";
-    } else {
-      byId("stat-dpm").textContent = formatFloat(ingest.estimated_dpm);
-      byId("stat-dpm-sub").textContent = "Alloy projected: " + formatFloat(pred.alloy_projected_dpm);
+    var navOv = byId("nav-count-overview");
+    if (navOv) {
+      navOv.textContent = String(ingest.metric_count || 0);
     }
 
-    byId("stat-billable").textContent =
-      formatFloat(pred.before_billable_series_equiv) + " -> " + formatFloat(pred.alloy_billable_series_equiv);
-    if (pred.am_billable_series_equiv === null || pred.am_billable_series_equiv === undefined) {
-      byId("stat-am-sub").textContent = "Adaptive Metrics: N/A";
-    } else {
-      byId("stat-am-sub").textContent =
-        "Adaptive Metrics: " +
-        formatFloat(pred.am_billable_series_equiv) +
-        " (" +
-        formatInt(pred.am_projected_series) +
-        " series)";
+    var statBefore = byId("stat-series-before");
+    if (statBefore) {
+      statBefore.textContent = formatInt(pred.before_series);
+    }
+    var statSeriesSub = byId("stat-series-sub");
+    if (statSeriesSub) {
+      statSeriesSub.textContent = formatInt(ingest.metric_count) + " metrics before rules";
+    }
+    var statAfter = byId("stat-series-after");
+    if (statAfter) {
+      statAfter.textContent = formatInt(pred.after_series);
+    }
+    var statRedSub = byId("stat-reduction-sub");
+    if (statRedSub) {
+      statRedSub.textContent =
+        Number(pred.reduction_percent || 0).toFixed(1) +
+        "% fewer · " +
+        formatInt(pred.dropped_series) +
+        " dropped, " +
+        formatInt(pred.collapsed_series) +
+        " collapsed";
+    }
+
+    var statBill = byId("stat-billable");
+    var statDpmSub = byId("stat-dpm-sub");
+    if (statBill && statDpmSub) {
+      if (ingest.estimated_dpm === null || ingest.estimated_dpm === undefined) {
+        statBill.textContent =
+          formatFloat(pred.before_billable_series_equiv) +
+          " -> " +
+          formatFloat(pred.alloy_billable_series_equiv);
+        statDpmSub.textContent = "Estimated DPM: N/A (single scrape or idle)";
+      } else {
+        statBill.textContent =
+          formatFloat(pred.before_billable_series_equiv) +
+          " -> " +
+          formatFloat(pred.alloy_billable_series_equiv);
+        statDpmSub.textContent =
+          "Est. DPM: " +
+          formatFloat(ingest.estimated_dpm) +
+          " -> " +
+          formatFloat(pred.alloy_projected_dpm) +
+          " (div " +
+          formatFloat(data.session.included_dpm) +
+          ")";
+      }
+    }
+
+    var statAM = byId("stat-am");
+    var statAMSub = byId("stat-am-sub");
+    if (statAM && statAMSub) {
+      if (pred.am_billable_series_equiv === null || pred.am_billable_series_equiv === undefined) {
+        statAM.textContent = "N/A";
+        statAMSub.textContent = "Adaptive Metrics estimate unavailable";
+      } else {
+        statAM.textContent = formatFloat(pred.am_billable_series_equiv);
+        statAMSub.textContent =
+          formatInt(pred.am_projected_series) +
+          " projected series" +
+          (pred.am_projected_dpm !== null && pred.am_projected_dpm !== undefined
+            ? " · " + formatFloat(pred.am_projected_dpm) + " DPM"
+            : "");
+      }
+    }
+
+    // Rules view impact strip
+    var rBefore = byId("rules-stat-before");
+    if (rBefore) {
+      rBefore.textContent = formatInt(pred.before_series);
+    }
+    var rDropped = byId("rules-stat-dropped");
+    if (rDropped) {
+      rDropped.textContent = formatInt(pred.dropped_series);
+    }
+    var rDroppedSub = byId("rules-stat-dropped-sub");
+    if (rDroppedSub) {
+      var dropRuleCount = Object.keys(pred.dropped_by_rule || {}).filter(function (k) {
+        return pred.dropped_by_rule[k] > 0;
+      }).length;
+      rDroppedSub.textContent = "By " + dropRuleCount + " rule" + (dropRuleCount === 1 ? "" : "s");
+    }
+    var rColl = byId("rules-stat-collapsed");
+    if (rColl) {
+      rColl.textContent = formatInt(pred.collapsed_series);
+    }
+    var rCollSub = byId("rules-stat-collapsed-sub");
+    if (rCollSub) {
+      var collRuleCount = Object.keys(pred.collapsed_by_rule || {}).filter(function (k) {
+        return pred.collapsed_by_rule[k] > 0;
+      }).length;
+      rCollSub.textContent = "By " + collRuleCount + " rule" + (collRuleCount === 1 ? "" : "s");
+    }
+    var rAfter = byId("rules-stat-after");
+    if (rAfter) {
+      rAfter.textContent = formatInt(pred.after_series);
+    }
+    var rAfterSub = byId("rules-stat-after-sub");
+    if (rAfterSub) {
+      rAfterSub.textContent = Number(pred.reduction_percent || 0).toFixed(1) + "% fewer";
     }
 
     var overflowBanner = byId("banner-overflow");
-    if (ingest.cap_reached) {
-      byId("banner-overflow-text").textContent =
-        "Cardinality cap reached (" +
-        (ingest.cap_reason || "limit") +
-        "): +" +
-        formatInt(ingest.overflow_estimated_series) +
-        " estimated overflow series. Predictions cover captured series only.";
-      overflowBanner.hidden = false;
-    } else {
-      overflowBanner.hidden = true;
+    if (overflowBanner) {
+      if (ingest.cap_reached) {
+        byId("banner-overflow-text").textContent =
+          "Cardinality cap reached (" +
+          (ingest.cap_reason || "limit") +
+          "): +" +
+          formatInt(ingest.overflow_estimated_series) +
+          " estimated overflow series (not stored in history). Predictions cover captured series only.";
+        overflowBanner.hidden = false;
+      } else {
+        overflowBanner.hidden = true;
+      }
     }
 
     renderHistoryStatus(data.history);
@@ -775,55 +1247,131 @@
         }
       }
     }
-    byId("stat-rules").textContent = enabledCount + " / " + rules.length;
-    byId("stat-rules-sub").textContent = "revision " + state.rulesRevision;
-    byId("rules-tab-count").textContent = String(enabledCount);
-    byId("rules-rev-label").textContent = "Revision " + state.rulesRevision;
-    byId("banner-allowlist").hidden = !hasAllowlist;
+    var tabCount = byId("rules-tab-count");
+    if (tabCount) {
+      tabCount.textContent = String(enabledCount);
+    }
+    var revLabel = byId("rules-rev-label");
+    if (revLabel) {
+      revLabel.textContent = "Revision " + state.rulesRevision;
+    }
+    var outSub = byId("output-rev-sub");
+    if (outSub) {
+      outSub.textContent = "Generated from rules revision " + state.rulesRevision;
+    }
+    var allowBanner = byId("banner-allowlist");
+    if (allowBanner) {
+      allowBanner.hidden = !hasAllowlist;
+    }
   }
 
   function renderCollisions(warnings) {
     var box = byId("rules-collisions");
     var list = byId("rules-collisions-list");
+    if (!box || !list) {
+      return;
+    }
     list.replaceChildren();
     if (!warnings || warnings.length === 0) {
       box.hidden = true;
       return;
     }
     warnings.forEach(function (cw) {
-      var line = el(
-        "div",
-        "helper-note",
-        cw.metric +
-          ": " +
-          formatInt(cw.series_count) +
-          " collapsed series after dropping [" +
-          (cw.dropped_labels || []).join(", ") +
-          "]"
+      list.append(
+        el(
+          "div",
+          "",
+          cw.metric +
+            ": " +
+            formatInt(cw.series_count) +
+            " collapsed series after dropping [" +
+            (cw.dropped_labels || []).join(", ") +
+            "]"
+        )
       );
-      list.append(line);
     });
     box.hidden = false;
   }
 
-  /* Overview metrics table */
-  function metricRuleStatus(metricName) {
-    var rules = (state.ruleset && state.ruleset.rules) || [];
-    var dropped = false;
-    var kept = false;
-    for (var i = 0; i < rules.length; i++) {
-      var r = rules[i];
-      if (!r.enabled) {
-        continue;
-      }
-      if (r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
-        dropped = true;
-      }
-      if (r.kind === "keep_metrics" && Array.isArray(r.metrics) && r.metrics.indexOf(metricName) !== -1) {
-        kept = true;
-      }
+  /* Overview metrics table & series-share bar */
+  function formatAffectingRulesText(affecting) {
+    if (!Array.isArray(affecting) || affecting.length === 0) {
+      return "";
     }
-    return { dropped: dropped, kept: kept };
+    var orders = affecting.map(function (r) {
+      return String(r.order);
+    });
+    if (orders.length === 1) {
+      return "by rule " + orders[0];
+    }
+    return "by rules " + orders.join(", ");
+  }
+
+  function renderSeriesShareBar(items, totalMetrics) {
+    var sec = byId("series-share-section");
+    var bar = byId("series-share-bar");
+    var legend = byId("series-share-legend");
+    if (!sec || !bar || !legend) {
+      return;
+    }
+    if (!items || items.length === 0 || state.metrics.q || state.metrics.type || state.metrics.outcome !== "all") {
+      sec.hidden = true;
+      return;
+    }
+    var sorted = items.slice().sort(function (a, b) {
+      return (b.percent_of_total || 0) - (a.percent_of_total || 0);
+    });
+    var top = sorted.slice(0, 3);
+    var sumPct = 0;
+    bar.replaceChildren();
+    legend.replaceChildren();
+
+    top.forEach(function (m, idx) {
+      var pct = Math.max(0, Number(m.percent_of_total || 0));
+      sumPct += pct;
+      var seg = el("div", "share-bar-seg share-seg-" + idx);
+      setStyleProp(seg, "width", Math.min(100, pct).toFixed(1) + "%");
+      bar.append(seg);
+
+      var leg = el("span");
+      var dot = el("span", "share-dot-" + idx, "\u25A0 ");
+      dot.setAttribute("aria-hidden", "true");
+      leg.append(dot, m.name + " " + pct.toFixed(1) + "%");
+      legend.append(leg);
+    });
+
+    var remPct = Math.max(0, 100 - sumPct);
+    var otherCount = Math.max(0, (totalMetrics || items.length) - top.length);
+    if (otherCount > 0 && remPct > 0.05) {
+      var otherSeg = el("div", "share-bar-seg share-seg-other");
+      setStyleProp(otherSeg, "width", remPct.toFixed(1) + "%");
+      bar.append(otherSeg);
+
+      var oLeg = el("span");
+      var oDot = el("span", "share-dot-other", "\u25A0 ");
+      oDot.setAttribute("aria-hidden", "true");
+      oLeg.append(oDot, formatInt(otherCount) + " others " + remPct.toFixed(1) + "%");
+      legend.append(oLeg);
+    }
+    sec.hidden = false;
+  }
+
+  function updateSelectionBar() {
+    var bar = byId("metrics-selection-bar");
+    var countEl = byId("metrics-selection-count");
+    if (!bar || !countEl) {
+      return;
+    }
+    var selected = Object.keys(state.selectedMetrics).filter(function (k) {
+      return Boolean(state.selectedMetrics[k]);
+    });
+    if (selected.length === 0) {
+      bar.hidden = true;
+      return;
+    }
+    countEl.textContent =
+      selected.length + (selected.length === 1 ? " metric selected" : " metrics selected");
+    bar.hidden = false;
   }
 
   function renderMetricsTable(resp) {
@@ -832,17 +1380,29 @@
 
     var empty = byId("metrics-empty");
     var wrap = byId("metrics-table-wrap");
-    var hasFilters = Boolean(state.metrics.q || state.metrics.type);
+    var hasFilters = Boolean(state.metrics.q || state.metrics.type || state.metrics.outcome !== "all");
     var totalCaptured = state.summary ? state.summary.ingest.metric_count : resp.total;
     if (totalCaptured === 0 && !hasFilters) {
-      empty.hidden = false;
-      wrap.hidden = true;
+      if (empty) {
+        empty.hidden = false;
+      }
+      if (wrap) {
+        wrap.hidden = true;
+      }
     } else {
-      empty.hidden = true;
-      wrap.hidden = false;
+      if (empty) {
+        empty.hidden = true;
+      }
+      if (wrap) {
+        wrap.hidden = false;
+      }
     }
 
-    byId("metrics-count-label").textContent = formatInt(resp.total) + " metrics";
+    var countLbl = byId("metrics-count-label");
+    if (countLbl) {
+      countLbl.textContent = formatInt(resp.total) + " metrics";
+    }
+    renderSeriesShareBar(state.metrics.items, totalCaptured);
 
     var tbody = byId("metrics-tbody");
     tbody.replaceChildren();
@@ -854,64 +1414,115 @@
       tbody.append(emptyRow);
     } else {
       state.metrics.items.forEach(function (m) {
-        var tr = el("tr");
-        var status = metricRuleStatus(m.name);
+        var tr = el("tr", "row-clickable");
+        if (state.selectedMetrics[m.name]) {
+          tr.classList.add("row-selected");
+        }
+        tr.addEventListener("click", function (ev) {
+          var target = ev && ev.target;
+          if (
+            target &&
+            (target.tagName === "INPUT" || target.tagName === "BUTTON" || target.tagName === "A")
+          ) {
+            return;
+          }
+          openMetricDetail(m.metric_id, true);
+        });
 
-        var nameTd = el("td", "mono-cell", m.name);
-        var typeTd = el("td");
-        typeTd.append(el("span", "type-badge", m.type));
+        var checkTd = el("td", "col-check");
+        var cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(state.selectedMetrics[m.name]);
+        cb.setAttribute("data-select-metric", m.name);
+        cb.setAttribute("aria-label", "Select " + m.name);
+        cb.addEventListener("change", function () {
+          if (cb.checked) {
+            state.selectedMetrics[m.name] = true;
+            tr.classList.add("row-selected");
+          } else {
+            delete state.selectedMetrics[m.name];
+            tr.classList.remove("row-selected");
+          }
+          updateSelectionBar();
+        });
+        checkTd.append(cb);
 
-        var helpTd = el("td", "help-cell", m.help || "-");
+        var nameTd = el("td", "mono-cell");
+        var link = el("a", "metric-link", m.name);
+        link.setAttribute("href", "#metric/" + m.metric_id);
+        link.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          openMetricDetail(m.metric_id, true);
+        });
+        nameTd.append(link);
         if (m.help) {
-          helpTd.title = m.help;
+          nameTd.append(el("span", "metric-help-inline", m.help));
         }
 
-        var seriesTd = el("td", "col-num", formatInt(m.active_series));
-        var pctTd = el("td", "col-num", Number(m.percent_of_total || 0).toFixed(1) + "%");
-        var dpmTd = el("td", "col-num", m.estimated_dpm === null ? "N/A" : formatFloat(m.estimated_dpm));
-        var afterTd = el("td", "col-num", formatInt(m.after_series));
-
-        var sigTd = el("td");
-        var badges = el("div", "badge-group");
-        if (m.has_native_histogram) {
-          badges.append(el("span", "mini-badge mini-badge-accent", "NH"));
-        }
+        var anomalies = el("span", "badge-group");
+        var hasAnom = false;
         if (m.out_of_order_samples > 0) {
-          badges.append(el("span", "mini-badge mini-badge-warn", "OOO:" + m.out_of_order_samples));
+          anomalies.append(el("span", "mini-badge mini-badge-warn", "OOO:" + m.out_of_order_samples));
+          hasAnom = true;
         }
         if (m.duplicate_timestamp_samples > 0) {
-          badges.append(el("span", "mini-badge mini-badge-warn", "DUP:" + m.duplicate_timestamp_samples));
+          anomalies.append(
+            el("span", "mini-badge mini-badge-warn", "DUP:" + m.duplicate_timestamp_samples)
+          );
+          hasAnom = true;
         }
         if (m.overflow_samples > 0) {
-          badges.append(el("span", "mini-badge mini-badge-warn", "OVF:" + m.overflow_samples));
+          anomalies.append(el("span", "mini-badge mini-badge-warn", "OVF:" + m.overflow_samples));
+          hasAnom = true;
         }
-        if (status.dropped) {
-          badges.append(el("span", "mini-badge mini-badge-warn", "DROPPED"));
+        if (hasAnom) {
+          nameTd.append(anomalies);
         }
-        if (status.kept) {
-          badges.append(el("span", "mini-badge mini-badge-ok", "KEPT"));
+
+        var typeText = m.has_native_histogram ? m.type + " \u00b7 native" : m.type;
+        var typeTd = el("td", "type-text", typeText);
+
+        var seriesTd = el("td", "col-num", formatInt(m.active_series));
+
+        var shareTd = el("td", "col-num");
+        var pctVal = Math.max(0, Math.min(100, Number(m.percent_of_total || 0)));
+        var track = el("span", "mini-bar-track");
+        var fill = el("span", "mini-bar-fill");
+        setStyleProp(fill, "width", pctVal.toFixed(1) + "%");
+        track.append(fill);
+        shareTd.append(track, pctVal.toFixed(1) + "%");
+
+        var dpmTd = el(
+          "td",
+          "col-num",
+          m.estimated_dpm === null || m.estimated_dpm === undefined ? "N/A" : formatFloat(m.estimated_dpm)
+        );
+        var afterTd = el("td", "col-num", formatInt(m.after_series));
+
+        var rulesTd = el("td", "col-nowrap");
+        var outcome = m.rule_outcome || (m.after_series === 0 && m.active_series > 0 ? "dropped" : m.after_series < m.active_series ? "collapsed" : "kept");
+        rulesTd.append(outcomeBadge(outcome));
+        var affText = formatAffectingRulesText(m.affecting_rules);
+        if (affText) {
+          rulesTd.append(el("span", "rule-ref-text", affText));
         }
-        sigTd.append(badges);
 
         var actTd = el("td", "actions-cell");
         var dropBtn = el("button", "btn btn-sm", "Drop");
         dropBtn.type = "button";
-        dropBtn.addEventListener("click", function () {
+        dropBtn.addEventListener("click", function (ev) {
+          stopEv(ev);
           actionDropMetric(m.name);
         });
         var keepBtn = el("button", "btn btn-sm", "Keep");
         keepBtn.type = "button";
-        keepBtn.addEventListener("click", function () {
+        keepBtn.addEventListener("click", function (ev) {
+          stopEv(ev);
           actionKeepMetric(m.name);
         });
-        var inspectBtn = el("button", "btn btn-sm btn-primary", "Inspect");
-        inspectBtn.type = "button";
-        inspectBtn.addEventListener("click", function () {
-          openMetricDetail(m.metric_id);
-        });
-        actTd.append(dropBtn, keepBtn, inspectBtn);
+        actTd.append(dropBtn, keepBtn);
 
-        tr.append(nameTd, typeTd, helpTd, seriesTd, pctTd, dpmTd, afterTd, sigTd, actTd);
+        tr.append(checkTd, nameTd, typeTd, seriesTd, shareTd, dpmTd, afterTd, rulesTd, actTd);
         tbody.append(tr);
       });
     }
@@ -920,23 +1531,743 @@
     byId("metrics-page-info").textContent = "Page " + state.metrics.page + " of " + totalPages;
     byId("metrics-prev").disabled = state.metrics.page <= 1;
     byId("metrics-next").disabled = state.metrics.page >= totalPages;
+    updateSelectionBar();
   }
 
-  /* Metric Detail Drawer */
-  async function openMetricDetail(metricId) {
+  /* Full-Page Metric Detail */
+  function pickDefaultGroupLabel(metric, labels) {
+    if (!Array.isArray(labels) || labels.length === 0) {
+      return "";
+    }
+    var active = Number((metric && metric.active_series) || 0);
+    var best = null;
+    for (var i = 0; i < labels.length; i++) {
+      var l = labels[i];
+      if (active > 1 && l.distinct_values >= active) {
+        continue;
+      }
+      if (l.distinct_values >= 2 && l.distinct_values <= 10) {
+        if (!best || l.distinct_values > best.distinct_values) {
+          best = l;
+        }
+      }
+    }
+    if (best) {
+      return best.name;
+    }
+    for (var j = labels.length - 1; j >= 0; j--) {
+      var cand = labels[j];
+      if (active > 1 && cand.distinct_values >= active) {
+        continue;
+      }
+      if (cand.distinct_values >= 1 && cand.distinct_values <= 20) {
+        return cand.name;
+      }
+    }
+    return "";
+  }
+
+  function buildDefaultMetricQuery(metric, labels, useRawFallback) {
+    var sel = formatMetricSelector(metric.name);
+    var groupLabel = pickDefaultGroupLabel(metric, labels);
+    var byClause = groupLabel && LEGACY_LABEL_RE.test(groupLabel) ? " by (" + groupLabel + ")" : "";
+    if (metric.has_native_histogram || metric.type === "histogram") {
+      if (useRawFallback) {
+        return "histogram_quantile(0.95, sum" + byClause + " (" + sel + "))";
+      }
+      return "histogram_quantile(0.95, sum" + byClause + " (rate(" + sel + "[5m])))";
+    }
+    if (metric.type === "counter") {
+      if (useRawFallback) {
+        return byClause ? "sum" + byClause + " (" + sel + ")" : sel;
+      }
+      return "sum" + byClause + " (rate(" + sel + "[5m]))";
+    }
+    return sel;
+  }
+
+  function updateMetricRangeButtons() {
+    var cfgSec =
+      state.summary && state.summary.history && state.summary.history.configured_retention_seconds
+        ? state.summary.history.configured_retention_seconds
+        : 3600;
+    document.querySelectorAll(".metric-range-btn").forEach(function (btn) {
+      var val = Number(btn.getAttribute("data-range") || 3600);
+      var exceeds = cfgSec > 0 && val > cfgSec && val > 900;
+      btn.disabled = exceeds;
+      btn.setAttribute("aria-pressed", val === state.metricDetail.rangeSec ? "true" : "false");
+    });
+  }
+
+  function updateMetricModeButtons() {
+    document.querySelectorAll(".metric-mode-btn").forEach(function (btn) {
+      var mode = btn.getAttribute("data-rule-mode");
+      btn.setAttribute("aria-pressed", mode === state.metricDetail.ruleMode ? "true" : "false");
+    });
+  }
+
+  function computeAutoStep(rangeSec) {
+    if (rangeSec <= 300) {
+      return "5s";
+    }
+    if (rangeSec <= 900) {
+      return "15s";
+    }
+    if (rangeSec <= 3600) {
+      return "30s";
+    }
+    if (rangeSec <= 21600) {
+      return "2m";
+    }
+    return "5m";
+  }
+
+  function renderStatsTable(tbodyId, wrapId, formatted, chartHandle) {
+    var tbody = byId(tbodyId);
+    var wrap = byId(wrapId);
+    if (!tbody || !wrap) {
+      return;
+    }
+    tbody.replaceChildren();
+    if (!formatted || !formatted.series || formatted.series.length === 0) {
+      wrap.hidden = true;
+      return;
+    }
+    var rows = [];
+    function applyIsolationVisuals(isolatedIdx) {
+      rows.forEach(function (row, idx) {
+        row.classList.remove("series-row-isolated");
+        row.classList.remove("series-row-dimmed");
+        if (isolatedIdx !== null && isolatedIdx !== undefined) {
+          if (idx === isolatedIdx) {
+            row.classList.add("series-row-isolated");
+          } else {
+            row.classList.add("series-row-dimmed");
+          }
+        }
+      });
+    }
+
+    formatted.series.forEach(function (s, idx) {
+      var tr = el("tr", "row-clickable");
+      tr.setAttribute("tabindex", "0");
+      function toggleIsolate() {
+        if (chartHandle && typeof chartHandle.isolateSeries === "function") {
+          var nextIso = chartHandle.isolateSeries(idx);
+          applyIsolationVisuals(nextIso);
+        }
+      }
+      tr.addEventListener("click", toggleIsolate);
+      tr.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleIsolate();
+        }
+      });
+
+      var nameTd = el("td", "mono-cell");
+      var sw = el("span", "series-swatch " + (s.swatchClass || "series-swatch-0"), s.dashGlyph || "\u2501");
+      sw.setAttribute("aria-hidden", "true");
+      nameTd.append(sw, s.label);
+
+      var st = s.stats || {};
+      tr.append(
+        nameTd,
+        el("td", "col-num", formatStatValue(st.min)),
+        el("td", "col-num", formatStatValue(st.avg)),
+        el("td", "col-num", formatStatValue(st.max)),
+        el("td", "col-num", formatStatValue(st.latest))
+      );
+      rows.push(tr);
+      tbody.append(tr);
+    });
+    wrap.hidden = false;
+  }
+
+  function formatBucketBound(raw) {
+    var s = String(raw);
+    var n = parseFloat(s);
+    if (!isFinite(n)) {
+      return s;
+    }
+    if (n === 0) {
+      return "0";
+    }
+    var abs = Math.abs(n);
+    if (abs >= 100) {
+      return String(Number(n.toFixed(1)));
+    }
+    if (abs >= 1) {
+      return String(Number(n.toFixed(3)));
+    }
+    if (abs >= 0.0001) {
+      return String(Number(n.toPrecision(4)));
+    }
+    return n.toExponential(2);
+  }
+
+  function renderHistogramBucketsTable(metaId, tbodyId, hist, truncated, seriesLabel) {
+    var metaEl = byId(metaId);
+    var tbody = byId(tbodyId);
+    if (!metaEl || !tbody) {
+      return;
+    }
+    tbody.replaceChildren();
+    if (!hist) {
+      metaEl.textContent = "No native histogram sample retained in the active window.";
+      return;
+    }
+    var parts = [];
+    if (seriesLabel) {
+      parts.push(seriesLabel);
+    }
+    parts.push("count " + formatBucketBound(hist.count));
+    parts.push("sum " + formatBucketBound(hist.sum));
+    parts.push("schema " + hist.schema);
+    if (hist.timestamp_ms) {
+      parts.push(formatAgeMs(hist.timestamp_ms));
+    }
+    if (truncated) {
+      parts.push("buckets truncated to page cap");
+    }
+    metaEl.textContent = parts.join(" \u00b7 ");
+
+    var buckets = hist.buckets || [];
+    if (buckets.length === 0) {
+      var trEmpty = el("tr");
+      var tdEmpty = el(
+        "td",
+        "meta",
+        truncated
+          ? "Bucket rows omitted because page bucket cap was reached."
+          : "Zero populated buckets in latest histogram sample."
+      );
+      tdEmpty.setAttribute("colspan", "3");
+      trEmpty.append(tdEmpty);
+      tbody.append(trEmpty);
+      return;
+    }
+
+    var maxCount = 0;
+    buckets.forEach(function (b) {
+      var c = parseFloat(b[3]);
+      if (isFinite(c) && c > maxCount) {
+        maxCount = c;
+      }
+    });
+
+    buckets.forEach(function (b) {
+      var tr = el("tr");
+      var left = formatBucketBound(b[1]);
+      var right = formatBucketBound(b[2]);
+      var cntNum = parseFloat(b[3]);
+      var pct = maxCount > 0 && isFinite(cntNum) ? Math.max(1, (cntNum / maxCount) * 100) : 0;
+
+      var rangeTd = el("td", "mono-cell col-nowrap", left + " \u2013 " + right);
+      var barTd = el("td");
+      var track = el("span", "bucket-bar-track");
+      var fill = el("span", "bucket-bar-fill");
+      setStyleProp(fill, "width", pct.toFixed(1) + "%");
+      track.append(fill);
+      barTd.append(track);
+      var cntTd = el("td", "col-num", isFinite(cntNum) ? formatInt(cntNum) : String(b[3]));
+
+      tr.append(rangeTd, barTd, cntTd);
+      tbody.append(tr);
+    });
+  }
+
+  async function loadMetricDetailChart() {
+    var detail = state.metricDetail.data;
+    if (!detail || !state.sessionId) {
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    var reqMetricId = state.metricDetail.metricId;
+    var m = detail.metric;
+    var container = byId("metric-chart-container");
+    var warnBox = byId("metric-chart-warning");
+    var warnText = byId("metric-chart-warning-text");
+    var resetBtn = byId("btn-metric-reset-zoom");
+
+    destroyMetricChart();
+    state.metricDetail.zoomed = false;
+    if (resetBtn) {
+      resetBtn.disabled = true;
+    }
+
+    var queryStr = buildDefaultMetricQuery(m, detail.labels, false);
+    byId("metric-chart-query").textContent = queryStr;
+    byId("metric-chart-title").textContent =
+      m.has_native_histogram || m.type === "histogram"
+        ? "p95 latency over time"
+        : m.type === "counter"
+          ? "Rate over time"
+          : "Value over time";
+    byId("metric-chart-caption").textContent =
+      "Default query for " + m.type + ". Click Open in Explore to customise.";
+
+    var histEnabled = !(state.summary && state.summary.history && !state.summary.history.enabled);
+    if (!histEnabled) {
+      warnText.textContent =
+        "History is off (-history-retention=0s), so charts have no time-series data. Restart with retention > 0s.";
+      warnBox.hidden = false;
+      container.replaceChildren(el("div", "chart-empty-note", "Sample history is disabled."));
+      byId("metric-chart-stats-wrap").hidden = true;
+      return;
+    }
+
+    var nowSec = Math.floor(Date.now() / 1000);
+    var startSec = nowSec - state.metricDetail.rangeSec;
+    var step = computeAutoStep(state.metricDetail.rangeSec);
+
+    try {
+      var resp = await promPost("query_range", {
+        query: queryStr,
+        start: startSec,
+        end: nowSec,
+        step: step,
+        rule_mode: state.metricDetail.ruleMode
+      });
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+        return;
+      }
+      var result = (resp && resp.data && resp.data.result) || [];
+      if (result.length === 0 && (m.type === "counter" || m.has_native_histogram || m.type === "histogram")) {
+        var fallbackQuery = buildDefaultMetricQuery(m, detail.labels, true);
+        var fbResp = await promPost("query_range", {
+          query: fallbackQuery,
+          start: startSec,
+          end: nowSec,
+          step: step,
+          rule_mode: state.metricDetail.ruleMode
+        });
+        if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+          return;
+        }
+        var fbRes = (fbResp && fbResp.data && fbResp.data.result) || [];
+        if (fbRes.length > 0) {
+          resp = fbResp;
+          result = fbRes;
+          byId("metric-chart-query").textContent = fallbackQuery;
+          byId("metric-chart-caption").textContent =
+            "Showing raw values because fewer than two rate samples exist in this window.";
+        }
+      }
+
+      var warnings = (resp && resp.warnings) || [];
+      var warnMsgs = warnings.slice();
+      if (state.metricDetail.ruleMode === "after" && m.after_series < m.active_series) {
+        warnMsgs.unshift(
+          formatInt(m.active_series) +
+            " series become " +
+            formatInt(m.after_series) +
+            " after rules. Collapsed series are not summed: one sample wins per timestamp, previewing relabelling rather than Adaptive Metrics aggregation."
+        );
+      }
+      if (warnMsgs.length > 0) {
+        warnText.textContent = warnMsgs.join(" ");
+        warnBox.hidden = false;
+      } else {
+        warnBox.hidden = true;
+      }
+
+      if (window.CardiscopeCharts && result.length > 0) {
+        var formatted = window.CardiscopeCharts.formatPromMatrixToUPlot(result);
+        var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
+          height: 240,
+          onZoom: function () {
+            state.metricDetail.zoomed = true;
+            if (resetBtn) {
+              resetBtn.disabled = false;
+            }
+          }
+        });
+        state.metricDetail.chartHandle = handle;
+        renderStatsTable("metric-chart-stats-tbody", "metric-chart-stats-wrap", formatted, handle);
+      } else {
+        container.replaceChildren(
+          el("div", "chart-empty-note", "No time-series points available in this window.")
+        );
+        byId("metric-chart-stats-wrap").hidden = true;
+      }
+    } catch (err) {
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+        return;
+      }
+      warnText.textContent = "Chart query failed: " + err.message;
+      warnBox.hidden = false;
+      container.replaceChildren(el("div", "chart-empty-note", "Unable to render chart."));
+      byId("metric-chart-stats-wrap").hidden = true;
+    }
+  }
+
+  function parseMatchersInput(raw) {
+    var s = String(raw || "").trim();
+    if (!s) {
+      return [];
+    }
+    var out = [];
+    var cur = "";
+    var inQuote = false;
+    var escaped = false;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (escaped) {
+        cur += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inQuote) {
+        cur += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = !inQuote;
+        cur += ch;
+        continue;
+      }
+      if (ch === "," && !inQuote) {
+        if (cur.trim()) {
+          out.push(cur.trim());
+        }
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur.trim()) {
+      out.push(cur.trim());
+    }
+    return out;
+  }
+
+  async function loadMetricDetailSeries() {
+    var detail = state.metricDetail.data;
+    if (!detail || !state.sessionId) {
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    var reqMetricId = state.metricDetail.metricId;
+    var tbody = byId("metric-series-tbody");
+    var infoEl = byId("metric-series-info");
+    var histSection = byId("metric-histogram-section");
+    var exSection = byId("metric-exemplar-section");
+
+    var body = {
+      metric: detail.metric.name,
+      rule_mode: state.metricDetail.ruleMode,
+      page: state.metricDetail.seriesPage,
+      limit: state.metricDetail.seriesLimit
+    };
+    var matchers = parseMatchersInput(state.metricDetail.seriesMatcher);
+    if (matchers.length > 0) {
+      body.matchers = matchers;
+    }
+
+    try {
+      var resp = await apiFetch(sessionBase() + "/history/series", {
+        method: "POST",
+        json: body
+      });
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+        return;
+      }
+      var items = (resp && resp.items) || [];
+      state.metricDetail.seriesTotal = Number(resp.total || 0);
+      state.metricDetail.seriesItems = items;
+
+      var startIdx = items.length === 0 ? 0 : (resp.page - 1) * resp.limit + 1;
+      var endIdx = (resp.page - 1) * resp.limit + items.length;
+      infoEl.textContent =
+        startIdx + "\u2013" + endIdx + " of " + formatInt(resp.total);
+      var totalPages = Math.max(1, Math.ceil(resp.total / resp.limit));
+      byId("metric-series-prev").disabled = resp.page <= 1;
+      byId("metric-series-next").disabled = resp.page >= totalPages;
+
+      tbody.replaceChildren();
+      if (items.length === 0) {
+        var trEmpty = el("tr");
+        var tdEmpty = el("td", "meta", "No retained series match the filter.");
+        tdEmpty.setAttribute("colspan", "5");
+        trEmpty.append(tdEmpty);
+        tbody.append(trEmpty);
+      } else {
+        items.forEach(function (it) {
+          var tr = el("tr");
+          var latestText = "-";
+          if (it.latest_histogram) {
+            latestText =
+              "count=" + it.latest_histogram.count + " sum=" + it.latest_histogram.sum;
+          } else if (it.latest_value !== null && it.latest_value !== undefined) {
+            latestText = String(it.latest_value);
+          }
+          var ruleTd = el("td");
+          ruleTd.append(outcomeBadge(it.rule_outcome || "kept"));
+
+          tr.append(
+            el("td", "mono-cell", formatLabelMap(it.labels, true)),
+            el("td", "", it.active_in_catalogue ? "Active" : "History only"),
+            ruleTd,
+            el("td", "col-num", latestText),
+            el("td", "col-num", it.last_timestamp_ms ? formatAgeMs(it.last_timestamp_ms) : "-")
+          );
+          tbody.append(tr);
+        });
+      }
+
+      // Native histogram bucket distribution view
+      var histItems = items.filter(function (it) {
+        return Boolean(it.latest_histogram);
+      });
+      state.metricDetail.histogramItems = histItems;
+      if (detail.metric.has_native_histogram || histItems.length > 0) {
+        histSection.hidden = false;
+        var sel = byId("metric-histogram-series");
+        sel.replaceChildren();
+        histItems.forEach(function (it, idx) {
+          var opt = el("option", "", formatLabelMap(it.labels, true));
+          opt.value = String(idx);
+          sel.append(opt);
+        });
+        state.metricDetail.selectedHistIdx = 0;
+        if (histItems.length > 0) {
+          var firstHist = histItems[0];
+          byId("md-stat-fourth-label").textContent = "Bucket schema";
+          byId("md-stat-fourth-val").textContent = String(firstHist.latest_histogram.schema);
+          byId("md-stat-fourth-sub").textContent = "Latest native histogram sample";
+          renderHistogramBucketsTable(
+            "metric-histogram-meta",
+            "metric-histogram-tbody",
+            firstHist.latest_histogram,
+            Boolean(firstHist.buckets_truncated),
+            formatLabelMap(firstHist.labels, true)
+          );
+        } else {
+          renderHistogramBucketsTable("metric-histogram-meta", "metric-histogram-tbody", null, false, "");
+        }
+      } else {
+        histSection.hidden = true;
+      }
+
+      // Latest exemplar
+      var exItem = null;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].latest_exemplar) {
+          exItem = items[i].latest_exemplar;
+          break;
+        }
+      }
+      if (exItem) {
+        var exParts = ["value " + exItem.value];
+        if (exItem.timestamp_ms) {
+          exParts.push(formatAgeMs(exItem.timestamp_ms));
+        }
+        var exLabels = exItem.labels || {};
+        Object.keys(exLabels)
+          .sort()
+          .forEach(function (k) {
+            exParts.push(k + " " + exLabels[k]);
+          });
+        byId("metric-exemplar-body").textContent = exParts.join(" \u00b7 ");
+        exSection.hidden = false;
+      } else {
+        exSection.hidden = true;
+      }
+    } catch (err) {
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== reqMetricId) {
+        return;
+      }
+      infoEl.textContent = "Unavailable";
+      tbody.replaceChildren();
+      var trErr = el("tr");
+      var tdErr = el("td", "meta", err.message || "History series unavailable.");
+      tdErr.setAttribute("colspan", "5");
+      trErr.append(tdErr);
+      tbody.append(trErr);
+      histSection.hidden = true;
+      exSection.hidden = true;
+    }
+  }
+
+  function renderMetricDetailLabels(detail) {
+    var m = detail.metric;
+    var container = byId("metric-detail-labels");
+    container.replaceChildren();
+    if (!detail.labels || detail.labels.length === 0) {
+      container.append(el("p", "meta", "No labels other than __name__ observed on active series."));
+      return;
+    }
+
+    var wrap = el("div", "table-wrap");
+    var table = el("table", "data-table");
+    var thead = el("thead");
+    var htr = el("tr");
+    htr.append(
+      el("th", "col-check", "Keep"),
+      el("th", "", "Label"),
+      el("th", "col-num", "Distinct"),
+      el("th", "", "Top values"),
+      el("th", "col-num", "Action")
+    );
+    thead.append(htr);
+
+    var tbody = el("tbody");
+    detail.labels.forEach(function (ls) {
+      var tr = el("tr");
+
+      var checkTd = el("td", "col-check");
+      var cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = true;
+      cb.setAttribute("data-keep-label", ls.name);
+      cb.setAttribute("aria-label", "Keep " + ls.name);
+      checkTd.append(cb);
+
+      var nameTd = el("td", "mono-cell", ls.name);
+      var distTd = el("td", "col-num", formatInt(ls.distinct_values));
+
+      var valsTd = el("td");
+      var isOneToOne =
+        m.active_series >= 20 &&
+        ls.distinct_values >= m.active_series &&
+        !state.metricDetail.expandedLabels[ls.name];
+
+      if (isOneToOne) {
+        valsTd.append(
+          statusBadge("warn", "\u25C6", "WARN"),
+          " One series per value. Samples hidden \u00b7 "
+        );
+        var showBtn = el("button", "btn btn-sm btn-ghost", "show 20");
+        showBtn.type = "button";
+        showBtn.addEventListener("click", function () {
+          state.metricDetail.expandedLabels[ls.name] = true;
+          renderMetricDetailLabels(detail);
+        });
+        valsTd.append(showBtn);
+      } else {
+        var topList = el("div", "top-values-list");
+        (ls.top_values || []).forEach(function (tv) {
+          var vRow = el("div", "top-value-row");
+          var vLeft = el(
+            "span",
+            "",
+            (tv.value === "" ? '"" (empty)' : tv.value) + " (" + formatInt(tv.series_count) + ")"
+          );
+          var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
+          dropValBtn.type = "button";
+          dropValBtn.addEventListener("click", function () {
+            actionDropSeriesValue(ls.name, tv.value);
+          });
+          vRow.append(vLeft, dropValBtn);
+          topList.append(vRow);
+        });
+        if (topList.children.length === 0) {
+          valsTd.append(el("span", "meta", "-"));
+        } else {
+          valsTd.append(topList);
+        }
+      }
+
+      var actTd = el("td", "actions-cell");
+      var dropLblBtn = el("button", "btn btn-sm btn-danger", "Drop label on this metric");
+      dropLblBtn.type = "button";
+      dropLblBtn.addEventListener("click", function () {
+        actionDropMetricLabel(m.name, ls.name);
+      });
+      actTd.append(dropLblBtn);
+
+      tr.append(checkTd, nameTd, distTd, valsTd, actTd);
+      tbody.append(tr);
+    });
+
+    table.append(thead, tbody);
+    wrap.append(table);
+    container.append(wrap);
+  }
+
+  function renderMetricDetail(detail) {
+    var m = detail.metric;
+    byId("metric-detail-title").textContent = m.name;
+    var typeDisp = m.has_native_histogram ? "native histogram" : m.type;
+    byId("metric-detail-crumb").textContent =
+      typeDisp + (m.help ? " \u00b7 " + m.help : "") + (m.unit ? " (" + m.unit + ")" : "");
+
+    byId("md-stat-active").textContent = formatInt(m.active_series);
+    byId("md-stat-active-sub").textContent =
+      Number(m.percent_of_total || 0).toFixed(1) + "% of all series";
+
+    byId("md-stat-after").textContent = formatInt(m.after_series);
+    var affText = formatAffectingRulesText(m.affecting_rules);
+    byId("md-stat-after-sub").textContent = affText
+      ? (m.rule_outcome || "kept") + " " + affText
+      : "No rule touches this metric";
+
+    if (m.estimated_dpm === null || m.estimated_dpm === undefined) {
+      byId("md-stat-dpm").textContent = "N/A";
+      byId("md-stat-dpm-sub").textContent = "Single scrape or idle";
+    } else {
+      byId("md-stat-dpm").textContent = formatFloat(m.estimated_dpm);
+      var perSeries = m.active_series > 0 ? m.estimated_dpm / m.active_series : 0;
+      byId("md-stat-dpm-sub").textContent = formatFloat(perSeries) + " per series";
+    }
+
+    byId("md-stat-fourth-label").textContent = "Labels";
+    byId("md-stat-fourth-val").textContent = formatInt((detail.labels || []).length);
+    var oneToOneCount = (detail.labels || []).filter(function (l) {
+      return m.active_series > 0 && l.distinct_values >= m.active_series;
+    }).length;
+    byId("md-stat-fourth-sub").textContent =
+      oneToOneCount > 0
+        ? oneToOneCount + " with a value per series"
+        : "Observed on active series";
+
+    // Header action buttons
+    var toggleDropBtn = byId("btn-metric-toggle-drop");
+    var isDropped = m.rule_outcome === "dropped";
+    toggleDropBtn.textContent = isDropped ? "Keep metric" : "Drop metric";
+
+    var topLabelBtn = byId("btn-metric-drop-top-label");
+    if (detail.labels && detail.labels.length > 0) {
+      var topLbl = detail.labels[0];
+      topLabelBtn.textContent = "Drop " + topLbl.name + " label";
+      topLabelBtn.setAttribute("data-top-label", topLbl.name);
+      topLabelBtn.hidden = false;
+    } else {
+      topLabelBtn.hidden = true;
+    }
+
+    updateMetricModeButtons();
+    updateMetricRangeButtons();
+    renderMetricDetailLabels(detail);
+  }
+
+  async function openMetricDetail(metricId, updateHash) {
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
       return;
     }
+    state.metricDetail.metricId = metricId;
+    state.metricDetail.seriesPage = 1;
+    state.metricDetail.expandedLabels = Object.create(null);
+    byId("metric-labels-dryrun-out").textContent = "";
+    switchTab("metric", false);
+    if (updateHash) {
+      window.location.hash = "#metric/" + metricId;
+    }
+
     try {
       var detail = await apiFetch(sessionBase() + "/metrics/" + metricId + "?top_k=20");
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || state.metricDetail.metricId !== metricId) {
         return;
       }
-      state.openMetricDetail = detail;
-      renderMetricDrawer(detail);
-      byId("metric-drawer-backdrop").hidden = false;
+      state.metricDetail.data = detail;
+      renderMetricDetail(detail);
+      await Promise.all([loadMetricDetailChart(), loadMetricDetailSeries()]);
     } catch (err) {
       if (isCurrentSession(reqEpoch, reqSession)) {
         showToast("Failed to load metric detail: " + err.message);
@@ -944,125 +2275,367 @@
     }
   }
 
-  function closeMetricDrawer() {
-    byId("metric-drawer-backdrop").hidden = true;
-    state.openMetricDetail = null;
-  }
-
-  function renderMetricDrawer(detail) {
-    var m = detail.metric;
-    byId("metric-drawer-title").textContent = m.name;
-
-    var meta = byId("metric-drawer-meta");
-    meta.replaceChildren(
-      el("span", "type-badge", m.type),
-      el("span", "meta", "Series: " + formatInt(m.active_series) + " -> " + formatInt(m.after_series)),
-      el("span", "meta", "DPM: " + (m.estimated_dpm === null ? "N/A" : formatFloat(m.estimated_dpm)))
-    );
-    if (m.unit) {
-      meta.append(el("span", "meta", "Unit: " + m.unit));
-    }
-
-    byId("metric-drawer-help").textContent = m.help || "No help text reported.";
-
-    var container = byId("metric-drawer-labels");
-    container.replaceChildren();
-    if (!detail.labels || detail.labels.length === 0) {
-      container.append(el("p", "meta", "No labels other than __name__ observed on active series."));
+  /* Explore PromQL workbench */
+  function populateExploreExamples() {
+    var sel = byId("explore-examples");
+    if (!sel) {
       return;
     }
+    var prevVal = sel.value;
+    sel.replaceChildren(el("option", "", "Choose an example query..."));
+    var items = state.metrics.items || [];
+    var added = 0;
+    for (var i = 0; i < items.length && added < 6; i++) {
+      var m = items[i];
+      var q;
+      var label;
+      if (m.has_native_histogram || m.type === "histogram") {
+        q = "histogram_quantile(0.95, rate(" + formatMetricSelector(m.name) + "[5m]))";
+        label = "p95 " + m.name;
+      } else if (m.type === "counter") {
+        q = "rate(" + formatMetricSelector(m.name) + "[5m])";
+        label = "rate " + m.name;
+      } else {
+        q = formatMetricSelector(m.name);
+        label = m.name;
+      }
+      var opt = el("option", "", label);
+      opt.value = q;
+      sel.append(opt);
+      added++;
+    }
+    var countOpt = el("option", "", "Series count per metric");
+    countOpt.value = "count by (__name__) ({__name__=~\".+\"})";
+    sel.append(countOpt);
+    if (prevVal) {
+      sel.value = prevVal;
+    }
+  }
 
-    detail.labels.forEach(function (ls) {
-      var card = el("div", "label-card");
-      var head = el("div", "label-card-head");
-
-      var checkWrap = el("label", "label-check");
-      var cb = el("input");
-      cb.type = "checkbox";
-      cb.checked = true;
-      cb.setAttribute("data-keep-label", ls.name);
-      checkWrap.append(cb, ls.name);
-
-      var right = el("div", "toolbar-group");
-      right.append(el("span", "meta", formatInt(ls.distinct_values) + " distinct"));
-
-      var dropLabelBtn = el("button", "btn btn-sm btn-danger", "Drop label on this metric");
-      dropLabelBtn.type = "button";
-      dropLabelBtn.addEventListener("click", function () {
-        actionDropMetricLabel(m.name, ls.name);
-      });
-      right.append(dropLabelBtn);
-
-      head.append(checkWrap, right);
-      card.append(head);
-
-      var tableWrap = el("div", "table-wrap");
-      var table = el("table", "data-table");
-      var thead = el("thead");
-      var htr = el("tr");
-      htr.append(el("th", "", "Top value"), el("th", "col-num", "Series"), el("th", "", "Action"));
-      thead.append(htr);
-
-      var tbody = el("tbody");
-      (ls.top_values || []).forEach(function (tv) {
-        var tr = el("tr");
-        tr.append(el("td", "mono-cell", tv.value));
-        tr.append(el("td", "col-num", formatInt(tv.series_count)));
-        var actTd = el("td", "actions-cell");
-        var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
-        dropValBtn.type = "button";
-        dropValBtn.addEventListener("click", function () {
-          actionDropSeriesValue(ls.name, tv.value);
-        });
-        actTd.append(dropValBtn);
-        tr.append(actTd);
-        tbody.append(tr);
-      });
-
-      table.append(thead, tbody);
-      tableWrap.append(table);
-      card.append(tableWrap);
-      container.append(card);
+  function updateExploreModeButtons() {
+    document.querySelectorAll(".explore-mode-btn").forEach(function (btn) {
+      var mode = btn.getAttribute("data-rule-mode");
+      btn.setAttribute("aria-pressed", mode === state.explore.ruleMode ? "true" : "false");
     });
   }
 
-  /* Labels View & Drawer */
+  function stopExploreAutoRefresh() {
+    if (state.explore.refreshTimer) {
+      window.clearInterval(state.explore.refreshTimer);
+      state.explore.refreshTimer = null;
+    }
+  }
+
+  function syncExploreAutoRefresh() {
+    stopExploreAutoRefresh();
+    if (!state.explore.autoRefresh) {
+      return;
+    }
+    state.explore.refreshTimer = window.setInterval(function () {
+      if (document.hidden || state.activeTab !== "explore" || state.explore.zoomed) {
+        return;
+      }
+      if ((byId("explore-query-input").value || "").trim()) {
+        runExploreQuery();
+      }
+    }, EXPLORE_REFRESH_MS);
+  }
+
+  async function runExploreQuery() {
+    if (!state.sessionId) {
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    var queryStr = (byId("explore-query-input").value || "").trim();
+    var warnBox = byId("explore-warnings");
+    var warnText = byId("explore-warnings-text");
+    var errBox = byId("explore-error");
+    var errText = byId("explore-error-text");
+    var metaEl = byId("explore-result-meta");
+    var container = byId("explore-chart-container");
+    var instantWrap = byId("explore-instant-wrap");
+    var instantBody = byId("explore-instant-tbody");
+    var histSec = byId("explore-histogram-section");
+    var resetBtn = byId("btn-explore-reset-zoom");
+
+    warnBox.hidden = true;
+    errBox.hidden = true;
+    instantWrap.hidden = true;
+    histSec.hidden = true;
+
+    if (!queryStr) {
+      errText.textContent = "Enter a PromQL query expression first.";
+      errBox.hidden = false;
+      return;
+    }
+
+    var rangeSec = Number(byId("explore-range").value || 3600);
+    var stepChoice = byId("explore-step").value || "auto";
+    var step = stepChoice === "auto" ? computeAutoStep(rangeSec) : stepChoice;
+    var nowSec = Math.floor(Date.now() / 1000);
+    var startSec = nowSec - rangeSec;
+
+    destroyExploreChart();
+    state.explore.zoomed = false;
+    resetBtn.disabled = true;
+
+    var t0 = Date.now();
+    try {
+      var resp = await promPost("query_range", {
+        query: queryStr,
+        start: startSec,
+        end: nowSec,
+        step: step,
+        rule_mode: state.explore.ruleMode
+      });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      var durMs = Date.now() - t0;
+      var warnings = (resp && resp.warnings) || [];
+      if (warnings.length > 0) {
+        warnText.textContent = warnings.join(" ");
+        warnBox.hidden = false;
+      }
+
+      var data = resp && resp.data;
+      var result = (data && data.result) || [];
+      var floatSeries = result.filter(function (r) {
+        return Array.isArray(r.values) && r.values.length > 0;
+      });
+      var histSeries = result.filter(function (r) {
+        return Array.isArray(r.histograms) && r.histograms.length > 0;
+      });
+
+      if (floatSeries.length > 0 && window.CardiscopeCharts) {
+        var formatted = window.CardiscopeCharts.formatPromMatrixToUPlot(floatSeries);
+        state.explore.lastFormatted = formatted;
+        var stepsCount = formatted.data[0] ? formatted.data[0].length : 0;
+        metaEl.textContent =
+          stepsCount + " steps \u00b7 " + durMs + " ms \u00b7 drag to zoom";
+        var handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
+          height: 300,
+          onZoom: function () {
+            state.explore.zoomed = true;
+            resetBtn.disabled = false;
+            metaEl.textContent = "Zoomed (auto-refresh paused) \u00b7 click Reset zoom";
+          }
+        });
+        state.explore.chartHandle = handle;
+        renderStatsTable("explore-stats-tbody", "explore-stats-wrap", formatted, handle);
+      } else if (histSeries.length > 0) {
+        container.replaceChildren(
+          el("div", "chart-empty-note", "Raw native histogram matrix returned; latest buckets shown below.")
+        );
+        byId("explore-stats-wrap").hidden = true;
+        var lastEntry = histSeries[0];
+        var lastTuple = lastEntry.histograms[lastEntry.histograms.length - 1];
+        var hObj = lastTuple && lastTuple[1];
+        if (hObj) {
+          histSec.hidden = false;
+          renderHistogramBucketsTable(
+            "explore-histogram-meta",
+            "explore-histogram-tbody",
+            {
+              timestamp_ms: Math.round(Number(lastTuple[0]) * 1000),
+              schema: hObj.schema || 0,
+              count: hObj.count,
+              sum: hObj.sum,
+              buckets: hObj.buckets || []
+            },
+            false,
+            formatLabelMap(lastEntry.metric, false)
+          );
+        }
+        metaEl.textContent = histSeries.length + " histogram series \u00b7 " + durMs + " ms";
+      } else {
+        // Fallback to instant query (e.g. scalar expression like 1+1 or instant vector)
+        var inst = await promPost("query", {
+          query: queryStr,
+          time: nowSec,
+          rule_mode: state.explore.ruleMode
+        });
+        if (!isCurrentSession(reqEpoch, reqSession)) {
+          return;
+        }
+        var instData = inst && inst.data;
+        instantBody.replaceChildren();
+        if (instData && instData.resultType === "scalar" && Array.isArray(instData.result)) {
+          var sTr = el("tr");
+          sTr.append(el("td", "mono-cell", "scalar"), el("td", "col-num", String(instData.result[1])));
+          instantBody.append(sTr);
+          instantWrap.hidden = false;
+          container.replaceChildren(el("div", "chart-empty-note", "Scalar result shown in table below."));
+        } else if (instData && instData.resultType === "vector" && Array.isArray(instData.result) && instData.result.length > 0) {
+          instData.result.forEach(function (v) {
+            var vTr = el("tr");
+            var valStr = v.value ? String(v.value[1]) : v.histogram ? "histogram" : "-";
+            vTr.append(el("td", "mono-cell", formatLabelMap(v.metric, false)), el("td", "col-num", valStr));
+            instantBody.append(vTr);
+          });
+          instantWrap.hidden = false;
+          container.replaceChildren(el("div", "chart-empty-note", "Instant vector shown in table below."));
+        } else {
+          container.replaceChildren(el("div", "chart-empty-note", "Query returned no samples in this range."));
+        }
+        byId("explore-stats-wrap").hidden = true;
+        metaEl.textContent = durMs + " ms";
+      }
+
+      // Load matching exemplars cleanly (best effort, never fails main chart)
+      loadExploreExemplars(queryStr, startSec, nowSec, reqEpoch, reqSession);
+    } catch (err) {
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      errText.textContent = err.message || "Query execution failed";
+      errBox.hidden = false;
+      container.replaceChildren(el("div", "chart-empty-note", "Query failed."));
+      byId("explore-stats-wrap").hidden = true;
+    }
+  }
+
+  async function loadExploreExemplars(queryStr, startSec, endSec, reqEpoch, reqSession) {
+    var tbody = byId("explore-exemplars-tbody");
+    if (!tbody) {
+      return;
+    }
+    try {
+      var resp = await promPost("query_exemplars", {
+        query: queryStr,
+        start: startSec,
+        end: endSec,
+        rule_mode: state.explore.ruleMode
+      });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      var list = (resp && resp.data) || [];
+      tbody.replaceChildren();
+      var rowsAdded = 0;
+      list.forEach(function (entry) {
+        var sLbl = formatLabelMap(entry.seriesLabels, false);
+        (entry.exemplars || []).forEach(function (ex) {
+          var tr = el("tr");
+          var exLbls = formatLabelMap(ex.labels, false);
+          var ageText = ex.timestamp ? formatAgeMs(Number(ex.timestamp) * 1000) : "-";
+          tr.append(
+            el("td", "mono-cell", sLbl),
+            el("td", "col-num", String(ex.value)),
+            el("td", "mono-cell", exLbls),
+            el("td", "col-num", ageText)
+          );
+          tbody.append(tr);
+          rowsAdded++;
+        });
+      });
+      if (rowsAdded === 0) {
+        var emptyTr = el("tr");
+        var emptyTd = el("td", "meta", "No exemplars recorded for this query in the selected range.");
+        emptyTd.setAttribute("colspan", "4");
+        emptyTr.append(emptyTd);
+        tbody.append(emptyTr);
+      }
+    } catch (_err) {
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      tbody.replaceChildren();
+      var tr = el("tr");
+      var td = el("td", "meta", "Exemplars unavailable for this expression.");
+      td.setAttribute("colspan", "4");
+      tr.append(td);
+      tbody.append(tr);
+    }
+  }
+
+  /* Split-Pane Labels View */
   function renderLabelsTable(resp) {
     state.labels.total = resp.total;
     state.labels.items = resp.items || [];
-    byId("labels-count-label").textContent = formatInt(resp.total) + " labels";
+
+    var navLbl = byId("nav-count-labels");
+    if (navLbl) {
+      navLbl.textContent = String(resp.total || 0);
+    }
+    var countLbl = byId("labels-count-label");
+    if (countLbl) {
+      var mCount = state.summary ? state.summary.ingest.metric_count : 0;
+      countLbl.textContent =
+        formatInt(resp.total) + " labels across " + formatInt(mCount) + " metrics";
+    }
 
     var tbody = byId("labels-tbody");
     tbody.replaceChildren();
     if (state.labels.items.length === 0) {
       var tr = el("tr");
       var td = el("td", "meta", "No labels observed yet.");
-      td.setAttribute("colspan", "4");
+      td.setAttribute("colspan", "5");
       tr.append(td);
       tbody.append(tr);
     } else {
+      var maxDist = 1;
       state.labels.items.forEach(function (lr) {
-        var tr = el("tr");
-        tr.append(
-          el("td", "mono-cell", lr.name),
-          el("td", "col-num", formatInt(lr.distinct_values)),
-          el("td", "col-num", formatInt(lr.metric_count))
-        );
-        var actTd = el("td", "actions-cell");
-        var inspectBtn = el("button", "btn btn-sm btn-primary", "Inspect");
-        inspectBtn.type = "button";
-        inspectBtn.addEventListener("click", function () {
+        if (lr.distinct_values > maxDist) {
+          maxDist = lr.distinct_values;
+        }
+      });
+      var totalSeries = state.summary ? state.summary.ingest.captured_series : 0;
+
+      state.labels.items.forEach(function (lr) {
+        var row = el("tr", "row-clickable");
+        if (state.selectedLabelId === lr.label_id) {
+          row.classList.add("row-selected");
+        }
+        row.addEventListener("click", function (ev) {
+          var t = ev && ev.target;
+          if (t && t.tagName === "BUTTON") {
+            return;
+          }
           openLabelDetail(lr.label_id);
         });
+
+        var nameTd = el("td", "mono-cell");
+        var link = el("a", "metric-link", lr.name);
+        link.setAttribute("href", "#labels");
+        link.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          openLabelDetail(lr.label_id);
+        });
+        nameTd.append(link);
+
+        var distTd = el("td", "col-num");
+        var pct = Math.max(2, Math.min(100, (lr.distinct_values / maxDist) * 100));
+        var track = el("span", "mini-bar-track");
+        var fill = el("span", "mini-bar-fill");
+        setStyleProp(fill, "width", pct.toFixed(0) + "%");
+        track.append(fill);
+        distTd.append(track, formatInt(lr.distinct_values));
+
+        var metricsTd = el("td", "col-num", formatInt(lr.metric_count));
+
+        var noteTd = el("td");
+        if (totalSeries >= 20 && lr.distinct_values >= totalSeries) {
+          noteTd.append(statusBadge("warn", "\u25C6", "WARN"), " one series per value");
+        }
+
+        var actTd = el("td", "actions-cell");
         var dropBtn = el("button", "btn btn-sm btn-danger", "Drop globally");
         dropBtn.type = "button";
-        dropBtn.addEventListener("click", function () {
+        dropBtn.addEventListener("click", function (ev) {
+          stopEv(ev);
           actionDropLabelGlobally(lr.name);
         });
-        actTd.append(inspectBtn, dropBtn);
-        tr.append(actTd);
-        tbody.append(tr);
+        actTd.append(dropBtn);
+
+        row.append(nameTd, distTd, metricsTd, noteTd, actTd);
+        tbody.append(row);
       });
+
+      if (state.selectedLabelId === null && state.labels.items.length > 0) {
+        openLabelDetail(state.labels.items[0].label_id);
+      }
     }
 
     var totalPages = Math.max(1, Math.ceil(resp.total / state.labels.limit));
@@ -1077,14 +2650,14 @@
     if (!reqSession) {
       return;
     }
+    state.selectedLabelId = labelId;
     try {
       var detail = await apiFetch(sessionBase() + "/labels/" + labelId + "?top_k=20");
       if (!isCurrentSession(reqEpoch, reqSession)) {
         return;
       }
       state.openLabelDetail = detail;
-      renderLabelDrawer(detail);
-      byId("label-drawer-backdrop").hidden = false;
+      renderLabelDetailPane(detail);
     } catch (err) {
       if (isCurrentSession(reqEpoch, reqSession)) {
         showToast("Failed to load label detail: " + err.message);
@@ -1092,40 +2665,41 @@
     }
   }
 
-  function closeLabelDrawer() {
-    byId("label-drawer-backdrop").hidden = true;
-    state.openLabelDetail = null;
-  }
+  function renderLabelDetailPane(detail) {
+    var titleEl = byId("label-detail-title");
+    var metaEl = byId("label-detail-meta");
+    var dropBtn = byId("btn-label-drop-everywhere");
+    var body = byId("label-detail-body");
+    if (!titleEl || !metaEl || !body) {
+      return;
+    }
 
-  function renderLabelDrawer(detail) {
-    byId("label-drawer-title").textContent = detail.label.name;
-    byId("label-drawer-meta").textContent =
+    titleEl.textContent = detail.label.name;
+    metaEl.textContent =
       formatInt(detail.label.distinct_values) +
-      " distinct values across " +
+      " values across " +
       formatInt(detail.label.metric_count) +
-      " metrics";
+      " metrics. Dropping it everywhere affects every metric below.";
+    if (dropBtn) {
+      dropBtn.hidden = false;
+    }
 
-    var body = byId("label-drawer-body");
     body.replaceChildren();
 
-    var dropBtn = el("button", "btn btn-danger btn-sm", "Drop label globally");
-    dropBtn.type = "button";
-    dropBtn.addEventListener("click", function () {
-      actionDropLabelGlobally(detail.label.name);
-    });
-    body.append(dropBtn);
-
-    var tableWrap = el("div", "table-wrap");
-    var table = el("table", "data-table");
-    var thead = el("thead");
-    var htr = el("tr");
-    htr.append(el("th", "", "Top value"), el("th", "col-num", "Series"), el("th", "", "Action"));
-    thead.append(htr);
-
-    var tbody = el("tbody");
+    // Top values table
+    var valWrap = el("div", "table-wrap");
+    var valTable = el("table", "data-table");
+    var valHead = el("thead");
+    var vHtr = el("tr");
+    vHtr.append(el("th", "", "Value"), el("th", "col-num", "Series"), el("th", "col-num", "Action"));
+    valHead.append(vHtr);
+    var valTbody = el("tbody");
     (detail.top_values || []).forEach(function (tv) {
       var tr = el("tr");
-      tr.append(el("td", "mono-cell", tv.value), el("td", "col-num", formatInt(tv.series_count)));
+      tr.append(
+        el("td", "mono-cell", tv.value === "" ? '"" (empty)' : tv.value),
+        el("td", "col-num", formatInt(tv.series_count))
+      );
       var actTd = el("td", "actions-cell");
       var dropValBtn = el("button", "btn btn-sm", "Drop series matching value");
       dropValBtn.type = "button";
@@ -1134,17 +2708,47 @@
       });
       actTd.append(dropValBtn);
       tr.append(actTd);
-      tbody.append(tr);
+      valTbody.append(tr);
     });
-    table.append(thead, tbody);
-    tableWrap.append(table);
-    body.append(el("p", "stat-label", "Top values"), tableWrap);
+    valTable.append(valHead, valTbody);
+    valWrap.append(valTable);
+    body.append(
+      valWrap,
+      el(
+        "p",
+        "helper-note",
+        "Top " +
+          (detail.top_values || []).length +
+          " of " +
+          formatInt(detail.label.distinct_values) +
+          " shown by series count."
+      )
+    );
 
-    var chips = el("div", "metrics-chip-list");
-    (detail.metrics || []).forEach(function (name) {
-      chips.append(el("span", "metric-chip", name));
+    // Affected metrics table with per-metric Drop on this metric
+    var metWrap = el("div", "table-wrap");
+    var metTable = el("table", "data-table");
+    var metHead = el("thead");
+    var mHtr = el("tr");
+    mHtr.append(el("th", "", "Affected metric (up to 100)"), el("th", "col-num", ""));
+    metHead.append(mHtr);
+    var metTbody = el("tbody");
+    (detail.metrics || []).forEach(function (metricName) {
+      var tr = el("tr");
+      tr.append(el("td", "mono-cell", metricName));
+      var actTd = el("td", "actions-cell");
+      var dropOnBtn = el("button", "btn btn-sm btn-ghost", "Drop on this metric");
+      dropOnBtn.type = "button";
+      dropOnBtn.addEventListener("click", function () {
+        actionDropMetricLabel(metricName, detail.label.name);
+      });
+      actTd.append(dropOnBtn);
+      tr.append(actTd);
+      metTbody.append(tr);
     });
-    body.append(el("p", "stat-label", "Affected metrics (up to 100)"), chips);
+    metTable.append(metHead, metTbody);
+    metWrap.append(metTable);
+    body.append(metWrap);
   }
 
   /* Rules Workbench */
@@ -1196,7 +2800,9 @@
           "/ -> " +
           r.target_label +
           " = " +
-          (r.replacement === undefined || r.replacement === null ? "$1" : JSON.stringify(r.replacement))
+          (r.replacement === undefined || r.replacement === null
+            ? "$1"
+            : JSON.stringify(r.replacement))
         );
       default:
         return r.kind;
@@ -1205,6 +2811,9 @@
 
   function renderValidationErrors(fieldErrors) {
     var list = byId("rules-errors");
+    if (!list) {
+      return;
+    }
     list.replaceChildren();
     if (!fieldErrors || fieldErrors.length === 0) {
       list.hidden = true;
@@ -1217,9 +2826,44 @@
     list.hidden = false;
   }
 
+  function startEditRule(rule) {
+    state.editingRuleId = rule.id;
+    byId("add-rule-heading").textContent = "Edit rule";
+    byId("btn-submit-rule").textContent = "Save changes";
+    byId("btn-cancel-add-rule").hidden = false;
+    byId("rule-kind").value = rule.kind;
+    updateRuleFormFields();
+    byId("rule-metric").value = rule.metric || "";
+    byId("rule-match-type").value = rule.match_type || "exact";
+    byId("rule-metrics").value = Array.isArray(rule.metrics) ? rule.metrics.join("\n") : "";
+    byId("rule-label").value = rule.label || "";
+    byId("rule-regex").value = rule.regex || "";
+    byId("rule-source-labels").value = Array.isArray(rule.source_labels)
+      ? rule.source_labels.join(",")
+      : "";
+    byId("rule-separator").value = rule.separator || "";
+    byId("rule-target-label").value = rule.target_label || "";
+    byId("rule-replacement").value = rule.replacement || "";
+    byId("rule-comment").value = rule.comment || "";
+    byId("rule-dryrun-summary").textContent = "";
+    byId("rule-kind").focus();
+  }
+
+  function cancelEditRule() {
+    state.editingRuleId = null;
+    byId("add-rule-heading").textContent = "Add rule";
+    byId("btn-submit-rule").textContent = "Add rule";
+    byId("btn-cancel-add-rule").hidden = true;
+    byId("rule-dryrun-summary").textContent = "";
+    renderValidationErrors([]);
+  }
+
   function renderRulesList() {
     renderRulesSummaryBadges();
     var container = byId("rules-list");
+    if (!container) {
+      return;
+    }
     container.replaceChildren();
     if (!state.rulesLoaded) {
       return;
@@ -1228,16 +2872,78 @@
     var pred = state.summary ? state.summary.prediction : null;
 
     if (rules.length === 0) {
-      container.append(el("p", "meta", "No rules configured yet. Use Overview actions, Metric Detail, or Add rule."));
+      var trEmpty = el("tr");
+      var tdEmpty = el(
+        "td",
+        "meta",
+        "No rules configured yet. Use Overview actions, Metric Detail, or Add rule below."
+      );
+      tdEmpty.setAttribute("colspan", "7");
+      trEmpty.append(tdEmpty);
+      container.append(trEmpty);
       return;
     }
 
     rules.forEach(function (r, idx) {
       var ruleId = r.id;
-      var row = el("div", r.enabled ? "rule-item" : "rule-item rule-disabled");
-      var main = el("div", "rule-main");
-      var head = el("div", "rule-head");
+      var tr = el("tr", r.enabled ? "" : "row-disabled");
 
+      // Order + up/down
+      var ordTd = el("td", "mono-cell col-nowrap");
+      ordTd.append(el("span", "", String(idx + 1) + " "));
+      var upBtn = el("button", "btn btn-icon", "\u2191");
+      upBtn.type = "button";
+      upBtn.setAttribute("aria-label", "Move rule " + (idx + 1) + " up");
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", function () {
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx <= 0) {
+            return null;
+          }
+          var tmp = next.rules[targetIdx - 1];
+          next.rules[targetIdx - 1] = next.rules[targetIdx];
+          next.rules[targetIdx] = tmp;
+          return { ruleset: next, toast: "Rule moved up" };
+        });
+      });
+      var downBtn = el("button", "btn btn-icon", "\u2193");
+      downBtn.type = "button";
+      downBtn.setAttribute("aria-label", "Move rule " + (idx + 1) + " down");
+      downBtn.disabled = idx === rules.length - 1;
+      downBtn.addEventListener("click", function () {
+        enqueueRuleEdit(function (next) {
+          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
+          if (targetIdx < 0 || targetIdx >= next.rules.length - 1) {
+            return null;
+          }
+          var tmp = next.rules[targetIdx + 1];
+          next.rules[targetIdx + 1] = next.rules[targetIdx];
+          next.rules[targetIdx] = tmp;
+          return { ruleset: next, toast: "Rule moved down" };
+        });
+      });
+      ordTd.append(upBtn, " ", downBtn);
+
+      var kindTd = el("td", "mono-cell col-nowrap", r.kind);
+      if (ruleUsesNonLegacyName(r)) {
+        kindTd.append(" ", el("span", "mini-badge mini-badge-accent", "UTF-8"));
+      }
+      var matchTd = el("td", "mono-cell", describeRule(r));
+      var commentTd = el("td", "type-text", r.comment || "");
+
+      var effTd = el("td", "col-nowrap");
+      var droppedN = pred && pred.dropped_by_rule ? pred.dropped_by_rule[r.id] || 0 : 0;
+      var collN = pred && pred.collapsed_by_rule ? pred.collapsed_by_rule[r.id] || 0 : 0;
+      if (droppedN > 0) {
+        effTd.append(statusBadge("fail", "\u25CF", "DROPPED"), " ", el("span", "mono", formatInt(droppedN) + " dropped"));
+      } else if (collN > 0) {
+        effTd.append(statusBadge("warn", "\u25C6", "COLLAPSED"), " ", el("span", "mono", formatInt(collN) + " collapsed"));
+      } else {
+        effTd.append(el("span", "meta", r.enabled ? "0 affected" : "Disabled"));
+      }
+
+      var onTd = el("td");
       var toggle = el("input");
       toggle.type = "checkbox";
       toggle.checked = Boolean(r.enabled);
@@ -1253,56 +2959,15 @@
           return { ruleset: next, toast: desired ? "Rule enabled" : "Rule disabled" };
         });
       });
+      onTd.append(toggle);
 
-      head.append(toggle, el("span", "type-badge", r.kind));
-      if (pred && pred.dropped_by_rule && pred.dropped_by_rule[r.id]) {
-        head.append(el("span", "mini-badge mini-badge-ok", "-" + formatInt(pred.dropped_by_rule[r.id]) + " dropped"));
-      }
-      if (pred && pred.collapsed_by_rule && pred.collapsed_by_rule[r.id]) {
-        head.append(el("span", "mini-badge mini-badge-warn", formatInt(pred.collapsed_by_rule[r.id]) + " collapsed"));
-      }
-      if (ruleUsesNonLegacyName(r)) {
-        head.append(el("span", "mini-badge mini-badge-accent", "UTF-8 (Prom 3.x+)"));
-      }
-      main.append(head, el("div", "rule-desc", describeRule(r)));
-      if (r.comment) {
-        main.append(el("div", "helper-note", r.comment));
-      }
-
-      var controls = el("div", "toolbar-group");
-      var upBtn = el("button", "btn btn-sm", "Up");
-      upBtn.type = "button";
-      upBtn.disabled = idx === 0;
-      upBtn.addEventListener("click", function () {
-        enqueueRuleEdit(function (next) {
-          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
-          if (targetIdx <= 0) {
-            return null;
-          }
-          var tmp = next.rules[targetIdx - 1];
-          next.rules[targetIdx - 1] = next.rules[targetIdx];
-          next.rules[targetIdx] = tmp;
-          return { ruleset: next, toast: "Rule moved up" };
-        });
+      var actTd = el("td", "actions-cell");
+      var editBtn = el("button", "btn btn-sm btn-ghost", "Edit");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", function () {
+        startEditRule(r);
       });
-
-      var downBtn = el("button", "btn btn-sm", "Down");
-      downBtn.type = "button";
-      downBtn.disabled = idx === rules.length - 1;
-      downBtn.addEventListener("click", function () {
-        enqueueRuleEdit(function (next) {
-          var targetIdx = findRuleIndex(next.rules, ruleId, idx);
-          if (targetIdx < 0 || targetIdx >= next.rules.length - 1) {
-            return null;
-          }
-          var tmp = next.rules[targetIdx + 1];
-          next.rules[targetIdx + 1] = next.rules[targetIdx];
-          next.rules[targetIdx] = tmp;
-          return { ruleset: next, toast: "Rule moved down" };
-        });
-      });
-
-      var delBtn = el("button", "btn btn-sm btn-danger", "Delete");
+      var delBtn = el("button", "btn btn-sm btn-ghost", "Delete");
       delBtn.type = "button";
       delBtn.addEventListener("click", function () {
         enqueueRuleEdit(function (next) {
@@ -1314,10 +2979,10 @@
           return { ruleset: next, toast: "Rule deleted" };
         });
       });
+      actTd.append(editBtn, delBtn);
 
-      controls.append(upBtn, downBtn, delBtn);
-      row.append(main, controls);
-      container.append(row);
+      tr.append(ordTd, kindTd, matchTd, commentTd, effTd, onTd, actTd);
+      container.append(tr);
     });
   }
 
@@ -1351,10 +3016,6 @@
     return pendingRuleEditsByEpoch[epoch] || 0;
   }
 
-  // Serialise every rule mutation so overlapping clicks wait for the previous
-  // PUT /rules response, clone the latest state.ruleset, and never overwrite
-  // earlier edits. Captures sessionEpoch and sessionId at enqueue time so a
-  // queued edit is aborted if the operator switches sessions before it runs.
   function enqueueRuleEdit(mutatorFn) {
     var editEpoch = state.sessionEpoch;
     var editSession = state.sessionId;
@@ -1402,8 +3063,12 @@
         if (remaining === 0 && needsPostEditRefresh && isCurrentSession(editEpoch, editSession)) {
           needsPostEditRefresh = false;
           await refreshAll();
-          if (state.openMetricDetail && isCurrentSession(editEpoch, editSession)) {
-            await openMetricDetail(state.openMetricDetail.metric.metric_id);
+          if (
+            state.activeTab === "metric" &&
+            state.metricDetail.metricId !== null &&
+            isCurrentSession(editEpoch, editSession)
+          ) {
+            await openMetricDetail(state.metricDetail.metricId, false);
           }
         }
       }
@@ -1423,10 +3088,13 @@
     }
     renderValidationErrors([]);
     try {
-      var resp = await apiFetch("/api/v1/sessions/" + encodeURIComponent(targetSession) + "/rules", {
-        method: "PUT",
-        json: ruleset
-      });
+      var resp = await apiFetch(
+        "/api/v1/sessions/" + encodeURIComponent(targetSession) + "/rules",
+        {
+          method: "PUT",
+          json: ruleset
+        }
+      );
       if (!isCurrentSession(targetEpoch, targetSession)) {
         return false;
       }
@@ -1456,11 +3124,13 @@
     }
   }
 
-  /* Interactive rule actions */
+  /* Rule actions */
   function actionDropMetric(metricName) {
     return enqueueRuleEdit(function (next) {
       var already = next.rules.some(function (r) {
-        return r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName;
+        return (
+          r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName
+        );
       });
       if (already) {
         showToast("Drop rule already exists for " + metricName);
@@ -1477,12 +3147,79 @@
     });
   }
 
+  function actionBulkDropMetrics(names) {
+    if (!names || names.length === 0) {
+      return Promise.resolve(false);
+    }
+    return enqueueRuleEdit(function (next) {
+      var added = 0;
+      names.forEach(function (metricName) {
+        var already = next.rules.some(function (r) {
+          return (
+            r.enabled &&
+            r.kind === "drop_metric" &&
+            r.match_type === "exact" &&
+            r.metric === metricName
+          );
+        });
+        if (!already) {
+          next.rules.push({
+            kind: "drop_metric",
+            enabled: true,
+            metric: metricName,
+            match_type: "exact",
+            comment: "Drop metric " + metricName
+          });
+          added++;
+        }
+      });
+      if (added === 0) {
+        showToast("Selected metrics already have drop rules");
+        return null;
+      }
+      return {
+        ruleset: next,
+        toast: "Added " + added + " drop_metric rule(s)",
+        onSuccess: function () {
+          state.selectedMetrics = Object.create(null);
+          updateSelectionBar();
+        }
+      };
+    });
+  }
+
+  function actionBulkKeepOnlyMetrics(names) {
+    if (!names || names.length === 0) {
+      return Promise.resolve(false);
+    }
+    return enqueueRuleEdit(function (next) {
+      next.rules.push({
+        kind: "keep_metrics",
+        enabled: true,
+        metrics: names.slice(),
+        comment: "Keep only selected metrics"
+      });
+      return {
+        ruleset: next,
+        toast: "Added keep_metrics allowlist for " + names.length + " metric(s)",
+        onSuccess: function () {
+          state.selectedMetrics = Object.create(null);
+          updateSelectionBar();
+        }
+      };
+    });
+  }
+
   function actionKeepMetric(metricName) {
     return enqueueRuleEdit(function (next) {
-      // If an enabled exact drop_metric targets this metric, remove it first.
       var removedDrop = false;
       next.rules = next.rules.filter(function (r) {
-        if (r.enabled && r.kind === "drop_metric" && r.match_type === "exact" && r.metric === metricName) {
+        if (
+          r.enabled &&
+          r.kind === "drop_metric" &&
+          r.match_type === "exact" &&
+          r.metric === metricName
+        ) {
           removedDrop = true;
           return false;
         }
@@ -1492,7 +3229,6 @@
         return { ruleset: next, toast: "Removed drop rule for " + metricName };
       }
 
-      // Otherwise create or append to the single enabled keep_metrics rule.
       var keepRule = null;
       for (var i = 0; i < next.rules.length; i++) {
         if (next.rules[i].enabled && next.rules[i].kind === "keep_metrics") {
@@ -1549,12 +3285,12 @@
     });
   }
 
-  function actionKeepOnlySelectedLabels() {
-    if (!state.openMetricDetail) {
-      return;
+  function collectUnselectedMetricLabels() {
+    var container = byId("metric-detail-labels");
+    if (!container) {
+      return [];
     }
-    var metricName = state.openMetricDetail.metric.name;
-    var checks = byId("metric-drawer-labels").querySelectorAll("input[data-keep-label]");
+    var checks = container.querySelectorAll("input[data-keep-label]");
     var unselected = [];
     checks.forEach(function (cb) {
       if (!cb.checked) {
@@ -1564,8 +3300,17 @@
         }
       }
     });
+    return unselected;
+  }
+
+  function actionKeepOnlySelectedLabels() {
+    if (!state.metricDetail.data) {
+      return;
+    }
+    var metricName = state.metricDetail.data.metric.name;
+    var unselected = collectUnselectedMetricLabels();
     if (unselected.length === 0) {
-      showToast("Uncheck at least one label to drop unselected labels");
+      showToast("Untick at least one label to drop unselected labels");
       return;
     }
     return enqueueRuleEdit(function (next) {
@@ -1587,13 +3332,13 @@
             metric: metricName,
             match_type: "exact",
             label: labelName,
-            comment: "Keep only selected labels on " + metricName
+            comment: "Keep only ticked labels on " + metricName
           });
           added++;
         }
       });
       if (added === 0) {
-        showToast("All unchecked labels already have drop rules");
+        showToast("All unticked labels already have drop rules");
         return null;
       }
       return {
@@ -1601,6 +3346,29 @@
         toast: "Added " + added + " drop_metric_label rule(s). Future labels are not dropped automatically."
       };
     });
+  }
+
+  function actionDryRunMetricLabels() {
+    if (!state.metricDetail.data || !state.rulesLoaded) {
+      return;
+    }
+    var metricName = state.metricDetail.data.metric.name;
+    var unselected = collectUnselectedMetricLabels();
+    if (unselected.length === 0) {
+      byId("metric-labels-dryrun-out").textContent = "Untick a label first to preview.";
+      return;
+    }
+    var candidate = cloneRules();
+    unselected.forEach(function (labelName) {
+      candidate.rules.push({
+        kind: "drop_metric_label",
+        enabled: true,
+        metric: metricName,
+        match_type: "exact",
+        label: labelName
+      });
+    });
+    dryRunValidate(candidate, "metric-labels-dryrun-out");
   }
 
   function actionDropSeriesValue(labelName, value) {
@@ -1632,13 +3400,17 @@
     });
   }
 
-  /* Add-rule form helpers */
+  /* Add / Edit rule form */
   function updateRuleFormFields() {
     var kind = byId("rule-kind").value;
     byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     byId("field-match-type").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     byId("field-metrics").hidden = kind !== "keep_metrics";
-    byId("field-label").hidden = !(kind === "drop_metric_label" || kind === "drop_series" || kind === "keep_series");
+    byId("field-label").hidden = !(
+      kind === "drop_metric_label" ||
+      kind === "drop_series" ||
+      kind === "keep_series"
+    );
     byId("field-regex").hidden = !(
       kind === "drop_label" ||
       kind === "keep_labels" ||
@@ -1664,6 +3436,9 @@
   function buildRuleFromForm() {
     var kind = byId("rule-kind").value;
     var r = { kind: kind, enabled: true };
+    if (state.editingRuleId) {
+      r.id = state.editingRuleId;
+    }
     var comment = byId("rule-comment").value.trim();
     if (comment) {
       r.comment = comment;
@@ -1726,7 +3501,7 @@
         return false;
       }
       target.textContent =
-        "Valid: " +
+        "Dry run: " +
         formatInt(res.prediction.before_series) +
         " -> " +
         formatInt(res.prediction.after_series) +
@@ -1740,15 +3515,15 @@
     }
   }
 
-  /* Alloy Output View */
+  /* Output Views */
   function buildAlloyURL(download) {
     var params = new URLSearchParams();
-    var comp = byId("alloy-component-label").value.trim();
-    var fwd = byId("alloy-forward-to").value.trim();
-    var fleet = byId("alloy-fleet-pipeline").checked;
-    var pipeName = byId("alloy-pipeline-name").value.trim();
-    var matchers = byId("alloy-matchers")
-      .value.split(/\r?\n/)
+    var comp = (byId("alloy-component-label").value || "").trim();
+    var fwd = (byId("alloy-forward-to").value || "").trim();
+    var fleet = Boolean(byId("alloy-fleet-pipeline").checked);
+    var pipeName = (byId("alloy-pipeline-name").value || "").trim();
+    var matchers = (byId("alloy-matchers").value || "")
+      .split(/\r?\n/)
       .map(function (s) {
         return s.trim();
       })
@@ -1797,22 +3572,33 @@
     }
   }
 
-  function expressibilityBadge(status) {
-    var badge = el("span", "status-badge");
-    var sym = el("span");
-    sym.setAttribute("aria-hidden", "true");
-    if (status === "exact") {
-      badge.classList.add("status-ok");
-      sym.textContent = "\u25A0";
-    } else if (status === "warning" || status === "needs_aggregation_choice") {
-      badge.classList.add("status-warn");
-      sym.textContent = "\u25B2";
-    } else {
-      badge.classList.add("status-fail");
-      sym.textContent = "\u25CF";
+  async function quickCopyAlloyRules() {
+    if (!state.sessionId) {
+      return;
     }
-    badge.append(sym, " " + status);
-    return badge;
+    try {
+      var resp = await apiFetch(buildAlloyURL(false));
+      var text = (resp && resp.content) || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied Alloy relabel rules to clipboard");
+      } else {
+        switchTab("output", true);
+        showToast("Opened Output view (clipboard unavailable)");
+      }
+    } catch (err) {
+      showToast("Copy Alloy failed: " + err.message);
+    }
+  }
+
+  function expressibilityBadge(status) {
+    if (status === "exact") {
+      return statusBadge("ok", "\u25A0", "exact");
+    }
+    if (status === "warning" || status === "needs_aggregation_choice") {
+      return statusBadge("warn", "\u25C6", status);
+    }
+    return statusBadge("fail", "\u25CF", status);
   }
 
   function findRuleByID(ruleID) {
@@ -1878,6 +3664,25 @@
 
     var tbody = byId("am-expressibility-tbody");
     var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+
+    var needChoiceCount = items.filter(function (i) {
+      return i.status === "needs_aggregation_choice";
+    }).length;
+    var choiceBanner = byId("am-choice-banner");
+    var choiceText = byId("am-choice-banner-text");
+    if (choiceBanner && choiceText) {
+      if (needChoiceCount > 0) {
+        choiceText.textContent =
+          needChoiceCount +
+          " rule" +
+          (needChoiceCount === 1 ? " needs" : "s need") +
+          " an aggregation choice. Until chosen, it is omitted from the JSON and estimate.";
+        choiceBanner.hidden = false;
+      } else {
+        choiceBanner.hidden = true;
+      }
+    }
+
     var expKey = JSON.stringify({ rev: state.rulesRevision, items: items });
     var hasDrafts = Object.keys(state.amDraftAggs).length > 0;
     var activeInside =
@@ -1903,7 +3708,9 @@
     items.forEach(function (item) {
       var tr = el("tr");
       var found = findRuleByID(item.rule_id);
-      var ruleText = found ? describeRule(found.rule) : item.rule_id;
+      var ruleText = found
+        ? String(found.index + 1) + " \u00b7 " + describeRule(found.rule)
+        : item.rule_id;
 
       tr.append(el("td", "mono-cell", ruleText));
 
@@ -1913,7 +3720,7 @@
 
       var detailText = item.reason || "";
       if (item.guidance) {
-        detailText = detailText ? detailText + " — " + item.guidance : item.guidance;
+        detailText = detailText ? detailText + " - " + item.guidance : item.guidance;
       }
       tr.append(el("td", "helper-note", detailText));
 
@@ -2047,9 +3854,12 @@
     }
   }
 
-  /* Paste Exposition Modal */
+  /* Paste Metrics Modal */
   function setExpositionFeedback(msg, isError) {
     var box = byId("exposition-feedback");
+    if (!box) {
+      return;
+    }
     if (!msg) {
       box.hidden = true;
       box.textContent = "";
@@ -2064,11 +3874,17 @@
   function openExpositionModal() {
     setExpositionFeedback("", false);
     byId("exposition-modal-backdrop").hidden = false;
-    byId("exposition-text").focus();
+    var ta = byId("exposition-text");
+    if (ta && typeof ta.focus === "function") {
+      ta.focus();
+    }
   }
 
   function closeExpositionModal() {
-    byId("exposition-modal-backdrop").hidden = true;
+    var bd = byId("exposition-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
   }
 
   async function submitExpositionPayload(ev) {
@@ -2096,19 +3912,24 @@
       if (!isCurrentSession(reqEpoch, reqSession)) {
         return;
       }
-      setExpositionFeedback(
+      var msg =
         "Ingested " +
-          formatInt(resp.series_ingested) +
-          " series across " +
-          formatInt(resp.metrics_updated) +
-          " metric(s).",
-        false
-      );
-      showToast("Exposition ingested (" + formatInt(resp.series_ingested) + " series)");
+        formatInt(resp.series_ingested) +
+        " series across " +
+        formatInt(resp.metrics_updated) +
+        " metric(s).";
+      if (resp.history_samples_dropped_out_of_window > 0) {
+        msg +=
+          " " +
+          formatInt(resp.history_samples_dropped_out_of_window) +
+          " out-of-window sample(s) dropped from history.";
+      }
+      setExpositionFeedback(msg, false);
+      showToast("Metrics ingested (" + formatInt(resp.series_ingested) + " series)");
       await refreshAll();
     } catch (err) {
       if (isCurrentSession(reqEpoch, reqSession)) {
-        setExpositionFeedback("Exposition ingest failed: " + err.message, true);
+        setExpositionFeedback("Ingest failed: " + err.message, true);
       }
     } finally {
       submitBtn.disabled = false;
@@ -2116,7 +3937,8 @@
   }
 
   async function copyElementText(elementId, label) {
-    var text = byId(elementId).textContent || "";
+    var node = byId(elementId);
+    var text = node ? node.textContent || "" : "";
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
@@ -2183,6 +4005,9 @@
     if (state.metrics.type) {
       p.set("type", state.metrics.type);
     }
+    if (state.metrics.outcome && state.metrics.outcome !== "all") {
+      p.set("outcome", state.metrics.outcome);
+    }
     p.set("sort", state.metrics.sort);
     p.set("page", String(state.metrics.page));
     p.set("limit", String(state.metrics.limit));
@@ -2235,6 +4060,8 @@
         await loadRules();
       } else if (state.activeTab === "output") {
         await refreshOutputSubTab();
+      } else if (state.activeTab === "explore") {
+        populateExploreExamples();
       }
     } catch (err) {
       if (isCurrentSession(reqEpoch, reqSession)) {
@@ -2264,10 +4091,12 @@
       if (!isCurrentSession(reqEpoch, reqSession)) {
         return;
       }
+      state.lastRefreshAt = new Date();
       setErrorBanner("");
       setPollStatus(state.paused ? "paused" : "live");
     } catch (err) {
-      setErrorBanner("API poll failed: " + err.message);
+      var at = state.lastRefreshAt ? " Showing data from " + state.lastRefreshAt.toTimeString().slice(0, 8) + "." : "";
+      setErrorBanner("Could not refresh: " + err.message + "." + at);
       setPollStatus("error");
     }
   }
@@ -2290,7 +4119,7 @@
     });
   }
 
-  /* Bind DOM listeners */
+  /* Bind DOM events */
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -2298,12 +4127,7 @@
       });
     });
 
-    window.addEventListener("hashchange", function () {
-      var hashTab = window.location.hash.replace(/^#/, "");
-      if (validTab(hashTab) && hashTab !== state.activeTab) {
-        switchTab(hashTab, false);
-      }
-    });
+    window.addEventListener("hashchange", navigateFromHash);
 
     byId("btn-poll-toggle").addEventListener("click", function () {
       state.paused = !state.paused;
@@ -2317,20 +4141,27 @@
     byId("btn-refresh").addEventListener("click", function () {
       refreshAll();
     });
+    byId("btn-retry-refresh").addEventListener("click", function () {
+      refreshAll();
+    });
 
-    byId("btn-purge").addEventListener("click", async function () {
-      if (!state.sessionId) {
-        showToast("No active session selected");
-        return;
+    byId("btn-purge").addEventListener("click", function () {
+      var cap = state.summary ? state.summary.ingest.captured_series : null;
+      openPurgeModal(state.sessionId, cap);
+    });
+    byId("btn-cancel-purge").addEventListener("click", closePurgeModal);
+    byId("btn-confirm-purge").addEventListener("click", confirmPurgeSession);
+    byId("purge-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("purge-modal-backdrop")) {
+        closePurgeModal();
       }
-      try {
-        await apiFetch(sessionBase() + "/purge", { method: "POST" });
-        closeMetricDrawer();
-        closeLabelDrawer();
-        showToast("Catalogue purged (rules preserved)");
-        await refreshAll();
-      } catch (err) {
-        showToast("Purge failed: " + err.message);
+    });
+
+    byId("btn-cancel-delete-session").addEventListener("click", closeDeleteSessionModal);
+    byId("btn-confirm-delete-session").addEventListener("click", confirmDeleteSession);
+    byId("delete-session-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("delete-session-modal-backdrop")) {
+        closeDeleteSessionModal();
       }
     });
 
@@ -2338,7 +4169,7 @@
       try {
         await apiFetch("/api/v1/auth/logout", { method: "POST" });
       } catch (_err) {
-        // Reload regardless so browser re-checks session state.
+        // Reload regardless
       }
       window.location.reload();
     });
@@ -2349,6 +4180,423 @@
       }
     });
 
+    byId("included-dpm-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      if (!state.sessionId) {
+        showToast("No active session selected");
+        return;
+      }
+      var reqEpoch = state.sessionEpoch;
+      var reqSession = state.sessionId;
+      var val = Number(byId("included-dpm-input").value);
+      try {
+        await apiFetch(sessionBase(), {
+          method: "PATCH",
+          json: { included_dpm: val }
+        });
+        if (!isCurrentSession(reqEpoch, reqSession)) {
+          return;
+        }
+        showToast("Updated included DPM to " + val);
+        await refreshAll();
+      } catch (err) {
+        if (isCurrentSession(reqEpoch, reqSession)) {
+          showToast("Update failed: " + err.message);
+        }
+      }
+    });
+
+    /* Overview controls */
+    function safeLoadMetrics() {
+      loadMetrics().catch(function (err) {
+        setErrorBanner("Failed to load metrics: " + err.message);
+      });
+    }
+
+    byId("btn-overview-copy-alloy").addEventListener("click", quickCopyAlloyRules);
+    byId("btn-labels-copy-alloy").addEventListener("click", quickCopyAlloyRules);
+    byId("btn-rules-copy-alloy").addEventListener("click", quickCopyAlloyRules);
+    byId("btn-copy-empty-alloy").addEventListener("click", function () {
+      copyElementText("empty-alloy-snippet", "Alloy snippet");
+    });
+    byId("btn-empty-paste").addEventListener("click", openExpositionModal);
+
+    document.querySelectorAll(".seg-btn[data-outcome]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var nextOut = btn.getAttribute("data-outcome") || "all";
+        state.metrics.outcome = nextOut;
+        state.metrics.page = 1;
+        document.querySelectorAll(".seg-btn[data-outcome]").forEach(function (b) {
+          b.setAttribute("aria-pressed", b.getAttribute("data-outcome") === nextOut ? "true" : "false");
+        });
+        safeLoadMetrics();
+      });
+    });
+
+    byId("metrics-search").addEventListener("input", function (ev) {
+      state.metrics.q = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-type").addEventListener("change", function (ev) {
+      state.metrics.type = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-sort").addEventListener("change", function (ev) {
+      state.metrics.sort = ev.target.value;
+      state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("metrics-prev").addEventListener("click", function () {
+      if (state.metrics.page > 1) {
+        state.metrics.page--;
+        safeLoadMetrics();
+      }
+    });
+    byId("metrics-next").addEventListener("click", function () {
+      state.metrics.page++;
+      safeLoadMetrics();
+    });
+
+    byId("metrics-select-all").addEventListener("change", function (ev) {
+      var checked = Boolean(ev.target.checked);
+      state.metrics.items.forEach(function (m) {
+        if (checked) {
+          state.selectedMetrics[m.name] = true;
+        } else {
+          delete state.selectedMetrics[m.name];
+        }
+      });
+      renderMetricsTable({
+        total: state.metrics.total,
+        page: state.metrics.page,
+        limit: state.metrics.limit,
+        items: state.metrics.items
+      });
+    });
+
+    byId("btn-bulk-drop").addEventListener("click", function () {
+      var names = Object.keys(state.selectedMetrics).filter(function (k) {
+        return Boolean(state.selectedMetrics[k]);
+      });
+      actionBulkDropMetrics(names);
+    });
+    byId("btn-bulk-keep-only").addEventListener("click", function () {
+      var names = Object.keys(state.selectedMetrics).filter(function (k) {
+        return Boolean(state.selectedMetrics[k]);
+      });
+      actionBulkKeepOnlyMetrics(names);
+    });
+    byId("btn-bulk-clear").addEventListener("click", function () {
+      state.selectedMetrics = Object.create(null);
+      byId("metrics-select-all").checked = false;
+      renderMetricsTable({
+        total: state.metrics.total,
+        page: state.metrics.page,
+        limit: state.metrics.limit,
+        items: state.metrics.items
+      });
+    });
+
+    /* Metric Detail controls */
+    byId("btn-metric-back").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      switchTab("overview", true);
+    });
+    byId("btn-metric-explore").addEventListener("click", function () {
+      if (!state.metricDetail.data) {
+        return;
+      }
+      var q = byId("metric-chart-query").textContent || formatMetricSelector(state.metricDetail.data.metric.name);
+      byId("explore-query-input").value = q;
+      state.explore.ruleMode = state.metricDetail.ruleMode;
+      updateExploreModeButtons();
+      switchTab("explore", true);
+      runExploreQuery();
+    });
+    byId("btn-metric-toggle-drop").addEventListener("click", function () {
+      if (!state.metricDetail.data) {
+        return;
+      }
+      var m = state.metricDetail.data.metric;
+      if (m.rule_outcome === "dropped") {
+        actionKeepMetric(m.name);
+      } else {
+        actionDropMetric(m.name);
+      }
+    });
+    byId("btn-metric-drop-top-label").addEventListener("click", function () {
+      if (!state.metricDetail.data) {
+        return;
+      }
+      var lbl = byId("btn-metric-drop-top-label").getAttribute("data-top-label");
+      if (lbl) {
+        actionDropMetricLabel(state.metricDetail.data.metric.name, lbl);
+      }
+    });
+    document.querySelectorAll(".metric-mode-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var nextMode = btn.getAttribute("data-rule-mode") || "before";
+        if (nextMode === state.metricDetail.ruleMode) {
+          return;
+        }
+        state.metricDetail.ruleMode = nextMode;
+        state.metricDetail.seriesPage = 1;
+        updateMetricModeButtons();
+        loadMetricDetailChart();
+        loadMetricDetailSeries();
+      });
+    });
+    document.querySelectorAll(".metric-range-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.metricDetail.rangeSec = Number(btn.getAttribute("data-range") || 3600);
+        updateMetricRangeButtons();
+        loadMetricDetailChart();
+      });
+    });
+    byId("btn-metric-reset-zoom").addEventListener("click", function () {
+      if (state.metricDetail.chartHandle) {
+        state.metricDetail.chartHandle.resetZoom();
+      }
+      state.metricDetail.zoomed = false;
+      byId("btn-metric-reset-zoom").disabled = true;
+    });
+    byId("metric-histogram-series").addEventListener("change", function (ev) {
+      var idx = Number(ev.target.value || 0);
+      var it = state.metricDetail.histogramItems[idx];
+      if (it && it.latest_histogram) {
+        renderHistogramBucketsTable(
+          "metric-histogram-meta",
+          "metric-histogram-tbody",
+          it.latest_histogram,
+          Boolean(it.buckets_truncated),
+          formatLabelMap(it.labels, true)
+        );
+      }
+    });
+    byId("btn-keep-selected-labels").addEventListener("click", actionKeepOnlySelectedLabels);
+    byId("btn-metric-labels-dryrun").addEventListener("click", actionDryRunMetricLabels);
+    byId("metric-series-filter-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      state.metricDetail.seriesMatcher = byId("metric-series-matcher").value || "";
+      state.metricDetail.seriesPage = 1;
+      loadMetricDetailSeries();
+    });
+    byId("metric-series-prev").addEventListener("click", function () {
+      if (state.metricDetail.seriesPage > 1) {
+        state.metricDetail.seriesPage--;
+        loadMetricDetailSeries();
+      }
+    });
+    byId("metric-series-next").addEventListener("click", function () {
+      state.metricDetail.seriesPage++;
+      loadMetricDetailSeries();
+    });
+
+    /* Explore controls */
+    byId("btn-explore-run").addEventListener("click", runExploreQuery);
+    byId("explore-query-input").addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        runExploreQuery();
+      }
+    });
+    byId("explore-examples").addEventListener("change", function (ev) {
+      if (ev.target.value) {
+        byId("explore-query-input").value = ev.target.value;
+        runExploreQuery();
+      }
+    });
+    document.querySelectorAll(".explore-mode-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.explore.ruleMode = btn.getAttribute("data-rule-mode") || "before";
+        updateExploreModeButtons();
+        if ((byId("explore-query-input").value || "").trim()) {
+          runExploreQuery();
+        }
+      });
+    });
+    byId("explore-autorefresh").addEventListener("change", function (ev) {
+      state.explore.autoRefresh = Boolean(ev.target.checked);
+      syncExploreAutoRefresh();
+    });
+    byId("btn-explore-reset-zoom").addEventListener("click", function () {
+      if (state.explore.chartHandle) {
+        state.explore.chartHandle.resetZoom();
+      }
+      state.explore.zoomed = false;
+      byId("btn-explore-reset-zoom").disabled = true;
+      byId("explore-result-meta").textContent = "Reset to full range · drag to zoom";
+    });
+
+    /* Labels filters & split-pane actions */
+    function safeLoadLabels() {
+      loadLabels().catch(function (err) {
+        setErrorBanner("Failed to load labels: " + err.message);
+      });
+    }
+    byId("labels-search").addEventListener("input", function (ev) {
+      state.labels.q = ev.target.value;
+      state.labels.page = 1;
+      safeLoadLabels();
+    });
+    byId("labels-sort").addEventListener("change", function (ev) {
+      state.labels.sort = ev.target.value;
+      state.labels.page = 1;
+      safeLoadLabels();
+    });
+    byId("labels-prev").addEventListener("click", function () {
+      if (state.labels.page > 1) {
+        state.labels.page--;
+        safeLoadLabels();
+      }
+    });
+    byId("labels-next").addEventListener("click", function () {
+      state.labels.page++;
+      safeLoadLabels();
+    });
+    byId("btn-label-drop-everywhere").addEventListener("click", function () {
+      if (state.openLabelDetail && state.openLabelDetail.label) {
+        actionDropLabelGlobally(state.openLabelDetail.label.name);
+      }
+    });
+
+    /* Paste Metrics modal */
+    byId("btn-open-exposition-modal").addEventListener("click", openExpositionModal);
+    byId("btn-close-exposition-modal").addEventListener("click", closeExpositionModal);
+    byId("btn-cancel-exposition").addEventListener("click", closeExpositionModal);
+    byId("exposition-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("exposition-modal-backdrop")) {
+        closeExpositionModal();
+      }
+    });
+    byId("exposition-form").addEventListener("submit", submitExpositionPayload);
+
+    /* Rules workbench forms */
+    byId("rule-kind").addEventListener("change", updateRuleFormFields);
+    updateRuleFormFields();
+
+    byId("btn-toggle-add-rule").addEventListener("click", function () {
+      cancelEditRule();
+      byId("import-rules-panel").hidden = true;
+      byId("rule-kind").focus();
+    });
+    byId("btn-cancel-add-rule").addEventListener("click", cancelEditRule);
+
+    byId("btn-validate-rule").addEventListener("click", function () {
+      if (!state.sessionId || !state.rulesLoaded) {
+        showToast("Session rules are still loading");
+        return;
+      }
+      var candidate = cloneRules();
+      var draft = buildRuleFromForm();
+      if (state.editingRuleId) {
+        var idx = findRuleIndex(candidate.rules, state.editingRuleId, -1);
+        if (idx >= 0) {
+          candidate.rules[idx] = draft;
+        }
+      } else {
+        candidate.rules.push(draft);
+      }
+      dryRunValidate(candidate, "rule-dryrun-summary");
+    });
+
+    byId("add-rule-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      var newRule = buildRuleFromForm();
+      var editId = state.editingRuleId;
+      var ok = await enqueueRuleEdit(function (next) {
+        if (editId) {
+          var idx = findRuleIndex(next.rules, editId, -1);
+          if (idx >= 0) {
+            next.rules[idx] = newRule;
+            return { ruleset: next, toast: "Rule updated" };
+          }
+        }
+        next.rules.push(newRule);
+        return { ruleset: next, toast: "Rule added" };
+      });
+      if (ok) {
+        cancelEditRule();
+      }
+    });
+
+    byId("btn-toggle-import-rules").addEventListener("click", function () {
+      var panel = byId("import-rules-panel");
+      panel.hidden = !panel.hidden;
+    });
+    byId("btn-cancel-import").addEventListener("click", function () {
+      byId("import-rules-panel").hidden = true;
+      renderValidationErrors([]);
+    });
+
+    byId("import-rules-file").addEventListener("change", function (ev) {
+      var file = ev.target.files && ev.target.files[0];
+      if (!file) {
+        return;
+      }
+      var reader = new window.FileReader();
+      reader.onload = function () {
+        byId("import-rules-text").value = String(reader.result || "");
+      };
+      reader.readAsText(file);
+    });
+
+    byId("btn-validate-import").addEventListener("click", function () {
+      try {
+        var parsed = JSON.parse(byId("import-rules-text").value);
+        dryRunValidate(parsed, "import-dryrun-summary");
+      } catch (_err) {
+        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+      }
+    });
+
+    byId("btn-apply-import").addEventListener("click", async function () {
+      try {
+        var parsed = JSON.parse(byId("import-rules-text").value);
+        var ok = await enqueueRuleEdit(function () {
+          return { ruleset: parsed, toast: "Imported rules applied" };
+        });
+        if (ok) {
+          byId("import-rules-panel").hidden = true;
+          byId("import-dryrun-summary").textContent = "";
+        }
+      } catch (_err) {
+        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+      }
+    });
+
+    byId("btn-clear-rules").addEventListener("click", function () {
+      enqueueRuleEdit(function () {
+        return { ruleset: { schema_version: 1, rules: [] }, toast: "All rules cleared" };
+      });
+    });
+
+    /* Output sub-tabs */
+    document.querySelectorAll(".subtab-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchOutputSubTab(btn.getAttribute("data-output-tab"));
+      });
+    });
+    byId("alloy-options-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      loadAlloyOutput();
+    });
+    byId("alloy-fleet-pipeline").addEventListener("change", loadAlloyOutput);
+    byId("btn-copy-alloy").addEventListener("click", function () {
+      copyElementText("alloy-output", "Alloy configuration");
+    });
+    byId("btn-refresh-am").addEventListener("click", loadAdaptiveMetricsOutput);
+    byId("btn-copy-am").addEventListener("click", function () {
+      copyElementText("am-output", "Adaptive Metrics JSON");
+    });
+    byId("btn-refresh-summary").addEventListener("click", loadSummaryOutput);
+    byId("btn-copy-summary").addEventListener("click", function () {
+      copyElementText("summary-output", "Markdown summary");
+    });
+
+    /* Sessions forms & tokens modal */
     byId("btn-refresh-sessions").addEventListener("click", async function () {
       try {
         var changed = await loadSessions();
@@ -2412,237 +4660,59 @@
       copyElementText("created-alloy-snippet", "Alloy configuration");
     });
 
-    byId("included-dpm-form").addEventListener("submit", async function (ev) {
-      ev.preventDefault();
-      if (!state.sessionId) {
-        showToast("No active session selected");
-        return;
-      }
-      var reqEpoch = state.sessionEpoch;
-      var reqSession = state.sessionId;
-      var val = Number(byId("included-dpm-input").value);
-      try {
-        await apiFetch(sessionBase(), {
-          method: "PATCH",
-          json: { included_dpm: val }
-        });
-        if (!isCurrentSession(reqEpoch, reqSession)) {
-          return;
-        }
-        showToast("Updated included_dpm to " + val);
-        await refreshAll();
-      } catch (err) {
-        if (isCurrentSession(reqEpoch, reqSession)) {
-          showToast("Update failed: " + err.message);
-        }
-      }
-    });
-
-    /* Overview filters & paging */
-    function safeLoadMetrics() {
-      loadMetrics().catch(function (err) {
-        setErrorBanner("Failed to load metrics: " + err.message);
-      });
-    }
-    byId("metrics-search").addEventListener("input", function (ev) {
-      state.metrics.q = ev.target.value;
-      state.metrics.page = 1;
-      safeLoadMetrics();
-    });
-    byId("metrics-type").addEventListener("change", function (ev) {
-      state.metrics.type = ev.target.value;
-      state.metrics.page = 1;
-      safeLoadMetrics();
-    });
-    byId("metrics-sort").addEventListener("change", function (ev) {
-      state.metrics.sort = ev.target.value;
-      state.metrics.page = 1;
-      safeLoadMetrics();
-    });
-    byId("metrics-prev").addEventListener("click", function () {
-      if (state.metrics.page > 1) {
-        state.metrics.page--;
-        safeLoadMetrics();
-      }
-    });
-    byId("metrics-next").addEventListener("click", function () {
-      state.metrics.page++;
-      safeLoadMetrics();
-    });
-
-    /* Labels filters & paging */
-    function safeLoadLabels() {
-      loadLabels().catch(function (err) {
-        setErrorBanner("Failed to load labels: " + err.message);
-      });
-    }
-    byId("labels-search").addEventListener("input", function (ev) {
-      state.labels.q = ev.target.value;
-      state.labels.page = 1;
-      safeLoadLabels();
-    });
-    byId("labels-sort").addEventListener("change", function (ev) {
-      state.labels.sort = ev.target.value;
-      state.labels.page = 1;
-      safeLoadLabels();
-    });
-    byId("labels-prev").addEventListener("click", function () {
-      if (state.labels.page > 1) {
-        state.labels.page--;
-        safeLoadLabels();
-      }
-    });
-    byId("labels-next").addEventListener("click", function () {
-      state.labels.page++;
-      safeLoadLabels();
-    });
-
-    /* Drawers */
-    byId("btn-close-metric-drawer").addEventListener("click", closeMetricDrawer);
-    byId("metric-drawer-backdrop").addEventListener("click", function (ev) {
-      if (ev.target === byId("metric-drawer-backdrop")) {
-        closeMetricDrawer();
-      }
-    });
-    byId("btn-keep-selected-labels").addEventListener("click", actionKeepOnlySelectedLabels);
-
-    byId("btn-close-label-drawer").addEventListener("click", closeLabelDrawer);
-    byId("label-drawer-backdrop").addEventListener("click", function (ev) {
-      if (ev.target === byId("label-drawer-backdrop")) {
-        closeLabelDrawer();
-      }
-    });
-
+    /* Global keyboard shortcuts: Esc closes dialogs, / focuses search, Tab traps inside modal */
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") {
-        closeMetricDrawer();
-        closeLabelDrawer();
-        closeExpositionModal();
-        closeSessionTokensModal();
-      }
-    });
-
-    /* Paste Exposition modal */
-    byId("btn-open-exposition-modal").addEventListener("click", openExpositionModal);
-    byId("btn-close-exposition-modal").addEventListener("click", closeExpositionModal);
-    byId("btn-cancel-exposition").addEventListener("click", closeExpositionModal);
-    byId("exposition-modal-backdrop").addEventListener("click", function (ev) {
-      if (ev.target === byId("exposition-modal-backdrop")) {
-        closeExpositionModal();
-      }
-    });
-    byId("exposition-form").addEventListener("submit", submitExpositionPayload);
-
-    /* Rules workbench forms */
-    byId("rule-kind").addEventListener("change", updateRuleFormFields);
-    updateRuleFormFields();
-
-    byId("btn-toggle-add-rule").addEventListener("click", function () {
-      byId("import-rules-panel").hidden = true;
-      var form = byId("add-rule-form");
-      form.hidden = !form.hidden;
-    });
-    byId("btn-cancel-add-rule").addEventListener("click", function () {
-      byId("add-rule-form").hidden = true;
-      renderValidationErrors([]);
-    });
-
-    byId("btn-validate-rule").addEventListener("click", function () {
-      if (!state.sessionId || !state.rulesLoaded) {
-        showToast("Session rules are still loading");
+        closeAllModals();
         return;
       }
-      var candidate = cloneRules();
-      candidate.rules.push(buildRuleFromForm());
-      dryRunValidate(candidate, "rule-dryrun-summary");
-    });
-
-    byId("add-rule-form").addEventListener("submit", async function (ev) {
-      ev.preventDefault();
-      var newRule = buildRuleFromForm();
-      var ok = await enqueueRuleEdit(function (next) {
-        next.rules.push(newRule);
-        return { ruleset: next, toast: "Rule added" };
-      });
-      if (ok) {
-        byId("add-rule-form").hidden = true;
-        byId("rule-dryrun-summary").textContent = "";
-      }
-    });
-
-    byId("btn-toggle-import-rules").addEventListener("click", function () {
-      byId("add-rule-form").hidden = true;
-      var panel = byId("import-rules-panel");
-      panel.hidden = !panel.hidden;
-    });
-    byId("btn-cancel-import").addEventListener("click", function () {
-      byId("import-rules-panel").hidden = true;
-      renderValidationErrors([]);
-    });
-
-    byId("import-rules-file").addEventListener("change", function (ev) {
-      var file = ev.target.files && ev.target.files[0];
-      if (!file) {
-        return;
-      }
-      var reader = new window.FileReader();
-      reader.onload = function () {
-        byId("import-rules-text").value = String(reader.result || "");
-      };
-      reader.readAsText(file);
-    });
-
-    byId("btn-validate-import").addEventListener("click", function () {
-      try {
-        var parsed = JSON.parse(byId("import-rules-text").value);
-        dryRunValidate(parsed, "import-dryrun-summary");
-      } catch (err) {
-        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
-      }
-    });
-
-    byId("btn-apply-import").addEventListener("click", async function () {
-      try {
-        var parsed = JSON.parse(byId("import-rules-text").value);
-        var ok = await enqueueRuleEdit(function () {
-          return { ruleset: parsed, toast: "Imported rules applied" };
+      if (ev.key === "Tab") {
+        var openModal = null;
+        [
+          "exposition-modal-backdrop",
+          "purge-modal-backdrop",
+          "delete-session-modal-backdrop",
+          "session-tokens-modal-backdrop"
+        ].forEach(function (id) {
+          var bd = byId(id);
+          if (bd && !bd.hidden) {
+            openModal = bd;
+          }
         });
-        if (ok) {
-          byId("import-rules-panel").hidden = true;
-          byId("import-dryrun-summary").textContent = "";
+        if (openModal && typeof openModal.querySelectorAll === "function") {
+          var focusables = Array.from(
+            openModal.querySelectorAll("button, input, select, textarea, a[href]")
+          ).filter(function (elNode) {
+            return !elNode.disabled && !elNode.hidden;
+          });
+          if (focusables.length > 0) {
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            if (ev.shiftKey && document.activeElement === first) {
+              ev.preventDefault();
+              last.focus();
+            } else if (!ev.shiftKey && document.activeElement === last) {
+              ev.preventDefault();
+              first.focus();
+            }
+          }
         }
-      } catch (err) {
-        byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+        return;
       }
-    });
-
-    byId("btn-clear-rules").addEventListener("click", function () {
-      enqueueRuleEdit(function () {
-        return { ruleset: { schema_version: 1, rules: [] }, toast: "All rules cleared" };
-      });
-    });
-
-    /* Output sub-tabs and copy/refresh controls */
-    document.querySelectorAll(".subtab-btn").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        switchOutputSubTab(btn.getAttribute("data-output-tab"));
-      });
-    });
-    byId("alloy-options-form").addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      loadAlloyOutput();
-    });
-    byId("alloy-fleet-pipeline").addEventListener("change", loadAlloyOutput);
-    byId("btn-copy-alloy").addEventListener("click", function () {
-      copyElementText("alloy-output", "Alloy configuration");
-    });
-    byId("btn-refresh-am").addEventListener("click", loadAdaptiveMetricsOutput);
-    byId("btn-copy-am").addEventListener("click", function () {
-      copyElementText("am-output", "Adaptive Metrics JSON");
-    });
-    byId("btn-refresh-summary").addEventListener("click", loadSummaryOutput);
-    byId("btn-copy-summary").addEventListener("click", function () {
-      copyElementText("summary-output", "Markdown summary");
+      if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        var active = document.activeElement;
+        var tag = active ? String(active.tagName || "").toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          return;
+        }
+        if (state.activeTab === "overview") {
+          ev.preventDefault();
+          byId("metrics-search").focus();
+        } else if (state.activeTab === "labels") {
+          ev.preventDefault();
+          byId("labels-search").focus();
+        }
+      }
     });
   }
 
@@ -2661,12 +4731,8 @@
       state.scope = me.scope || "loopback";
       state.sessionId = me.session_id || (state.authEnabled ? "" : "default");
 
-      if (state.authEnabled) {
-        byId("btn-logout").hidden = false;
-      }
-      if (canManageSessions()) {
-        byId("tab-sessions").hidden = false;
-      }
+      byId("btn-logout").hidden = !state.authEnabled;
+      byId("tab-sessions").hidden = !canManageSessions();
       if (state.scope === "admin") {
         await loadSessions();
       }
@@ -2681,12 +4747,7 @@
 
     updateExportLinks();
     renderSessionSelector();
-    var initialHash = window.location.hash.replace(/^#/, "");
-    var startTab = validTab(initialHash) ? initialHash : "overview";
-    if (!state.sessionId && canManageSessions()) {
-      startTab = "sessions";
-    }
-    switchTab(startTab, false);
+    navigateFromHash();
     await refreshAll();
     startPolling();
   }
