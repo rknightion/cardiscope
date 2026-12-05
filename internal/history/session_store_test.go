@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -245,6 +246,51 @@ func TestSessionStoreDisabledManager(t *testing.T) {
 	snap.Release()
 	nilSess.Purge()
 	nilSess.Close()
+}
+
+func TestManagerSessionStatusNilStoreOnEnabledManager(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	dataDir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.DataDir = dataDir
+	cfg.HistoryRetention = time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	if !mgr.Enabled() || mgr.DegradedError() != "" {
+		t.Fatalf("manager state = (enabled=%v, degraded=%q), want (true, \"\")", mgr.Enabled(), mgr.DegradedError())
+	}
+
+	// Simulate an individual OpenSession failure (e.g. obstacle file at session
+	// path) while manager-wide runtime degradation remains unset.
+	blockedUID := "blocked-session"
+	if err := os.WriteFile(filepath.Join(dataDir, sessionsDirname, blockedUID), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("create blocking file: %v", err)
+	}
+	sess, err := mgr.OpenSession(blockedUID)
+	if err == nil || sess != nil {
+		t.Fatalf("OpenSession(%q) = (%v, %v), want (nil, error)", blockedUID, sess, err)
+	}
+
+	st := mgr.SessionStatus(sess, now)
+	if st.Enabled || st.StorageMode != "disabled" || st.ConfiguredRetentionSeconds != 3600 || st.DiskCapBytes != 0 || st.DegradedDiskError != degradedReasonDirUnwritable {
+		t.Fatalf("SessionStatus(nil) with unset manager degrade = %+v, want disabled with DegradedDiskError=%q", st, degradedReasonDirUnwritable)
+	}
+
+	// When manager-wide runtime degradation is already set, preserve its reason.
+	mgr.degrade.markDegraded(degradedReasonDiskFull, "seal", now, mgr.obs, mgr.logger)
+	stDegraded := mgr.SessionStatus(nil, now)
+	if stDegraded.Enabled || stDegraded.StorageMode != "disabled" || stDegraded.DegradedDiskError != degradedReasonDiskFull {
+		t.Fatalf("SessionStatus(nil) with manager disk_full = %+v, want DegradedDiskError=%q", stDegraded, degradedReasonDiskFull)
+	}
 }
 
 func TestManagerOpenSessionUIDValidationAndDuplicates(t *testing.T) {

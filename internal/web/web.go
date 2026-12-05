@@ -33,7 +33,6 @@ var embeddedFiles embed.FS
 
 type staticAsset struct {
 	route       string
-	embedPath   string
 	contentType string
 	body        []byte
 }
@@ -44,14 +43,14 @@ var (
 	appCSSBody   = mustReadEmbedded("assets/app.css")
 	appJSBody    = mustReadEmbedded("assets/app.js")
 	staticAssets = []staticAsset{
-		{route: "/assets/app.css", embedPath: "assets/app.css", contentType: "text/css; charset=utf-8", body: appCSSBody},
-		{route: "/assets/app.js", embedPath: "assets/app.js", contentType: "text/javascript; charset=utf-8", body: appJSBody},
-		{route: "/assets/vendor/uplot.min.css", embedPath: "assets/vendor/uplot.min.css", contentType: "text/css; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.min.css")},
-		{route: "/assets/vendor/uplot.iife.min.js", embedPath: "assets/vendor/uplot.iife.min.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.iife.min.js")},
-		{route: "/assets/charts.js", embedPath: "assets/charts.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/charts.js")},
-		{route: "/assets/fonts/HankenGrotesk-Variable.woff2", embedPath: "assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
-		{route: "/assets/fonts/JetBrainsMono-Regular.woff2", embedPath: "assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
-		{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", embedPath: "assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
+		{route: "/assets/app.css", contentType: "text/css; charset=utf-8", body: appCSSBody},
+		{route: "/assets/app.js", contentType: "text/javascript; charset=utf-8", body: appJSBody},
+		{route: "/assets/vendor/uplot.min.css", contentType: "text/css; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.min.css")},
+		{route: "/assets/vendor/uplot.iife.min.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.iife.min.js")},
+		{route: "/assets/charts.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/charts.js")},
+		{route: "/assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
+		{route: "/assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
+		{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
 	}
 	assetHash = computeStaticAssetsHash(staticAssets)
 )

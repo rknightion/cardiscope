@@ -1072,12 +1072,16 @@ func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
 		}
 	}
 	if s == nil {
+		degradedErr := m.DegradedError()
+		if degradedErr == "" {
+			degradedErr = degradedReasonDirUnwritable
+		}
 		return Status{
 			Enabled:                    false,
 			StorageMode:                "disabled",
 			ConfiguredRetentionSeconds: cfgRetSec,
 			DiskCapBytes:               0,
-			DegradedDiskError:          m.DegradedError(),
+			DegradedDiskError:          degradedErr,
 		}
 	}
 

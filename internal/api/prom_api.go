@@ -695,7 +695,7 @@ func isSameOriginHeader(originHeader, reqHost string) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(originHeader, "?#") {
 		return false
 	}
 	origHost, origPort, ok := session.ParseRequestHost(u.Host)
