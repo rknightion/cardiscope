@@ -534,6 +534,9 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 		{"malformed Origin", map[string]string{"Origin": "not-a-valid-url"}},
 		{"non-http Origin scheme", map[string]string{"Origin": "ftp://127.0.0.1:8080"}},
 		{"Origin with path", map[string]string{"Origin": "http://127.0.0.1:8080/evil"}},
+		{"Origin with bare trailing query", map[string]string{"Origin": "http://127.0.0.1:8080?"}},
+		{"Origin with bare trailing fragment", map[string]string{"Origin": "http://127.0.0.1:8080#"}},
+		{"Origin with bare query and fragment", map[string]string{"Origin": "http://127.0.0.1:8080?#"}},
 		{"Origin sibling port mismatch", map[string]string{"Origin": "http://127.0.0.1:9090"}},
 		{"Origin foreign host", map[string]string{"Origin": "http://evil.example.com:8080"}},
 	}
