@@ -3315,13 +3315,19 @@ class FakeEl {
     if (String(k).toLowerCase() === "style") styleAttrWrites++;
     this.attrs[k] = String(v);
   }
-  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  append(...nodes) {
+    for (const n of nodes) {
+      this.children.push(n);
+      if (this._childClientWidth !== undefined) n.clientWidth = this._childClientWidth;
+    }
+  }
   replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
 }
 
 class FakeUPlot {
   constructor(opts, data, container) {
     this.opts = opts;
+    this.width = opts.width;
     this.data = data;
     this.container = container;
     this.destroyed = false;
@@ -3337,7 +3343,7 @@ class FakeUPlot {
   }
   setSelect(v) { this.select = v; }
   setScale(k, bounds) { this.scaleCalls.push({ k, bounds }); }
-  setSize(sz) { this.sizeCalls.push(sz); }
+  setSize(sz) { this.width = sz.width; this.sizeCalls.push(sz); }
   setSeries(idx, cfg) { this.seriesHidden[idx] = cfg.show; }
   destroy() { this.destroyed = true; }
 }
@@ -3355,6 +3361,7 @@ const cssVars = {
   "--t2o-mono": "JetBrains Mono"
 };
 
+let resizeObservers = [];
 let resizeObserverDisconnects = 0;
 const win = {
   uPlot: FakeUPlot,
@@ -3362,8 +3369,8 @@ const win = {
     getPropertyValue: (k) => cssVars[k] || ""
   }),
   ResizeObserver: class {
-    constructor(cb) { this.cb = cb; }
-    observe() {}
+    constructor(cb) { this.cb = cb; this.observed = null; resizeObservers.push(this); }
+    observe(el) { this.observed = el; }
     disconnect() { resizeObserverDisconnects++; }
   }
 };
@@ -3437,6 +3444,25 @@ const shortSpanTicks = u5.opts.axes[0].values(u5, [1700000000, 1700000030, 17000
 C.destroy(hSecond);
 const disconnectsAfterSecondDestroy = resizeObserverDisconnects;
 
+// Padded container sizing: mountEl is narrower than container by horizontal padding (24px).
+const padded = new FakeEl("div");
+padded.clientWidth = 1175;
+padded._childClientWidth = 1151;
+const hPadded = C.renderTimeSeries(padded, fmt5, { height: 240 });
+const uPadded = uplotInstances[uplotInstances.length - 1];
+const paddedInitialWidth = uPadded.opts.width;
+const roPadded = resizeObservers[resizeObservers.length - 1];
+padded.clientWidth = 1015;
+hPadded.mountEl.clientWidth = 991;
+roPadded.cb();
+const paddedResizedWidth = uPadded.sizeCalls.length > 0 ? uPadded.sizeCalls[uPadded.sizeCalls.length - 1].width : null;
+const sizeCallsBeforeHidden = uPadded.sizeCalls.length;
+padded.clientWidth = 0;
+hPadded.mountEl.clientWidth = 0;
+roPadded.cb();
+const ignoredHiddenResize = uPadded.sizeCalls.length === sizeCallsBeforeHidden;
+C.destroy(hPadded);
+
 process.stdout.write(JSON.stringify({
   timestamps: formatted.data[0],
   series0: formatted.data[1],
@@ -3454,6 +3480,9 @@ process.stdout.write(JSON.stringify({
   isolatedIdx4Readout,
   shortSpanTicks,
   disconnectsAfterSecondDestroy,
+  paddedInitialWidth,
+  paddedResizedWidth,
+  ignoredHiddenResize,
   styleAttrWrites
 }));
 `
@@ -3497,6 +3526,9 @@ process.stdout.write(JSON.stringify({
 		IsolatedIdx4Readout           string          `json:"isolatedIdx4Readout"`
 		ShortSpanTicks                []string        `json:"shortSpanTicks"`
 		DisconnectsAfterSecondDestroy int             `json:"disconnectsAfterSecondDestroy"`
+		PaddedInitialWidth            int             `json:"paddedInitialWidth"`
+		PaddedResizedWidth            *int            `json:"paddedResizedWidth"`
+		IgnoredHiddenResize           bool            `json:"ignoredHiddenResize"`
 		StyleAttrWrites               int             `json:"styleAttrWrites"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
@@ -3560,6 +3592,17 @@ process.stdout.write(JSON.stringify({
 	}
 	if res.DisconnectsAfterSecondDestroy != 3 {
 		t.Errorf("disconnectsAfterSecondDestroy = %d, want 3", res.DisconnectsAfterSecondDestroy)
+	}
+	if res.PaddedInitialWidth != 1151 {
+		t.Errorf("paddedInitialWidth = %d, want 1151 (mountEl content width, not padded container 1175)", res.PaddedInitialWidth)
+	}
+	if res.PaddedResizedWidth == nil {
+		t.Errorf("paddedResizedWidth = nil, want 991 (mountEl content width after resize)")
+	} else if *res.PaddedResizedWidth != 991 {
+		t.Errorf("paddedResizedWidth = %d, want 991 (mountEl content width after resize)", *res.PaddedResizedWidth)
+	}
+	if !res.IgnoredHiddenResize {
+		t.Error("ResizeObserver must ignore zero-width resize when container is hidden")
 	}
 }
 

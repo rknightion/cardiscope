@@ -352,7 +352,7 @@
       mountEl.replaceChildren();
 
       var theme = readThemeTokens();
-      var width = Math.max(320, Math.floor(container.clientWidth || mountEl.clientWidth || 720));
+      var width = Math.max(320, Math.floor(mountEl.clientWidth || container.clientWidth || 720));
       var fewPoints = formatted.data[0].length <= 2;
 
       var uSeries = [{ label: "Time" }];
@@ -491,12 +491,16 @@
         if (handle.destroyed || !handle.uplot) {
           return;
         }
-        var nextW = Math.max(320, Math.floor(container.clientWidth || 0));
-        if (nextW > 0 && handle.uplot.width !== nextW) {
+        var rawW = mountEl.clientWidth || container.clientWidth || 0;
+        if (rawW <= 0) {
+          return;
+        }
+        var nextW = Math.max(320, Math.floor(rawW));
+        if (handle.uplot.width !== nextW) {
           handle.uplot.setSize({ width: nextW, height: height });
         }
       });
-      handle.observer.observe(container);
+      handle.observer.observe(mountEl);
     }
 
     handle.isolateSeries = function (seriesIdx) {
