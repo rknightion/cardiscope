@@ -30,7 +30,7 @@ jobs:
       contents: write
       pull-requests: read
       checks: read
-    uses: rknightion/.github/.github/workflows/auto-rc.yml@ded092eb0d69fd0f1a7581c8d8f1f74919b56abc # v1.42.5
+    uses: rknightion/.github/.github/workflows/auto-rc.yml@1fdc4c4815f201294b83e6be34932db5e9f1ecd0 # v1.43.0
     with:
       sha: ${{ github.event.workflow_run.head_sha }}
       image-ref: ghcr.io/rknightion/cardiscope
@@ -56,7 +56,7 @@ jobs:
       id-token: write
       packages: write
       attestations: write
-    uses: rknightion/.github/.github/workflows/binaries.yml@ded092eb0d69fd0f1a7581c8d8f1f74919b56abc # v1.42.5
+    uses: rknightion/.github/.github/workflows/binaries.yml@1fdc4c4815f201294b83e6be34932db5e9f1ecd0 # v1.43.0
     with:
       release-tag: ${{ needs.rc.outputs.tag }}
       install-cosign: true
