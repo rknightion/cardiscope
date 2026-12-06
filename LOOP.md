@@ -2,6 +2,7 @@
 tier: standard
 gate: just check
 ci-required: ci-success, pr-metadata-success, privacy-sweep / Privacy sweep, pr-text
+ci-budget: 5m
 grafana-stack: none
 tracker: github
 landing: pr
