@@ -57,7 +57,7 @@ A fixed architectural constraint governs v1: a later release (v2) will evaluate 
 
 - **NG1 - No remote-write forwarding or in-flight enforcement in v1:** Data is received and analysed only. Forwarding surviving series to a downstream endpoint is deferred to v2.
 - **NG2 - No durable cross-restart storage, WAL replay, or retention beyond 24 hours:** Sample history lives only in local scratch files wiped on startup, graceful shutdown, session purge, and session delete. `cardiscope` is not a durable long-term TSDB, and does not provide recording rules, alerting rules, remote-read, or backup/restore.
-- **NG3 - No active `/metrics` HTTP scraping in v1:** Active scraping is deferred to [Future Improvements](#future-improvements) to avoid introducing Server-Side Request Forgery (SSRF) surface into v1.
+- **NG3 - No active `/metrics` HTTP scraping in v1:** Active scraping was deferred out of v1 to avoid introducing Server-Side Request Forgery (SSRF) surface before the core Remote-Write workflow was proven; the post-v1 SSRF-hardened design is specified in [Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape).
 - **NG4 - No direct Grafana Cloud API mutations or Terraform state management:** `cardiscope` generates copy-ready Alloy configuration and Adaptive Metrics JSON; it holds no Grafana Cloud write credentials and makes no outbound API calls.
 - **NG5 - No user accounts, RBAC, SSO/OIDC, or external database:** Authentication uses stateless admin and per-session capability tokens held only in memory.
 - **NG6 - No clustering or cross-instance state replication:** `cardiscope` runs as a single process. Multiple teams on one staging host share one instance via isolated sessions.
@@ -1917,6 +1917,281 @@ Note: when Stage 2 had `InvalidSeries > 0` and Stage 4 returned retryable failur
 - **Process proxy environment variables:** `http.ProxyFromEnvironment` honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the process environment; operators must ensure container/host proxy variables are trusted when `-forward-url` is enabled.
 - **Downstream latency adds to ingest latency:** Under synchronous forwarding, upstream `POST /api/v1/write` latency includes downstream round-trip time (capped at `ForwardTimeout = 10s`); sustained downstream stalls shed excess writes with `503` (`Retry-After: 1`) once `ForwardInflightPool (32/16)` fills.
 
+### 13. SSRF-Hardened Active `/metrics` URL Scraper (#16) (`internal/scrape`)
+
+#### Problem Statement
+
+Onboarding an exporter that is not yet wired into Grafana Alloy currently forces engineers either to configure a temporary Alloy `prometheus.remote_write` pipeline or to copy-paste `/metrics` text snapshots manually into `POST /api/v1/sessions/{id}/ingest/exposition`. Manual paste gives only a single snapshot (`estimated_dpm` is `null` and rolling sample history cannot accumulate across scrapes), while standing up Alloy just to inspect one exporter slows local and staging onboarding reviews.
+
+#### Goals & Non-Goals
+
+- **Goals:**
+  - **One-shot and interval pull-mode scraping:** Reuse `internal/ingest/exposition.go` and the five-stage `internal/pipeline` `previewPipeline` seam (`ModePredictOnly` / `NopForwarder`, matching `/ingest/exposition` so scraped `ProtocolExposition` batches populate `Catalogue`, `history.SessionStore`, and live `estimated_dpm` across interval scrapes while never forwarding downstream via [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-write-forwarding-internalforward-internalrules-14)). Both one-shot (instant preview) and bounded interval scraping (sustained DPM and rolling history charts without deploying Alloy) ship together in [#16](https://github.com/rknightion/cardiscope/issues/16).
+  - **Opt-in, fail-closed SSRF defence:** Disabled by default; restricted to Admin or loopback scope; built on the Go standard library and existing `internal/*` packages with zero new third-party modules in `go.mod` (`CGO_ENABLED=0` static binary stays within the `<= 25 MiB` `just build` gate).
+  - **Bounded memory and zero Remote-Write starvation:** Share `ingest.Limiter` (`64 MiB` total ingress ceiling inside the `512 MiB` container budget) with an `8 MiB` `PoolA` scrape sub-quota so active scrapes can never starve `POST /api/v1/write`.
+- **Non-Goals (explicitly out of scope for #16):**
+  - No remote target authentication credentials (Bearer, Basic, or client mTLS certs for external exporters) to avoid secret storage and credential-forwarding SSRF surface; operators scraping authenticated endpoints should run Grafana Alloy locally and remote-write into `cardiscope`.
+  - No service discovery, Prometheus `scrape_config` YAML import, HTTP redirect following, or `PrometheusProto` pull scraping (text `0.0.4` and OpenMetrics `1.0.0` only).
+  - Supersedes v1 `NG3` post-v1 (reconciling [Alternative G](#alternative-g---secondary-ingest-active-metrics-scraping-in-v1-vs-exposition-paste-only) and [Future Improvements #2](#future-improvements)).
+
+#### Opt-In Fail-Closed Activation and Configuration Surface
+
+Active scraping adds three CLI flags (with flat `CARDISCOPE_*` environment variables, following [Section 9](#9-self-observability-configuration-and-packaging-internalselfobs-internalconfig) precedence: CLI flags > env vars > defaults) parsed by `internal/config/config.go` (reusing existing `parseAllowedHosts`):
+
+| CLI Flag | Environment Variable | Go Type | Default | Constraint |
+| :--- | :--- | :--- | :--- | :--- |
+| `-scrape-enabled` | `CARDISCOPE_SCRAPE_ENABLED` | `bool` | `false` | Master opt-in kill switch. When `false`, `*scrape.Manager` is `nil`, zero background scrape goroutines start, and scrape API endpoints return `403` (`scrape_disabled`) after Admin authentication. |
+| `-scrape-allow-hosts` | `CARDISCOPE_SCRAPE_ALLOW_HOSTS` | `string` (`[]string`) | `""` | Comma-separated operator target allowlist (`1..256` entries when enabled). Required and non-empty whenever `-scrape-enabled=true`; bare `*` and broad CIDRs fail startup. |
+| `-scrape-allow-private` | `CARDISCOPE_SCRAPE_ALLOW_PRIVATE` | `bool` | `false` | Explicit opt-in allowing RFC 1918 / ULA private IPs (and loopback only when an explicit literal loopback IP/CIDR rule is also in `-scrape-allow-hosts`). Cloud metadata, link-local, unspecified, multicast, broadcast, reserved, NAT64, Teredo, 6to4, and non-`2000::/3` IPv6 ranges remain unconditionally blocked. |
+
+**Single-owner startup validation (zero import cycle):**
+
+1. **`internal/config/config.go` (`Config.Validate()`):** Validates only flag/env bounds and cross-flag safety without duplicating URL or CIDR parsing:
+   - When `-scrape-enabled=false`, active scraping is unconditionally inactive regardless of whether `-scrape-allow-hosts` or `-scrape-allow-private` remains in the environment (single-flag incident kill switch; `main.go` logs a content-free `slog.Warn` if either stale flag is set while disabled).
+   - When `-scrape-enabled=true`: require `1 <= len(cfg.ScrapeAllowHosts) <= 256` (`ScrapeMaxAllowHosts`), refuse `-allow-unauthenticated=true` on any non-loopback `-listen` address (`!config.IsLoopbackHost(host)`), and when `!cfg.AuthEnabled()` (unauthenticated loopback), refuse `-allowed-hosts` if it contains `*` or any non-loopback host (`!config.IsLoopbackHost(host)`) so a relaxed `HostGuard` cannot turn a loopback scraper into a network-reachable SSRF pivot.
+2. **`cmd/cardiscope/main.go` (`scrape.ParsePolicy`):** Sole authoritative owner of allowlist grammar and Tier 1 / Tier 2 CIDR policy validation. Called **before** `history.NewManager` and `lc.Listen` whenever `cfg.ScrapeEnabled` is true so invalid allowlist syntax, Tier 1 entries, or Tier 2 entries without `-scrape-allow-private` fail closed before opening files or sockets.
+
+**Operational examples (CUJ 1 and CUJ 2):**
+
+- **CUJ 1 (local developer workstation scraping a local exporter):** Loopback and private IPs stay blocked by default even on `127.0.0.1:8080`. To scrape a local exporter on `127.0.0.1:9100`, opt in with port pinning (preventing self-scrapes of `127.0.0.1:8080`):
+  `./cardiscope -scrape-enabled -scrape-allow-private -scrape-allow-hosts 127.0.0.1:9100`
+- **CUJ 2 (shared staging host behind TLS with Admin auth):** Enable Admin auth and scope the allowlist to staging exporters:
+  `./cardiscope -listen 0.0.0.0:8080 -admin-token-file /run/secrets/cardiscope-admin -cookie-secure -scrape-enabled -scrape-allow-private -scrape-allow-hosts '*.staging.example.com:9100,198.51.100.0/24'`
+  (substituting the staging exporter subnet for the RFC 5737 documentation CIDR above). Because wildcard hostname rules never authorise loopback IPs, `*.staging.example.com` cannot pivot to `127.0.0.1` or `::1`, and `ScopeSession` tokens remain forbidden from scraping.
+
+Compiled safety constants in `internal/config/config.go` (not CLI flags):
+
+- `ScrapeDialTimeout = 5 * time.Second`, `ScrapeDialAddrTimeout = 2 * time.Second`, `ScrapeTLSHandshakeTimeout = 5 * time.Second`, `ScrapeResponseHeaderTimeout = 5 * time.Second`, `ScrapeTotalTimeout = 10 * time.Second` (well below `http.Server.WriteTimeout = 30s`)
+- `ScrapeMaxResponseHeaderBytes = 64 << 10` (`64 KiB`), `ScrapeMaxCompressedBytes = MaxRequestBytes` (`8 MiB`), `ScrapeMaxDecompressedBytes = MaxRequestBytes` (`8 MiB`), `ScrapePoolABytes int64 = 8 << 20` (`8 MiB` sub-quota inside `16 MiB` `PoolA`)
+- `ScrapeMinInterval = 5 * time.Second`, `ScrapeMaxInterval = 1 * time.Hour`, `ScrapeDefaultInterval = 15 * time.Second`, `ScrapeMaxBackoff = 5 * time.Minute`
+- `ScrapeMaxTargetsPerSession = 8`, `ScrapeMaxTargetsGlobal = 64`, `ScrapeMaxConcurrentOnce = 4`, `ScrapeMaxConcurrentInterval = 4`
+- `ScrapeMaxURLBytes = 2048`, `ScrapeMaxAllowHosts = 256`, `ScrapeMaxDNSAddrs = 16`, `ScrapeRequestBodyBytes = 16 << 10` (`16 KiB`)
+
+#### SSRF Threat Model
+
+Summarised in the master [Security Threat Table](#security-threat-table) (`T15`-`T17`); per-vector control mapping:
+
+| ID | Threat | Primary Control (Normative Detail Below) |
+| :--- | :--- | :--- |
+| T15.1 | Cloud metadata (IMDSv1/v2 IPv4/IPv6, ECS, GCP, Azure, Oracle, Alibaba) or link-local SSRF | Tier 1 unconditional IP deny list (`ClassifyIP` -> `TierBlockedAlways`) + startup rejection of Tier 1 allowlist entries. |
+| T15.2 | DNS rebinding (TTL=0 alternating A/AAAA) or multi-homed poisoned RRset TOCTOU | DNS-TOCTOU-safe single-resolution `DialContext` (all-answers check, `<= 16` cap, literal `netip.AddrPort` dial) + `net.Dialer.Control` pre-`connect(2)` check. |
+| T15.3 | Open redirect on an allowlisted host pivoting to internal/metadata targets | `http.Client.CheckRedirect` unconditionally returns `ErrRedirectBlocked` on all `3xx`. |
+| T15.4 | IPv4-mapped/compatible IPv6, NAT64, Teredo, 6to4, legacy numeric IPv4, zone ID, or IDNA homograph bypass | Strict ASCII URL grammar, `netip.Addr.Unmap()` pre-classification, and IPv6 allowlist-only `2000::/3` Tier 3. |
+| T15.5 | `HTTP_PROXY` / `HTTPS_PROXY` bypass or HTTP/2 connection coalescing | Dedicated `http.Transport` with `Proxy: nil`, `DisableKeepAlives: true`, and HTTP/2 disabled (`TLSNextProto` empty map). |
+| T15.6 | DNS exfiltration / blind external DNS query oracle | Pre-DNS allowlist matching: un-allowlisted hostnames fail before `LookupNetIP`. |
+| T16 | Gzip zip-bomb, oversized response, slow-drip tarpit, or Remote-Write `PoolA` starvation | `DisableCompression: true`, limit-tracking `8 MiB` wire + `8 MiB` decompressed readers, `8 MiB` `PoolA` scrape sub-quota, `10s` total timeout, flat `onceSem`/`intervalSem` (`4`/`4`), and failure backoff. |
+| T17.1 | Internal port-scan / banner error oracle or raw metric leakage | Coalesced static error codes (`scrape_fetch_failed`, `scrape_target_blocked`), zero raw bodies/IPs/URLs/DNS errors in responses, logs, or `/metrics`. |
+| T17.2 | Privilege escalation (`ScopeSession`/`ScopeIngest`), CSRF, browser `Host` pivot, or credential leakage | Admin/loopback-only auth before feature check, `session.CSRF` + `checkPromSameOrigin` + loopback `-allowed-hosts` guard, fixed outbound headers, and `Jar: nil`. |
+
+#### URL Validation, Allowlist Grammar, and IP Egress Policy (`internal/scrape/policy.go`)
+
+##### Strict URL Validation and Canonicalisation (`Policy.ValidateURL`)
+
+Empty `url` returns `ErrInvalidURL` (`400` `invalid_request`). Every non-empty URL failing any check below returns `ErrTargetBlocked` (`403` `scrape_target_blocked`):
+
+1. **Length and character hygiene:** `len(raw) <= 2048` (`ScrapeMaxURLBytes`). Reject any byte `<= 0x20` or `>= 0x7f` (control chars, whitespace, CR/LF, DEL, non-ASCII) and backslash `\` anywhere in `raw`. Raw non-ASCII hostnames are rejected; internationalised domains must use canonical ASCII punycode (`xn--...`) in both `-scrape-allow-hosts` and the target URL.
+2. **Scheme, authority, and path grammar (`net/url.Parse`):**
+   - Scheme must be strictly `http` or `https` (case-folded to lowercase).
+   - Reject non-nil `u.User`, non-empty `u.Opaque`, non-empty `u.Fragment`, and `%` anywhere in `u.Host` (blocks percent-encoded host/zone tricks).
+   - Reject percent-encoded NUL (`%00`) and CR/LF (`%0d`, `%0a`) in `u.RawPath`/`u.Path` and `u.RawQuery`. Normalise empty path to `"/"`.
+   - **Host:** Lowercase ASCII. Reject empty host, leading dot, trailing dot, and `..`.
+     - IP literal (brackets stripped for IPv6): parse strictly with `netip.ParseAddr`, rejecting `addr.Zone() != ""`, then unmap via `addr.Unmap()`.
+     - DNS hostname: every dot-separated label must match `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` (total length `<= 253`), and the rightmost label must **not** be all ASCII digits or start with `0x` (blocks OS `getaddrinfo` legacy IPv4 forms such as `2130706433`, `0x7f000001`, `0177.0.0.1`, and `127.1`).
+   - **Port:** Explicit port must be strictly ASCII digits `1..65535` with no leading zero (`:080` rejected). Default effective port is `80` (`http`) or `443` (`https`).
+3. **Canonical URL (`ValidatedURL.Canonical`):** Built deterministically as `<scheme>://<canonical-host>[:<non-default-port>]<path>[?<raw-query>]`, where default ports (`http:80`, `https:443`) are omitted, IPv6 literals use `netip.Addr.String()` in `[...]` (and IPv4-mapped IPv6 rewrites to its unmapped IPv4 dotted form), empty path normalises to `"/"`, and `RawQuery` is preserved verbatim. `TargetStatus.URL` stores `Canonical`, and per-session duplicate detection compares `Canonical`.
+
+##### Operator Host Allowlist Grammar (`-scrape-allow-hosts`)
+
+Comma-separated entries are split and trimmed via `parseAllowedHosts` (empty comma-separated segments are skipped; zero remaining entries fail startup when `-scrape-enabled=true`). Each entry (max `256`, ASCII only, no scheme/path/userinfo/`%`) must parse as one of four rule kinds:
+
+1. **Exact hostname (`host` or `host:port`):** e.g. `exporter.example.com` (any valid port `1..65535`) or `exporter.example.com:9100` (pinned effective port). Validated with the RFC 1123 and non-numeric-TLD rules above.
+2. **Subdomain wildcard (`*.suffix` or `*.suffix:port`):** `*` is permitted only as the leftmost complete label, and `<suffix>` must have at least two DNS labels (rejecting bare `*`, `*.com`, and `*.*.example.com`). Matches one or more subdomains and never the bare apex.
+3. **Exact IP literal (`ip`, `ip:port`, `[ipv6]`, or `[ipv6]:port`):** e.g. `198.51.100.10`, `198.51.100.10:9100`, `2001:db8::1`, `[2001:db8::1]`, `[2001:db8::1]:9100`, or `127.0.0.1:9100`. Parsed via `netip.ParseAddr` + `Unmap()`, rejecting zone IDs.
+4. **CIDR prefix (`prefix/len`):** e.g. `198.51.100.0/24` or `2001:db8::/32` (any valid port; no `:port` suffix). Minimum prefix length is `/8` for IPv4 and `/16` for IPv6.
+
+**Startup CIDR policy (`scrape.ParsePolicy`):**
+
+- Reject any exact IP entry classified as `TierBlockedAlways`, and reject any CIDR overlapping a broad Tier 1 range (`0.0.0.0/8`, `169.254.0.0/16`, `192.0.0.0/24`, RFC 7526 6to4 relay `192.88.99/24`, `224.0.0.0/4`, `240.0.0.0/4`, `fe80::/10`, `ff00::/8`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32`, `2002::/16`, `2001:10::/28`, `2001:20::/28`, `::/96`, `100::/64`, `fec0::/10`).
+- **Tier 2 supernet rule:** Tier 2 supernets enclosing narrow `/32` or `/128` metadata carve-outs (`100.64.0.0/10` enclosing `100.100.100.200/32`, and `fc00::/7` enclosing `fd00:ec2::254/128`) are **permitted** at startup when `-scrape-allow-private=true`, while runtime `CheckIP` unconditionally blocks those `/32`/`/128` metadata addresses per IP.
+- Reject any exact IP or CIDR falling in `TierPrivate` or `TierLoopback` unless `-scrape-allow-private=true` is set.
+
+**Pre-DNS evaluation and loopback separation:** URLs carrying a DNS hostname match **only** exact-hostname and `*.suffix` rules before DNS resolution (zero outbound DNS queries for un-allowlisted hostnames). URLs carrying an IP literal match exact-IP and CIDR rules before dialling. `ValidatedURL.AllowLoopback` is set `true` **only** when the URL host is a literal loopback IP matching an explicit literal loopback IP or loopback CIDR allowlist rule; DNS hostnames and wildcards never set `AllowLoopback`.
+
+##### IP Egress Classification (`Policy.ClassifyIP` and `Policy.CheckIP`)
+
+Pre-classification normalisation runs on every `netip.Addr` before tier matching:
+
+```go
+if !addr.IsValid() || addr.Zone() != "" {
+    return TierBlockedAlways
+}
+addr = addr.Unmap() // Unmaps ::ffff:0:0/96 (IPv4-mapped IPv6) to pure IPv4 before classification
+```
+
+Four disjoint tiers (`type BlockTier uint8`):
+
+1. **`TierBlockedAlways` (unconditionally blocked, even with `-scrape-allow-private=true`):**
+   - **IPv4:** `0.0.0.0/8` (unspecified / Linux local route), `100.100.100.200/32` (Alibaba metadata), `169.254.0.0/16` (link-local, AWS/GCP/Azure/OpenStack IMDS `169.254.169.254`, ECS `169.254.170.2`), `192.0.0.0/24` (IETF protocol assignments including Oracle metadata `192.0.0.192`), RFC 7526 6to4 relay anycast (`192.88.99/24`, via `netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 88, 99, 0}), 24)`), `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved), `255.255.255.255/32` (limited broadcast).
+   - **IPv6 (deny-by-default outside `2000::/3`):** Every IPv6 address outside `2000::/3` except `TierLoopback` and `TierPrivate` below (automatically blocking IPv4-compatible `::/96` such as `::169.254.169.254`, `::/128`, `fe80::/10`, `ff00::/8`, `64:ff9b::/96`, `64:ff9b:1::/48`, `::ffff:0:0:0/96`, `100::/64`, `fec0::/10`, and `fd00:ec2::254/128`), **plus** inside `2000::/3`: `2001::/32` (Teredo), `2002::/16` (6to4), `2001:10::/28` and `2001:20::/28` (ORCHID).
+2. **`TierLoopback` (permitted only when `-scrape-allow-private=true` AND `allowLoopback == true` from a literal loopback allowlist rule):**
+   - IPv4 `127.0.0.0/8` (`addr.IsLoopback()`) and IPv6 `::1/128`.
+3. **`TierPrivate` (permitted only when `-scrape-allow-private=true` AND target matches `-scrape-allow-hosts`):**
+   - **IPv4:** RFC 1918 private blocks (`10/8`, `172.16/12`, `192.168/16` - covered by `addr.IsPrivate()` and explicit `netip.PrefixFrom(netip.AddrFrom4(...), ...)`), `100.64.0.0/10` (CGNAT, minus Tier 1 `100.100.100.200/32`), `198.18.0.0/15` (benchmarking / internal lab).
+   - **IPv6:** `fc00::/7` (ULA, `addr.IsPrivate()`, minus Tier 1 `fd00:ec2::254/128`), and `2001:2::/48` (IPv6 benchmarking inside `2000::/3`).
+4. **`TierAllowed` (permitted whenever target matches `-scrape-allow-hosts`):**
+   - **IPv4:** All remaining valid IPv4 addresses.
+   - **IPv6:** Strictly allowlist-only global unicast `2000::/3` minus the Tier 1 and Tier 2 exclusions above.
+   - RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) and RFC 3849 (`2001:db8::/32`) remain in `TierAllowed` so public-safe tests and examples can exercise allowed-IP paths without real external IP addresses.
+
+#### DNS-TOCTOU-Safe Transport and Bounded Decompression (`internal/scrape/client.go`)
+
+Pre-flight `net.LookupIP` before `http.Client.Do` is vulnerable to TTL=0 DNS rebinding. `scrape.Client` closes the TOCTOU window on a dedicated `http.Transport` (`Proxy: nil`, `DisableCompression: true`, `DisableKeepAlives: true`, `MaxResponseHeaderBytes: config.ScrapeMaxResponseHeaderBytes`, `TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}`, `TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}`):
+
+1. **Single-resolution bounded sequential `DialContext`:**
+   - Bound the entire dial call with `ScrapeDialTimeout` (`5s`). If the request host is an IP literal, use `[addr]`; otherwise call `Resolver.LookupNetIP(dialCtx, "ip", host)` **once**. Reject empty responses (`ErrFetchFailed`) and **fail closed** on responses with `len(addrs) > ScrapeMaxDNSAddrs` (`16`, returning `ErrTargetBlocked` - never truncate).
+   - Check every resolved `netip.Addr` via `Policy.CheckIP(addr, target.AllowLoopback)`; any single blocked IP fails the whole dial with `ErrTargetBlocked`.
+   - Dial validated `netip.AddrPort` entries sequentially with zero racing goroutines: when `len(addrs) > 1`, bound each individual attempt to `min(remaining, ScrapeDialAddrTimeout)` (`2s`) inside the `5s` aggregate dial budget so one unreachable address cannot starve the remaining addresses. Because the dialled string is a literal IP, `net.Dialer` performs zero second DNS lookup while `http.Transport` preserves TLS `ServerName` and the HTTP `Host` header from `req.URL.Host`.
+2. **Raw-socket `net.Dialer.Control` defence:** `rawDialer.Control` parses `netip.ParseAddrPort(address)` immediately before `connect(2)` and calls `Policy.CheckIP(addr, policy.HasLoopbackRule())`, requiring zero OS-specific syscalls across Linux, `darwin`, and Windows.
+3. **Redirects, headers, and zip-bomb bounds:**
+   - `http.Client.CheckRedirect` always returns `ErrRedirectBlocked` (`301`/`302`/`303`/`307`/`308`). `http.Client.Jar` is `nil`.
+   - Fixed outbound headers only: `Accept: application/openmetrics-text;version=1.0.0;q=0.5, text/plain;version=0.0.4;q=0.4`, `Accept-Encoding: gzip`, and `User-Agent: cardiscope/<version>` (using `version.Version`, overridable in `ManagerOptions.UserAgent`). Incoming `Authorization`, `Cookie`, and `X-Cardiscope-CSRF` headers are never forwarded.
+   - Non-`200` status returns `ErrFetchFailed` without buffering the body.
+   - `Content-Type` is validated via exported `ingest.NegotiateExpositionMediaType` (`text/plain` or `application/openmetrics-text`) before reading the body (`ErrUnsupportedMediaType` otherwise).
+   - `resp.Header.Values("Content-Encoding")` allows at most one header value: empty `""` or case-insensitive `"gzip"` (duplicate or unsupported values return `ErrFetchFailed`).
+   - Pre-check `resp.ContentLength > config.ScrapeMaxCompressedBytes` -> `ErrBodyTooLarge`.
+   - Wrap `resp.Body` in a limit-tracking `io.Reader` capped at `config.ScrapeMaxCompressedBytes` (`8 MiB`) **before** `gzip.NewReader` so exceeding `8 MiB` on compressed wire bytes sets `exceeded = true` and deterministically returns `ErrBodyTooLarge` (`413`) instead of surfacing a corrupt-gzip `ErrFetchFailed` (`502`). When `gzip`, wrap `gzip.NewReader` in the shared bounded reader capped at `config.ScrapeMaxDecompressedBytes` (`8 MiB`).
+   - **Shared `internal/ingest` bounded exposition helper + `PoolA` sub-quota:** `internal/ingest` exports a bounded `ReadAndParseExposition` helper (shared with `internal/api`'s `/ingest/exposition` handler, keeping the slice-based parser without a streaming rewrite). Scrapes acquire bytes incrementally from BOTH `scrapePoolA` (`limit.NewBytePool(8<<20, 8<<20)`, keyed by `sess.ID`) and `ingest.Limiter.PoolA` (`16 MiB` global / `8 MiB` per session, keyed by `sess.ID`), guaranteeing at least `8 MiB` of `PoolA` always stays free for `POST /api/v1/write`. After parsing via `ingest.ParseExpositionWithOptions` under `ingest.Limiter.PoolB` (keyed by `sess.ID`, `MaxBatchBytes: config.MaxBatchBytes`), `PoolA` and `scrapePoolA` release immediately, `PoolB` shrinks to `estBatchBytes`, `batch.ReceivedAt` is stamped with `now().UTC()` at parse completion, and `Pipeline.ProcessWithRecorder(ctx, batch, sink.Recorder)` runs. On success, call `Observer.ObserveIngestCounts("exposition", recRes.SamplesRecorded, recRes.HistogramsRecorded)` (never `ObserveIngestRequest`, which tracks HTTP ingress endpoints).
+
+#### Concurrency, Backoff, Authorisation, and Session Lifecycle (`internal/scrape/manager.go`)
+
+- **Flat concurrency gates (no per-session semaphore map):** `scrape.Manager` uses two static `limit.CountSemaphore` fields - `onceSem` (`4`, `ScrapeMaxConcurrentOnce`) and `intervalSem` (`4`, `ScrapeMaxConcurrentInterval`), total `8` - each acquired with `config.SemaphoreWaitTimeout` (`100ms`), and tracks live admitted scrapes via `inflight atomic.Int64` for `Inflight()`. `TargetSink` carries only `{SessionID, SessionUID, Recorder}` (no `AllowIngest` coupling).
+- **Non-overlapping interval targets with failure backoff:** Each interval target runs on one goroutine (`<= 8` per session, `<= 64` global). `POST /api/v1/sessions/{id}/scrape/targets` validates synchronously and returns `201 Created`; the goroutine runs an immediate first scrape and waits after completion before the next attempt (never overlapping). Consecutive failed ticks back off exponentially (`min(interval * 2^min(consecutiveFailures, 4), ScrapeMaxBackoff)` where `ScrapeMaxBackoff = 5m`, with `+/-10%` jitter), resetting immediately to `interval` on any `"ok"` scrape. On every attempt, `TargetStatus` updates `LastScrapeAt`, `LastStatus` (`"ok"` or `"error"`), `LastErrorCode` (`""` on `"ok"`, or the exact API wire error code via `scrape.ErrorCode(err)` on error), `LastDuration`, `LastSeriesIngested` (`0` on error), `ScrapesTotal++`, and `ErrorsTotal++` (on error).
+- **Authorisation and CSRF/origin guards:** All scrape routes require `ScopeAdmin` (or `ScopeLoopback` when auth is disabled on loopback) via a new `requireAdminPrincipal(w, r) (session.Principal, bool)` helper in `internal/api/api.go`. `ScopeSession` and `ScopeIngest` receive `403` (`forbidden`); unauthenticated requests in auth mode receive `401` (`unauthenticated`). Exact handler guard order:
+  1. Method check (`405` `method_not_allowed` JSON envelope via method-agnostic `ServeMux` patterns).
+  2. `requireAdminPrincipal` (`401`/`403` before checking feature state so non-admins cannot probe `-scrape-enabled`).
+  3. Same-origin browser guard: whenever `p.ViaCookie || !h.store.AuthEnabled()`, call existing `checkPromSameOrigin(r)` (`403` `forbidden` on failure). (`session.CSRF` already enforces Bearer or `X-Cardiscope-CSRF: 1` on `POST`/`DELETE` and blocks `Authorization: Basic`.)
+  4. Feature-enabled check: if `h.scraper == nil`, return `403` `scrape_disabled`.
+  5. Drain check (`POST` routes only: `h.readiness.IsDraining()` -> `503` `draining`; `GET` and `DELETE` remain available during drain).
+  6. Session lookup (`h.store.Get(id)` -> `404` `not_found`).
+  7. Target UUIDv4 validation (`DELETE` only -> `400` `invalid_request` after session lookup so invalid session IDs still return `404`).
+- **Bounded `SessionUID` lifecycle (`session.LifecycleHook`) and preserving targets on `Purge()`:**
+  - `internal/session` defines a narrow `LifecycleHook` interface (`OpenSession(sessionUID string)`, `CloseSession(sessionUID string)`, `CancelInflight(sessionUID string)`) without importing `internal/scrape`.
+  - `OpenSession(uid)` registers an active session slot in `scrape.Manager` (keeping map cardinality strictly `O(MaxSessions)` with zero tombstones); requests for any unregistered or closed `uid` return `ErrSessionClosed`.
+  - **`Session.Purge()` preserves configured interval targets** (matching `Purge()`'s contract preserving rules and tokens, and preventing `ScopeSession` users from deleting Admin-owned targets): `Purge()` calls non-blocking `hook.CancelInflight(s.UID)` outside `s.recordMu` to abort any in-flight scrape attempt, then clears `Catalogue` and `History` under `s.recordMu.Lock()`.
+  - **`Session.Close()` (via `Store.Delete`, TTL expiry, or `Store.Close`):** Calls `hook.CloseSession(s.UID)` **before** `s.recordMu.Lock(); s.Catalogue.Close()` (and outside `Store.mu`), cancelling all in-flight scrapes and stopping/removing all interval targets for `s.UID`, awaiting their `WaitGroup`, and deleting the `s.UID` map entry.
+  - **`cmd/cardiscope/main.go` wiring and LIFO shutdown order:** Forward-declare `var scrapeMgr *scrape.Manager` for `selfobs.MetricsOptions` gauge callbacks; hoist shared `pipe` and `limiter` out of `buildRouter` into `runServer`; construct `scrapeMgr` (when `cfg.ScrapeEnabled`) before `session.NewStore` and pass it as `StoreOptions.LifecycleHook`; register `defer scrapeMgr.Close()` **after** `defer store.Close()` and `defer queryEngine.Close()` so LIFO runs `scrapeMgr.Close()` first immediately after `srv.Shutdown`, then `queryEngine.Close()`, `store.Close()`, and `histMgr.Close()`. Emit `"scrape_enabled"` in the startup `"cardiscope listening"` log.
+
+#### Scrape Error Taxonomy (extending [Section 7](#7-versioned-json-api-apiv1-internalapi))
+
+| HTTP Status | `error.code` | Sentinel (`internal/scrape`) | Static Content-Free Message | Condition |
+| :---: | :--- | :--- | :--- | :--- |
+| `400` | `"invalid_request"` | `ErrInvalidURL` | `"scrape url is required"` | Empty `url`, malformed JSON, or malformed `{target_id}` UUIDv4. |
+| `403` | `"scrape_disabled"` | `ErrDisabled` | `"active scraping is disabled"` | `-scrape-enabled=false` (`h.scraper == nil`), checked after `requireAdminPrincipal`. |
+| `403` | `"scrape_target_blocked"` | `ErrTargetBlocked` | `"scrape target blocked by policy"` | Coalesced URL grammar, allowlist, `> 16` DNS answers, or IP egress denial. |
+| `404` | `"not_found"` | `ErrTargetNotFound`, `ErrSessionClosed` | `"scrape target not found"` / `"session not found"` | Unknown target ID, unknown session ID, or session closed concurrently. |
+| `409` | `"conflict"` | `ErrDuplicateTarget` | `"scrape target already exists"` | Canonical URL already active in session. |
+| `413` | `"scrape_body_too_large"` | `ErrBodyTooLarge` | `"scrape response exceeds size limit"` | Compressed wire `> 8 MiB`, decompressed `> 8 MiB`, or decoded batch `> 32 MiB`. |
+| `415` | `"scrape_unsupported_media_type"` | `ErrUnsupportedMediaType` | `"target Content-Type must be text/plain or application/openmetrics-text"` | Target `Content-Type` is not Prometheus `0.0.4` or OpenMetrics `1.0.0`. |
+| `422` | `"validation_failed"` | `ErrInvalidInterval` | `ValidationErrorResponse` (`field: "interval_seconds"`) | `interval_seconds` outside `5..3600`. |
+| `422` | `"scrape_redirect_blocked"` | `ErrRedirectBlocked` | `"scrape target redirects are not allowed"` | Target returned `3xx`. |
+| `422` | `"scrape_parse_failed"` | `ErrParseFailed` | `"target response is not valid Prometheus or OpenMetrics exposition"` | Exposition parser rejected payload (never echoes response bytes). |
+| `429` | `"rate_limited"` | `ErrRateLimited` | `"too many concurrent scrapes"` | `onceSem`, `scrapePoolA`, `PoolA`, or `PoolB` exhausted (`Retry-After: 1`). |
+| `429` | `"limit_exceeded"` | `ErrTargetLimitExceeded` | `"maximum scrape targets reached"` | Per-session (`8`) or global (`64`) target cap reached. |
+| `499` / `503` | `"scrape_canceled"` | `ErrCanceled` | `"scrape cancelled"` | `499` (`statusClientClosedRequest`) on client disconnect; `503` on server purge/shutdown (`//nolint:misspell` on wire string `"scrape_canceled"`). |
+| `502` | `"scrape_fetch_failed"` | `ErrFetchFailed` | `"failed to fetch scrape target"` | Coalesced DNS error, TCP connect error, TLS error, non-`200` status, bad `Content-Encoding`, or read error. |
+| `503` | `"draining"` | `ErrDraining` | `"server is shutting down"` | Readiness gate draining on `POST`. |
+| `504` | `"scrape_timeout"` | `ErrTimeout` | `"scrape target timed out"` | Dial, TLS, header, or `10s` total scrape deadline exceeded. |
+
+#### Scrape Endpoints and Go/JSON Schemas
+
+| Method and Path | Required Scope (Auth Mode) | Status and Contract |
+| :--- | :--- | :--- |
+| `POST /api/v1/sessions/{id}/scrape` | Admin (or Loopback) | Body `ScrapeOnceRequest` (`<= 16 KiB`, `application/json`, CSRF). Synchronous SSRF-checked scrape + pipeline ingest. Returns `200` `ScrapeOnceResponse` or error code above. |
+| `GET /api/v1/sessions/{id}/scrape/targets` | Admin (or Loopback) | Lists active interval targets for `{id}` sorted by `created_at` asc (tie-break `id`). Returns `200` `ScrapeTargetsResponse`. |
+| `POST /api/v1/sessions/{id}/scrape/targets` | Admin (or Loopback) | Body `CreateScrapeTargetRequest` (`<= 16 KiB`, `application/json`, CSRF). Validates URL, allowlist, interval (`5..3600s`, default `15`), and caps (`8`/session, `64`/global); starts background goroutine with immediate first scrape. Returns `201` `ScrapeTargetResponse`. |
+| `DELETE /api/v1/sessions/{id}/scrape/targets/{target_id}` | Admin (or Loopback) | Cancels any in-flight scrape for `{target_id}`, awaits goroutine exit, and removes the target. Returns `204 No Content`. |
+
+```go
+// Additive field on AuthMeResponse populated in BOTH routeAuthMe and routeAuthLogin
+// (true iff server has -scrape-enabled AND caller is ScopeAdmin or ScopeLoopback):
+type AuthMeResponse struct {
+    AuthEnabled   bool   `json:"auth_enabled"`
+    Scope         string `json:"scope"`
+    SessionID     string `json:"session_id,omitempty"`
+    ScrapeEnabled bool   `json:"scrape_enabled"`
+}
+
+type ScrapeOnceRequest struct {
+    URL string `json:"url"`
+}
+
+type ScrapeOnceResponse struct {
+    SeriesIngested                   int    `json:"series_ingested"`
+    MetricsUpdated                   int    `json:"metrics_updated"`
+    HistorySamplesDroppedOutOfWindow uint64 `json:"history_samples_dropped_out_of_window"`
+    DurationMs                       int64  `json:"duration_ms"`
+}
+
+type CreateScrapeTargetRequest struct {
+    URL             string `json:"url"`
+    IntervalSeconds *int   `json:"interval_seconds,omitempty"` // default 15; valid range 5..3600
+}
+
+type ScrapeTargetView struct {
+    ID                 string     `json:"id"`  // RFC 9562 UUIDv4
+    URL                string     `json:"url"` // CanonicalURL
+    IntervalSeconds    int        `json:"interval_seconds"`
+    CreatedAt          time.Time  `json:"created_at"`
+    LastScrapeAt       *time.Time `json:"last_scrape_at"`
+    LastStatus         string     `json:"last_status"` // "pending" | "ok" | "error"
+    LastErrorCode      string     `json:"last_error_code,omitempty"`
+    LastDurationMs     *int64     `json:"last_duration_ms"`
+    LastSeriesIngested int        `json:"last_series_ingested"`
+    ScrapesTotal       uint64     `json:"scrapes_total"`
+    ErrorsTotal        uint64     `json:"errors_total"`
+}
+
+type ScrapeTargetResponse struct {
+    Target ScrapeTargetView `json:"target"`
+}
+
+type ScrapeTargetsResponse struct {
+    Targets []ScrapeTargetView `json:"targets"`
+}
+```
+
+#### Embedded Web UI Panel (`internal/web`)
+
+- **Hidden unless enabled and authorised:** `index.html.tmpl` adds a **Scrape URL** button (`id="btn-open-scrape-modal"`, `hidden` by default) beside **Paste metrics** in the Overview header and a modal dialog (`id="scrape-modal-backdrop"`). `app.js` unhides the button only when `auth.scrape_enabled === true` (from both `/api/v1/auth/me` and `/api/v1/auth/login`).
+- **Modal behaviour and workbench lifecycle wiring (`internal/web/assets/app.js`):**
+  - One-shot scrape form (`URL` + **Scrape once** -> `POST /api/v1/sessions/{id}/scrape` with `X-Cardiscope-CSRF: 1`, inline status badge via `textContent`).
+  - Interval targets form (`URL`, `Interval (s)` `5..3600` default `15`, **Add target** -> `POST /api/v1/sessions/{id}/scrape/targets`) above an active targets table (`URL`, `Interval`, semantic status badge `■ OK`/`◆ PENDING`/`● FAIL` + coarse `last_error_code`, `Series`, **Stop** button -> `DELETE /api/v1/sessions/{id}/scrape/targets/{target_id}`).
+  - Wire `#scrape-modal-backdrop` into `closeAllModals()`, the global `Tab` focus-trap backdrop array, and `resetSessionContext()` (clearing cached target rows on session switch), and refresh `GET /api/v1/sessions/{id}/scrape/targets` on the existing 5-second poll tick while `#scrape-modal-backdrop` is open. All dynamic strings render via `textContent` under the existing strict CSP.
+
+#### Self-Observability (`internal/selfobs`)
+
+Add `ScrapeObserver` (`ObserveScrape(mode, outcome string, dur time.Duration)`) and `NopScrapeObserver` in `internal/selfobs/probes.go`, plus `ScrapeTargetsActive func() int` and `ScrapeInflight func() int` callbacks on `MetricsOptions`. `GET /metrics` emits four low-cardinality metric families (never recording target URLs, hostnames, IPs, or session IDs as labels):
+
+- `cardiscope_scrape_requests_total{mode,outcome}` (`mode` in `{"once","interval"}`; `outcome` in `{"ok","blocked","redirect_blocked","timeout","body_too_large","unsupported_media_type","parse_failed","fetch_failed","rate_limited","canceled"}`, fallback `"unknown"`, with `//nolint:misspell` on `"canceled"`)
+- `cardiscope_scrape_duration_seconds` (histogram, buckets `[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]`)
+- `cardiscope_scrape_targets_active` (gauge)
+- `cardiscope_scrape_inflight` (gauge)
+
+#### Alternatives Considered
+
+1. **SSRF egress guard (stdlib `DialContext` + `net.Dialer.Control` vs third-party SSRF library or external egress proxy):** An external egress proxy breaks the single-binary zero-infrastructure goal (G1); third-party Go SSRF libraries add supply-chain dependencies without handling `cardiscope`'s loopback/RFC 1918 split and `ingest.Limiter` integration. Stdlib `net/netip` + `DialContext` + `Control` adds zero dependencies and enforces the exact policy in-process.
+2. **Scraping modes (built-in interval + one-shot vs one-shot only / Alloy sidecar):** One-shot alone cannot populate `estimated_dpm` or rolling history charts without deploying Grafana Alloy, which defeats fast pull-mode onboarding. Bounding interval targets to `<= 64` single-goroutine loops with exponential backoff delivers live DPM and history at `< 0.5 MiB` stack overhead.
+3. **Redirects (disabled vs re-validated per hop):** Re-validating redirects per hop still adds header/host-forwarding edge cases, redirect-loop complexity, and protocol-downgrade risk for a capability Prometheus `/metrics` endpoints rarely use. Disabling redirects unconditionally eliminates the entire bypass class.
+4. **IDNA handling (ASCII punycode `xn--` vs `golang.org/x/net/idna`):** Requiring canonical ASCII punycode avoids adding `golang.org/x/net` to `go.mod` and removes Unicode homograph and UTS#46 normalisation differentials.
+5. **Target authentication (out of scope vs stored per-target credentials):** Storing target Bearer/Basic secrets adds credential-handling, secret-redaction, and credential-forwarding SSRF risk out of proportion for an ephemeral preview tool; Alloy remote-write covers authenticated targets.
+
+#### Risks & Limits
+
+- **DNS-based allowlist with `-scrape-allow-private=true`:** When `-scrape-allow-private=true` is enabled for staging RFC 1918 networks, a compromised allowlisted hostname can still resolve to other RFC 1918 hosts inside that staging VPC (though loopback `127.0.0.0/8`/`::1` and all Tier 1 cloud-metadata/link-local ranges remain blocked). Operators should narrow `-scrape-allow-hosts` to dedicated exporter subdomains or subnets with port pinning.
+- **No remote target auth or `PrometheusProto` pull:** Targets requiring authentication or protobuf exposition still use Grafana Alloy `prometheus.remote_write` into `POST /api/v1/write`.
+- **Interval targets are ephemeral:** Targets live only in memory and are deleted on session TTL expiry, session delete, or process restart (preserving targets across `Session.Purge()`).
+- **Target cap and backoff:** Up to `8` targets per session and `64` globally; failing targets back off up to `5m` until a scrape succeeds.
+
 ---
 
 ## Risks & Limits
@@ -1939,6 +2214,9 @@ Note: when Stage 2 had `InvalidSeries > 0` and Stage 4 returned retryable failur
 | T12 | Private-key disclosure in logs/errors, FIFO hang or oversized PEM OOM, or broken/expired certificate rotation causing outage ([#22](https://github.com/rknightion/cardiscope/issues/22)) | Portable `os.Stat` regular-file pre-check before `os.Open` + `f.Stat` check + `1 MiB` (`MaxTLSPEMBytes`) `LimitReader`; static sanitised startup errors and fixed reload `reason` logs emit no PEM, private-key, or SAN data; non-Windows warns on world-accessible key modes (`mode&0o007 != 0`); failed or `expired_leaf` reloads retain the active `*tls.Certificate` atomically and increment `cardiscope_tls_cert_reloads_total{result="error"}`. |
 | T13 | Login cookie downgrade, cross-scheme browser CSRF on native TLS, or HSTS cross-port lockout ([#22](https://github.com/rknightion/cardiscope/issues/22)) | `Config.EffectiveCookieSecure()` enforces `; Secure` on `cardiscope_sid` login and logout cookies whenever native TLS is active (still ignoring `X-Forwarded-Proto`); `isSameOriginHeader` requires `"https"` `Origin` on `/prom/api/v1/*` when `r.TLS != nil` (while `session.CSRF` custom headers block cross-scheme requests on management routes); omitting automatic HSTS avoids host-wide cross-port browser lockout; TLS never bypasses non-loopback auth guards or `HostGuard`. |
 | T14 | Outbound forwarding SSRF, redirect credential leak, `replace` label-expansion OOM, or unfiltered telemetry leak across sessions ([#14](https://github.com/rknightion/cardiscope/issues/14)) | Startup-only operator `-forward-url` (no API/UI target controls, no user-controlled SSRF); `CheckRedirect` returns `http.ErrUseLastResponse`; TLS 1.2+ verified by default (optional single-read `-forward-ca-file`, no insecure-skip-verify flag); non-loopback `http://` fails closed without `-forward-allow-insecure-http`; file/env-only credentials zeroed on `cfg` before `history`/`session` init; never log raw `*url.Error` or downstream bodies; admin-only per-session `enforce_forwarding` (default `false`); Stage 3 `MaxLabelsPerSeries`/`MaxLabelValueBytes`/`MaxBatchBytes` expansion guard + `eval.Verdicts = nil` release before network I/O; `ForwardInflightPool (32/16)`, `ForwardEncodeSem (4)`, upfront post-rule `ForwardEncodePool (72 MiB)` independent of `Pool B`, Snappy tight-copy guard, and `ForwardWirePool (16 MiB/8 MiB)`. |
+| T15 | Active `/metrics` scraper SSRF via cloud metadata, link-local, DNS rebinding, redirect pivot, proxy/H2 bypass, DNS exfiltration, or non-standard IP/IDNA forms ([#16](https://github.com/rknightion/cardiscope/issues/16)) | Disabled by default (`-scrape-enabled=false`); sole startup policy owner `scrape.ParsePolicy` in `main.go`; strict ASCII/punycode `http`/`https` URL grammar rejecting userinfo, `%` in host, `\`, trailing dots, legacy numeric IPv4, and zone IDs; pre-DNS allowlist (`1..256` rules, no bare `*`, loopback separated from RFC 1918); `netip.Addr.Unmap()` + IPv6 allowlist-only `2000::/3` Tier 3 + unconditional Tier 1 cloud-metadata/link-local/tunnel blocks; DNS-TOCTOU-safe single-resolution `DialContext` (`<= 16` fail-closed, all-answers check, literal `netip.AddrPort` dial) + `net.Dialer.Control`; `Proxy: nil`, `DisableKeepAlives: true`, HTTP/2 disabled, and redirects unconditionally blocked (`422 scrape_redirect_blocked`). |
+| T16 | Active scraper gzip zip-bomb, oversized response, slow-drip tarpit, or Remote-Write `PoolA` starvation ([#16](https://github.com/rknightion/cardiscope/issues/16)) | `DisableCompression: true`, `MaxResponseHeaderBytes = 64 KiB`, limit-tracking `8 MiB` compressed + `8 MiB` decompressed readers sharing `ingest.ReadAndParseExposition`, dedicated `8 MiB` `PoolA` scrape sub-quota (`sess.ID` keyed, leaving `>= 8 MiB` free for `POST /api/v1/write`), `5s` dial (`2s`/addr sequential) and `10s` total timeout, flat `onceSem`/`intervalSem` (`4`/`4`), and `8`/session (`64` global) single-goroutine interval targets with capped jittered failure backoff (`5m` max). |
+| T17 | Active scraper privilege escalation, browser/CSRF/loopback `Host` pivot, error-oracle port scanning, or credential leakage ([#16](https://github.com/rknightion/cardiscope/issues/16)) | Non-loopback `-allow-unauthenticated` and unauthenticated loopback `-allowed-hosts` (`*` or non-loopback) refused at startup; `requireAdminPrincipal` (`ScopeAdmin`/`ScopeLoopback`) enforced before `scrape_disabled` check; `session.CSRF` + `checkPromSameOrigin`; fixed outbound headers (`Accept`, `Accept-Encoding: gzip`, `User-Agent`) with `Jar: nil` and no remote target auth; coalesced static error codes (`scrape_fetch_failed`, `scrape_target_blocked`), and zero raw bodies, IPs, URLs, or DNS/TLS errors in responses, logs, or `/metrics`. |
 
 ### Scalability, Accuracy, and Operational Limits
 
@@ -2030,7 +2308,7 @@ The suites below combine already-verified `v1.0.0-rc.7` baseline tests with plan
 ### Alternative G - Secondary Ingest (Active `/metrics` Scraping in v1 vs Exposition Paste Only)
 
 - **Option 1 - Ship active HTTP scraping in v1:** Enables pulling `/metrics` URLs directly, but introduces SSRF surface (link-local metadata endpoints, internal port scanning, DNS rebinding, and additional TLS and auth configuration) before the core Remote-Write workflow is proven.
-- **Chosen - Ship exposition text paste/upload in v1 and defer active scraping to post-v1:** Delivers offline testing and CUJ 3 without SSRF risk, keeping the `pipeline.Batch` seam ready for a future guarded scraper.
+- **Chosen - Ship exposition text paste/upload in v1 and defer active scraping to post-v1 ([#16](https://github.com/rknightion/cardiscope/issues/16)):** Delivers offline testing and CUJ 3 without SSRF risk in v1, keeping the `pipeline.Batch` seam ready for the guarded post-v1 scraper specified in [Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape).
 
 ### Alternative H - Sample History Storage Engine (Embedded Prometheus TSDB vs Parquet vs VictoriaMetrics / `tstorage` / KV vs In-RAM `ActiveHead` vs Spool-Backed Segmented `.csg` Store)
 
@@ -2098,7 +2376,7 @@ See [Research and Prototype Measurements](#research-and-prototype-measurements-m
 Post-v1 backlog items (distinct from the pre-v1.0.0 `M12` frontend redesign, which now covers [#17](https://github.com/rknightion/cardiscope/issues/17) self-hosted fonts and visual design pass):
 
 1. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding ([#14](https://github.com/rknightion/cardiscope/issues/14)):** Designed in [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-write-forwarding-internalforward-internalrules-14) and [Post-v1 Plan: #14](#post-v1-plan-14-in-flight-rule-enforcement-and-remote-write-forwarding). Implement `ModeEnforce` in `internal/rules` and a synchronous PRW 2.0 and 1.0 `RemoteWriteForwarder` in `internal/forward` behind `internal/pipeline.Forwarder` (reusing retained float, native histogram, and exemplar slices) so `cardiscope` can act as an opt-in inline filter proxy during onboarding cutovers.
-2. **Active `/metrics` URL Scraper (SSRF-Hardened):** Pull-mode scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
+2. **Active `/metrics` URL Scraper (SSRF-Hardened, [#16](https://github.com/rknightion/cardiscope/issues/16)):** Designed in [Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape) and [Post-v1 Plan: #16](#post-v1-plan-16-ssrf-hardened-active-metrics-url-scraper). Pull-mode one-shot and interval scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
 3. **Logarithmic 2D Native Histogram Canvas Heatmaps:** Add full time-by-bucket logarithmic 2D heatmaps for native histograms beyond the v1 scalar trend + per-series bucket bar/table view. (Self-hosted Hanken Grotesk and JetBrains Mono `.woff2` fonts and `font-src 'self'` CSP, tracked in [#17](https://github.com/rknightion/cardiscope/issues/17), are now delivered in `M12`.)
 4. **Offline Catalogue Snapshots:** Weighted, cardinality-preserving catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
 5. **Per-Metric Stratified Overflow Sampling:** Add bounded per-metric overflow HLL sketches or soft per-metric caps if operators encounter single-metric floods starving discovery of smaller metrics inside a session.
@@ -2617,3 +2895,123 @@ Implements [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-wr
    - `just check </dev/null` (includes `forbidden-words`, `fmt-check`, `lint`, `vet`, `-race`, `tidy-check`, `govulncheck`, and `CGO_ENABLED=0` static binary `<= 25 MiB`).
    - `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` and `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`.
    - `python3 .github/privacy/sweep --staged` before committing.
+
+### Post-v1 Plan: #16 (SSRF-Hardened Active /metrics URL Scraper)
+
+This execution specification implements [Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape) in four buildable, testable phases with zero new third-party dependencies in `go.mod` (`CGO_ENABLED=0` static binary stays within `<= 25 MiB`).
+
+#### Core Go Types and Interfaces
+
+1. **`internal/ingest/exposition.go` (shared bounded exposition helper):**
+   - `func NegotiateExpositionMediaType(contentType string) (isOpenMetrics bool, ok bool)`
+   - `func ReadAndParseExposition(ctx context.Context, r io.Reader, contentType string, limiter *Limiter, extraPoolA *limit.BytePool, sessionID string, maxBytes int64, now time.Time, opts DecodeOptions) (batch *pipeline.Batch, poolBHeld int64, err error)` (shared by `internal/api` `/ingest/exposition` and `internal/scrape`, enforcing chunked `PoolA` + optional `extraPoolA` acquisition, `PoolB` acquire/shrink, and `ParseExpositionWithOptions`).
+2. **`internal/scrape/policy.go`:**
+   - `type BlockTier uint8` (`TierAllowed`, `TierPrivate`, `TierLoopback`, `TierBlockedAlways`)
+   - `type Policy struct` (immutable compiled allowlist rules, `allowPrivate bool`, `hasLoopbackRule bool`)
+   - `type ValidatedURL struct { Raw string; Canonical string; Scheme string; Host string; Port uint16; IsIP bool; Addr netip.Addr; AllowLoopback bool }`
+   - `func ParsePolicy(rawAllowHosts []string, allowPrivate bool) (*Policy, error)`
+   - `func (p *Policy) ValidateURL(raw string) (ValidatedURL, error)`
+   - `func (p *Policy) ClassifyIP(addr netip.Addr) BlockTier`
+   - `func (p *Policy) CheckIP(addr netip.Addr, allowLoopback bool) error`
+   - `func (p *Policy) HasLoopbackRule() bool`
+3. **`internal/scrape/client.go`:**
+   - `type Resolver interface { LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) }` (defaults to `net.DefaultResolver`)
+   - `type ClientOptions struct { Policy *Policy; Limiter *ingest.Limiter; ScrapePoolA *limit.BytePool; Resolver Resolver; UserAgent string; Now func() time.Time; RetainSamples bool }`
+   - `type Client struct` (`func NewClient(opts ClientOptions) *Client`, `func (c *Client) FetchAndParse(ctx context.Context, sessionID string, target ValidatedURL) (batch *pipeline.Batch, poolBHeld int64, err error)` using a limit-tracking reader before `gzip.NewReader`, `MaxResponseHeaderBytes = 64 KiB`, `Proxy: nil`, `DisableCompression: true`, `DisableKeepAlives: true`, HTTP/2 disabled, sequential `DialContext` with `2s` per-addr / `5s` aggregate budget, `net.Dialer.Control`, and disabled redirects)
+   - Sentinel errors: `ErrDisabled`, `ErrInvalidURL`, `ErrInvalidInterval`, `ErrTargetBlocked`, `ErrRedirectBlocked`, `ErrTimeout`, `ErrBodyTooLarge`, `ErrUnsupportedMediaType`, `ErrParseFailed`, `ErrFetchFailed`, `ErrRateLimited`, `ErrTargetLimitExceeded`, `ErrDuplicateTarget`, `ErrTargetNotFound`, `ErrSessionClosed`, `ErrDraining`, `ErrCanceled`; plus `func ErrorCode(err error) string` returning the exact API wire error code (`"scrape_*"` / `"rate_limited"` / etc.).
+4. **`internal/scrape/manager.go`:**
+   - `type TargetSink struct { SessionID string; SessionUID string; Recorder pipeline.Recorder }`
+   - `type ScrapeResult struct { SeriesIngested int; MetricsUpdated int; HistorySamplesDroppedOutOfWindow uint64; Duration time.Duration }`
+   - `type TargetStatus struct { ID string; URL string; Interval time.Duration; CreatedAt time.Time; LastScrapeAt *time.Time; LastStatus string; LastErrorCode string; LastDuration *time.Duration; LastSeriesIngested int; ScrapesTotal uint64; ErrorsTotal uint64 }` (`URL` is `CanonicalURL`)
+   - `type ManagerOptions struct { Policy *Policy; Limiter *ingest.Limiter; Pipeline *pipeline.Pipeline; Readiness *selfobs.Readiness; Observer selfobs.Observer; ScrapeObserver selfobs.ScrapeObserver; Resolver Resolver; UserAgent string; Logger *slog.Logger; Now func() time.Time; RetainSamples bool }`
+   - `type Manager struct` (owns `scrapePoolA = limit.NewBytePool(8<<20, 8<<20)`, `onceSem = limit.NewCountSemaphore(4)`, `intervalSem = limit.NewCountSemaphore(4)`, `inflight atomic.Int64`, and `O(MaxSessions)` `SessionUID`-keyed session map):
+     - `NewManager(opts ManagerOptions) *Manager`
+     - `(*Manager).ScrapeOnce(ctx context.Context, sink TargetSink, rawURL string) (ScrapeResult, error)`
+     - `(*Manager).AddTarget(sink TargetSink, rawURL string, interval time.Duration) (TargetStatus, error)`
+     - `(*Manager).ListTargets(sessionUID string) []TargetStatus`
+     - `(*Manager).DeleteTarget(ctx context.Context, sessionUID, targetID string) error`
+     - `(*Manager).OpenSession(sessionUID string)`, `(*Manager).CancelInflight(sessionUID string)`, `(*Manager).CloseSession(sessionUID string)`
+     - `(*Manager).ActiveTargets() int`, `(*Manager).Inflight() int`, `(*Manager).Close()`
+5. **`internal/session/store.go` (`LifecycleHook`):**
+   - `type LifecycleHook interface { OpenSession(sessionUID string); CloseSession(sessionUID string); CancelInflight(sessionUID string) }`
+
+#### Incremental Implementation Phases and Target Files (#16)
+
+##### Phase 1: Config, Shared Ingest Helper, and `internal/scrape` Core
+
+| File Path | Action | Scope |
+| :--- | :---: | :--- |
+| `internal/config/config.go` | Modify | Add `ScrapeEnabled`, `ScrapeAllowHosts`, `ScrapeAllowPrivate` fields, CLI flags + `CARDISCOPE_*` env vars (reusing `parseAllowedHosts`), `Validate()` checks (non-empty allowlist `<= 256` when enabled, non-loopback `-allow-unauthenticated` refusal, unauthenticated loopback `-allowed-hosts` guard), and compiled `Scrape*` safety constants. |
+| `internal/config/config_test.go` | Modify | Flag/env precedence, count cap, empty allowlist, non-loopback unauthenticated conflict, and loopback `-allowed-hosts` refusal tests. |
+| `internal/ingest/exposition.go` | Modify | Export `NegotiateExpositionMediaType` and shared `ReadAndParseExposition` helper (supporting optional `extraPoolA`). |
+| `internal/scrape/policy.go` | Create | `ParsePolicy`, `ValidateURL`, `CanonicalURL`, `ClassifyIP` (IPv6 `2000::/3` allowlist-only Tier 3, Tier 2 loopback/private separation, Tier 2 supernet startup rule), and `CheckIP`. |
+| `internal/scrape/client.go` | Create | DNS-TOCTOU-safe `Client`, `Resolver`, `DialContext` + `Control`, limit-tracking gzip/identity readers, `PoolA`/`scrapePoolA`/`PoolB` integration (`sess.ID`), and `ErrorCode(err)`. |
+| `internal/scrape/manager.go` | Create | `Manager`, flat `onceSem`/`intervalSem` (`4`/`4`), `atomic.Int64` `Inflight`, single-goroutine interval targets with jittered exponential backoff, and bounded `OpenSession`/`CancelInflight`/`CloseSession`/`Close`. |
+| `internal/scrape/scrape_test.go` | Create | Adversarial SSRF, allowlist/CIDR policy, DNS-rebind, redirect, zip-bomb, slow-drip, proxy-ignore, backoff, and lifecycle race tests (matrix below). |
+
+Checkpoint: `CGO_ENABLED=1 go test -race -count=1 ./internal/config/... ./internal/ingest/... ./internal/scrape/...`
+
+##### Phase 2: Session Lifecycle, Self-Observability, and `main.go` Wiring
+
+| File Path | Action | Scope |
+| :--- | :---: | :--- |
+| `internal/session/store.go` | Modify | Add `LifecycleHook` and `StoreOptions.LifecycleHook`; call `OpenSession` on default and created sessions, `CancelInflight` in `Session.Purge()` (preserving interval targets), and `CloseSession` in `Session.Close()` before `recordMu.Lock(); Catalogue.Close()`. |
+| `internal/session/session_test.go` | Modify | Verify `OpenSession`, `CancelInflight` on `Purge`, and `CloseSession` on `Delete`, TTL expiry, and `Store.Close` under `-race`. |
+| `internal/selfobs/probes.go` | Modify | Add `ScrapeObserver` and `NopScrapeObserver`. |
+| `internal/selfobs/metrics.go` | Modify | Add `ScrapeTargetsActive` and `ScrapeInflight` callbacks on `MetricsOptions` and the four `cardiscope_scrape_*` metric families (with `//nolint:misspell` on `"canceled"`). |
+| `internal/selfobs/selfobs_test.go` | Modify | Update `wantFamilies` and assert fixed low-cardinality scrape metric labels. |
+| `cmd/cardiscope/main.go` | Modify | Validate `scrape.ParsePolicy` before `history.NewManager` and `lc.Listen`; log `slog.Warn` on stale flags when disabled; forward-declare `scrapeMgr`; hoist shared `pipe` and `limiter` into `runServer`; construct `scrapeMgr` before `session.NewStore`; register `defer scrapeMgr.Close()` after `store.Close()` and `queryEngine.Close()` (LIFO); log `"scrape_enabled"`. |
+| `cmd/cardiscope/main_test.go` | Modify | Startup refusal tests (invalid allowlist syntax, Tier 1/Tier 2 rules, loopback `-allowed-hosts`) and graceful `SIGTERM` shutdown with an active interval scraper. |
+
+Checkpoint: `CGO_ENABLED=1 go test -race -count=1 ./internal/session/... ./internal/selfobs/... ./cmd/cardiscope/...`
+
+##### Phase 3: HTTP API Handlers and Auth/CSRF/Origin Guards
+
+| File Path | Action | Scope |
+| :--- | :---: | :--- |
+| `internal/api/api.go` | Modify | Add `Scraper *scrape.Manager` to `Options`; add `requireAdminPrincipal`; register `/api/v1/sessions/{id}/scrape`, `/api/v1/sessions/{id}/scrape/targets`, and `/api/v1/sessions/{id}/scrape/targets/{target_id}`; reuse `ingest.ReadAndParseExposition` in `routeIngestExposition`; populate `AuthMeResponse.ScrapeEnabled` in both `routeAuthMe` and `routeAuthLogin`. |
+| `internal/api/scrape_api.go` | Create | Route handlers, request/response structs, guard ordering (`requireAdminPrincipal`, `checkPromSameOrigin`, `scrape_disabled`, drain, session lookup, UUIDv4 check), and sentinel-to-wire mapping (reusing `statusClientClosedRequest`, `//nolint:misspell` on `"scrape_canceled"`). |
+| `internal/api/api_test.go` | Modify | Disabled `403 scrape_disabled`, scope isolation (`Admin`/`Session`/`Ingest`/unauthenticated), CSRF/Basic/Origin/HostGuard rejections, one-shot scrape, target CRUD, `409` duplicate, `422 validation_failed`, `429` caps, coarse errors, and `ScrapeEnabled` on `/auth/me` and `/auth/login`. |
+
+Checkpoint: `CGO_ENABLED=1 go test -race -count=1 ./internal/api/...`
+
+##### Phase 4: Embedded Web UI Modal and Documentation
+
+| File Path | Action | Scope |
+| :--- | :---: | :--- |
+| `internal/web/index.html.tmpl` | Modify | Add hidden **Scrape URL** button in Overview header and `#scrape-modal-backdrop` modal dialog. |
+| `internal/web/assets/app.js` | Modify | Gate scrape button on `auth.scrape_enabled`; wire `#scrape-modal-backdrop` into `closeAllModals()`, global `Tab` focus-trap array, `resetSessionContext()`, and 5s live target refresh while open; render via `textContent` with `X-Cardiscope-CSRF: 1`. |
+| `internal/web/assets/app.css` | Modify | Styles for `#scrape-modal` and target status table using `--t2o-*` tokens (WCAG 2.1 AA in light and dark themes). |
+| `internal/web/web_test.go` | Modify | Extend `node` `vm` harness tests verifying scrape controls stay hidden when `scrape_enabled` is false and render untrusted target strings via `textContent` when true. |
+| `LOOP.md` | Modify | Add `internal/scrape/` to `guarded-paths`. |
+| `README.md` | Modify | Document `-scrape-enabled`, `-scrape-allow-hosts`, `-scrape-allow-private`, CUJ 1/CUJ 2 examples, and SSRF guardrails. |
+| `SECURITY.md` | Modify | Document active scraper threat model, default-off posture, blocked IP ranges, DNS-rebind protection, and Admin/loopback-only authorisation. |
+
+Checkpoint: `CGO_ENABLED=1 go test -race -count=1 ./internal/web/...`
+
+#### Adversarial Security Test Matrix
+
+Every test runs under `CGO_ENABLED=1 go test -race ./...`. Construct userinfo bypass URLs programmatically in test code (avoiding literal embedded-credential URL syntax, which triggers `.github/privacy/identifier-patterns.txt:38`) and construct RFC 1918 and RFC 7526 IPv4 test addresses via `netip.AddrFrom4([4]byte{...})`:
+
+| Category | Test Cases Required | Expected Result |
+| :--- | :--- | :--- |
+| **Blocked IPv4 CIDRs (Tier 1 & Tier 2)** | `0.0.0.0`, `0.1.2.3`, `100.64.0.1`, `100.100.100.200`, `127.0.0.1`, `127.255.255.254`, `169.254.169.254`, `169.254.170.2`, `192.0.0.192`, `198.18.0.1`, `224.0.0.1`, `240.0.0.1`, `255.255.255.255`, plus RFC 7526 `192.88.99/24` and RFC 1918 `10/8`, `172.16/12` (start/end), `192.168/16` via `netip.AddrFrom4` | All rejected with `ErrTargetBlocked` when `allowPrivate=false`. With `allowPrivate=true`, Tier 2 private IPs pass when allowlisted, loopback passes only with a literal loopback allowlist rule, and Tier 1 (including `100.100.100.200` inside `100.64.0.0/10` and RFC 7526 `192.88.99/24`) remain unconditionally rejected. |
+| **Blocked IPv6 & Tunnel/Mapped CIDRs** | `::`, `::1`, `::169.254.169.254` (`::/96`), `fc00::1`, `fd12:3456::1`, `fd00:ec2::254`, `fe80::1`, `fe80::1%eth0`, `ff02::1`, `::ffff:127.0.0.1`, `::ffff:169.254.169.254`, IPv4-mapped RFC 1918 (`::ffff:0a00:0001`), `::ffff:0:169.254.169.254`, `64:ff9b::169.254.169.254`, `64:ff9b:1::0a00:0001`, `2001:0:a9fe:a9fe::1`, `2001:2::1`, `2001:10::1`, `2001:20::1`, `2002:a9fe:a9fe::1`, `100::1`, `fec0::1`, `3000::1` | Unmapped and rejected with `ErrTargetBlocked` (only `2000::/3` minus Tier 1/2 allowed by default). With `allowPrivate=true`, only `fc00::1`, `fd12:3456::1`, `2001:2::1`, IPv4-mapped RFC 1918 (and `::1` / `::ffff:127.0.0.1` only with literal loopback allowlist) pass; `::169.254.169.254`, `fd00:ec2::254`, `::ffff:169.254.169.254`, `fe80::1`, zone IDs, NAT64, Teredo, ORCHID, and 6to4 remain unconditionally rejected. |
+| **DNS-Rebind, Poisoned RRset & Loopback Isolation** | Injectable fake `Resolver`: (a) alternates `[198.51.100.10]` then `[169.254.169.254]`; (b) mixed `[198.51.100.10, 169.254.169.254]`; (c) `17` addresses (`> ScrapeMaxDNSAddrs`); (d) allowlisted hostname resolving to `127.0.0.1` with `allowPrivate=true`; (e) 2-address sequential failover where addr 1 times out at `2s` and addr 2 succeeds inside `5s` | (a) `LookupNetIP` called once, literal IP dialled, `Host`/SNI preserved; (b)-(d) rejected with `ErrTargetBlocked` and zero TCP connections; (e) fails over within `5s`. |
+| **Raw-Socket `Control` Defence** | Direct `rawDialer.Control("tcp4", "169.254.169.254:80", nil)` and `rawDialer.Control("tcp6", "[::ffff:169.254.169.254]:80", nil)` | Returns `ErrTargetBlocked` before `connect(2)`. |
+| **Redirect Blocking** | Allowlisted `httptest.Server` returning `301`, `302`, `303`, `307`, `308` with `Location: http://169.254.169.254/latest/meta-data/` | Aborted with `422` `scrape_redirect_blocked`; second target receives zero requests; `Location` absent from response and logs. |
+| **Gzip Bomb, Oversized & `PoolA` Headroom** | (a) `< 16 KiB` gzip bomb expanding to `16 MiB`; (b) `9 MiB` identity body; (c) `9 MiB` compressed gzip body (testing limit-tracking reader before `gzip.NewReader`); (d) duplicate/unsupported `Content-Encoding` and `text/html` `Content-Type`; (e) concurrent scrapes saturating `scrapePoolA` (`8 MiB`) while `POST /api/v1/write` acquires from remaining `PoolA` | (a)-(c) Deterministically `413` `scrape_body_too_large` with permits returned to `0`; (d) `502` `scrape_fetch_failed` and `415` `scrape_unsupported_media_type`; (e) Remote-Write succeeds without starvation. |
+| **Slow-Drip Tarpit & Backoff** | Server sleeping past response-header timeout or trickling `1 B/200ms` past `10s`; failing interval target verifying capped jittered backoff and reset on `"ok"` | Aborted with `504` `scrape_timeout`, permits released, zero leaked goroutines; interval backoff grows monotonically up to `5m` and resets on recovery. |
+| **Proxy-Env Ignore** | Set `HTTP_PROXY` / `HTTPS_PROXY` to a trap `httptest.Server` during scrape | Trap proxy receives zero requests. |
+| **Allowlist & URL Parser Bypasses** | `file:///etc/passwd`, `gopher://127.0.0.1:6379/`, programmatic userinfo URL, `http://allowed.example.com\@evil.example.com/metrics`, `http://allowed.example.com./metrics`, `http://allowed%2eexample.com/metrics`, `http://ALLOWED.example.com:9100/metrics` (case-fold pass), `http://127.1/metrics`, `http://0177.0.0.1/metrics`, `http://0x7f000001/metrics`, `http://2130706433/metrics`, `http://[::ffff:127.0.0.1]/metrics` (`allowPrivate=false`), `http://exämple.com/metrics`, `http://allowed.example.com:080/metrics`, `http://allowed.example.com/metrics\r\nX-Inject: 1`, `http://staging.example.com/metrics` against `*.staging.example.com`, un-allowlisted host asserting `Resolver` call count `== 0` | Every bypass vector rejected with `403` `scrape_target_blocked` (zero DNS queries for un-allowlisted hostnames); valid uppercase `ALLOWED.example.com:9100` case-folds and succeeds. |
+| **Error Oracle & Privacy Hygiene** | Capture API errors, `slog` JSON buffer, and `GET /metrics` across blocked IP, DNS NXDOMAIN, TCP refused, TLS mismatch, HTTP 500 with sensitive body, and malformed exposition with sensitive label value | DNS/TCP/TLS/HTTP-500 all return identical `502` `scrape_fetch_failed`; allowlist and IP blocks return identical `403` `scrape_target_blocked`; zero raw IPs, URLs, upstream bodies, or label values in errors, logs, or `/metrics`. |
+| **Auth, CSRF, Origin, and HostGuard** | Unauthenticated (`401`), `ScopeSession` (`403` even when disabled), `ScopeIngest` (`403`), `Authorization: Basic` (`401`), missing `X-Cardiscope-CSRF: 1` (`403`), `Sec-Fetch-Site: cross-site` / `Origin: https://evil.example.com` (`403`), non-loopback `Host` (`403`), startup refusal on loopback `-allowed-hosts *`, credential non-forwarding check | All unauthorised / cross-origin / CSRF attempts rejected; outbound scrape requests carry zero incoming credentials. |
+| **Lifecycle, Purge Preservation & Goroutine Cleanup** | Concurrent one-shot + active interval targets during `Session.Purge()` (confirming interval targets remain active while in-flight attempt cancels), `Store.Delete()`, TTL expiry, slug delete-and-recreate, and process `SIGTERM` under `-race`; verify `ModePredictOnly` + `Catalogue` + `history.SessionStore` ingestion | Zero data races; `Purge` preserves targets while clearing data; `Delete`/expiry/`SIGTERM` stop all interval targets and cancel in-flight scrapes; recreated slug starts with zero targets; `ActiveTargets() == 0`, `Inflight() == 0`, and goroutine count returns to baseline. |
+
+#### Verification Commands (#16)
+
+1. `just check </dev/null` (runs `forbidden-words`, `fmt-check`, `lint`, `vet`, `CGO_ENABLED=1 go test -race ./...`, `tidy-check`, `govulncheck`, and `<= 25 MiB` `CGO_ENABLED=0` static binary build).
+2. `CGO_ENABLED=1 go test -race -count=1 ./internal/scrape/... ./internal/api/... ./internal/session/... ./internal/config/... ./internal/ingest/... ./internal/selfobs/... ./internal/web/... ./cmd/cardiscope/...`
+3. `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` and `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`
+4. `python3 .github/privacy/sweep --staged` before committing and `just forbidden-words </dev/null` before pushing.
+5. Security review verdict required on every `#16` PR (guarded security paths `internal/scrape/` and `internal/session/`).
