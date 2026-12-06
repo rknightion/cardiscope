@@ -48,6 +48,8 @@ type sessionTracker struct {
 	MaxDiskUsedBytes           int64
 	MaxSegmentCount            int
 	MaxEvictions               uint64
+	SawCapReached              bool
+	LastCapReason              string
 	SawTruncated               bool
 	FinalTruncated             bool
 	FirstTruncatedStartMs      int64
@@ -59,6 +61,10 @@ type sessionTracker struct {
 func (st *sessionTracker) observe(s summaryResp) {
 	if s.Ingest.CapturedSeries > st.MaxCapturedSeries {
 		st.MaxCapturedSeries = s.Ingest.CapturedSeries
+	}
+	if s.Ingest.CapReached {
+		st.SawCapReached = true
+		st.LastCapReason = s.Ingest.CapReason
 	}
 	if s.History.DiskUsedBytes > st.MaxDiskUsedBytes {
 		st.MaxDiskUsedBytes = s.History.DiskUsedBytes
@@ -100,7 +106,11 @@ type soakMeasurements struct {
 	MaxHeapInuseBytes        int64
 	Ingest5xxTotal           uint64
 	Ingest2xxTotal           uint64
+	Proxy2xxTotal            uint64
+	Proxy4xxTotal            uint64
 	Proxy5xxTotal            uint64
+	ProxyErrorsTotal         uint64
+	Loader4xxTotal           uint64
 	Loader5xxTotal           uint64
 	PredictP95Metrics        time.Duration
 	PredictCountMetrics      uint64
@@ -109,6 +119,7 @@ type soakMeasurements struct {
 	QueryP95Metrics          time.Duration
 	QueryCountMetrics        uint64
 	QueryClientErrors        int
+	QueryStatusCounts        map[int]uint64
 	MaxOpenFDs               int
 	FDSource                 string
 	MaxGlobalSeries          int64
@@ -157,6 +168,11 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 		fmt.Sprintf("server_5xx=%d proxy_5xx=%d loader_5xx=%d server_2xx=%d",
 			m.Ingest5xxTotal, m.Proxy5xxTotal, m.Loader5xxTotal, m.Ingest2xxTotal))
 
+	add("Zero synthkit proxy non-2xx rejections",
+		m.Proxy4xxTotal == 0 && m.Proxy5xxTotal == 0 && m.ProxyErrorsTotal == 0,
+		fmt.Sprintf("proxy_2xx=%d proxy_4xx=%d proxy_5xx=%d proxy_errs=%d loader_4xx=%d",
+			m.Proxy2xxTotal, m.Proxy4xxTotal, m.Proxy5xxTotal, m.ProxyErrorsTotal, m.Loader4xxTotal))
+
 	predictOK := m.PredictCountClient110k > 0 && m.PredictP95Client110k < maxPredictP95
 	if m.PredictCountMetrics > 0 && m.PredictP95Metrics >= maxPredictP95 {
 		predictOK = false
@@ -166,10 +182,11 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 			m.PredictP95Client110k.Round(time.Millisecond), m.PredictCountClient110k,
 			m.PredictP95Metrics.Round(time.Millisecond), m.PredictCountMetrics))
 
-	queryOK := m.QueryCountMetrics > 0 && m.QueryP95Metrics < maxQueryP95
+	queryOK := m.QueryCountMetrics > 0 && m.QueryP95Metrics < maxQueryP95 && m.QueryClientErrors == 0
 	add("cardiscope_history_query_duration_seconds p95 < 500 ms", queryOK,
-		fmt.Sprintf("metrics_p95=%v (n=%d) client_errors=%d",
-			m.QueryP95Metrics.Round(time.Millisecond), m.QueryCountMetrics, m.QueryClientErrors))
+		fmt.Sprintf("metrics_p95=%v (n=%d) client_errors=%d statuses=%s",
+			m.QueryP95Metrics.Round(time.Millisecond), m.QueryCountMetrics, m.QueryClientErrors,
+			formatStatusCounts(m.QueryStatusCounts)))
 
 	add("Open FDs <= 256", m.MaxOpenFDs > 0 && m.MaxOpenFDs <= maxOpenFDs,
 		fmt.Sprintf("max=%d (source=%s)", m.MaxOpenFDs, m.FDSource))
@@ -206,8 +223,24 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 		fmt.Sprintf("stderr_leaks=%v metrics_leaks=%v", m.LeakedInStderr, m.LeakedInMetrics))
 
 	if m.RequireActiveSeriesFloor > 0 {
-		add("Active global series reached target floor", m.MaxGlobalSeries >= m.RequireActiveSeriesFloor,
-			fmt.Sprintf("max_active=%d floor=%d", m.MaxGlobalSeries, m.RequireActiveSeriesFloor))
+		perSessionOK := true
+		var shortfall []string
+		for _, id := range []string{"110", "70", "55", "15"} {
+			st := m.Sessions[id]
+			if st == nil || st.TargetSeries <= 0 {
+				continue
+			}
+			minSession := int64(st.TargetSeries * 80 / 100)
+			if st.MaxCapturedSeries < minSession {
+				perSessionOK = false
+				shortfall = append(shortfall, fmt.Sprintf("%s=%d/%d", id, st.MaxCapturedSeries, st.TargetSeries))
+			}
+		}
+		detail := fmt.Sprintf("max_active=%d floor=%d", m.MaxGlobalSeries, m.RequireActiveSeriesFloor)
+		if len(shortfall) > 0 {
+			detail += " session_shortfall=[" + strings.Join(shortfall, ",") + "]"
+		}
+		add("Active global series reached >= 95% of target", m.MaxGlobalSeries >= m.RequireActiveSeriesFloor && perSessionOK, detail)
 	}
 
 	allOK := true
@@ -311,6 +344,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			"-data-dir", "/var/lib/cardiscope",
 			"-history-retention", cfg.Retention.String(),
 			"-history-max-disk-bytes", fmt.Sprintf("%d", cfg.DiskCapBytes),
+			"-max-sessions", fmt.Sprintf("%d", len(sessionSpecs)),
 			"-max-series-per-session", fmt.Sprintf("%d", maxPerSession),
 			"-max-series-global", fmt.Sprintf("%d", maxGlobal),
 			"-default-session-ttl", "24h",
@@ -374,11 +408,11 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		if plan.SynthkitTarget <= 0 {
 			continue
 		}
-		// Enable mild Kubernetes pod churn inside synthkit alongside Go loader StaleNaN churn.
-		churnPods := max(1, plan.TotalTarget/2000)
+		// Keep synthkit pod churn at 0: synthkit drops retired pods locally without
+		// emitting StaleNaN, whereas edgeLoader drives genuine 1%/min StaleNaN pod churn.
 		inst, serr := startSynthkitInstance(
 			loadCtx, skRes, proxy, scratchDir,
-			plan.SessionID, plan.IngestToken, plan.SynthkitTarget, cfg.ScrapeInterval, churnPods,
+			plan.SessionID, plan.IngestToken, plan.SynthkitTarget, cfg.ScrapeInterval, 0,
 		)
 		if serr != nil {
 			return serr
@@ -410,11 +444,13 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	queryStartAfter := max(15*time.Second, cfg.Duration-queryDur)
 
 	var (
-		mu              sync.Mutex
-		meas            = soakMeasurements{Sessions: trackers, RequireEvictions: cfg.RequireEvictions}
-		predictDurs110k []time.Duration
-		queryErrors     int
-		lastMetricsRaw  string
+		mu                sync.Mutex
+		meas              = soakMeasurements{Sessions: trackers, RequireEvictions: cfg.RequireEvictions}
+		predictDurs110k   []time.Duration
+		queryErrors       int
+		queryStatusCounts = make(map[int]uint64)
+		perQueryDurs      = make(map[string][]time.Duration)
+		lastMetricsRaw    string
 	)
 
 	// Measure static binary size if present.
@@ -448,7 +484,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			queryPhaseStarted = true
 			fmt.Printf("[%s] Starting query-mix & live summary/validate phase (%s)...\n",
 				time.Since(soakStart).Round(time.Second), time.Until(soakDeadline).Round(time.Second))
-			runQueryMixAsync(qCtx, &queryWG, client, "110", soakRules, &mu, &predictDurs110k, &queryErrors)
+			runQueryMixAsync(qCtx, &queryWG, client, "110", soakRules, &mu, &predictDurs110k, &queryErrors, queryStatusCounts, perQueryDurs)
 		}
 
 		// Sample container state, memory, FDs, /metrics, and all 4 session summaries.
@@ -586,35 +622,53 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	}
 	_, stderrLogs, _ := rc.logs(context.Background())
 
+	meas.Proxy2xxTotal = proxy.prom2xx.Load()
+	meas.Proxy4xxTotal = proxy.prom4xx.Load()
 	meas.Proxy5xxTotal = proxy.prom5xx.Load()
+	meas.ProxyErrorsTotal = proxy.promErrors.Load()
+	meas.Loader4xxTotal = lStats.writes4xx.Load()
 	meas.Loader5xxTotal = lStats.writes5xx.Load()
 	meas.QueryClientErrors = queryErrors
+	meas.QueryStatusCounts = queryStatusCounts
 	meas.PredictCountClient110k = len(predictDurs110k)
 	if p95, perr := percentileDuration(predictDurs110k, 0.95); perr == nil {
 		meas.PredictP95Client110k = p95
 	}
 	meas.LeakedInStderr = scanForLeaks(stderrLogs, soakLeakNeedles)
 	meas.LeakedInMetrics = scanForLeaks(lastMetricsRaw, soakLeakNeedles)
-	// Require at least 80% of target series to have been admitted so an empty run cannot pass.
-	meas.RequireActiveSeriesFloor = int64(totalTarget * 80 / 100)
+	// Require at least 95% of target series to have been admitted so silent caps or rejections fail.
+	meas.RequireActiveSeriesFloor = int64(totalTarget * 95 / 100)
 
 	fmt.Printf("\n=== Workload Coverage Summary ===\n")
-	proxy.first4xxMu.Lock()
-	first4xx := proxy.first4xxBrief
-	proxy.first4xxMu.Unlock()
-	fmt.Printf("  synthkit proxy writes: 2xx=%d 4xx=%d 5xx=%d errs=%d",
-		proxy.prom2xx.Load(), proxy.prom4xx.Load(), proxy.prom5xx.Load(), proxy.promErrors.Load())
-	if first4xx != "" {
-		fmt.Printf(" (first_4xx: %s)", first4xx)
+	proxyStatuses, non2xxSamples := proxy.snapshotStatus()
+	fmt.Printf("  synthkit proxy writes: 2xx=%d 4xx=%d 5xx=%d errs=%d statuses=%s\n",
+		meas.Proxy2xxTotal, meas.Proxy4xxTotal, meas.Proxy5xxTotal, meas.ProxyErrorsTotal,
+		formatStatusCounts(proxyStatuses))
+	for i, sample := range non2xxSamples {
+		fmt.Printf("    proxy non-2xx sample #%d: %s\n", i+1, sample)
 	}
-	fmt.Println()
 	fmt.Printf("  edge loader writes:    2xx=%d 4xx=%d 5xx=%d errs=%d\n",
-		lStats.writes2xx.Load(), lStats.writes4xx.Load(), lStats.writes5xx.Load(), lStats.writeErrors.Load())
+		lStats.writes2xx.Load(), meas.Loader4xxTotal, meas.Loader5xxTotal, lStats.writeErrors.Load())
 	fmt.Printf("  edge shapes sent:      exp_hist=%d custom_-53=%d exemplars=%d stale_nan=%d ooo=%d schema_flip_ticks=%d\n",
 		lStats.expHistSent.Load(), lStats.customHistSent.Load(), lStats.exemplarsSent.Load(),
 		lStats.staleNaNSent.Load(), lStats.oooSamplesSent.Load(), lStats.schemaFlipTicks.Load())
+	fmt.Printf("  per-session peak:      110k=%d(cap=%v/%s) 70k=%d(cap=%v/%s) 55k=%d(cap=%v/%s) 15k=%d(cap=%v/%s)\n",
+		trackers["110"].MaxCapturedSeries, trackers["110"].SawCapReached, trackers["110"].LastCapReason,
+		trackers["70"].MaxCapturedSeries, trackers["70"].SawCapReached, trackers["70"].LastCapReason,
+		trackers["55"].MaxCapturedSeries, trackers["55"].SawCapReached, trackers["55"].LastCapReason,
+		trackers["15"].MaxCapturedSeries, trackers["15"].SawCapReached, trackers["15"].LastCapReason)
 	fmt.Printf("  history segments:      coalesced=%d disk_cap_evictions=%d max_disk=%.2f MiB\n",
 		meas.CoalescedSegments, meas.DiskCapEvictionsGlobal, float64(meas.MaxGlobalDiskUsedBytes)/mib)
+	if len(perQueryDurs) > 0 {
+		fmt.Printf("  query mix breakdown:\n")
+		for _, key := range []string{"rate:before", "rate:after", "ratio:before", "ratio:after", "hist_q95:before", "hist_q95:after", "non_name:before", "non_name:after"} {
+			if durs := perQueryDurs[key]; len(durs) > 0 {
+				p50, _ := percentileDuration(durs, 0.50)
+				p95, _ := percentileDuration(durs, 0.95)
+				fmt.Printf("    %-18s n=%d p50=%v p95=%v\n", key, len(durs), p50.Round(time.Millisecond), p95.Round(time.Millisecond))
+			}
+		}
+	}
 
 	checks, ok := evaluateMainSoak(meas)
 	printReport("Main 250k-Series Container Soak", checks, ok)
@@ -637,12 +691,17 @@ func runQueryMixAsync(
 	mu *sync.Mutex,
 	predictDurs *[]time.Duration,
 	queryErrors *int,
+	queryStatusCounts map[int]uint64,
+	perQueryDurs map[string][]time.Duration,
 ) {
-	queries := []string{
-		`rate(soak_requests_total[5m])`,
-		`rate(soak_errors_total[5m]) / rate(soak_requests_total[5m])`,
-		`histogram_quantile(0.95, sum(rate(soak_native_exp_duration_seconds[5m])))`,
-		`count({soak_leak_canary="` + leakCanaryLabelValue + `"})`,
+	queries := []struct {
+		name string
+		expr string
+	}{
+		{"rate", `rate(soak_requests_total[5m])`},
+		{"ratio", `rate(soak_errors_total[5m]) / rate(soak_requests_total[5m])`},
+		{"hist_q95", `histogram_quantile(0.95, sum(rate(soak_native_exp_duration_seconds{service="svc-0"}[5m])))`},
+		{"non_name", `count({soak_leak_canary="` + leakCanaryLabelValue + `"})`},
 	}
 	modes := []string{"before", "after"}
 
@@ -662,16 +721,21 @@ func runQueryMixAsync(
 
 				end := time.Now()
 				start := end.Add(-15 * time.Minute)
-				res, err := client.queryRange(ctx, sessionID, q, start, end, "30s", mode, "15s")
-				if err != nil && ctx.Err() == nil {
-					mu.Lock()
-					*queryErrors++
-					mu.Unlock()
-				} else if err == nil && res.StatusCode >= 500 {
-					mu.Lock()
-					*queryErrors++
-					mu.Unlock()
+				res, err := client.queryRange(ctx, sessionID, q.expr, start, end, "30s", mode, "15s")
+				mu.Lock()
+				if err != nil {
+					if ctx.Err() == nil {
+						*queryErrors++
+					}
+				} else {
+					queryStatusCounts[res.StatusCode]++
+					key := q.name + ":" + mode
+					perQueryDurs[key] = append(perQueryDurs[key], res.Duration)
+					if res.StatusCode != 200 {
+						*queryErrors++
+					}
 				}
+				mu.Unlock()
 				select {
 				case <-ctx.Done():
 					return

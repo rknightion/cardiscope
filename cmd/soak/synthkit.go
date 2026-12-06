@@ -85,7 +85,9 @@ environments:
         cloudwatch: false
       k8s_monitoring:
         enabled: true
+        chart_version: "4.1.4"
         alloy: true
+        alloy_version: "1.16.3"
         features:
           cluster_metrics: true
           cluster_events: false

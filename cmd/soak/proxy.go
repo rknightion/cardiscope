@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -20,11 +21,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxProxyNon2xxSamples = 5
 
 // synthkitProxy bridges synthkit's mandatory HTTPS endpoints (/api/prom/push,
 // /loki/api/v1/push, /otlp/*) to cardiscope's HTTP /api/v1/write endpoint.
@@ -38,8 +42,14 @@ type synthkitProxy struct {
 	prom4xx       atomic.Uint64
 	prom5xx       atomic.Uint64
 	promErrors    atomic.Uint64
-	first4xxMu    sync.Mutex
-	first4xxBrief string
+	statusMu      sync.Mutex
+	statusCounts  map[int]uint64
+	non2xxSamples []string
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func startSynthkitProxy(targetBaseURL, scratchDir string) (*synthkitProxy, error) {
@@ -57,7 +67,10 @@ func startSynthkitProxy(targetBaseURL, scratchDir string) (*synthkitProxy, error
 		return nil, fmt.Errorf("write proxy CA cert: %w", err)
 	}
 
-	p := &synthkitProxy{certPath: certPath}
+	p := &synthkitProxy{
+		certPath:     certPath,
+		statusCounts: make(map[int]uint64),
+	}
 
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -76,16 +89,35 @@ func startSynthkitProxy(targetBaseURL, scratchDir string) (*synthkitProxy, error
 				p.prom2xx.Add(1)
 			case resp.StatusCode >= 400 && resp.StatusCode < 500:
 				p.prom4xx.Add(1)
-				p.first4xxMu.Lock()
-				if p.first4xxBrief == "" {
-					raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-					resp.Body = io.NopCloser(strings.NewReader(string(raw)))
-					p.first4xxBrief = fmt.Sprintf("status=%d body=%q", resp.StatusCode, strings.TrimSpace(string(raw)))
-				}
-				p.first4xxMu.Unlock()
 			case resp.StatusCode >= 500:
 				p.prom5xx.Add(1)
 			}
+
+			var sample string
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				resp.Body = readCloser{
+					Reader: io.MultiReader(bytes.NewReader(raw), resp.Body),
+					Closer: resp.Body,
+				}
+				sample = fmt.Sprintf("status=%d body=%q", resp.StatusCode, strings.TrimSpace(string(raw)))
+			}
+
+			p.statusMu.Lock()
+			p.statusCounts[resp.StatusCode]++
+			if sample != "" && len(p.non2xxSamples) < maxProxyNon2xxSamples {
+				dup := false
+				for _, existing := range p.non2xxSamples {
+					if existing == sample {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					p.non2xxSamples = append(p.non2xxSamples, sample)
+				}
+			}
+			p.statusMu.Unlock()
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
@@ -147,6 +179,33 @@ func (p *synthkitProxy) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = p.server.Shutdown(ctx)
+}
+
+func (p *synthkitProxy) snapshotStatus() (map[int]uint64, []string) {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+	counts := make(map[int]uint64, len(p.statusCounts))
+	for k, v := range p.statusCounts {
+		counts[k] = v
+	}
+	samples := append([]string(nil), p.non2xxSamples...)
+	return counts, samples
+}
+
+func formatStatusCounts(counts map[int]uint64) string {
+	if len(counts) == 0 {
+		return "{}"
+	}
+	codes := make([]int, 0, len(counts))
+	for k := range counts {
+		codes = append(codes, k)
+	}
+	sort.Ints(codes)
+	parts := make([]string, 0, len(codes))
+	for _, code := range codes {
+		parts = append(parts, fmt.Sprintf("%d:%d", code, counts[code]))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
 
 func generateLocalCert() (tls.Certificate, []byte, error) {

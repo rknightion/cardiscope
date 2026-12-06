@@ -136,10 +136,14 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		}
 	}
 	for i := range p.ExpHistSeries {
-		svc := "svc-" + strconv.Itoa(i%16)
+		metricName := "soak_native_exp_duration_seconds"
+		if m := i % 32; m != 0 {
+			metricName = fmt.Sprintf("soak_native_exp_m%02d_duration_seconds", m)
+		}
+		svc := "svc-" + strconv.Itoa((i/32)%16)
 		inst := fmt.Sprintf("198.51.100.%d:8080", (i%250)+1)
 		lbls := []labelPair{
-			{Name: "__name__", Value: "soak_native_exp_duration_seconds"},
+			{Name: "__name__", Value: metricName},
 			{Name: "job", Value: "soak-edge"},
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
@@ -148,7 +152,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("exp-pod-%05d", i)},
 			{Name: "soak_session", Value: p.SessionID},
-			{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
+			{Name: "soak_cohort", Value: "exp_hist"},
 		}
 		h := buildExponentialHistogram(nowMs, l.startMs, schema, offset, tick, i)
 		s := prw2Series{
@@ -177,10 +181,14 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 
 	// 2. Custom-bucket (-53) histograms (5% of session): 10 custom bounds => 11 buckets.
 	for i := range p.CustomHistSeries {
-		svc := "svc-" + strconv.Itoa(i%16)
+		metricName := "soak_custom_bucket_duration_seconds"
+		if m := i % 16; m != 0 {
+			metricName = fmt.Sprintf("soak_custom_bucket_m%02d_duration_seconds", m)
+		}
+		svc := "svc-" + strconv.Itoa((i/16)%16)
 		inst := fmt.Sprintf("203.0.113.%d:8080", (i%250)+1)
 		lbls := []labelPair{
-			{Name: "__name__", Value: "soak_custom_bucket_duration_seconds"},
+			{Name: "__name__", Value: metricName},
 			{Name: "job", Value: "soak-edge"},
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
@@ -189,7 +197,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("cb-pod-%05d", i)},
 			{Name: "soak_session", Value: p.SessionID},
-			{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
+			{Name: "soak_cohort", Value: "custom_hist"},
 		}
 		h := buildCustomBucketHistogram(nowMs, l.startMs, tick, i)
 		s := prw2Series{
@@ -230,7 +238,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 				{Name: "region", Value: "eu-west-1"},
 				{Name: "pod", Value: fmt.Sprintf("ephemeral-g%d-%05d", g, i)},
 				{Name: "soak_session", Value: p.SessionID},
-				{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
+				{Name: "soak_cohort", Value: "churn"},
 			}
 		}
 		if retirePrev {
@@ -268,7 +276,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("ooo-pod-%05d", i)},
 			{Name: "soak_session", Value: p.SessionID},
-			{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
+			{Name: "soak_cohort", Value: "ooo"},
 		}
 		// Emit both an in-order current sample and a late OOO sample so the series
 		// actively exercises out-of-order merge on sealed/active spools.
@@ -430,7 +438,22 @@ func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2Series) {
 					return
 				}
 				body := encodePRW2Snappy(c.items)
-				status, err := l.client.writePRW2(ctx, l.plan.SessionID, l.plan.IngestToken, body)
+				var (
+					status int
+					err    error
+				)
+				for attempt := range 3 {
+					status, err = l.client.writePRW2(ctx, l.plan.SessionID, l.plan.IngestToken, body)
+					if err == nil && status == 429 && attempt < 2 {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(250 * time.Millisecond):
+						}
+						continue
+					}
+					break
+				}
 				if l.stats != nil {
 					if err != nil {
 						l.stats.writeErrors.Add(1)

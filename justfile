@@ -218,6 +218,11 @@ soak duration=env('DURATION', '2h') scale=env('SCALE', '1.0') disk_cap=env('DISK
     just image '{{ image }}'
     go run ./cmd/soak main -image '{{ image }}' -binary 'bin/{{ binary }}' -duration '{{ duration }}' -scale '{{ scale }}' -disk-cap-bytes '{{ disk_cap }}'
 
+# Run a fast 1m 10%-scale main soak smoke check
+[group('soak')]
+soak-smoke image=env('SOAK_IMAGE', 'cardiscope:soak'):
+    just soak 1m 0.10 536870912 '{{ image }}'
+
 # Supplemental #1: pre-populated 96-block (100k series) PromQL fan-in soak
 [group('soak')]
 soak-fanin duration=env('DURATION', '10m') series=env('SERIES', '100000') blocks=env('BLOCKS', '96') image=env('SOAK_IMAGE', 'cardiscope:soak'):

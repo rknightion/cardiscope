@@ -181,23 +181,25 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 			CgroupMemSource:        "cgroupv2",
 			MaxHeapInuseBytes:      210 * mib,
 			Ingest2xxTotal:         500,
+			Proxy2xxTotal:          400,
 			PredictCountClient110k: 20,
 			PredictP95Client110k:   95 * time.Millisecond,
 			PredictCountMetrics:    20,
 			PredictP95Metrics:      100 * time.Millisecond,
 			QueryCountMetrics:      100,
 			QueryP95Metrics:        180 * time.Millisecond,
+			QueryStatusCounts:      map[int]uint64{200: 100},
 			MaxOpenFDs:             64,
 			FDSource:               "procfs",
 			MaxGlobalSeries:        250_000,
 			RequireEvictions:       true,
 			Sessions: map[string]*sessionTracker{
-				"110": {ID: "110", FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
-				"70":  {ID: "70", FinalTruncated: true, SawTruncated: true, MaxEvictions: 3},
-				"55":  {ID: "55", FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
-				"15":  {ID: "15", FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
+				"110": {ID: "110", TargetSeries: 110_000, MaxCapturedSeries: 110_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
+				"70":  {ID: "70", TargetSeries: 70_000, MaxCapturedSeries: 70_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 3},
+				"55":  {ID: "55", TargetSeries: 55_000, MaxCapturedSeries: 55_000, FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
+				"15":  {ID: "15", TargetSeries: 15_000, MaxCapturedSeries: 15_000, FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
 			},
-			RequireActiveSeriesFloor: 200_000,
+			RequireActiveSeriesFloor: 237_500,
 		}
 	}
 
@@ -214,16 +216,20 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"cgroup memory over 512 MiB", func(m *soakMeasurements) { m.MaxCgroupMemBytes = 512*mib + 1 }},
 		{"heap inuse at 320 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 320 * mib }},
 		{"server 5xx", func(m *soakMeasurements) { m.Ingest5xxTotal = 1 }},
+		{"proxy 4xx rejection", func(m *soakMeasurements) { m.Proxy4xxTotal = 1 }},
 		{"proxy 5xx", func(m *soakMeasurements) { m.Proxy5xxTotal = 1 }},
+		{"proxy transport error", func(m *soakMeasurements) { m.ProxyErrorsTotal = 1 }},
 		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client110k = 250 * time.Millisecond }},
 		{"query p95 >= 500ms", func(m *soakMeasurements) { m.QueryP95Metrics = 500 * time.Millisecond }},
+		{"query client error (422)", func(m *soakMeasurements) { m.QueryClientErrors = 1 }},
 		{"open FDs > 256", func(m *soakMeasurements) { m.MaxOpenFDs = 257 }},
 		{"15k session truncated", func(m *soakMeasurements) { m.Sessions["15"].SawTruncated = true }},
 		{"110k session not truncated", func(m *soakMeasurements) { m.Sessions["110"].FinalTruncated = false }},
 		{"non-monotonic watermark", func(m *soakMeasurements) { m.Sessions["110"].RetentionStartNonMonotonic = true }},
 		{"leaked canary in stderr", func(m *soakMeasurements) { m.LeakedInStderr = []string{leakCanaryLabelValue} }},
 		{"leaked canary in metrics", func(m *soakMeasurements) { m.LeakedInMetrics = []string{leakCanaryLabelValue} }},
-		{"active series below floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 100_000 }},
+		{"active series below 95% floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 237_499 }},
+		{"session 70 stuck at edge-only", func(m *soakMeasurements) { m.Sessions["70"].MaxCapturedSeries = 15_540 }},
 	}
 
 	for _, tc := range cases {
@@ -322,5 +328,133 @@ func TestDefaultSoakRuleSetValidatesAgainstCardiscopeIR(t *testing.T) {
 	}
 	if errs := rules.Validate(rs); len(errs) > 0 {
 		t.Fatalf("rules.Validate(defaultSoakRuleSet) failed: %+v", errs)
+	}
+}
+
+func TestBuildFaninSeriesTemplatesDistribution(t *testing.T) {
+	t.Parallel()
+
+	series := buildFaninSeriesTemplates(100_000)
+	if len(series) != 100_000 {
+		t.Fatalf("len = %d, want 100000", len(series))
+	}
+	perMetric := make(map[string]int)
+	var m0ReqSvc0, m0ErrSvc0, groupG0 int
+	g0Metrics := make(map[string]struct{})
+	for _, s := range series {
+		var name, svc, grp string
+		for _, lp := range s.Labels {
+			switch lp.Name {
+			case "__name__":
+				name = lp.Value
+			case "service":
+				svc = lp.Value
+			case "soak_fanin_group":
+				grp = lp.Value
+			}
+		}
+		perMetric[name]++
+		if name == "soak_fanin_m000_requests_total" && svc == "svc-0" {
+			m0ReqSvc0++
+		}
+		if name == "soak_fanin_m000_errors_total" && svc == "svc-0" {
+			m0ErrSvc0++
+		}
+		if grp == "g0" {
+			groupG0++
+			g0Metrics[name] = struct{}{}
+		}
+	}
+	if len(perMetric) != 500 {
+		t.Fatalf("metric count = %d, want 500", len(perMetric))
+	}
+	for name, n := range perMetric {
+		if n > 200 {
+			t.Fatalf("metric %q has %d series (> 200; must stay within one 512-series sub-block)", name, n)
+		}
+	}
+	if m0ReqSvc0 != 20 || m0ErrSvc0 != 20 {
+		t.Fatalf("m000 svc-0 counts = (%d, %d), want (20, 20)", m0ReqSvc0, m0ErrSvc0)
+	}
+	if groupG0 != 40 || len(g0Metrics) != 2 {
+		t.Fatalf("group g0 = %d series across %d metrics, want 40 across 2", groupG0, len(g0Metrics))
+	}
+}
+
+func TestSynthkitProxyCapturesDistinctNon2xxSamples(t *testing.T) {
+	t.Parallel()
+
+	responses := []struct {
+		code int
+		body string
+	}{
+		{http.StatusBadRequest, "invalid series: 1 skipped (empty_label)"},
+		{http.StatusBadRequest, "invalid series: 1 skipped (empty_label)"},
+		{http.StatusTooManyRequests, "rate limit exceeded"},
+		{http.StatusNoContent, ""},
+	}
+	idx := 0
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cur := responses[idx%len(responses)]
+		idx++
+		w.WriteHeader(cur.code)
+		if cur.body != "" {
+			_, _ = io.WriteString(w, cur.body)
+		}
+	}))
+	defer backend.Close()
+
+	proxy, err := startSynthkitProxy(backend.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("startSynthkitProxy: %v", err)
+	}
+	defer proxy.close()
+
+	caPEM, err := os.ReadFile(proxy.certPath)
+	if err != nil {
+		t.Fatalf("read proxy CA: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}}}
+
+	for i, want := range responses {
+		req, _ := http.NewRequest(http.MethodPost, proxy.baseURL+"/api/prom/push", strings.NewReader("payload"))
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("req %d: %v", i, err)
+		}
+		gotBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want.code || string(gotBody) != want.body {
+			t.Fatalf("req %d: got (%d, %q), want (%d, %q)", i, resp.StatusCode, string(gotBody), want.code, want.body)
+		}
+	}
+
+	counts, samples := proxy.snapshotStatus()
+	if proxy.prom2xx.Load() != 1 || proxy.prom4xx.Load() != 3 || proxy.prom5xx.Load() != 0 {
+		t.Fatalf("unexpected totals: 2xx=%d 4xx=%d 5xx=%d", proxy.prom2xx.Load(), proxy.prom4xx.Load(), proxy.prom5xx.Load())
+	}
+	if counts[400] != 2 || counts[429] != 1 || counts[204] != 1 {
+		t.Fatalf("unexpected per-status counts: %v", counts)
+	}
+	if len(samples) != 2 {
+		t.Fatalf("expected 2 distinct non-2xx samples, got %d: %v", len(samples), samples)
+	}
+}
+
+func TestRenderSynthkitBlueprintSetsChartAndAlloyVersions(t *testing.T) {
+	t.Parallel()
+
+	bp := renderSynthkitBlueprint("soak-s110", "soak-cluster-a", sizeSynthkitBlueprint(85_000), 15*time.Second, 0)
+	if !strings.Contains(bp, `chart_version: "4.1.4"`) {
+		t.Fatalf("blueprint missing chart_version (causes empty version label on grafana_kubernetes_monitoring_build_info):\n%s", bp)
+	}
+	if !strings.Contains(bp, `alloy_version: "1.16.3"`) {
+		t.Fatalf("blueprint missing alloy_version:\n%s", bp)
+	}
+	if strings.Contains(bp, "series_churn_per_minute") {
+		t.Fatalf("blueprint unexpectedly set series_churn_per_minute when churnPodsPerMin=0:\n%s", bp)
 	}
 }

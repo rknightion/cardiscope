@@ -62,6 +62,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			"-data-dir", "/var/lib/cardiscope",
 			"-history-retention", "24h",
 			"-history-max-disk-bytes", fmt.Sprintf("%d", cfg.DiskCapBytes),
+			"-max-sessions", "1",
 			"-max-series-per-session", fmt.Sprintf("%d", max(100_000, cfg.Series)),
 			"-max-series-global", fmt.Sprintf("%d", max(250_000, cfg.Series)),
 			"-default-session-ttl", "24h",
@@ -145,23 +146,26 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	defer qCancel()
 
 	faninQueries := []string{
-		`rate(soak_fanin_requests_total{service="svc-0",soak_fanin_group="g0"}[5m])`,
-		`sum(rate(soak_fanin_errors_total{service="svc-0"}[5m])) / sum(rate(soak_fanin_requests_total{service="svc-0"}[5m]))`,
+		`rate(soak_fanin_m000_requests_total{service="svc-0"}[5m])`,
+		`sum(rate(soak_fanin_m000_errors_total{service="svc-0"}[5m])) / sum(rate(soak_fanin_m000_requests_total{service="svc-0"}[5m]))`,
 		`count({soak_fanin_group="g0"})`,
 	}
 
 	var (
-		wg               sync.WaitGroup
-		mu               sync.Mutex
-		queryClientErrs  int
-		nonEmptyQueries  int
-		maxMemBytes      int64
-		memSource        string
-		maxHeapBytes     int64
-		maxFDs           int
-		fdSource         string
-		oomKilled        bool
-		containerCrashed bool
+		wg                sync.WaitGroup
+		mu                sync.Mutex
+		queryClientErrs   int
+		nonEmptyQueries   int
+		empty200Queries   int
+		queryStatusCounts = make(map[int]uint64)
+		perQueryDurs      = make([][]time.Duration, len(faninQueries))
+		maxMemBytes       int64
+		memSource         string
+		maxHeapBytes      int64
+		maxFDs            int
+		fdSource          string
+		oomKilled         bool
+		containerCrashed  bool
 	)
 
 	queryStartTS := time.UnixMilli(baseTS)
@@ -173,17 +177,24 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			defer wg.Done()
 			idx := id
 			for qCtx.Err() == nil {
-				q := faninQueries[idx%len(faninQueries)]
+				qIdx := idx % len(faninQueries)
+				q := faninQueries[qIdx]
 				idx++
 				res, qerr := client.queryRange(qCtx, "fanin", q, queryStartTS, queryEndTS, "30s", "before", "15s")
 				mu.Lock()
-				if qerr != nil && qCtx.Err() == nil {
-					queryClientErrs++
-				} else if qerr == nil {
-					if res.StatusCode >= 500 {
+				if qerr != nil {
+					if qCtx.Err() == nil {
 						queryClientErrs++
-					} else if res.StatusCode == 200 && res.ResultCount > 0 {
+					}
+				} else {
+					queryStatusCounts[res.StatusCode]++
+					perQueryDurs[qIdx] = append(perQueryDurs[qIdx], res.Duration)
+					if res.StatusCode != 200 {
+						queryClientErrs++
+					} else if res.ResultCount > 0 {
 						nonEmptyQueries++
+					} else {
+						empty200Queries++
 					}
 				}
 				mu.Unlock()
@@ -243,6 +254,13 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	if err != nil {
 		return err
 	}
+	fmt.Printf("Per-query latency breakdown (4 concurrent workers):\n")
+	for i, q := range faninQueries {
+		p50, _ := percentileDuration(perQueryDurs[i], 0.50)
+		p95, _ := percentileDuration(perQueryDurs[i], 0.95)
+		fmt.Printf("  Q%d n=%d p50=%v p95=%v query=%s\n",
+			i, len(perQueryDurs[i]), p50.Round(time.Millisecond), p95.Round(time.Millisecond), q)
+	}
 	qP95Sec, hasQ := finalSnap.QueryDuration.quantile(0.95)
 	qP95 := time.Duration(qP95Sec * float64(time.Second))
 
@@ -274,9 +292,10 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		},
 		{
 			Name:   "Fan-in PromQL query p95 < 500 ms with non-empty results",
-			Passed: hasQ && qP95 < maxQueryP95 && nonEmptyQueries > 0 && queryClientErrs == 0,
-			Detail: fmt.Sprintf("p95=%v (n=%d non_empty=%d client_errs=%d)",
-				qP95.Round(time.Millisecond), finalSnap.QueryDuration.Count, nonEmptyQueries, queryClientErrs),
+			Passed: hasQ && qP95 < maxQueryP95 && nonEmptyQueries > 0 && empty200Queries == 0 && queryClientErrs == 0,
+			Detail: fmt.Sprintf("p95=%v (n=%d non_empty=%d empty_200=%d client_errs=%d statuses=%s)",
+				qP95.Round(time.Millisecond), finalSnap.QueryDuration.Count, nonEmptyQueries, empty200Queries,
+				queryClientErrs, formatStatusCounts(queryStatusCounts)),
 		},
 		{
 			Name:   "Open FDs <= 256",
@@ -307,25 +326,42 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 	}
 	pad := strings.Repeat("f", padLen)
 
+	// Distribute series across ~500 metrics (250 request/error pairs x 200 series/metric
+	// at 100k) so each metric fits inside one .csg sub-block (<= 512 series) and Tier-1
+	// postings prune non-matching metrics during 96-block fan-in queries.
+	numMetricPairs := max(1, (count+399)/400)
+
 	out := make([]prw2Series, count)
 	for i := range count {
-		metricName := "soak_fanin_requests_total"
-		if i%2 == 1 {
-			metricName = "soak_fanin_errors_total"
-		}
 		pairIdx := i / 2
+		metricPair := pairIdx % numMetricPairs
+		seriesInMetric := pairIdx / numMetricPairs
+
+		metricName := fmt.Sprintf("soak_fanin_m%03d_requests_total", metricPair)
+		if i%2 == 1 {
+			metricName = fmt.Sprintf("soak_fanin_m%03d_errors_total", metricPair)
+		}
+
+		// Scope soak_fanin_group="g0" to 40 series across the 2 m000 metrics so
+		// non-__name__ label queries exercise Tier-1 postings pruning across all
+		// 96 blocks while staying well within QueryMemPoolSessionBytes.
+		groupVal := "g" + strconv.Itoa(metricPair)
+		if metricPair == 0 && seriesInMetric >= 20 {
+			groupVal = "g0-rest"
+		}
+
 		out[i] = prw2Series{
 			Type: metricTypeCounter,
 			Labels: []labelPair{
 				{Name: "__name__", Value: metricName},
 				{Name: "job", Value: "soak-fanin"},
 				{Name: "env", Value: "staging"},
-				{Name: "service", Value: "svc-" + strconv.Itoa(pairIdx%20)},
+				{Name: "service", Value: "svc-" + strconv.Itoa(seriesInMetric%10)},
 				{Name: "instance", Value: fmt.Sprintf("198.51.100.%d:8080", (pairIdx%250)+1)},
 				{Name: "cluster", Value: "soak-fanin-eks"},
 				{Name: "region", Value: "eu-west-1"},
 				{Name: "pod", Value: fmt.Sprintf("fanin-pod-%06d", pairIdx)},
-				{Name: "soak_fanin_group", Value: "g" + strconv.Itoa(pairIdx%100)},
+				{Name: "soak_fanin_group", Value: groupVal},
 				{Name: "soak_descriptor", Value: "shared-fanin-descriptor-" + pad},
 			},
 		}
