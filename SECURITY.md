@@ -72,6 +72,13 @@ running workbench and any files you explicitly export accordingly.
   TLS 1.3, automatic `Secure` login cookies, cross-scheme `Origin` rejection on `/prom/`, `60s`
   rotation with active-certificate retention on failure, and zero PEM, private-key, or SAN data in
   logs or errors) or deploy behind a TLS-terminating reverse proxy with `-cookie-secure`.
+- **Outbound forwarding controls**: downstream Remote-Write forwarding (`-forward-url`) is
+  startup-only operator configuration with zero API or UI target controls, refuses HTTP redirects
+  to prevent credential leakage, enforces verified TLS 1.2+ by default (failing closed on
+  non-loopback `http://` unless `-forward-allow-insecure-http` is set), zeroes downstream secrets
+  from startup configuration before initialising session or history stores, requires Admin scope to
+  enable per-session `enforce_forwarding` (default `false`), and bounds Stage 3 verdict expansion
+  and Stage 4 encode/wire buffers with process-wide admission pools.
 
 ## Licence
 

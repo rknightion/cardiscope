@@ -3,7 +3,14 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -667,4 +674,189 @@ func TestParseTLSConfigPrecedenceAndValidation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func writeTestSelfSignedCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "cardiscope-test-ca.example.com"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
+		t.Fatalf("write CA PEM: %v", err)
+	}
+	return path
+}
+
+func TestParseForwardFlagsEnvAndValidation(t *testing.T) {
+	caPath := writeTestSelfSignedCA(t)
+	tokPath := filepath.Join(t.TempDir(), "bearer.txt")
+	if err := os.WriteFile(tokPath, []byte("synthetic-forward-bearer-token\r\n"), 0o600); err != nil {
+		t.Fatalf("write bearer file: %v", err)
+	}
+	passPath := filepath.Join(t.TempDir(), "pass.txt")
+	if err := os.WriteFile(passPath, []byte("synthetic-basic-pass\n"), 0o600); err != nil {
+		t.Fatalf("write pass file: %v", err)
+	}
+	badCAPath := filepath.Join(t.TempDir(), "bad-ca.pem")
+	if err := os.WriteFile(badCAPath, []byte("not-a-certificate"), 0o600); err != nil {
+		t.Fatalf("write bad CA file: %v", err)
+	}
+	emptySecretPath := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(emptySecretPath, []byte("\r\n"), 0o600); err != nil {
+		t.Fatalf("write empty secret file: %v", err)
+	}
+	multilineSecretPath := filepath.Join(t.TempDir(), "multiline.txt")
+	if err := os.WriteFile(multilineSecretPath, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatalf("write multiline secret file: %v", err)
+	}
+
+	// 1. Default disables forwarding cleanly.
+	def, err := Parse(nil, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(defaults) error = %v", err)
+	}
+	if def.ForwardEnabled() || def.ForwardProtocol != "auto" || def.ForwardProtocolSet || def.SanitisedForwardURL() != "" {
+		t.Fatalf("unexpected forwarding defaults: enabled=%v proto=%q set=%v sanitised=%q",
+			def.ForwardEnabled(), def.ForwardProtocol, def.ForwardProtocolSet, def.SanitisedForwardURL())
+	}
+
+	// 2. Valid HTTPS target via env + Bearer file + CA file, and SanitisedForwardURL strips query.
+	cfgEnv, err := Parse(nil, envMap(map[string]string{
+		"CARDISCOPE_FORWARD_URL":               "https://prom.example.com:9090/api/v1/write?secret=1",
+		"CARDISCOPE_FORWARD_PROTOCOL":          "prw1",
+		"CARDISCOPE_FORWARD_CA_FILE":           caPath,
+		"CARDISCOPE_FORWARD_BEARER_TOKEN_FILE": tokPath,
+	}))
+	if err != nil {
+		t.Fatalf("Parse(env forward) error = %v", err)
+	}
+	if !cfgEnv.ForwardEnabled() || cfgEnv.ForwardProtocol != "prw1" || !cfgEnv.ForwardProtocolSet {
+		t.Fatalf("env forward fields mismatch: %+v", cfgEnv)
+	}
+	if cfgEnv.ResolvedForwardBearerToken != "synthetic-forward-bearer-token" {
+		t.Errorf("ResolvedForwardBearerToken = %q", cfgEnv.ResolvedForwardBearerToken)
+	}
+	if len(cfgEnv.ResolvedForwardCAPEM) == 0 {
+		t.Error("expected ResolvedForwardCAPEM to be populated")
+	}
+	if got := cfgEnv.SanitisedForwardURL(); got != "https://prom.example.com:9090/api/v1/write" {
+		t.Errorf("SanitisedForwardURL() = %q, want query stripped", got)
+	}
+
+	// ZeroForwardSecrets clears credentials and CA bytes while leaving ForwardEnabled/Protocol intact.
+	cfgEnv.ZeroForwardSecrets()
+	if cfgEnv.ResolvedForwardBearerToken != "" || cfgEnv.ForwardBearerToken != "" || len(cfgEnv.ResolvedForwardCAPEM) != 0 {
+		t.Errorf("ZeroForwardSecrets did not clear secrets")
+	}
+	if !cfgEnv.ForwardEnabled() || cfgEnv.ForwardProtocol != "prw1" {
+		t.Errorf("ZeroForwardSecrets should preserve ForwardEnabled/ForwardProtocol")
+	}
+
+	// 3. CLI flag overrides env, including Basic Auth and loopback http:// allowed without flag.
+	cfgCLI, err := Parse([]string{
+		"-forward-url", "http://127.0.0.1:9090/api/v1/write",
+		"-forward-protocol", "auto",
+		"-forward-basic-auth-user", "writer",
+		"-forward-basic-auth-password-file", passPath,
+	}, envMap(map[string]string{
+		"CARDISCOPE_FORWARD_URL":      "https://prom.example.com/api/v1/write",
+		"CARDISCOPE_FORWARD_PROTOCOL": "prw1",
+	}))
+	if err != nil {
+		t.Fatalf("Parse(CLI forward) error = %v", err)
+	}
+	if cfgCLI.ForwardURL != "http://127.0.0.1:9090/api/v1/write" || cfgCLI.ForwardProtocol != "auto" || !cfgCLI.ForwardProtocolSet {
+		t.Errorf("CLI override mismatch: url=%q proto=%q set=%v", cfgCLI.ForwardURL, cfgCLI.ForwardProtocol, cfgCLI.ForwardProtocolSet)
+	}
+	if cfgCLI.ForwardBasicAuthUser != "writer" || cfgCLI.ResolvedForwardBasicAuthPass != "synthetic-basic-pass" {
+		t.Errorf("Basic auth resolution mismatch")
+	}
+
+	// 4. Non-loopback http:// succeeds only with -forward-allow-insecure-http.
+	if _, err := Parse([]string{
+		"-forward-url", "http://198.51.100.10:9090/api/v1/write",
+		"-forward-allow-insecure-http",
+	}, envMap(nil)); err != nil {
+		t.Fatalf("expected non-loopback http with explicit opt-in to succeed: %v", err)
+	}
+
+	// 5. Env-only secrets work cleanly without CLI flags.
+	cfgEnvBearer, err := Parse([]string{"-forward-url", "https://prom.example.com/api/v1/write"}, envMap(map[string]string{
+		"CARDISCOPE_FORWARD_BEARER_TOKEN": "env-only-token\n",
+	}))
+	if err != nil || cfgEnvBearer.ResolvedForwardBearerToken != "env-only-token" {
+		t.Fatalf("env bearer token failed: cfg=%q err=%v", cfgEnvBearer.ResolvedForwardBearerToken, err)
+	}
+	cfgEnvBasic, err := Parse([]string{
+		"-forward-url", "https://prom.example.com/api/v1/write",
+		"-forward-basic-auth-user", "u",
+	}, envMap(map[string]string{
+		"CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD": "env-only-pass\r\n",
+	}))
+	if err != nil || cfgEnvBasic.ResolvedForwardBasicAuthPass != "env-only-pass" {
+		t.Fatalf("env basic pass failed: cfg=%q err=%v", cfgEnvBasic.ResolvedForwardBasicAuthPass, err)
+	}
+
+	// 6. Fail-closed invalid cases (and verify secret values never appear in errors).
+	invalidCases := []struct {
+		name      string
+		args      []string
+		env       map[string]string
+		secretRef string
+	}{
+		{"orphan forward-protocol CLI", []string{"-forward-protocol", "auto"}, nil, ""},
+		{"orphan forward-protocol env", nil, map[string]string{"CARDISCOPE_FORWARD_PROTOCOL": "auto"}, ""},
+		{"orphan forward-ca-file", []string{"-forward-ca-file", caPath}, nil, ""},
+		{"orphan forward-allow-insecure-http", []string{"-forward-allow-insecure-http"}, nil, ""},
+		{"orphan bearer file", []string{"-forward-bearer-token-file", tokPath}, nil, ""},
+		{"orphan bearer env", nil, map[string]string{"CARDISCOPE_FORWARD_BEARER_TOKEN": "secret-tok-xyz"}, "secret-tok-xyz"},
+		{"orphan basic user", []string{"-forward-basic-auth-user", "u"}, nil, ""},
+		{"orphan basic pass env", nil, map[string]string{"CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD": "secret-pass-xyz"}, "secret-pass-xyz"},
+		{"bad scheme", []string{"-forward-url", "ftp://prom.example.com/write"}, nil, ""},
+		{"missing host", []string{"-forward-url", "https:///api/v1/write"}, nil, ""},
+		{"userinfo in URL", []string{"-forward-url", "https://" + "demo-user" + ":" + "demo-val" + "@prom.example.com/api/v1/write"}, nil, "demo-val"},
+		{"fragment in URL", []string{"-forward-url", "https://prom.example.com/api/v1/write#frag"}, nil, ""},
+		{"trailing empty fragment", []string{"-forward-url", "https://prom.example.com/api/v1/write#"}, nil, ""},
+		{"non-loopback http without opt-in", []string{"-forward-url", "http://198.51.100.10:9090/api/v1/write"}, nil, ""},
+		{"invalid protocol", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-protocol", "prw2"}, nil, ""},
+		{"invalid CA PEM", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-ca-file", badCAPath}, nil, ""},
+		{"missing CA file", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-ca-file", filepath.Join(t.TempDir(), "missing.pem")}, nil, ""},
+		{"bearer and basic conflict", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-bearer-token-file", tokPath, "-forward-basic-auth-user", "u", "-forward-basic-auth-password-file", passPath}, nil, ""},
+		{"bearer file and env conflict", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-bearer-token-file", tokPath}, map[string]string{"CARDISCOPE_FORWARD_BEARER_TOKEN": "tok-env-secret"}, "tok-env-secret"},
+		{"empty bearer file", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-bearer-token-file", emptySecretPath}, nil, ""},
+		{"multiline bearer file", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-bearer-token-file", multilineSecretPath}, nil, "line1"},
+		{"basic user without password", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-user", "u"}, nil, ""},
+		{"basic password without user", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-password-file", passPath}, nil, ""},
+		{"basic user with colon", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-user", "bad:user", "-forward-basic-auth-password-file", passPath}, nil, ""},
+		{"basic user with newline", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-user", "bad\nuser", "-forward-basic-auth-password-file", passPath}, nil, ""},
+		{"basic file and env conflict", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-user", "u", "-forward-basic-auth-password-file", passPath}, map[string]string{"CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD": "pass-env-secret"}, "pass-env-secret"},
+		{"multiline basic pass", []string{"-forward-url", "https://prom.example.com/api/v1/write", "-forward-basic-auth-user", "u", "-forward-basic-auth-password-file", multilineSecretPath}, nil, "line1"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args, envMap(tc.env))
+			if err == nil {
+				t.Fatalf("Parse(%v, %v) succeeded, want error", tc.args, tc.env)
+			}
+			if tc.secretRef != "" && strings.Contains(err.Error(), tc.secretRef) {
+				t.Errorf("error leaked secret %q: %v", tc.secretRef, err)
+			}
+		})
+	}
 }

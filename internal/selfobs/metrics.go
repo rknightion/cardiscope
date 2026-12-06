@@ -18,16 +18,19 @@ import (
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
 var (
-	durationBuckets           = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
-	durationBucketLabels      = []string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
-	queryDurationBuckets      = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15}
-	queryDurationBucketLabels = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "15"}
+	durationBuckets             = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+	durationBucketLabels        = []string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
+	queryDurationBuckets        = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15}
+	queryDurationBucketLabels   = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "15"}
+	forwardDurationBuckets      = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20}
+	forwardDurationBucketLabels = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "20"}
 )
 
 var (
 	_ Observer        = (*Metrics)(nil)
 	_ HistoryObserver = (*Metrics)(nil)
 	_ QueryObserver   = (*Metrics)(nil)
+	_ ForwardObserver = (*Metrics)(nil)
 )
 
 // MetricsOptions configures live gauge callbacks for Metrics.
@@ -39,6 +42,7 @@ type MetricsOptions struct {
 	HistoryActiveBufferBytes func() int64
 	HistoryQueriesInflight   func() int
 	TLSCertExpiryUnixSeconds func() int64
+	ForwardInflight          func() int
 }
 
 type requestKey struct {
@@ -48,6 +52,11 @@ type requestKey struct {
 
 type queryKey struct {
 	endpoint string
+	outcome  string
+}
+
+type forwardRequestKey struct {
+	protocol string
 	outcome  string
 }
 
@@ -107,6 +116,7 @@ type Metrics struct {
 	historyActiveBufferBytesFn func() int64
 	historyQueriesInflightFn   func() int
 	tlsCertExpiryUnixSecondsFn func() int64
+	forwardInflightFn          func() int
 
 	mu                    sync.Mutex
 	ingestRequests        map[requestKey]uint64
@@ -121,6 +131,10 @@ type Metrics struct {
 	historyQueries        map[queryKey]uint64
 	historyQueryDuration  durationHistogram
 	tlsCertReloads        map[string]uint64
+	forwardRequests       map[forwardRequestKey]uint64
+	forwardDuration       durationHistogram
+	forwardSeries         map[string]uint64
+	forwardBytes          map[string]uint64
 }
 
 // NewMetrics constructs a Metrics collector implementing Observer,
@@ -134,6 +148,7 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
 		historyQueriesInflightFn:   opts.HistoryQueriesInflight,
 		tlsCertExpiryUnixSecondsFn: opts.TLSCertExpiryUnixSeconds,
+		forwardInflightFn:          opts.ForwardInflight,
 		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
@@ -175,6 +190,17 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		tlsCertReloads: map[string]uint64{
 			"error": 0,
 			"ok":    0,
+		},
+		forwardRequests: make(map[forwardRequestKey]uint64),
+		forwardDuration: newDurationHistogram(forwardDurationBuckets, forwardDurationBucketLabels),
+		forwardSeries: map[string]uint64{
+			"dropped":             0,
+			"forwarded_mutated":   0,
+			"forwarded_unchanged": 0,
+		},
+		forwardBytes: map[string]uint64{
+			"prw1": 0,
+			"prw2": 0,
 		},
 	}
 }
@@ -285,6 +311,49 @@ func (m *Metrics) ObserveTLSCertReload(result string) {
 	m.mu.Unlock()
 }
 
+// ObserveForwardRequest records one Stage 4 forwarding request outcome and duration.
+func (m *Metrics) ObserveForwardRequest(protocol, outcome string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	proto := normaliseForwardProtocol(protocol)
+	out := normaliseForwardOutcome(outcome)
+	m.mu.Lock()
+	m.forwardRequests[forwardRequestKey{protocol: proto, outcome: out}]++
+	m.forwardDuration.observe(dur.Seconds())
+	m.mu.Unlock()
+}
+
+// ObserveForwardSeries records the disjoint partition of unchanged, mutated,
+// and dropped series evaluated for Stage 4 forwarding.
+func (m *Metrics) ObserveForwardSeries(unchanged, mutated, dropped int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if unchanged > 0 {
+		m.forwardSeries["forwarded_unchanged"] += uint64(unchanged)
+	}
+	if mutated > 0 {
+		m.forwardSeries["forwarded_mutated"] += uint64(mutated)
+	}
+	if dropped > 0 {
+		m.forwardSeries["dropped"] += uint64(dropped)
+	}
+	m.mu.Unlock()
+}
+
+// ObserveForwardBytes records compressed outbound wire bytes forwarded by protocol.
+func (m *Metrics) ObserveForwardBytes(protocol string, compressedBytes int) {
+	if m == nil || compressedBytes <= 0 {
+		return
+	}
+	proto := normaliseForwardProtocol(protocol)
+	m.mu.Lock()
+	m.forwardBytes[proto] += uint64(compressedBytes)
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -304,6 +373,11 @@ type requestSample struct {
 
 type querySample struct {
 	key   queryKey
+	count uint64
+}
+
+type forwardRequestSample struct {
+	key   forwardRequestKey
 	count uint64
 }
 
@@ -361,10 +435,15 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.tlsCertExpiryUnixSecondsFn != nil {
 		tlsCertExpiry = m.tlsCertExpiryUnixSecondsFn()
 	}
+	var forwardInflight int
+	if m != nil && m.forwardInflightFn != nil {
+		forwardInflight = m.forwardInflightFn()
+	}
 
 	ingestH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	predictH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	queryH := newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels)
+	forwardH := newDurationHistogram(forwardDurationBuckets, forwardDurationBucketLabels)
 
 	var (
 		reqs       []requestSample
@@ -376,6 +455,9 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		dropped    []labelSample
 		queries    []querySample
 		tlsReloads []labelSample
+		fwdReqs    []forwardRequestSample
+		fwdSeries  []labelSample
+		fwdBytes   []labelSample
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -394,9 +476,16 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 			queries = append(queries, querySample{key: k, count: v})
 		}
 		tlsReloads = snapshotCounterMap(m.tlsCertReloads)
+		fwdReqs = make([]forwardRequestSample, 0, len(m.forwardRequests))
+		for k, v := range m.forwardRequests {
+			fwdReqs = append(fwdReqs, forwardRequestSample{key: k, count: v})
+		}
+		fwdSeries = snapshotCounterMap(m.forwardSeries)
+		fwdBytes = snapshotCounterMap(m.forwardBytes)
 		ingestH = m.ingestDuration.snapshot()
 		predictH = m.predictDuration.snapshot()
 		queryH = m.historyQueryDuration.snapshot()
+		forwardH = m.forwardDuration.snapshot()
 		m.mu.Unlock()
 	}
 
@@ -412,6 +501,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		}
 		return cmp.Compare(a.key.outcome, b.key.outcome)
 	})
+	slices.SortFunc(fwdReqs, func(a, b forwardRequestSample) int {
+		if c := cmp.Compare(a.key.protocol, b.key.protocol); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.outcome, b.key.outcome)
+	})
 	sortLabelSamples(samples)
 	sortLabelSamples(hists)
 	sortLabelSamples(sealed)
@@ -419,6 +514,8 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	sortLabelSamples(diskErrs)
 	sortLabelSamples(dropped)
 	sortLabelSamples(tlsReloads)
+	sortLabelSamples(fwdSeries)
+	sortLabelSamples(fwdBytes)
 
 	_, _ = fmt.Fprintf(w, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE go_memstats_heap_inuse_bytes gauge\n")
@@ -522,6 +619,30 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	for _, r := range tlsReloads {
 		_, _ = fmt.Fprintf(w, "cardiscope_tls_cert_reloads_total{result=%q} %d\n", r.label, r.count)
 	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_requests_total Total number of downstream forwarding attempts by protocol and outcome.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_requests_total counter\n")
+	for _, fr := range fwdReqs {
+		_, _ = fmt.Fprintf(w, "cardiscope_forward_requests_total{protocol=%q,outcome=%q} %d\n", fr.key.protocol, fr.key.outcome, fr.count)
+	}
+
+	writeHistogram(w, "cardiscope_forward_duration_seconds", "Downstream remote-write forwarding duration in seconds.", forwardH)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_series_total Total number of series evaluated for forwarding by outcome.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_series_total counter\n")
+	for _, s := range fwdSeries {
+		_, _ = fmt.Fprintf(w, "cardiscope_forward_series_total{outcome=%q} %d\n", s.label, s.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_bytes_total Total number of compressed bytes forwarded downstream by protocol.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_bytes_total counter\n")
+	for _, b := range fwdBytes {
+		_, _ = fmt.Fprintf(w, "cardiscope_forward_bytes_total{protocol=%q} %d\n", b.label, b.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_inflight Current number of in-flight downstream remote-write requests.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_inflight gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_forward_inflight %d\n", forwardInflight)
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {
@@ -605,6 +726,24 @@ func normaliseTLSReloadResult(r string) string {
 	switch r {
 	case "ok", "error":
 		return r
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseForwardProtocol(p string) string {
+	switch p {
+	case "prw2", "prw1":
+		return p
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseForwardOutcome(out string) string {
+	switch out {
+	case "ok", "all_dropped", "rate_limited", "downstream_5xx", "downstream_4xx", "timeout", "canceled", "downstream_error", "saturated": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+		return out
 	default:
 		return "unknown"
 	}

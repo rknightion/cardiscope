@@ -1921,3 +1921,108 @@ func TestNativeTLSCookieSecureOnLoginAndLogout(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionEnforceForwardingDefaultAndAtomicRuleSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	store := NewStore(StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return now },
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+	if sess.EnforceForwarding() {
+		t.Fatal("default session EnforceForwarding() = true, want false")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	target, err := store.ResolveIngest(req)
+	if err != nil {
+		t.Fatalf("ResolveIngest error = %v", err)
+	}
+	if target.Enforce || target.Evaluator != nil {
+		t.Fatalf("ResolveIngest with enforce=false returned Enforce=%v Evaluator=%v", target.Enforce, target.Evaluator)
+	}
+
+	sess.SetEnforceForwarding(true)
+	if !sess.EnforceForwarding() {
+		t.Fatal("EnforceForwarding() = false after SetEnforceForwarding(true)")
+	}
+	target2, err := store.ResolveIngest(req)
+	if err != nil {
+		t.Fatalf("ResolveIngest(enforce=true) error = %v", err)
+	}
+	if !target2.Enforce || target2.Evaluator == nil {
+		t.Fatalf("ResolveIngest(enforce=true) returned Enforce=%v Evaluator=%v", target2.Enforce, target2.Evaluator)
+	}
+
+	// Concurrent SetRules + ModeEnforce Evaluate under -race must snapshot one
+	// consistent compiled ruleset per batch (never split a batch across revisions).
+	rsA := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID: "drop-a", Kind: rules.KindDropMetric, Enabled: true,
+			Metric: "m_a", MatchType: rules.MatchExact,
+		}},
+	}
+	rsB := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID: "drop-b", Kind: rules.KindDropMetric, Enabled: true,
+			Metric: "m_b", MatchType: rules.MatchExact,
+		}},
+	}
+	if _, _, _, err := sess.SetRules(rsA, now); err != nil {
+		t.Fatalf("SetRules(rsA): %v", err)
+	}
+
+	batch := &pipeline.Batch{
+		SessionID: sess.ID,
+		Protocol:  pipeline.ProtocolPRW2,
+		Series: []pipeline.SeriesRecord{
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_a"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_b"}}},
+		},
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				_, _, _, _ = sess.SetRules(rsA, now)
+			} else {
+				_, _, _, _ = sess.SetRules(rsB, now)
+			}
+		}
+	}()
+
+	for range 200 {
+		ev, evalErr := target2.Evaluator.Evaluate(context.Background(), pipeline.ModeEnforce, batch)
+		if evalErr != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Evaluate error = %v", evalErr)
+		}
+		// Exactly one of m_a or m_b must be dropped per batch (never 0 and never 2).
+		if ev.Stats.DroppedSeries != 1 {
+			ev.ReleaseVerdicts()
+			close(stop)
+			wg.Wait()
+			t.Fatalf("batch split across rule revisions: DroppedSeries = %d, want 1", ev.Stats.DroppedSeries)
+		}
+		ev.ReleaseVerdicts()
+	}
+	close(stop)
+	wg.Wait()
+}

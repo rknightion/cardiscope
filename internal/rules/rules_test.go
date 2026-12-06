@@ -3,6 +3,7 @@
 package rules_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -2809,5 +2811,261 @@ func TestCompiledStepAccessors(t *testing.T) {
 	}
 	if !steps[7].MutatesLabel("env_copy") || steps[7].MutatesLabel("env") {
 		t.Errorf("rep-default-repl MutatesLabel mismatch")
+	}
+}
+
+func TestModeEnforceEvaluatorAllKindsAndBounds(t *testing.T) {
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{ID: "r1", Kind: rules.KindDropMetric, Enabled: true, Metric: "drop_me", MatchType: rules.MatchExact},
+			{ID: "r2", Kind: rules.KindDropLabel, Enabled: true, Regex: "pod_uid"},
+			{ID: "r3", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "debug"},
+			{ID: "r4", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"__name__"}, Regex: "old_(.*)", TargetLabel: "__name__", Replacement: strPtr("new_$1")},
+			{ID: "r5", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"override_name"}, Regex: "(.*)", TargetLabel: "__name__", Replacement: strPtr("$1")},
+		},
+	}
+	compiled, err := rules.Compile(rs)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
+
+	batch := &pipeline.Batch{
+		SessionID: "default",
+		Protocol:  pipeline.ProtocolPRW2,
+		Series: []pipeline.SeriesRecord{
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "drop_me"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "drop_me"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "keep_exact"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "keep_exact"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "keep_mutated"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "keep_mutated"}, {Name: "pod_uid", Value: "uid-1"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "keep_mutated"}, {Name: "env", Value: "debug"}, {Name: "override_name", Value: "keep_mutated"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "old_counter"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "new_counter"}}},
+			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "cleared_metric"}}},
+		},
+	}
+
+	// Predict-only returns nil Verdicts and zero allocations.
+	predEval, err := eval.Evaluate(context.Background(), pipeline.ModePredictOnly, batch)
+	if err != nil {
+		t.Fatalf("Evaluate(ModePredictOnly) error = %v", err)
+	}
+	if predEval.Verdicts != nil || predEval.Stats.InputSeries != len(batch.Series) {
+		t.Fatalf("ModePredictOnly = %+v, want nil verdicts", predEval)
+	}
+
+	// ModeEnforce evaluates all series non-destructively.
+	got, err := eval.Evaluate(context.Background(), pipeline.ModeEnforce, batch)
+	if err != nil {
+		t.Fatalf("Evaluate(ModeEnforce) error = %v", err)
+	}
+	if got.Stats.InputSeries != 6 || got.Stats.DroppedSeries != 3 || got.Stats.MutatedSeries != 2 {
+		t.Fatalf("Stats = %+v, want input=6 dropped=3 mutated=2", got.Stats)
+	}
+	if !got.Verdicts[0].Dropped {
+		t.Errorf("series 0 should be dropped")
+	}
+	// Series 1 is unmutated surviving -> zero-valued verdict (zero copy).
+	if got.Verdicts[1].Dropped || got.Verdicts[1].Mutated || got.Verdicts[1].OutLabels != nil {
+		t.Errorf("series 1 verdict = %+v, want zero-valued unmutated verdict", got.Verdicts[1])
+	}
+	// Series 2 had pod_uid dropped.
+	wantS2 := []pipeline.LabelPair{{Name: "__name__", Value: "keep_mutated"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "keep_mutated"}}
+	if !got.Verdicts[2].Mutated || !slices.Equal(got.Verdicts[2].OutLabels, wantS2) {
+		t.Errorf("series 2 verdict = %+v, want %+v", got.Verdicts[2], wantS2)
+	}
+	// Series 3 dropped by env=debug.
+	if !got.Verdicts[3].Dropped {
+		t.Errorf("series 3 should be dropped")
+	}
+	// Series 4 renamed __name__ -> new_counter.
+	wantS4 := []pipeline.LabelPair{{Name: "__name__", Value: "new_counter"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "new_counter"}}
+	if !got.Verdicts[4].Mutated || !slices.Equal(got.Verdicts[4].OutLabels, wantS4) {
+		t.Errorf("series 4 verdict = %+v, want %+v", got.Verdicts[4], wantS4)
+	}
+	// Series 5 had __name__ cleared dynamically -> dropped.
+	if !got.Verdicts[5].Dropped {
+		t.Errorf("series 5 with cleared __name__ should be dropped")
+	}
+	// Input batch remains untouched.
+	if len(batch.Series[2].Labels) != 4 || batch.Series[4].Labels[0].Value != "old_counter" {
+		t.Fatalf("Evaluate mutated input batch labels")
+	}
+}
+
+func TestModeEnforceExpansionLimits(t *testing.T) {
+	t.Run("replace expanding label value past MaxLabelValueBytes returns ErrEnforceLimitExceeded", func(t *testing.T) {
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID: "expand1", Kind: rules.KindReplace, Enabled: true,
+					SourceLabels: []string{"seed"}, Regex: "(.+)", TargetLabel: "expanded",
+					Replacement: strPtr("$1$1$1$1$1"),
+				},
+			},
+		}
+		compiled, err := rules.Compile(rs)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
+		batch := &pipeline.Batch{
+			SessionID: "default",
+			Protocol:  pipeline.ProtocolPRW2,
+			Series: []pipeline.SeriesRecord{{
+				Labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: "m"},
+					{Name: "seed", Value: strings.Repeat("a", 1024)}, // 5*1024 > 4096
+				},
+			}},
+		}
+		if _, err := eval.Evaluate(context.Background(), pipeline.ModeEnforce, batch); !errors.Is(err, rules.ErrEnforceLimitExceeded) {
+			t.Fatalf("Evaluate error = %v, want ErrEnforceLimitExceeded", err)
+		}
+	})
+
+	t.Run("replace adding labels past MaxLabelsPerSeries returns ErrEnforceLimitExceeded", func(t *testing.T) {
+		rs := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{
+					ID: "add1", Kind: rules.KindReplace, Enabled: true,
+					SourceLabels: []string{"__name__"}, Regex: "(.+)", TargetLabel: "extra_label",
+					Replacement: strPtr("v"),
+				},
+			},
+		}
+		compiled, err := rules.Compile(rs)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
+		lbls := make([]pipeline.LabelPair, 0, config.MaxLabelsPerSeries)
+		lbls = append(lbls, pipeline.LabelPair{Name: "__name__", Value: "m"})
+		for i := 1; i < config.MaxLabelsPerSeries; i++ {
+			lbls = append(lbls, pipeline.LabelPair{Name: fmt.Sprintf("k%03d", i), Value: "v"})
+		}
+		batch := &pipeline.Batch{
+			SessionID: "default",
+			Protocol:  pipeline.ProtocolPRW2,
+			Series:    []pipeline.SeriesRecord{{Labels: lbls}},
+		}
+		if _, err := eval.Evaluate(context.Background(), pipeline.ModeEnforce, batch); !errors.Is(err, rules.ErrEnforceLimitExceeded) {
+			t.Fatalf("Evaluate error = %v, want ErrEnforceLimitExceeded", err)
+		}
+	})
+}
+
+func TestModeEnforceVerdictMemoryBudgetConcurrentStress(t *testing.T) {
+	// Issue #98: small incoming batches expanded by replace rules must stay
+	// bounded by the process-wide ForwardVerdictPool under concurrent load,
+	// fail closed cleanly with ErrVerdictPoolExhausted when exhausted, and
+	// release all reserved bytes on ReleaseVerdicts() or error.
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{
+				ID: "expand", Kind: rules.KindReplace, Enabled: true,
+				SourceLabels: []string{"seed"}, Regex: "(.+)", TargetLabel: "blob1",
+				Replacement: strPtr("$1$1$1$1"),
+			},
+			{
+				ID: "expand2", Kind: rules.KindReplace, Enabled: true,
+				SourceLabels: []string{"seed"}, Regex: "(.+)", TargetLabel: "blob2",
+				Replacement: strPtr("$1$1$1$1"),
+			},
+		},
+	}
+	compiled, err := rules.Compile(rs)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Each batch has 40 series * ~8 KiB expanded labels = ~320 KiB verdicts.
+	// Configure a 1 MiB global / 1 MiB per-session pool so at most ~3 concurrent
+	// batches can hold expanded verdicts simultaneously while 16 goroutines contend.
+	const poolLimit int64 = 1 << 20
+	pool := limit.NewBytePool(poolLimit, poolLimit)
+	eval := rules.NewEvaluatorWithPool(func() *rules.CompiledRuleSet { return compiled }, pool)
+
+	makeSmallBatch := func(sessionID string) *pipeline.Batch {
+		series := make([]pipeline.SeriesRecord, 40)
+		seed := strings.Repeat("x", 1000)
+		for i := range series {
+			series[i] = pipeline.SeriesRecord{
+				Labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: "tiny_metric"},
+					{Name: "seed", Value: seed},
+					{Name: "idx", Value: fmt.Sprintf("%d", i)},
+				},
+			}
+		}
+		return &pipeline.Batch{
+			SessionID: sessionID,
+			Protocol:  pipeline.ProtocolPRW2,
+			Series:    series,
+		}
+	}
+
+	// Barrier ensures all admitted batches hold their verdicts simultaneously
+	// before releasing, simulating Stage 4 queueing before network I/O.
+	const workers = 16
+	var (
+		wg        sync.WaitGroup
+		admitted  atomic.Int64
+		exhausted atomic.Int64
+		otherErrs atomic.Int64
+		maxUsed   atomic.Int64
+		releaseCh = make(chan struct{})
+		readyWG   sync.WaitGroup
+	)
+	readyWG.Add(workers)
+	for g := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			sessionID := fmt.Sprintf("sess-%d", id%4)
+			eb, evalErr := eval.Evaluate(context.Background(), pipeline.ModeEnforce, makeSmallBatch(sessionID))
+			used := pool.GlobalUsed()
+			for {
+				prev := maxUsed.Load()
+				if used <= prev || maxUsed.CompareAndSwap(prev, used) {
+					break
+				}
+			}
+			if evalErr != nil {
+				readyWG.Done()
+				if errors.Is(evalErr, rules.ErrVerdictPoolExhausted) && errors.Is(evalErr, limit.ErrPoolExhausted) {
+					exhausted.Add(1)
+				} else {
+					otherErrs.Add(1)
+				}
+				return
+			}
+			admitted.Add(1)
+			readyWG.Done()
+			<-releaseCh
+			eb.ReleaseVerdicts()
+		}(g)
+	}
+
+	readyWG.Wait()
+	if gotMax := maxUsed.Load(); gotMax > poolLimit {
+		t.Errorf("peak ForwardVerdictPool usage %d exceeded pool limit %d", gotMax, poolLimit)
+	}
+	close(releaseCh)
+	wg.Wait()
+
+	if otherErrs.Load() != 0 {
+		t.Fatalf("unexpected non-exhaustion errors: %d", otherErrs.Load())
+	}
+	if admitted.Load() == 0 {
+		t.Fatalf("expected at least 1 batch admitted, got 0")
+	}
+	if exhausted.Load() == 0 {
+		t.Fatalf("expected concurrent expanded batches to trip ForwardVerdictPool exhaustion, got 0 exhausted (admitted=%d)", admitted.Load())
+	}
+	if usedAfter := pool.GlobalUsed(); usedAfter != 0 {
+		t.Fatalf("ForwardVerdictPool leaked %d bytes after ReleaseVerdicts()", usedAfter)
 	}
 }

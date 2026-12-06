@@ -115,6 +115,29 @@ var _ QueryObserver = NopQueryObserver{}
 // ObserveQuery is a no-op.
 func (NopQueryObserver) ObserveQuery(string, string, time.Duration) {}
 
+// ForwardObserver records low-cardinality self-observability counters and
+// histograms for Stage 4 Remote-Write forwarding. Implementations must never
+// record target URLs, hostnames, downstream response bodies, or label values.
+type ForwardObserver interface {
+	ObserveForwardRequest(protocol, outcome string, dur time.Duration)
+	ObserveForwardSeries(unchanged, mutated, dropped int)
+	ObserveForwardBytes(protocol string, compressedBytes int)
+}
+
+// NopForwardObserver discards all forwarding self-observability observations.
+type NopForwardObserver struct{}
+
+var _ ForwardObserver = NopForwardObserver{}
+
+// ObserveForwardRequest is a no-op.
+func (NopForwardObserver) ObserveForwardRequest(string, string, time.Duration) {}
+
+// ObserveForwardSeries is a no-op.
+func (NopForwardObserver) ObserveForwardSeries(int, int, int) {}
+
+// ObserveForwardBytes is a no-op.
+func (NopForwardObserver) ObserveForwardBytes(string, int) {}
+
 // HandleHealthz returns an HTTP handler serving unconditional liveness status
 // and the stamped build version. If ver is empty, version.Version is used.
 func HandleHealthz(ver string) http.HandlerFunc {

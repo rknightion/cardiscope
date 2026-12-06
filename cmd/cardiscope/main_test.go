@@ -13,11 +13,13 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/session"
 	"github.com/rknightion/cardiscope/internal/web"
@@ -1965,5 +1968,215 @@ func TestRunNativeTLSAuthSecureCookieAndAdminMetrics(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for auth TLS server shutdown")
+	}
+}
+
+func TestMainDisklessForwardingOptInSecretZeroingAndShutdown(t *testing.T) {
+	var (
+		dsMu       sync.Mutex
+		dsReceived [][]byte
+		dsAuth     string
+	)
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		dsMu.Lock()
+		dsReceived = append(dsReceived, body)
+		dsAuth = r.Header.Get("Authorization")
+		dsMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer downstream.Close()
+
+	// Add a sensitive query string to verify startup logs strip it.
+	targetURL := downstream.URL + "/api/v1/write?token=super-secret-query-param"
+	bearerVal := "super-secret-forward-bearer"
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{
+				"-listen", "127.0.0.1:0",
+				"-history-retention", "0s",
+				"-forward-url", targetURL,
+			},
+			func(k string) string {
+				if k == "CARDISCOPE_FORWARD_BEARER_TOKEN" {
+					return bearerVal
+				}
+				return ""
+			},
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("runServer exited early: %v\nstderr:\n%s", err, stderr.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server startup")
+	}
+
+	baseURL := "http://" + addr
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Build a minimal PRW 2.0 batch with 2 series (keep_me + drop_me).
+	makeWriteBody := func() []byte {
+		syms := []string{"", "__name__", "keep_me", "drop_me", "job", "demo"}
+		var raw []byte
+		for _, s := range syms {
+			raw = protowire.AppendTag(raw, 4, protowire.BytesType)
+			raw = protowire.AppendString(raw, s)
+		}
+		appendTS := func(nameIdx uint64, val float64) {
+			var labelsPacked []byte
+			labelsPacked = protowire.AppendVarint(labelsPacked, 1)
+			labelsPacked = protowire.AppendVarint(labelsPacked, nameIdx)
+			labelsPacked = protowire.AppendVarint(labelsPacked, 4)
+			labelsPacked = protowire.AppendVarint(labelsPacked, 5)
+			var sample []byte
+			sample = protowire.AppendTag(sample, 1, protowire.Fixed64Type)
+			sample = protowire.AppendFixed64(sample, math.Float64bits(val))
+			sample = protowire.AppendTag(sample, 2, protowire.VarintType)
+			sample = protowire.AppendVarint(sample, uint64(1_700_000_000_000))
+			var ts []byte
+			ts = protowire.AppendTag(ts, 1, protowire.BytesType)
+			ts = protowire.AppendBytes(ts, labelsPacked)
+			ts = protowire.AppendTag(ts, 2, protowire.BytesType)
+			ts = protowire.AppendBytes(ts, sample)
+			raw = protowire.AppendTag(raw, 5, protowire.BytesType)
+			raw = protowire.AppendBytes(raw, ts)
+		}
+		appendTS(2, 1.0)
+		appendTS(3, 2.0)
+		return snappy.Encode(nil, raw)
+	}
+
+	postWrite := func() int {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makeWriteBody()))
+		req.Header.Set("Content-Type", pipeline.ContentTypePRW2)
+		req.Header.Set("Content-Encoding", "snappy")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/v1/write: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Default session starts with enforce_forwarding: false -> zero egress to downstream.
+	if code := postWrite(); code != http.StatusNoContent {
+		t.Fatalf("write while preview-only status = %d, want 204", code)
+	}
+	dsMu.Lock()
+	got0 := len(dsReceived)
+	dsMu.Unlock()
+	if got0 != 0 {
+		t.Fatalf("expected 0 forwarded requests while enforce_forwarding=false, got %d", got0)
+	}
+
+	// 2. Install drop rule for drop_me and enable enforce_forwarding on default session.
+	ruleJSON := `{"schema_version":1,"rules":[{"id":"r-drop","kind":"drop_metric","enabled":true,"metric":"drop_me","match_type":"exact"}]}`
+	reqRules, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, baseURL+"/api/v1/sessions/default/rules", strings.NewReader(ruleJSON))
+	reqRules.Header.Set("Content-Type", "application/json")
+	reqRules.Header.Set(session.HeaderCSRF, "1")
+	respRules, err := client.Do(reqRules)
+	if err != nil || respRules.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /rules failed: resp=%v err=%v", respRules, err)
+	}
+	respRules.Body.Close()
+
+	reqPatch, _ := http.NewRequestWithContext(context.Background(), http.MethodPatch, baseURL+"/api/v1/sessions/default", strings.NewReader(`{"enforce_forwarding":true}`))
+	reqPatch.Header.Set("Content-Type", "application/json")
+	reqPatch.Header.Set(session.HeaderCSRF, "1")
+	respPatch, err := client.Do(reqPatch)
+	if err != nil || respPatch.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH enforce_forwarding failed: resp=%v err=%v", respPatch, err)
+	}
+	respPatch.Body.Close()
+
+	// 3. Exposition paste must NEVER forward even when enforce_forwarding=true.
+	reqExp, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/ingest/exposition", strings.NewReader("expo_only_metric 1\n"))
+	reqExp.Header.Set("Content-Type", "text/plain")
+	reqExp.Header.Set(session.HeaderCSRF, "1")
+	respExp, err := client.Do(reqExp)
+	if err != nil || respExp.StatusCode != http.StatusOK {
+		t.Fatalf("POST exposition failed: resp=%v err=%v", respExp, err)
+	}
+	respExp.Body.Close()
+	dsMu.Lock()
+	gotAfterExpo := len(dsReceived)
+	dsMu.Unlock()
+	if gotAfterExpo != 0 {
+		t.Fatalf("exposition paste forwarded %d requests, want 0", gotAfterExpo)
+	}
+
+	// 4. Remote-write with enforce_forwarding=true forwards ONLY keep_me (diskless -history-retention=0s!).
+	if code := postWrite(); code != http.StatusNoContent {
+		t.Fatalf("write while enforce=true status = %d, want 204", code)
+	}
+	dsMu.Lock()
+	got1 := len(dsReceived)
+	lastBody := dsReceived[len(dsReceived)-1]
+	gotAuth := dsAuth
+	dsMu.Unlock()
+	if got1 != 1 {
+		t.Fatalf("expected 1 forwarded request, got %d", got1)
+	}
+	if gotAuth != "Bearer "+bearerVal {
+		t.Errorf("downstream Authorization = %q, want Bearer", gotAuth)
+	}
+	decWire, err := snappy.Decode(nil, lastBody)
+	if err != nil {
+		t.Fatalf("snappy.Decode forwarded payload: %v", err)
+	}
+	decRes, err := ingest.DecodePRW2WithOptions(decWire, ingest.PRW2ModeNone, ingest.DecodeOptions{RetainSamples: true})
+	if err != nil {
+		t.Fatalf("DecodePRW2 forwarded payload: %v", err)
+	}
+	if len(decRes.Batch.Series) != 1 || decRes.Batch.Series[0].Labels[0].Value != "keep_me" || len(decRes.Batch.FloatSamples) != 1 {
+		t.Fatalf("unexpected forwarded series: %+v samples=%+v", decRes.Batch.Series, decRes.Batch.FloatSamples)
+	}
+
+	// 5. /metrics exposes forwarding counters and startup logs strip query & bearer secret.
+	mResp, err := client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mBytes, _ := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	mText := string(mBytes)
+	if !strings.Contains(mText, `cardiscope_forward_requests_total{protocol="prw2",outcome="ok"} 1`) ||
+		!strings.Contains(mText, `cardiscope_forward_series_total{outcome="dropped"} 1`) ||
+		!strings.Contains(mText, `cardiscope_forward_series_total{outcome="forwarded_unchanged"} 1`) {
+		t.Errorf("/metrics missing forwarding counters:\n%s", mText)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("shutdown error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server shutdown")
+	}
+
+	logOut := stderr.String()
+	if strings.Contains(logOut, "super-secret-query-param") || strings.Contains(logOut, bearerVal) {
+		t.Fatalf("startup/runtime logs leaked secret or query param:\n%s", logOut)
+	}
+	if !strings.Contains(logOut, `"forward_enabled":true`) || !strings.Contains(logOut, `"forward_protocol":"auto"`) {
+		t.Errorf("startup logs missing sanitised forwarding metadata:\n%s", logOut)
 	}
 }

@@ -221,7 +221,26 @@ for the full parser and validation rules.
 | `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (`10 GiB`) | Global scratch disk budget in bytes (`64 MiB` to `100 GiB`), auto-clamped to `80%` free space (and `min(64 MiB, 50% free)` on Linux `tmpfs` when unset) |
 | `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | Duration to return `503` during graceful shutdown (`0s` to `60s`) |
 | `-log-level` | `CARDISCOPE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
+| `-forward-url` | `CARDISCOPE_FORWARD_URL` | empty | Startup-only downstream Remote-Write URL (empty disables forwarding; non-loopback `http://` fails closed without `-forward-allow-insecure-http`) |
+| `-forward-protocol` | `CARDISCOPE_FORWARD_PROTOCOL` | `auto` | Downstream wire protocol: `auto` (preserves PRW 2.0 / 1.0) or `prw1` (downgrades to PRW 1.0) |
+| `-forward-ca-file` | `CARDISCOPE_FORWARD_CA_FILE` | empty | Optional PEM CA certificate bundle (`<= 1 MiB`) appended to system roots for downstream TLS 1.2+ |
+| `-forward-allow-insecure-http` | `CARDISCOPE_FORWARD_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-in for non-loopback plaintext `http://` downstream forwarding |
+| `-forward-bearer-token-file` | `CARDISCOPE_FORWARD_BEARER_TOKEN_FILE` | empty | Path to file containing downstream Bearer token (conflicts with `CARDISCOPE_FORWARD_BEARER_TOKEN` and Basic Auth) |
+| none | `CARDISCOPE_FORWARD_BEARER_TOKEN` | empty | Downstream Bearer token string (conflicts with `-forward-bearer-token-file` and Basic Auth) |
+| `-forward-basic-auth-user` | `CARDISCOPE_FORWARD_BASIC_AUTH_USER` | empty | Downstream HTTP Basic Auth username (requires password file or env var; conflicts with Bearer Auth) |
+| `-forward-basic-auth-password-file` | `CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD_FILE` | empty | Path to file containing downstream HTTP Basic Auth password |
+| none | `CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD` | empty | Downstream HTTP Basic Auth password string |
 | `-version` | none | `false` | Print version information and exit |
+
+### In-flight rule enforcement and forwarding
+
+When `-forward-url` is configured at startup, every session still defaults to preview-only mode
+(`enforce_forwarding: false`) so exploratory sessions never leak unfiltered metrics downstream. An
+admin (or local loopback user) can opt an individual session into live inline rule enforcement via
+`PATCH /api/v1/sessions/{id}` (`{"enforce_forwarding": true}`) or the sidebar toggle. Surviving
+series are forwarded synchronously to the downstream target before acknowledging the upstream write,
+while `cardiscope` continues displaying pre-rule metrics in the workbench. Pasted exposition
+snapshots remain preview-only and are never forwarded.
 
 ## Security, data handling, and limits
 

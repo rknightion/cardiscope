@@ -25,7 +25,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/snappy"
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
 const (
@@ -1414,5 +1418,243 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		if strings.HasPrefix(e.Name(), "run-") {
 			t.Fatalf("expected scratch run-* directory to be wiped on SIGTERM, still found %s in %s", e.Name(), uidDir)
 		}
+	}
+}
+
+func TestAlloyForwardEnforceE2E(t *testing.T) {
+	alloyBin := requireAlloyBinary(t)
+	repoRoot := repoRootDir(t)
+	cardiscopeBin := buildCardiscopeBinary(t, repoRoot)
+
+	// Synthetic target exporter emitting one kept metric (with a label to drop)
+	// and one metric to drop completely.
+	var scrapeCount atomic.Int64
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := scrapeCount.Add(1)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "# TYPE e2e_keep_total counter\n")
+		_, _ = fmt.Fprintf(w, "e2e_keep_total{env=\"prod\",noisy_pod=\"pod-%d\"} %d\n", n%3, n)
+		_, _ = fmt.Fprintf(w, "# TYPE e2e_drop_total counter\n")
+		_, _ = fmt.Fprintf(w, "e2e_drop_total{env=\"prod\"} %d\n", n)
+	}))
+	defer targetSrv.Close()
+
+	// Mock downstream PRW 2.0 receiver with injectable transient 503 failure.
+	var (
+		dsMu            sync.Mutex
+		dsFailRemaining atomic.Int32
+		dsTotalReqs     atomic.Int32
+		dsKeptSeen      bool
+		dsDropSeen      bool
+		dsNoisyLblSeen  bool
+		dsPostFailOK    atomic.Int32
+		dsInFailPhase   atomic.Bool
+	)
+	downstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dsTotalReqs.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if dsFailRemaining.Add(-1) >= 0 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+
+		raw, err := snappy.Decode(nil, body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		dec, err := ingest.DecodePRW2WithOptions(raw, ingest.PRW2ModeNone, ingest.DecodeOptions{RetainSamples: true})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		dsMu.Lock()
+		for _, s := range dec.Batch.Series {
+			var name string
+			for _, lp := range s.Labels {
+				if lp.Name == "__name__" {
+					name = lp.Value
+				}
+				if lp.Name == "noisy_pod" {
+					dsNoisyLblSeen = true
+				}
+			}
+			if name == "e2e_keep_total" {
+				dsKeptSeen = true
+			}
+			if name == "e2e_drop_total" {
+				dsDropSeen = true
+			}
+		}
+		dsMu.Unlock()
+
+		if dsInFailPhase.Load() {
+			dsPostFailOK.Add(1)
+		}
+		w.Header().Set(pipeline.HeaderSamplesWritten, strconv.Itoa(len(dec.Batch.FloatSamples)))
+		w.Header().Set(pipeline.HeaderHistogramsWritten, strconv.Itoa(len(dec.Batch.Histograms)))
+		w.Header().Set(pipeline.HeaderExemplarsWritten, strconv.Itoa(len(dec.Batch.Exemplars)))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer downstreamSrv.Close()
+
+	cardiscopeAddr := freeLoopbackAddr(t)
+	cardiscopeURL := "http://" + cardiscopeAddr
+	cardiscopeCmd := exec.Command(cardiscopeBin,
+		"-listen", cardiscopeAddr,
+		"-history-retention", "0s",
+		"-forward-url", downstreamSrv.URL,
+	)
+	cardiscopeLogs := startManagedProcess(t, "cardiscope", cardiscopeCmd)
+	waitHTTP200(t, cardiscopeURL+"/readyz", 10*time.Second, cardiscopeLogs.String)
+
+	targetParsed, err := url.Parse(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("parse target URL: %v", err)
+	}
+	alloyDir := t.TempDir()
+	alloyCfgPath := filepath.Join(alloyDir, "config.alloy")
+	alloyCfg := fmt.Sprintf(`prometheus.scrape "target" {
+  targets = [
+    {"__address__" = %q},
+  ]
+  scrape_interval = "1s"
+  scrape_timeout  = "500ms"
+  forward_to      = [prometheus.remote_write.cardiscope.receiver]
+}
+
+prometheus.remote_write "cardiscope" {
+  endpoint {
+    url              = %q
+    protobuf_message = "io.prometheus.write.v2.Request"
+    queue_config {
+      max_backoff = "500ms"
+      min_backoff = "100ms"
+    }
+  }
+}
+`, targetParsed.Host, cardiscopeURL+"/api/v1/write")
+	if err := os.WriteFile(alloyCfgPath, []byte(alloyCfg), 0o600); err != nil {
+		t.Fatalf("write alloy config: %v", err)
+	}
+
+	alloyAddr := freeLoopbackAddr(t)
+	alloyCmd := exec.Command(alloyBin, "run",
+		"--stability.level=experimental",
+		"--server.http.listen-addr", alloyAddr,
+		"--storage.path", filepath.Join(alloyDir, "data"),
+		"--disable-reporting",
+		alloyCfgPath,
+	)
+	alloyLogs := startManagedProcess(t, "alloy", alloyCmd)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Phase A: default enforce_forwarding=false captures metrics in cardiscope with ZERO egress.
+	deadline := time.Now().Add(20 * time.Second)
+	capturedMetrics := 0
+	for time.Now().Before(deadline) {
+		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/sessions/default/summary")
+		if reqErr == nil {
+			var sum struct {
+				Ingest struct {
+					MetricCount int `json:"metric_count"`
+				} `json:"ingest"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&sum)
+			resp.Body.Close()
+			capturedMetrics = sum.Ingest.MetricCount
+			if capturedMetrics >= 2 {
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if capturedMetrics < 2 {
+		t.Fatalf("cardiscope captured %d metrics, want >= 2\ncardiscope logs:\n%s\nalloy logs:\n%s",
+			capturedMetrics, cardiscopeLogs.String(), alloyLogs.String())
+	}
+	if dsTotalReqs.Load() != 0 {
+		t.Fatalf("expected 0 downstream requests while enforce_forwarding=false, got %d", dsTotalReqs.Load())
+	}
+
+	// Phase B: install drop_metric (e2e_drop_total) + drop_label (noisy_pod) and enable enforce_forwarding.
+	rulePayload := `{"schema_version":1,"rules":[` +
+		`{"id":"r-drop","kind":"drop_metric","enabled":true,"metric":"e2e_drop_total","match_type":"exact"},` +
+		`{"id":"r-lbl","kind":"drop_label","enabled":true,"regex":"noisy_pod"}` +
+		`]}`
+	reqRules, _ := http.NewRequest(http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", strings.NewReader(rulePayload))
+	reqRules.Header.Set("Content-Type", "application/json")
+	reqRules.Header.Set("X-Cardiscope-CSRF", "1")
+	respRules, err := client.Do(reqRules)
+	if err != nil || respRules.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /rules failed: resp=%v err=%v", respRules, err)
+	}
+	respRules.Body.Close()
+
+	reqPatch, _ := http.NewRequest(http.MethodPatch, cardiscopeURL+"/api/v1/sessions/default", strings.NewReader(`{"enforce_forwarding":true}`))
+	reqPatch.Header.Set("Content-Type", "application/json")
+	reqPatch.Header.Set("X-Cardiscope-CSRF", "1")
+	respPatch, err := client.Do(reqPatch)
+	if err != nil || respPatch.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH enforce_forwarding failed: resp=%v err=%v", respPatch, err)
+	}
+	respPatch.Body.Close()
+
+	// Wait until downstream receives filtered e2e_keep_total without e2e_drop_total or noisy_pod.
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		dsMu.Lock()
+		seen := dsKeptSeen
+		dsMu.Unlock()
+		if seen {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	dsMu.Lock()
+	kept, dropped, noisy := dsKeptSeen, dsDropSeen, dsNoisyLblSeen
+	dsMu.Unlock()
+	if !kept {
+		t.Fatalf("downstream never received e2e_keep_total\ncardiscope logs:\n%s\nalloy logs:\n%s", cardiscopeLogs.String(), alloyLogs.String())
+	}
+	if dropped {
+		t.Fatal("downstream received e2e_drop_total which should have been dropped in flight")
+	}
+	if noisy {
+		t.Fatal("downstream received noisy_pod label which should have been stripped in flight")
+	}
+
+	// Phase C: inject transient 503 downstream failure and verify Alloy WAL retries & recovery.
+	dsFailRemaining.Store(2)
+	dsInFailPhase.Store(true)
+	deadline = time.Now().Add(20 * time.Second)
+	var rejectedBatches uint64
+	for time.Now().Before(deadline) {
+		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/sessions/default/summary")
+		if reqErr == nil {
+			var sum struct {
+				Ingest struct {
+					DownstreamRejectedBatches uint64 `json:"downstream_rejected_batches"`
+				} `json:"ingest"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&sum)
+			resp.Body.Close()
+			rejectedBatches = sum.Ingest.DownstreamRejectedBatches
+		}
+		if rejectedBatches >= 1 && dsPostFailOK.Load() >= 1 {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if rejectedBatches < 1 || dsPostFailOK.Load() < 1 {
+		t.Fatalf("transient 503 recovery failed: rejectedBatches=%d postFailOK=%d\ncardiscope logs:\n%s",
+			rejectedBatches, dsPostFailOK.Load(), cardiscopeLogs.String())
 	}
 }

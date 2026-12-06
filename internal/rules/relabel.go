@@ -149,6 +149,7 @@ type evalOutcome struct {
 	lastMutatingStep   uint32 // 0 = none, otherwise stepIdx+1
 	mutatedSteps       [stepBitsetWords]uint64
 	clearedMetricName  bool
+	limitExceeded      bool
 }
 
 // idMatchCache caches boolean regex match outcomes keyed by monotonic uint32
@@ -236,6 +237,8 @@ type evalWorkspace struct {
 	joinBytes     []byte
 	expandBuf     []byte
 	trackOrigBits bool
+	enforceLimits bool
+	limitExceeded bool
 }
 
 func (ws *evalWorkspace) load(in []pipeline.LabelPair, labelIDs []uint32) {
@@ -354,6 +357,7 @@ func (ws *evalWorkspace) eval(
 		}
 	}
 
+	ws.limitExceeded = false
 	ws.load(in, labelIDs)
 
 	var (
@@ -577,7 +581,17 @@ func (ws *evalWorkspace) eval(
 					out = ws.evalReplace(step, valStr, useStr)
 				}
 				if !out.apply {
+					if ws.limitExceeded {
+						return evalOutcome{limitExceeded: true}
+					}
 					continue
+				}
+			}
+
+			if ws.enforceLimits {
+				if len(out.target) > config.MaxLabelNameBytes || len(out.replacement) > config.MaxLabelValueBytes {
+					ws.limitExceeded = true
+					return evalOutcome{limitExceeded: true}
 				}
 			}
 
@@ -605,6 +619,8 @@ func (ws *evalWorkspace) eval(
 					lastClearedNameRuleID = ""
 					lastClearedNameStep = 0
 				}
+			} else if ws.limitExceeded {
+				return evalOutcome{limitExceeded: true}
 			}
 		}
 	}
@@ -684,6 +700,10 @@ func (ws *evalWorkspace) evalReplace(step *CompiledStep, valStr string, useStr b
 		target = step.staticTargetVal
 	} else {
 		ws.expandBuf = expandStepTemplate(step.Regex, ws.expandBuf[:0], step.TargetLabel, step.targetBytes, valStr, ws.joinBytes, useStr, indexes)
+		if ws.enforceLimits && len(ws.expandBuf) > config.MaxLabelNameBytes {
+			ws.limitExceeded = true
+			return replaceMemoOutcome{}
+		}
 		// Match upstream model.UTF8Validation.IsValidLabelName(target).
 		if len(ws.expandBuf) == 0 || !utf8.Valid(ws.expandBuf) {
 			return replaceMemoOutcome{}
@@ -696,6 +716,10 @@ func (ws *evalWorkspace) evalReplace(step *CompiledStep, valStr string, useStr b
 		repl = step.staticReplacementVal
 	} else {
 		ws.expandBuf = expandStepTemplate(step.Regex, ws.expandBuf[:0], step.Replacement, step.replacementBytes, valStr, ws.joinBytes, useStr, indexes)
+		if ws.enforceLimits && len(ws.expandBuf) > config.MaxLabelValueBytes {
+			ws.limitExceeded = true
+			return replaceMemoOutcome{}
+		}
 		if len(ws.expandBuf) > 0 {
 			repl = string(ws.expandBuf)
 		}
@@ -810,6 +834,11 @@ func (ws *evalWorkspace) setLabel(name, value string, orig []pipeline.LabelPair,
 				break
 			}
 		}
+	}
+
+	if ws.enforceLimits && len(ws.work) >= config.MaxLabelsPerSeries {
+		ws.limitExceeded = true
+		return false
 	}
 
 	ws.work = append(ws.work, workLabel{})
