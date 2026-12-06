@@ -50,8 +50,24 @@ jobs:
         with:
           just-version: '1.59.0'
 
+      - name: Cache pinned tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('justfile') }}
+
       - name: Install pinned tools
         run: just setup </dev/null
+
+      - name: Verify pinned emitter validators
+        run: |
+          set -euo pipefail
+          .tools/otelcol-contrib --version
+          .tools/terraform version
+          tf_am_ver="$(just --evaluate tf_am_provider_version)"
+          provider_bin=".tools/tf-mirror/registry.terraform.io/grafana/grafana-adaptive-metrics/${tf_am_ver}/linux_amd64/terraform-provider-grafana-adaptive-metrics_v${tf_am_ver}"
+          test -x "${provider_bin}"
+          ls -l "${provider_bin}"
 
       - name: Install pinned Grafana Alloy
         run: |
@@ -75,6 +91,9 @@ jobs:
         env:
           FORBIDDEN_WORDS_PATTERN: ${{ secrets.FORBIDDEN_WORDS_PATTERN }}
           CARDISCOPE_REQUIRE_ALLOY: "1"
+          CARDISCOPE_REQUIRE_OTELCOL: "1"
+          CARDISCOPE_REQUIRE_TERRAFORM: "1"
+          CARDISCOPE_TF_MIRROR_DIR: "${{ github.workspace }}/.tools/tf-mirror"
         run: just check </dev/null
 
       - name: Run differential tests

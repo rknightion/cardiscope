@@ -21,13 +21,23 @@ golangci_lint_version := "v2.15.0"
 # renovate: datasource=go depName=golang.org/x/vuln
 govulncheck_version := "v1.10.0"
 
+# Checksum-pinned emitter validators: omit `# renovate:` so version and SHA-256
+# pins are always updated together.
+otelcol_contrib_version := "0.166.0"
+terraform_version := "1.17.3"
+tf_am_provider_version := "0.4.0"
+
 # Show the task surface
 default:
     @just --list
 
-# Install pinned gate tools into .tools/ and download Go modules
-setup: _tools
+# Install pinned gate tools and emitter validators into .tools/ and download Go modules
+setup: _tools _emit_tools
     go mod download
+
+# Install pinned emitter validator CLIs and provider mirror into .tools/
+[group('dev')]
+setup-validators: _emit_tools
 
 # Format Go sources and this justfile in place
 [group('dev')]
@@ -212,3 +222,109 @@ _tools:
     @mkdir -p '{{ tools }}'
     @{ test -x '{{ tools }}/golangci-lint' && '{{ tools }}/golangci-lint' version >/dev/null 2>&1; } || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/{{ golangci_lint_version }}/install.sh | sh -s -- -b '{{ tools }}' {{ golangci_lint_version }}
     @{ test -x '{{ tools }}/govulncheck' && '{{ tools }}/govulncheck' -version >/dev/null 2>&1; } || GOBIN='{{ tools }}' go install golang.org/x/vuln/cmd/govulncheck@{{ govulncheck_version }}
+
+[private]
+_emit_tools:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tools_dir='{{ tools }}'
+    otel_ver='{{ otelcol_contrib_version }}'
+    tf_ver='{{ terraform_version }}'
+    tf_am_ver='{{ tf_am_provider_version }}'
+
+    os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64 | amd64) arch="amd64" ;;
+        aarch64 | arm64) arch="arm64" ;;
+    esac
+
+    case "${os}_${arch}" in
+        linux_amd64)
+            otel_sha="928cb39c115d428c53211818b7e33cd8b26810b8896dc74e0bd13b8d1457c391"
+            tf_sha="c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510"
+            tf_am_sha="9d70d826e6c851965a808c27b78ccc176a908a70d959f2417b6c3ec3c0e71bc8"
+            ;;
+        linux_arm64)
+            otel_sha="595e0f99e24d6e161f6fb4a0deea28ac18c4b93c5a4ee482fd3c0f85cbf15582"
+            tf_sha="f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db"
+            tf_am_sha="0321daf23aebd5ee42677a19b11bbd18737299bdcaddf7a462424187c0d24789"
+            ;;
+        darwin_amd64)
+            otel_sha="7cfc362e71824d6103b8a2486b04223e50268083f6519568eb399bfc2c4358cd"
+            tf_sha="f5dc415ff9368b0856f3c97c90191bf4715f9f9cfcbd6e9c9926515cd1f9f2c4"
+            tf_am_sha="92ae740ec3eebfe3507f71bc2d25877eaea86d39b4b384a79d168109e8cfd760"
+            ;;
+        darwin_arm64)
+            otel_sha="b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad"
+            tf_sha="1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b63a19d1f22d184"
+            tf_am_sha="5fb9faf4772ef77118cd87fe98dd069164f594bd39707389e096d35a735e5626"
+            ;;
+        *)
+            echo "setup-validators: skipping on unsupported platform ${os}/${arch} (supported: linux/darwin amd64/arm64)"
+            exit 0
+            ;;
+    esac
+
+    verify_sha256() {
+        local expected="$1" file="$2"
+        if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$expected" "$file" | sha256sum -c - >/dev/null
+        elif command -v shasum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c - >/dev/null
+        else
+            echo "setup-validators: neither sha256sum nor shasum found" >&2
+            exit 1
+        fi
+    }
+
+    mkdir -p "$tools_dir"
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf -- "$tmpdir"' EXIT
+
+    otel_bin="${tools_dir}/otelcol-contrib"
+    otel_stamp="${tools_dir}/.otelcol-contrib-version"
+    otel_want="${otel_ver}-${os}_${arch}"
+    if [ ! -x "$otel_bin" ] || [ "$(cat "$otel_stamp" 2>/dev/null || true)" != "$otel_want" ]; then
+        otel_tgz="${tmpdir}/otelcol-contrib.tar.gz"
+        curl -fsSL -o "$otel_tgz" \
+            "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${otel_ver}/otelcol-contrib_${otel_ver}_${os}_${arch}.tar.gz"
+        verify_sha256 "$otel_sha" "$otel_tgz"
+        mkdir -p "${tmpdir}/otel"
+        tar -xzf "$otel_tgz" -C "${tmpdir}/otel" otelcol-contrib
+        mv "${tmpdir}/otel/otelcol-contrib" "$otel_bin"
+        chmod +x "$otel_bin"
+        printf '%s\n' "$otel_want" > "$otel_stamp"
+    fi
+
+    tf_bin="${tools_dir}/terraform"
+    tf_stamp="${tools_dir}/.terraform-version"
+    tf_want="${tf_ver}-${os}_${arch}"
+    if [ ! -x "$tf_bin" ] || [ "$(cat "$tf_stamp" 2>/dev/null || true)" != "$tf_want" ]; then
+        tf_zip="${tmpdir}/terraform.zip"
+        curl -fsSL -o "$tf_zip" \
+            "https://releases.hashicorp.com/terraform/${tf_ver}/terraform_${tf_ver}_${os}_${arch}.zip"
+        verify_sha256 "$tf_sha" "$tf_zip"
+        mkdir -p "${tmpdir}/tf"
+        unzip -q -o "$tf_zip" terraform -d "${tmpdir}/tf"
+        mv "${tmpdir}/tf/terraform" "$tf_bin"
+        chmod +x "$tf_bin"
+        printf '%s\n' "$tf_want" > "$tf_stamp"
+    fi
+
+    tf_am_root="${tools_dir}/tf-mirror/registry.terraform.io/grafana/grafana-adaptive-metrics"
+    tf_am_dir="${tf_am_root}/${tf_am_ver}/${os}_${arch}"
+    tf_am_bin="${tf_am_dir}/terraform-provider-grafana-adaptive-metrics_v${tf_am_ver}"
+    tf_am_stamp="${tools_dir}/.tf-am-provider-version"
+    tf_am_want="${tf_am_ver}-${os}_${arch}"
+    if [ ! -x "$tf_am_bin" ] || [ "$(cat "$tf_am_stamp" 2>/dev/null || true)" != "$tf_am_want" ]; then
+        tf_am_zip="${tmpdir}/tf-am-provider.zip"
+        curl -fsSL -o "$tf_am_zip" \
+            "https://github.com/grafana/terraform-provider-grafana-adaptive-metrics/releases/download/v${tf_am_ver}/terraform-provider-grafana-adaptive-metrics_${tf_am_ver}_${os}_${arch}.zip"
+        verify_sha256 "$tf_am_sha" "$tf_am_zip"
+        rm -rf -- "$tf_am_root"
+        mkdir -p "$tf_am_dir"
+        unzip -q -o "$tf_am_zip" -d "$tf_am_dir"
+        chmod +x "$tf_am_bin"
+        printf '%s\n' "$tf_am_want" > "$tf_am_stamp"
+    fi
