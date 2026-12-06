@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +186,7 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 			MaxHeapInuseBytes:      210 * mib,
 			Ingest2xxTotal:         500,
 			Proxy2xxTotal:          400,
+			Loader2xxTotal:         200,
 			PredictCountClient110k: 20,
 			PredictP95Client110k:   95 * time.Millisecond,
 			PredictCountMetrics:    20,
@@ -221,6 +224,9 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"proxy 4xx rejection", func(m *soakMeasurements) { m.Proxy4xxTotal = 1 }},
 		{"proxy 5xx", func(m *soakMeasurements) { m.Proxy5xxTotal = 1 }},
 		{"proxy transport error", func(m *soakMeasurements) { m.ProxyErrorsTotal = 1 }},
+		{"edge loader 0 accepted writes", func(m *soakMeasurements) { m.Loader2xxTotal = 0 }},
+		{"edge loader 4xx rejection", func(m *soakMeasurements) { m.Loader4xxTotal = 1 }},
+		{"edge loader transport error", func(m *soakMeasurements) { m.LoaderErrsTotal = 1 }},
 		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client110k = 250 * time.Millisecond }},
 		{"query p95 >= 500ms", func(m *soakMeasurements) { m.QueryP95Metrics = 500 * time.Millisecond }},
 		{"query client error (422)", func(m *soakMeasurements) { m.QueryClientErrors = 1 }},
@@ -517,5 +523,87 @@ func TestTrackedQueryBatchObservesInFlightBeforeTrigger(t *testing.T) {
 	sum := batch.waitDone(triggerAt)
 	if sum.total != 4 || sum.cancelled != 4 || sum.unexpected != 0 {
 		t.Fatalf("unexpected batch summary: %+v", sum)
+	}
+}
+
+func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
+	t.Parallel()
+
+	// 1. Mid-flight context cancellation during shutdown must not count as a writeError.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer func() {
+		close(release)
+		blockSrv.CloseClientConnections()
+		blockSrv.Close()
+	}()
+
+	plan := buildSessionPlan("110", "tok", 200)
+	stats := &loaderStats{}
+	loader := newEdgeLoader(newAPIClient(blockSrv.URL, ""), plan, 15*time.Second, stats)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		loader.sendBatched(ctx, []prw2Series{{
+			Type:    metricTypeCounter,
+			Labels:  []labelPair{{Name: "__name__", Value: "soak_cancel_test_total"}},
+			Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		}})
+	}()
+	<-started
+	cancel()
+	<-done
+	if got := stats.writeErrors.Load(); got != 0 {
+		t.Fatalf("context cancellation incremented writeErrors to %d, want 0", got)
+	}
+
+	// 2. Real transport error while context is live must increment writeErrors.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	errStats := &loaderStats{}
+	errLoader := newEdgeLoader(newAPIClient(closedURL, ""), plan, 15*time.Second, errStats)
+	errLoader.sendBatched(context.Background(), []prw2Series{{
+		Type:    metricTypeCounter,
+		Labels:  []labelPair{{Name: "__name__", Value: "soak_err_test_total"}},
+		Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+	}})
+	if got := errStats.writeErrors.Load(); got == 0 {
+		t.Fatal("real transport error with live context must increment writeErrors")
+	}
+}
+
+func TestResolveSynthkitReturnsAbsolutePathForRelativeBinary(t *testing.T) {
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "fake-synthkit")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+	t.Chdir(binDir)
+
+	res, err := resolveSynthkit(context.Background(), "./fake-synthkit", "", "", t.TempDir())
+	if err != nil {
+		t.Fatalf("resolveSynthkit: %v", err)
+	}
+	if !filepath.IsAbs(res.binPath) {
+		t.Fatalf("resolveSynthkit returned relative path %q, want absolute path", res.binPath)
+	}
+	// Verify execution succeeds from a different working directory (mirroring cmd.Dir = instDir).
+	cmd := exec.Command(res.binPath)
+	cmd.Dir = t.TempDir()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("exec %q from different cmd.Dir failed: %v: %s", res.binPath, err, string(out))
 	}
 }

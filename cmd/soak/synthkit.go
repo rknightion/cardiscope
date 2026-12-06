@@ -118,16 +118,23 @@ type synthkitResolver struct {
 func resolveSynthkit(ctx context.Context, binOpt, dirOpt, imageOpt, scratchDir string) (synthkitResolver, error) {
 	binPath := firstNonEmpty(binOpt, os.Getenv("SYNTHKIT_BIN"))
 	if binPath != "" {
+		absPath, err := filepath.Abs(binPath)
+		if err != nil {
+			return synthkitResolver{}, fmt.Errorf("resolve SYNTHKIT_BIN %q: %w", binPath, err)
+		}
 		// #nosec G703 -- explicit operator-configured SYNTHKIT_BIN path
-		if _, err := os.Stat(binPath); err != nil {
+		if _, err := os.Stat(absPath); err != nil {
 			return synthkitResolver{}, fmt.Errorf("SYNTHKIT_BIN %q not accessible: %w", binPath, err)
 		}
-		return synthkitResolver{binPath: binPath}, nil
+		return synthkitResolver{binPath: absPath}, nil
 	}
 
 	dirPath := firstNonEmpty(dirOpt, os.Getenv("SYNTHKIT_DIR"))
 	if dirPath != "" {
-		outBin := filepath.Join(scratchDir, "synthkit")
+		outBin, err := filepath.Abs(filepath.Join(scratchDir, "synthkit"))
+		if err != nil {
+			return synthkitResolver{}, fmt.Errorf("resolve built synthkit path: %w", err)
+		}
 		// #nosec G204 -- explicit operator-configured SYNTHKIT_DIR build
 		cmd := exec.CommandContext(ctx, "go", "build", "-o", outBin, "./cmd/synthkit")
 		cmd.Dir = dirPath
@@ -139,7 +146,11 @@ func resolveSynthkit(ctx context.Context, binOpt, dirOpt, imageOpt, scratchDir s
 	}
 
 	if found, err := exec.LookPath("synthkit"); err == nil {
-		return synthkitResolver{binPath: found}, nil
+		absPath, absErr := filepath.Abs(found)
+		if absErr != nil {
+			return synthkitResolver{}, fmt.Errorf("resolve PATH synthkit %q: %w", found, absErr)
+		}
+		return synthkitResolver{binPath: absPath}, nil
 	}
 
 	img := firstNonEmpty(imageOpt, os.Getenv("SYNTHKIT_IMAGE"), defaultSynthkitImage)

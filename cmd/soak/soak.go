@@ -110,8 +110,10 @@ type soakMeasurements struct {
 	Proxy4xxTotal            uint64
 	Proxy5xxTotal            uint64
 	ProxyErrorsTotal         uint64
+	Loader2xxTotal           uint64
 	Loader4xxTotal           uint64
 	Loader5xxTotal           uint64
+	LoaderErrsTotal          uint64
 	PredictP95Metrics        time.Duration
 	PredictCountMetrics      uint64
 	PredictP95Client110k     time.Duration
@@ -170,8 +172,13 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 
 	add("Zero synthkit proxy non-2xx rejections",
 		m.Proxy4xxTotal == 0 && m.Proxy5xxTotal == 0 && m.ProxyErrorsTotal == 0,
-		fmt.Sprintf("proxy_2xx=%d proxy_4xx=%d proxy_5xx=%d proxy_errs=%d loader_4xx=%d",
-			m.Proxy2xxTotal, m.Proxy4xxTotal, m.Proxy5xxTotal, m.ProxyErrorsTotal, m.Loader4xxTotal))
+		fmt.Sprintf("proxy_2xx=%d proxy_4xx=%d proxy_5xx=%d proxy_errs=%d",
+			m.Proxy2xxTotal, m.Proxy4xxTotal, m.Proxy5xxTotal, m.ProxyErrorsTotal))
+
+	add("Sustained edge-loader ingestion with zero rejections or transport errors",
+		m.Loader2xxTotal > 0 && m.Loader4xxTotal == 0 && m.Loader5xxTotal == 0 && m.LoaderErrsTotal == 0,
+		fmt.Sprintf("loader_2xx=%d loader_4xx=%d loader_5xx=%d loader_errs=%d",
+			m.Loader2xxTotal, m.Loader4xxTotal, m.Loader5xxTotal, m.LoaderErrsTotal))
 
 	predictOK := m.PredictCountClient110k > 0 && m.PredictP95Client110k < maxPredictP95
 	if m.PredictCountMetrics > 0 && m.PredictP95Metrics >= maxPredictP95 {
@@ -626,8 +633,10 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	meas.Proxy4xxTotal = proxy.prom4xx.Load()
 	meas.Proxy5xxTotal = proxy.prom5xx.Load()
 	meas.ProxyErrorsTotal = proxy.promErrors.Load()
+	meas.Loader2xxTotal = lStats.writes2xx.Load()
 	meas.Loader4xxTotal = lStats.writes4xx.Load()
 	meas.Loader5xxTotal = lStats.writes5xx.Load()
+	meas.LoaderErrsTotal = lStats.writeErrors.Load()
 	meas.QueryClientErrors = queryErrors
 	meas.QueryStatusCounts = queryStatusCounts
 	meas.PredictCountClient110k = len(predictDurs110k)
@@ -648,7 +657,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		fmt.Printf("    proxy non-2xx sample #%d: %s\n", i+1, sample)
 	}
 	fmt.Printf("  edge loader writes:    2xx=%d 4xx=%d 5xx=%d errs=%d\n",
-		lStats.writes2xx.Load(), meas.Loader4xxTotal, meas.Loader5xxTotal, lStats.writeErrors.Load())
+		meas.Loader2xxTotal, meas.Loader4xxTotal, meas.Loader5xxTotal, meas.LoaderErrsTotal)
 	fmt.Printf("  edge shapes sent:      exp_hist=%d custom_-53=%d exemplars=%d stale_nan=%d ooo=%d schema_flip_ticks=%d\n",
 		lStats.expHistSent.Load(), lStats.customHistSent.Load(), lStats.exemplarsSent.Load(),
 		lStats.staleNaNSent.Load(), lStats.oooSamplesSent.Load(), lStats.schemaFlipTicks.Load())

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -456,13 +457,18 @@ func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2Series) {
 				}
 				if l.stats != nil {
 					if err != nil {
-						l.stats.writeErrors.Add(1)
+						// Ignore intentional shutdown cancellation; count genuine transport failures.
+						if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+							l.stats.writeErrors.Add(1)
+						}
 					} else if status >= 200 && status < 300 {
 						l.stats.writes2xx.Add(1)
 					} else if status >= 400 && status < 500 {
 						l.stats.writes4xx.Add(1)
 					} else if status >= 500 {
 						l.stats.writes5xx.Add(1)
+					} else {
+						l.stats.writeErrors.Add(1)
 					}
 				}
 			}
