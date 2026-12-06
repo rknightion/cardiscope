@@ -26,6 +26,15 @@ type faninConfig struct {
 // runSupplementalFanin executes Supplemental Check #1 from Testing Strategy #7:
 // Pre-populated 96-block fan-in run (100k series) exercising PromQL rate, ratio,
 // and non-__name__ queries over 96 sealed .csg blocks in the 512m / 2-CPU container.
+//
+// Note on L0 vs 24h L1 layout: against an unmodified cardiscope container over HTTP,
+// true 24h-span L1 blocks cannot be synthesised inside a 10-minute black-box run
+// because (a) internal/history/coalesce.go keys 15m L1 epochs strictly on wall-clock
+// time.Now(), (b) ingest caps backdating to HistoryMaxOOOWindow (30m), and (c) startup
+// wipes -data-dir unconditionally. Pre-populating 96 L0 .csg segments inside the 30m
+// OOO window exercises the identical .csg v1 binary format, 8-FD segmentReader LRU,
+// TOC, Tier-1 postings, sub-indexes, and chunk decoders across 96 files; the report
+// prints segments, coalesced_l1, and actual timestamp span explicitly.
 func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	if err := ensureDockerImage(ctx, cfg.Image); err != nil {
 		return err
@@ -92,8 +101,10 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	// (64 MiB uncompressed), triggering deterministic spool_size rotation into a
 	// fresh sealed .csg segment on every scrape.
 	// Timestamps advance 15s per block inside [now - 26m, now] (within 30m OOO window).
-	fmt.Printf("Pre-populating %d sealed .csg blocks (%d series) in %s...\n", cfg.TargetBlocks, cfg.Series, cname)
+	fmt.Printf("Pre-populating %d sealed .csg blocks (%d series, L0 container proxy inside 30m OOO window) in %s...\n",
+		cfg.TargetBlocks, cfg.Series, cname)
 	baseTS := time.Now().Add(-26 * time.Minute).UnixMilli()
+	lastTS := baseTS
 	var write5xx atomic.Uint64
 
 	seriesTemplates := buildFaninSeriesTemplates(cfg.Series)
@@ -105,6 +116,9 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		tsMs := baseTS + int64(block)*15_000
 		if tsMs > time.Now().UnixMilli() {
 			tsMs = time.Now().UnixMilli()
+		}
+		if tsMs > lastTS {
+			lastTS = tsMs
 		}
 		pushFaninScrape(ctx, client, "fanin", created.IngestToken, seriesTemplates, block, tsMs, &write5xx)
 
@@ -138,8 +152,9 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Pre-population complete: segments=%d captured=%d disk=%.1f MiB\n",
-		preSum.History.SegmentCount, preSum.Ingest.CapturedSeries, float64(preSum.History.DiskUsedBytes)/mib)
+	actualSpan := time.Duration(lastTS-baseTS) * time.Millisecond
+	fmt.Printf("Pre-population complete: segments=%d span=%s captured=%d disk=%.1f MiB\n",
+		preSum.History.SegmentCount, actualSpan.Round(time.Second), preSum.Ingest.CapturedSeries, float64(preSum.History.DiskUsedBytes)/mib)
 
 	// Run PromQL fan-in query workload over the full populated range for cfg.Duration.
 	qCtx, qCancel := context.WithTimeout(ctx, cfg.Duration)
@@ -266,9 +281,11 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 
 	checks := []criterionResult{
 		{
-			Name:   fmt.Sprintf("Sealed segments >= %d", cfg.TargetBlocks),
+			Name:   fmt.Sprintf("Sealed .csg segments >= %d (L0 black-box proxy; 24h L1 requires wall-clock epochs)", cfg.TargetBlocks),
 			Passed: preSum.History.SegmentCount >= cfg.TargetBlocks,
-			Detail: fmt.Sprintf("segments=%d captured=%d", preSum.History.SegmentCount, preSum.Ingest.CapturedSeries),
+			Detail: fmt.Sprintf("segments=%d coalesced_l1=%d span=%s captured=%d",
+				preSum.History.SegmentCount, finalSnap.SegmentsSealed["coalesce"],
+				actualSpan.Round(time.Second), preSum.Ingest.CapturedSeries),
 		},
 		{
 			Name:   "Zero OOMKills",

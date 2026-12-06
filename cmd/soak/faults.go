@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -670,22 +671,35 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		return err
 	}
 
-	// Populate ~10k series across multiple timestamps so range queries have real work.
+	// Populate 30k series across 6 rounds (1m apart inside [now-15m, now]):
+	// 2,000 target series in soak_shutdown_requests_total plus 28,000 sibling
+	// series in soak_shutdown_noise_total so ActiveSpool scans take ~150-350ms
+	// per query (providing observable in-flight work during purge and SIGTERM)
+	// while retaining < 1 MiB per query (never tripping 422 QueryMemPool).
 	baseTS := time.Now().Add(-15 * time.Minute).UnixMilli()
-	templates := make([]prw2Series, 10_000)
+	const (
+		targetSeriesCount = 2_000
+		totalSeriesCount  = 30_000
+	)
+	templates := make([]prw2Series, totalSeriesCount)
 	for i := range templates {
+		metricName := "soak_shutdown_noise_total"
+		if i < targetSeriesCount {
+			metricName = "soak_shutdown_requests_total"
+		}
 		templates[i] = prw2Series{
 			Type: metricTypeCounter,
 			Labels: []labelPair{
-				{Name: "__name__", Value: "soak_shutdown_requests_total"},
+				{Name: "__name__", Value: metricName},
 				{Name: "job", Value: "fault-shutdown"},
 				{Name: "service", Value: "svc-" + strconv.Itoa(i%10)},
 				{Name: "pod", Value: fmt.Sprintf("sd-pod-%05d", i)},
 			},
 		}
 	}
-	populate := func() {
-		for round := range 4 {
+	populate := func() int {
+		non2xx := 0
+		for round := range 6 {
 			tsMs := baseTS + int64(round)*60_000
 			for start := 0; start < len(templates); start += 1000 {
 				end := min(len(templates), start+1000)
@@ -695,75 +709,77 @@ func runFaultShutdown(ctx context.Context, image string) error {
 					s.Samples = []floatSample{{Value: float64(round+1) * 10, TimestampMs: tsMs}}
 					batch[j-start] = s
 				}
-				_, _ = client.writePRW2(ctx, "shutdown-test", created.IngestToken, encodePRW2Snappy(batch))
-			}
-		}
-	}
-	populate()
-
-	heavyQuery := `sum by (service) (rate(soak_shutdown_requests_total[5m]))`
-	qStart := time.UnixMilli(baseTS)
-	qEnd := time.Now()
-
-	// Phase 1: Concurrent 15s range queries during POST .../purge.
-	var purgeWG sync.WaitGroup
-	var purgeQueryDone atomic.Int32
-	for range 4 {
-		purgeWG.Add(1)
-		go func() {
-			defer purgeWG.Done()
-			_, _ = client.queryRange(ctx, "shutdown-test", heavyQuery, qStart, qEnd, "5s", "before", "15s")
-			purgeQueryDone.Add(1)
-		}()
-	}
-	time.Sleep(50 * time.Millisecond)
-	purgeErr := client.purgeSession(ctx, "shutdown-test")
-	purgeWG.Wait()
-
-	// Re-populate data so sessions/ is non-empty before graceful SIGTERM.
-	populate()
-	entriesBeforeTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "sessions"))
-
-	// Phase 2: Launch 4 concurrent 15s range queries and immediately send graceful SIGTERM.
-	var termWG sync.WaitGroup
-	var maxQueryDurAfterTerm atomic.Int64
-	for range 4 {
-		termWG.Add(1)
-		go func() {
-			defer termWG.Done()
-			t0 := time.Now()
-			_, _ = client.queryRange(ctx, "shutdown-test", heavyQuery, qStart, qEnd, "5s", "before", "15s")
-			elapsedNs := time.Since(t0).Nanoseconds()
-			for {
-				cur := maxQueryDurAfterTerm.Load()
-				if elapsedNs <= cur || maxQueryDurAfterTerm.CompareAndSwap(cur, elapsedNs) {
-					break
+				status, werr := client.writePRW2(ctx, "shutdown-test", created.IngestToken, encodePRW2Snappy(batch))
+				if werr != nil || status < 200 || status >= 300 {
+					non2xx++
 				}
 			}
-		}()
+		}
+		return non2xx
 	}
-	time.Sleep(50 * time.Millisecond)
+	popErrs1 := populate()
+
+	// Use a fixed 15m range with 10s step (90 steps <= cardiscope's 120-step cap).
+	heavyQuery := `sum by (service) (rate(soak_shutdown_requests_total[5m]))`
+	qStart := time.UnixMilli(baseTS)
+	qEnd := time.UnixMilli(baseTS + 15*60_000)
+
+	// Baseline: prove the query succeeds with HTTP 200 and non-empty results before testing cancellation.
+	baselineRes, baselineErr := client.queryRange(ctx, "shutdown-test", heavyQuery, qStart, qEnd, "10s", "before", "15s")
+	baselineOK := popErrs1 == 0 && baselineErr == nil &&
+		baselineRes.StatusCode == http.StatusOK &&
+		baselineRes.StatusField == "success" &&
+		baselineRes.ResultCount > 0
+
+	// Phase 1: Concurrent 15s range queries genuinely in flight during POST .../purge.
+	// A query that acquires its snapshot right after purge completes legally sees
+	// an empty 200 response (status="success", result=[]), whereas 4xx/500/504 are errors.
+	purgeBatch := startTrackedQueries(ctx, client, "shutdown-test", heavyQuery, qStart, qEnd, "10s", 4, true)
+	purgeInFlight := purgeBatch.waitInFlight(2, 2*time.Second)
+	purgeErr := client.purgeSession(ctx, "shutdown-test")
+	purgeRes := purgeBatch.waitDone(time.Time{})
+
+	// Re-populate data so sessions/ is non-empty and ActiveSpool has real work before graceful SIGTERM.
+	popErrs2 := populate()
+	entriesBeforeTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "sessions"))
+
+	// Phase 2: Launch 4 concurrent 15s range queries, wait until requests are written
+	// on the wire and in flight, then send graceful SIGTERM immediately.
+	termBatch := startTrackedQueries(ctx, client, "shutdown-test", heavyQuery, qStart, qEnd, "10s", 4, false)
+	termInFlight := termBatch.waitInFlight(2, 2*time.Second)
 	termStart := time.Now()
 	killErr := rc.kill(ctx, "TERM")
 	exitCode, waitErr := rc.waitExit(ctx)
 	shutdownDur := time.Since(termStart)
-	termWG.Wait()
-	maxQDur := time.Duration(maxQueryDurAfterTerm.Load())
+	termRes := termBatch.waitDone(termStart)
 
 	entriesAfterTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "sessions"))
 
 	const maxShutdownBudget = 5500 * time.Millisecond // 5s ShutdownTimeout + small docker wait overhead
 	checks := []criterionResult{
 		{
-			Name:   "Concurrent 15s queries survived POST .../purge without deadlock",
-			Passed: purgeErr == nil && purgeQueryDone.Load() == 4,
-			Detail: fmt.Sprintf("purge_err=%v queries_completed=%d/4", purgeErr, purgeQueryDone.Load()),
+			Name:   "Baseline PromQL range query returns HTTP 200 with non-empty results",
+			Passed: baselineOK,
+			Detail: fmt.Sprintf("status=%d field=%q results=%d dur=%v pop_errs=%d err=%v",
+				baselineRes.StatusCode, baselineRes.StatusField, baselineRes.ResultCount,
+				baselineRes.Duration.Round(time.Millisecond), popErrs1+popErrs2, baselineErr),
 		},
 		{
-			Name:   "Graceful SIGTERM cancels in-flight queries and exits 0 within 5s timeout",
-			Passed: killErr == nil && waitErr == nil && exitCode == 0 && shutdownDur <= maxShutdownBudget && maxQDur <= maxShutdownBudget,
-			Detail: fmt.Sprintf("exit_code=%d shutdown_dur=%v max_query_dur=%v",
-				exitCode, shutdownDur.Round(time.Millisecond), maxQDur.Round(time.Millisecond)),
+			Name:   "Concurrent 15s queries in-flight during POST .../purge finish or cancel cleanly",
+			Passed: purgeErr == nil && purgeInFlight > 0 && purgeRes.total == 4 && purgeRes.unexpected == 0,
+			Detail: fmt.Sprintf("purge_err=%v in_flight_at_purge=%d ok200=%d cancelled=%d unexpected=%d statuses=%s",
+				purgeErr, purgeInFlight, purgeRes.ok200, purgeRes.cancelled, purgeRes.unexpected,
+				formatStatusCounts(purgeRes.statusCounts)),
+		},
+		{
+			Name: "Graceful SIGTERM cancels in-flight queries and exits 0 within 5s timeout",
+			Passed: killErr == nil && waitErr == nil && exitCode == 0 &&
+				termInFlight > 0 && termRes.total == 4 && termRes.cancelled > 0 && termRes.unexpected == 0 &&
+				shutdownDur <= maxShutdownBudget && termRes.maxAfterTrigger <= maxShutdownBudget,
+			Detail: fmt.Sprintf("exit=%d in_flight_at_term=%d cancelled=%d ok200=%d unexpected=%d shutdown_dur=%v max_after_term=%v statuses=%s",
+				exitCode, termInFlight, termRes.cancelled, termRes.ok200, termRes.unexpected,
+				shutdownDur.Round(time.Millisecond), termRes.maxAfterTrigger.Round(time.Millisecond),
+				formatStatusCounts(termRes.statusCounts)),
 		},
 		{
 			Name:   "/var/lib/cardiscope/sessions/ wiped empty on clean exit",
@@ -772,6 +788,156 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		},
 	}
 	return finishFault("Fault #5: Concurrent Queries During Purge & Graceful SIGTERM", checks)
+}
+
+type shutdownQueryOutcome int
+
+const (
+	outcomeOK200 shutdownQueryOutcome = iota
+	outcomeCancelled
+	outcomeUnexpected
+)
+
+func classifyShutdownQueryOutcome(res queryRangeResult, err error, allowEmpty200 bool) shutdownQueryOutcome {
+	if err != nil {
+		// Transport EOF / connection reset when server closes connections during shutdown.
+		return outcomeCancelled
+	}
+	if res.StatusCode == http.StatusOK && res.StatusField == "success" && (res.ResultCount > 0 || allowEmpty200) {
+		return outcomeOK200
+	}
+	if res.StatusCode == http.StatusServiceUnavailable &&
+		(res.ErrorType == "canceled" || res.ErrorType == "unavailable") { //nolint:misspell // Prometheus HTTP API v1 wire contract
+		return outcomeCancelled
+	}
+	return outcomeUnexpected
+}
+
+type trackedQuerySummary struct {
+	total           int
+	ok200           int
+	cancelled       int
+	unexpected      int
+	statusCounts    map[int]uint64
+	maxAfterTrigger time.Duration
+}
+
+type trackedQueryBatch struct {
+	wg       sync.WaitGroup
+	inFlight atomic.Int32
+	wrote    atomic.Int32
+	notifyCh chan struct{}
+
+	mu           sync.Mutex
+	ok200        int
+	cancelled    int
+	unexpected   int
+	statusCounts map[int]uint64
+	doneTimes    []time.Time
+}
+
+func startTrackedQueries(
+	ctx context.Context,
+	client *apiClient,
+	sessionID, promQL string,
+	qStart, qEnd time.Time,
+	step string,
+	workers int,
+	allowEmpty200 bool,
+) *trackedQueryBatch {
+	b := &trackedQueryBatch{
+		notifyCh:     make(chan struct{}, workers*2),
+		statusCounts: make(map[int]uint64),
+	}
+	for range workers {
+		b.wg.Add(1)
+		go func() {
+			defer b.wg.Done()
+			var wroteOnce sync.Once
+			var decremented atomic.Bool
+			trace := &httptrace.ClientTrace{
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err != nil {
+						return
+					}
+					wroteOnce.Do(func() {
+						b.inFlight.Add(1)
+						b.wrote.Add(1)
+						select {
+						case b.notifyCh <- struct{}{}:
+						default:
+						}
+					})
+				},
+			}
+			reqCtx := httptrace.WithClientTrace(ctx, trace)
+			res, err := client.queryRange(reqCtx, sessionID, promQL, qStart, qEnd, step, "before", "15s")
+			doneAt := time.Now()
+			// Only decrement if WroteRequest ran and incremented inFlight.
+			wroteOnce.Do(func() { decremented.Store(true) })
+			if !decremented.Load() {
+				b.inFlight.Add(-1)
+			}
+			outcome := classifyShutdownQueryOutcome(res, err, allowEmpty200)
+			b.mu.Lock()
+			if err == nil {
+				b.statusCounts[res.StatusCode]++
+			}
+			switch outcome {
+			case outcomeOK200:
+				b.ok200++
+			case outcomeCancelled:
+				b.cancelled++
+			case outcomeUnexpected:
+				b.unexpected++
+			}
+			b.doneTimes = append(b.doneTimes, doneAt)
+			b.mu.Unlock()
+		}()
+	}
+	return b
+}
+
+// waitInFlight blocks until at least minWrote requests have written their HTTP
+// payload onto the wire (or timeout elapses), and returns the live in-flight
+// count observed right before the caller triggers purge or SIGTERM.
+func (b *trackedQueryBatch) waitInFlight(minWrote int32, timeout time.Duration) int32 {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for b.wrote.Load() < minWrote {
+		select {
+		case <-b.notifyCh:
+		case <-deadline.C:
+			return b.inFlight.Load()
+		}
+	}
+	return b.inFlight.Load()
+}
+
+func (b *trackedQueryBatch) waitDone(triggerAt time.Time) trackedQuerySummary {
+	b.wg.Wait()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var maxAfter time.Duration
+	if !triggerAt.IsZero() {
+		for _, dt := range b.doneTimes {
+			if d := dt.Sub(triggerAt); d > maxAfter {
+				maxAfter = d
+			}
+		}
+	}
+	counts := make(map[int]uint64, len(b.statusCounts))
+	for k, v := range b.statusCounts {
+		counts[k] = v
+	}
+	return trackedQuerySummary{
+		total:           b.ok200 + b.cancelled + b.unexpected,
+		ok200:           b.ok200,
+		cancelled:       b.cancelled,
+		unexpected:      b.unexpected,
+		statusCounts:    counts,
+		maxAfterTrigger: maxAfter,
+	}
 }
 
 func finishFault(title string, checks []criterionResult) error {

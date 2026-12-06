@@ -4,9 +4,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -456,5 +458,64 @@ func TestRenderSynthkitBlueprintSetsChartAndAlloyVersions(t *testing.T) {
 	}
 	if strings.Contains(bp, "series_churn_per_minute") {
 		t.Fatalf("blueprint unexpectedly set series_churn_per_minute when churnPodsPerMin=0:\n%s", bp)
+	}
+}
+
+func TestClassifyShutdownQueryOutcome(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		res           queryRangeResult
+		err           error
+		allowEmpty200 bool
+		want          shutdownQueryOutcome
+	}{
+		{"ok 200 non-empty", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 10}, nil, false, outcomeOK200},
+		{"empty 200 rejected during sigterm", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 0}, nil, false, outcomeUnexpected},
+		{"empty 200 allowed after purge", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 0}, nil, true, outcomeOK200},
+		{"422 execution limit is unexpected", queryRangeResult{StatusCode: 422, ErrorType: "execution"}, nil, true, outcomeUnexpected},
+		{"400 bad data is unexpected", queryRangeResult{StatusCode: 400, ErrorType: "bad_data"}, nil, true, outcomeUnexpected},
+		{"500 internal error is unexpected", queryRangeResult{StatusCode: 500, ErrorType: "execution"}, nil, true, outcomeUnexpected},
+		{"504 timeout is unexpected", queryRangeResult{StatusCode: 504, ErrorType: "timeout"}, nil, true, outcomeUnexpected},
+		{"503 canceled", queryRangeResult{StatusCode: 503, ErrorType: "canceled"}, nil, false, outcomeCancelled}, //nolint:misspell // Prometheus HTTP API v1 wire contract
+		{"503 unavailable", queryRangeResult{StatusCode: 503, ErrorType: "unavailable"}, nil, false, outcomeCancelled},
+		{"transport EOF", queryRangeResult{}, errors.New("EOF"), false, outcomeCancelled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := classifyShutdownQueryOutcome(tc.res, tc.err, tc.allowEmpty200); got != tc.want {
+				t.Fatalf("classifyShutdownQueryOutcome(%+v, %v, %v) = %v, want %v", tc.res, tc.err, tc.allowEmpty200, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrackedQueryBatchObservesInFlightBeforeTrigger(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"status":"error","errorType":"canceled","error":"query cancelled"}`) //nolint:misspell // Prometheus HTTP API v1 wire contract
+	}))
+	defer srv.Close()
+
+	client := newAPIClient(srv.URL, "")
+	now := time.Now()
+	batch := startTrackedQueries(context.Background(), client, "s1", "up", now.Add(-5*time.Minute), now, "10s", 4, false)
+	inFlight := batch.waitInFlight(2, 2*time.Second)
+	if inFlight < 2 {
+		close(release)
+		t.Fatalf("expected >= 2 in-flight requests before trigger, got %d", inFlight)
+	}
+	triggerAt := time.Now()
+	close(release)
+	sum := batch.waitDone(triggerAt)
+	if sum.total != 4 || sum.cancelled != 4 || sum.unexpected != 0 {
+		t.Fatalf("unexpected batch summary: %+v", sum)
 	}
 }
