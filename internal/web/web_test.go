@@ -148,6 +148,8 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 
 	for _, tok := range []string{
+		`id="btn-open-scrape-modal"`,
+		`id="scrape-modal"`,
 		`id="exposition-modal"`,
 		`id="subtab-otel"`,
 		`id="output-panel-otel"`,
@@ -7602,4 +7604,243 @@ func renderIndexForTest(t *testing.T) (string, error) {
 		return "", errors.New("failed to render index")
 	}
 	return rec.Body.String(), nil
+}
+
+func TestAppJSScrapeModalVisibilityAndTextContentRendering(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+function runScenario(scrapeEnabled) {
+  class FakeElement {
+    constructor(tag, id) {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.id = id || "";
+      this.className = "";
+      this.textContent = "";
+      this.value = "";
+      this.type = "";
+      this.disabled = false;
+      this.hidden = id === "btn-open-scrape-modal" || id === "scrape-modal-backdrop";
+      this.attrs = Object.create(null);
+      this.children = [];
+      this.listeners = Object.create(null);
+      this.classList = { add: () => {}, remove: () => {} };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+    dispatch(ev, payload) {
+      for (const fn of (this.listeners[ev] || [])) fn(payload || { target: this, preventDefault() {} });
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === "string") this.textContent += n;
+        else if (n) this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const byIdMap = new Map();
+  const getOrCreate = (id) => {
+    if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+    return byIdMap.get(id);
+  };
+  const doc = {
+    readyState: "complete",
+    hidden: false,
+    activeElement: null,
+    documentElement: new FakeElement("html", "root"),
+    getElementById: getOrCreate,
+    createElement: (tag) => new FakeElement(tag),
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  };
+
+  let targets = [
+    {
+      id: "00000000-0000-4000-8000-000000000001",
+      url: "http://198.51.100.10:9100/metrics?x=<script>alert(1)</script>",
+      interval_seconds: 15,
+      last_status: "error",
+      last_error_code: "scrape_fetch_failed",
+      last_series_ingested: 0
+    }
+  ];
+  const requests = [];
+  const jsonResp = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  });
+
+  async function fakeFetch(path, opts) {
+    const method = ((opts && opts.method) || "GET").toUpperCase();
+    requests.push({ method, path, csrf: opts && opts.headers ? opts.headers["X-Cardiscope-CSRF"] : "" });
+    if (path === "/api/v1/auth/me") {
+      return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default", scrape_enabled: scrapeEnabled });
+    }
+    if (path === "/api/v1/sessions/default/scrape/targets" && method === "GET") {
+      return jsonResp(200, { targets });
+    }
+    if (path === "/api/v1/sessions/default/scrape" && method === "POST") {
+      return jsonResp(200, { series_ingested: 3, metrics_updated: 1, history_samples_dropped_out_of_window: 0, duration_ms: 12 });
+    }
+    if (path === "/api/v1/sessions/default/scrape/targets/00000000-0000-4000-8000-000000000001" && method === "DELETE") {
+      targets = [];
+      return { ok: true, status: 204, headers: { get: () => "" }, text: async () => "" };
+    }
+    if (path === "/api/v1/sessions/default/summary") {
+      return jsonResp(200, {
+        session: { id: "default", included_dpm: 1, captured_series: 0, metric_count: 0 },
+        ingest: { active_window_seconds: 1200, cap_reached: false, captured_series: 0, metric_count: 0 },
+        prediction: { rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0, reduction_percent: 0, before_billable_series_equiv: 0, alloy_billable_series_equiv: 0, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
+      });
+    }
+    if (path.startsWith("/api/v1/sessions/default/metrics")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+    if (path === "/api/v1/sessions/default/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+    return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+  }
+
+  const win = {
+    document: doc,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    matchMedia: () => ({ matches: false }),
+    fetch: fakeFetch,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    location: { hash: "#overview" },
+    addEventListener: () => {}
+  };
+  const ctx = vm.createContext({
+    window: win, document: doc, URLSearchParams, navigator: {},
+    Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, parseInt
+  });
+  vm.runInContext(appCode, ctx);
+
+  const flush = () => new Promise((r) => setImmediate(r));
+  return (async () => {
+    for (let i = 0; i < 12; i++) await flush();
+    const btnHidden = byIdMap.get("btn-open-scrape-modal").hidden;
+    let renderedUrlText = "";
+    let renderedErrorCode = "";
+    let onceFeedback = "";
+    let targetsAfterDelete = -1;
+    if (scrapeEnabled) {
+      byIdMap.get("btn-open-scrape-modal").dispatch("click");
+      for (let i = 0; i < 10; i++) await flush();
+      const tbody = byIdMap.get("scrape-targets-tbody");
+      renderedUrlText = tbody.children[0].children[0].textContent;
+      renderedErrorCode = tbody.children[0].children[2].children[1].textContent;
+
+      byIdMap.get("scrape-once-url").value = "http://198.51.100.10:9100/metrics";
+      byIdMap.get("scrape-once-form").dispatch("submit");
+      for (let i = 0; i < 10; i++) await flush();
+      onceFeedback = byIdMap.get("scrape-once-feedback").textContent;
+
+      const stopBtn = tbody.querySelectorAll("button").find((b) => b.textContent === "Stop");
+      stopBtn.dispatch("click");
+      for (let i = 0; i < 10; i++) await flush();
+      targetsAfterDelete = targets.length;
+    }
+    return { btnHidden, renderedUrlText, renderedErrorCode, onceFeedback, targetsAfterDelete, requests };
+  })();
+}
+
+(async () => {
+  const disabled = await runScenario(false);
+  const enabled = await runScenario(true);
+  process.stdout.write(JSON.stringify({ disabled, enabled }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node scrape modal harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		Disabled struct {
+			BtnHidden bool `json:"btnHidden"`
+		} `json:"disabled"`
+		Enabled struct {
+			BtnHidden          bool   `json:"btnHidden"`
+			RenderedUrlText    string `json:"renderedUrlText"`
+			RenderedErrorCode  string `json:"renderedErrorCode"`
+			OnceFeedback       string `json:"onceFeedback"`
+			TargetsAfterDelete int    `json:"targetsAfterDelete"`
+			Requests           []struct {
+				Method string `json:"method"`
+				Path   string `json:"path"`
+				CSRF   string `json:"csrf"`
+			} `json:"requests"`
+		} `json:"enabled"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if !res.Disabled.BtnHidden {
+		t.Error("btn-open-scrape-modal must stay hidden when scrape_enabled is false")
+	}
+	if res.Enabled.BtnHidden {
+		t.Error("btn-open-scrape-modal must unhide when scrape_enabled is true")
+	}
+	if res.Enabled.RenderedUrlText != "http://198.51.100.10:9100/metrics?x=<script>alert(1)</script>" {
+		t.Errorf("renderedUrlText = %q, want literal untrusted string via textContent", res.Enabled.RenderedUrlText)
+	}
+	if res.Enabled.RenderedErrorCode != "scrape_fetch_failed" {
+		t.Errorf("renderedErrorCode = %q, want scrape_fetch_failed", res.Enabled.RenderedErrorCode)
+	}
+	if !strings.Contains(res.Enabled.OnceFeedback, "Scraped 3 series") {
+		t.Errorf("onceFeedback = %q, want Scraped 3 series", res.Enabled.OnceFeedback)
+	}
+	if res.Enabled.TargetsAfterDelete != 0 {
+		t.Errorf("targetsAfterDelete = %d, want 0", res.Enabled.TargetsAfterDelete)
+	}
+	var sawPostCSRF, sawDelCSRF bool
+	for _, r := range res.Enabled.Requests {
+		if r.Method == "POST" && r.Path == "/api/v1/sessions/default/scrape" && r.CSRF == "1" {
+			sawPostCSRF = true
+		}
+		if r.Method == "DELETE" && strings.HasPrefix(r.Path, "/api/v1/sessions/default/scrape/targets/") && r.CSRF == "1" {
+			sawDelCSRF = true
+		}
+	}
+	if !sawPostCSRF || !sawDelCSRF {
+		t.Errorf("missing X-Cardiscope-CSRF: 1 on scrape mutations: post=%v del=%v", sawPostCSRF, sawDelCSRF)
+	}
 }

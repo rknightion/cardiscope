@@ -1305,6 +1305,35 @@ tr.series-row-dimmed {
   width: min(460px, 94vw);
 }
 
+.modal-lg {
+  width: min(760px, 96vw);
+}
+
+.scrape-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--t2o-line);
+}
+
+.scrape-targets-wrap {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.scrape-url-cell {
+  word-break: break-all;
+}
+
+.scrape-err-code {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--t2o-mono);
+  font-size: var(--t2o-fs-xs);
+  color: var(--t2o-muted);
+}
+
 .modal-head {
   display: flex;
   align-items: flex-start;

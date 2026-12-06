@@ -98,6 +98,14 @@ type CreatedSession struct {
 	SessionToken string
 }
 
+// LifecycleHook receives session lifecycle transitions without importing
+// downstream subsystems such as internal/scrape.
+type LifecycleHook interface {
+	OpenSession(sessionUID string)
+	CloseSession(sessionUID string)
+	CancelInflight(sessionUID string)
+}
+
 // Session holds the in-memory catalogue, optional rolling scratch-disk history
 // store, rule set, compiled steps, and memoised prediction cache for one
 // isolated workbench session.
@@ -114,6 +122,7 @@ type Session struct {
 	accessTokenHash [32]byte
 	hasAccessToken  bool
 	rateLimiter     *tokenBucket
+	lifecycleHook   LifecycleHook
 
 	recordMu          sync.RWMutex // lifecycle barrier across Catalogue and History
 	writeMu           sync.Mutex   // serialises SetRules updates
@@ -359,8 +368,12 @@ func (s *Session) AdaptiveMetrics(now time.Time) ([]emit.AggregationRule, emit.E
 
 // Purge clears the session's catalogue and rolling history and invalidates its
 // cached prediction and Adaptive Metrics projection while preserving the
-// session, rules, and settings.
+// session, rules, and settings. Any in-flight scrapes are cancelled via the
+// lifecycle hook while configured interval scrape targets remain active.
 func (s *Session) Purge() {
+	if s.lifecycleHook != nil {
+		s.lifecycleHook.CancelInflight(s.UID)
+	}
 	s.recordMu.Lock()
 	s.Catalogue.Purge()
 	if s.History != nil {
@@ -374,10 +387,14 @@ func (s *Session) Purge() {
 	}
 }
 
-// Close closes the session's Catalogue and rolling history store, draining
-// in-flight writers under recordMu without holding recordMu during disk teardown.
+// Close closes the session's Catalogue and rolling history store, cancelling
+// and stopping any lifecycle-hook resources before acquiring recordMu so
+// in-flight writers drain cleanly without holding recordMu during teardown.
 // Close is idempotent.
 func (s *Session) Close() {
+	if s.lifecycleHook != nil {
+		s.lifecycleHook.CloseSession(s.UID)
+	}
 	s.recordMu.Lock()
 	s.Catalogue.Close()
 	h := s.History
@@ -695,6 +712,7 @@ func cloneRuleSet(in rules.RuleSet) rules.RuleSet {
 type StoreOptions struct {
 	Config             config.Config
 	History            *history.Manager
+	LifecycleHook      LifecycleHook
 	Observer           selfobs.Observer
 	Logger             *slog.Logger
 	SweepInterval      time.Duration
@@ -709,6 +727,7 @@ type Store struct {
 	cfg                  config.Config
 	budget               *catalogue.GlobalBudget
 	history              *history.Manager
+	lifecycleHook        LifecycleHook
 	observer             selfobs.Observer
 	logger               *slog.Logger
 	sweepInterval        time.Duration
@@ -796,6 +815,7 @@ func NewStore(opts StoreOptions) *Store {
 		cfg:                  cfg,
 		budget:               budget,
 		history:              opts.History,
+		lifecycleHook:        opts.LifecycleHook,
 		observer:             obs,
 		logger:               logger,
 		sweepInterval:        sweepInterval,
@@ -813,6 +833,9 @@ func NewStore(opts StoreOptions) *Store {
 	if !authEnabled {
 		uid := mustNewSessionUID()
 		histSess := s.openSessionHistory(uid, config.DefaultSessionID)
+		if s.lifecycleHook != nil {
+			s.lifecycleHook.OpenSession(uid)
+		}
 		s.sessions[config.DefaultSessionID] = s.newSession(
 			uid,
 			config.DefaultSessionID,
@@ -891,6 +914,7 @@ func (s *Store) newSession(
 		accessTokenHash: accessHash,
 		hasAccessToken:  hasAccess,
 		rateLimiter:     newTokenBucket(config.SessionRateLimit, config.SessionRateBurst, s.now),
+		lifecycleHook:   s.lifecycleHook,
 		includedDPM:     includedDPM,
 		rules:           emptyRules,
 		compiled:        compiled,
@@ -1028,6 +1052,9 @@ func (s *Store) Create(params CreateSessionParams) (CreatedSession, error) {
 		}
 
 		exp := now.Add(ttl)
+		if s.lifecycleHook != nil {
+			s.lifecycleHook.OpenSession(uid)
+		}
 		sess := s.newSession(uid, params.ID, now, &exp, includedDPM, ingestHash, true, accessHash, hasAccess, histSess)
 		s.sessions[params.ID] = sess
 		s.mu.Unlock()

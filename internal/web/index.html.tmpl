@@ -123,6 +123,7 @@
       <header class="view-header">
         <h1>Overview</h1>
         <span class="view-header-sub" id="metrics-count-label">0 metrics</span>
+        <button class="btn" id="btn-open-scrape-modal" type="button" hidden>Scrape URL</button>
         <button class="btn" id="btn-open-exposition-modal" type="button">Paste metrics</button>
         <button class="btn btn-danger" id="btn-purge" type="button">Purge data</button>
         <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button">Copy Alloy rules</button>
@@ -1011,6 +1012,57 @@
       </section>
     </section>
   </main>
+</div>
+
+<!-- Scrape /metrics URL Modal -->
+<div class="modal-backdrop" id="scrape-modal-backdrop" hidden>
+  <section class="modal modal-lg" id="scrape-modal" role="dialog" aria-modal="true" aria-labelledby="scrape-modal-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="scrape-modal-title">Scrape /metrics URL</h2>
+      <button class="btn btn-sm" id="btn-close-scrape-modal" type="button">Close</button>
+    </div>
+
+    <div class="scrape-section">
+      <div class="micro-label">One-shot scrape</div>
+      <form class="form-row" id="scrape-once-form">
+        <div class="field">
+          <input class="mono" id="scrape-once-url" type="url" placeholder="http://127.0.0.1:9100/metrics" aria-label="One-shot scrape URL">
+        </div>
+        <button class="btn btn-primary" id="btn-submit-scrape-once" type="submit">Scrape once</button>
+      </form>
+      <div class="banner banner-info" id="scrape-once-feedback" role="status" hidden></div>
+    </div>
+
+    <div class="scrape-section">
+      <div class="micro-label">Interval scrape targets (up to 8 per session)</div>
+      <form class="form-row" id="scrape-target-form">
+        <div class="field">
+          <input class="mono" id="scrape-target-url" type="url" placeholder="http://127.0.0.1:9100/metrics" aria-label="Interval target URL">
+        </div>
+        <label class="field field-narrow">
+          <span class="micro-label">Interval (s)</span>
+          <input class="mono" id="scrape-target-interval" type="number" min="5" max="3600" step="1" value="15">
+        </label>
+        <button class="btn btn-primary" id="btn-add-scrape-target" type="submit">Add target</button>
+      </form>
+      <div class="banner banner-info" id="scrape-target-feedback" role="status" hidden></div>
+
+      <div class="table-wrap scrape-targets-wrap">
+        <table class="data-table" id="scrape-targets-table">
+          <thead>
+            <tr>
+              <th>URL</th>
+              <th class="col-num">Interval</th>
+              <th>Status</th>
+              <th class="col-num">Series</th>
+              <th class="col-num">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="scrape-targets-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
 </div>
 
 <!-- Paste Metrics Modal -->

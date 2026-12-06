@@ -150,6 +150,29 @@ const (
 	MaxForwardResponseDrainBytes         = 4 << 10  // 4 KiB max downstream response drain
 	DefaultForwardProtocol               = "auto"
 	MaxForwardRetryAfter                 = 60 * time.Second
+
+	// Active /metrics URL scraper safety caps (#16).
+	ScrapeDialTimeout                  = 5 * time.Second
+	ScrapeDialAddrTimeout              = 2 * time.Second
+	ScrapeTLSHandshakeTimeout          = 5 * time.Second
+	ScrapeResponseHeaderTimeout        = 5 * time.Second
+	ScrapeTotalTimeout                 = 10 * time.Second
+	ScrapeMaxResponseHeaderBytes       = 64 << 10        // 64 KiB
+	ScrapeMaxCompressedBytes           = MaxRequestBytes // 8 MiB
+	ScrapeMaxDecompressedBytes         = MaxRequestBytes // 8 MiB
+	ScrapePoolABytes             int64 = 8 << 20         // 8 MiB global / 8 MiB per-session disjoint ScrapePoolA
+	ScrapeMinInterval                  = 5 * time.Second
+	ScrapeMaxInterval                  = 1 * time.Hour
+	ScrapeDefaultInterval              = 15 * time.Second
+	ScrapeMaxBackoff                   = 5 * time.Minute
+	ScrapeMaxTargetsPerSession         = 8
+	ScrapeMaxTargetsGlobal             = 64
+	ScrapeMaxConcurrentOnce            = 4
+	ScrapeMaxConcurrentInterval        = 4
+	ScrapeMaxURLBytes                  = 2048
+	ScrapeMaxAllowHosts                = 256
+	ScrapeMaxDNSAddrs                  = 16
+	ScrapeRequestBodyBytes             = 16 << 10 // 16 KiB
 )
 
 // Validation bounds for configurable settings.
@@ -218,6 +241,9 @@ type Config struct {
 	ForwardBasicAuthPasswordFile string
 	ForwardBasicAuthPassword     string
 	ResolvedForwardBasicAuthPass string
+	ScrapeEnabled                bool
+	ScrapeAllowHosts             []string
+	ScrapeAllowPrivate           bool
 }
 
 // Defaults returns a Config populated with built-in default values.
@@ -236,7 +262,7 @@ func Defaults() Config {
 	}
 }
 
-func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
+func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag.FlagSet {
 	fs := flag.NewFlagSet("cardiscope", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -265,14 +291,17 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.StringVar(&cfg.ForwardBearerTokenFile, "forward-bearer-token-file", "", "Path to file containing downstream Bearer token")
 	fs.StringVar(&cfg.ForwardBasicAuthUser, "forward-basic-auth-user", "", "Downstream HTTP Basic Auth username")
 	fs.StringVar(&cfg.ForwardBasicAuthPasswordFile, "forward-basic-auth-password-file", "", "Path to file containing downstream HTTP Basic Auth password")
+	fs.BoolVar(&cfg.ScrapeEnabled, "scrape-enabled", false, "Enable SSRF-hardened active /metrics URL scraping (requires -scrape-allow-hosts)")
+	fs.StringVar(scrapeAllowHostsRaw, "scrape-allow-hosts", "", "Comma-separated target allowlist (host[:port], *.suffix[:port], ip[:port], CIDR) when -scrape-enabled is set")
+	fs.BoolVar(&cfg.ScrapeAllowPrivate, "scrape-allow-private", false, "Allow RFC 1918/ULA private IPs (and explicit literal loopback rules) for active scraping")
 	return fs
 }
 
 // WriteUsage writes CLI flag usage documentation to w.
 func WriteUsage(w io.Writer) {
 	cfg := Defaults()
-	var allowedRaw string
-	fs := newFlagSet(&cfg, &allowedRaw)
+	var allowedRaw, scrapeAllowRaw string
+	fs := newFlagSet(&cfg, &allowedRaw, &scrapeAllowRaw)
 	fs.SetOutput(w)
 	fs.Usage()
 }
@@ -282,8 +311,8 @@ func WriteUsage(w io.Writer) {
 // When -version is supplied, runtime startup checks are skipped.
 func Parse(args []string, getenv func(string) string) (Config, error) {
 	cfg := Defaults()
-	var allowedHostsRaw string
-	fs := newFlagSet(&cfg, &allowedHostsRaw)
+	var allowedHostsRaw, scrapeAllowHostsRaw string
+	fs := newFlagSet(&cfg, &allowedHostsRaw, &scrapeAllowHostsRaw)
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -307,12 +336,13 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	if getenv != nil {
-		if err := applyEnv(&cfg, &allowedHostsRaw, setFlags, getenv); err != nil {
+		if err := applyEnv(&cfg, &allowedHostsRaw, &scrapeAllowHostsRaw, setFlags, getenv); err != nil {
 			return Config{}, err
 		}
 	}
 
 	cfg.AllowedHosts = parseAllowedHosts(allowedHostsRaw)
+	cfg.ScrapeAllowHosts = parseAllowedHosts(scrapeAllowHostsRaw)
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 
 	if err := cfg.validateAndResolve(); err != nil {
@@ -321,7 +351,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, getenv func(string) string) error {
+func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlags map[string]bool, getenv func(string) string) error {
 	if !setFlags["listen"] {
 		if v := getenv("CARDISCOPE_LISTEN"); v != "" {
 			cfg.Listen = v
@@ -456,6 +486,21 @@ func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, ge
 	if v := getenv("CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD"); v != "" {
 		cfg.ForwardBasicAuthPassword = v
 	}
+	if !setFlags["scrape-enabled"] {
+		if err := envBool(getenv, "CARDISCOPE_SCRAPE_ENABLED", &cfg.ScrapeEnabled); err != nil {
+			return err
+		}
+	}
+	if !setFlags["scrape-allow-hosts"] {
+		if v := getenv("CARDISCOPE_SCRAPE_ALLOW_HOSTS"); v != "" {
+			*scrapeAllowHostsRaw = v
+		}
+	}
+	if !setFlags["scrape-allow-private"] {
+		if err := envBool(getenv, "CARDISCOPE_SCRAPE_ALLOW_PRIVATE", &cfg.ScrapeAllowPrivate); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -589,6 +634,28 @@ func (c *Config) validateAndResolve() error {
 	}
 	if c.HistoryMaxDiskBytes < MinHistoryMaxDiskBytes || c.HistoryMaxDiskBytes > MaxHistoryMaxDiskBytes {
 		return fmt.Errorf("invalid -history-max-disk-bytes %d: must be between %d and %d", c.HistoryMaxDiskBytes, MinHistoryMaxDiskBytes, MaxHistoryMaxDiskBytes)
+	}
+	if c.ScrapeEnabled {
+		if len(c.ScrapeAllowHosts) == 0 {
+			return errors.New("invalid -scrape-allow-hosts: at least one allowlist entry is required when -scrape-enabled is true")
+		}
+		if len(c.ScrapeAllowHosts) > ScrapeMaxAllowHosts {
+			return fmt.Errorf("invalid -scrape-allow-hosts: at most %d entries permitted", ScrapeMaxAllowHosts)
+		}
+		if !IsLoopbackHost(host) && !c.AuthEnabled() {
+			return errors.New("configuration conflict: -scrape-enabled cannot be combined with -allow-unauthenticated on a non-loopback -listen address; configure -admin-token-file or CARDISCOPE_ADMIN_TOKEN")
+		}
+		if !c.AuthEnabled() {
+			for _, raw := range c.AllowedHosts {
+				entry := strings.TrimSpace(raw)
+				if entry == "" {
+					continue
+				}
+				if entry == "*" || !isLoopbackAllowedHostEntry(entry) {
+					return errors.New("configuration conflict: -scrape-enabled without authentication cannot be combined with wildcard or non-loopback -allowed-hosts entries")
+				}
+			}
+		}
 	}
 	return c.validateAndResolveForward()
 }
@@ -793,6 +860,13 @@ func (c *Config) validateAndResolveForward() error {
 	}
 
 	return nil
+}
+
+func isLoopbackAllowedHostEntry(entry string) bool {
+	if h, _, err := net.SplitHostPort(entry); err == nil {
+		return IsLoopbackHost(h)
+	}
+	return IsLoopbackHost(entry)
 }
 
 // ResolveAdminToken validates mutual-exclusion constraints and returns the

@@ -106,6 +106,11 @@ func TestNopQueryObserverSatisfiesQueryObserver(t *testing.T) {
 	obs.ObserveQuery("query_range", "ok", 5*time.Millisecond)
 }
 
+func TestNopScrapeObserverSatisfiesScrapeObserver(t *testing.T) {
+	var obs ScrapeObserver = NopScrapeObserver{}
+	obs.ObserveScrape("once", "ok", 5*time.Millisecond)
+}
+
 func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	activeSeries := int64(42)
 	activeSessions := 3
@@ -113,6 +118,8 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	historyDiskCap := int64(67108864)
 	historyActiveBuf := int64(4096)
 	historyQueriesInflight := 2
+	scrapeTargetsActive := 4
+	scrapeInflight := 1
 	var gaugeMu sync.RWMutex
 
 	m := NewMetrics(MetricsOptions{
@@ -146,10 +153,21 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			defer gaugeMu.RUnlock()
 			return historyQueriesInflight
 		},
+		ScrapeTargetsActive: func() int {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return scrapeTargetsActive
+		},
+		ScrapeInflight: func() int {
+			gaugeMu.RLock()
+			defer gaugeMu.RUnlock()
+			return scrapeInflight
+		},
 	})
 	var obs Observer = m
 	var histObs HistoryObserver = m
 	var queryObs QueryObserver = m
+	var scrapeObs ScrapeObserver = m
 	h := m.HandleMetrics()
 
 	// 1. Fresh scrape with zero observations still emits all 3 Go runtime gauges and all 17 cardiscope_* families.
@@ -185,6 +203,10 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_history_queries_inflight",
 		"cardiscope_tls_cert_expiry_timestamp_seconds",
 		"cardiscope_tls_cert_reloads_total",
+		"cardiscope_scrape_requests_total",
+		"cardiscope_scrape_duration_seconds",
+		"cardiscope_scrape_targets_active",
+		"cardiscope_scrape_inflight",
 	}
 	for _, name := range wantFamilies {
 		if !strings.Contains(body0, "# HELP "+name+" ") {
@@ -201,6 +223,8 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_history_disk_cap_bytes 67108864\n",
 		"cardiscope_history_active_buffer_bytes 4096\n",
 		"cardiscope_history_queries_inflight 2\n",
+		"cardiscope_scrape_targets_active 4\n",
+		"cardiscope_scrape_inflight 1\n",
 	} {
 		if !strings.Contains(body0, gaugeLine) {
 			t.Errorf("expected %q, got:\n%s", gaugeLine, body0)
@@ -248,6 +272,18 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	queryObs.ObserveQuery("history_series", "ok", 7*time.Second)
 	queryObs.ObserveQuery("untrusted-query-endpoint", "untrusted-query-outcome", 50*time.Millisecond)
 
+	scrapeObs.ObserveScrape("once", "ok", 20*time.Millisecond)
+	scrapeObs.ObserveScrape("once", "blocked", 5*time.Millisecond)
+	scrapeObs.ObserveScrape("once", "redirect_blocked", 12*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "timeout", 10*time.Second)
+	scrapeObs.ObserveScrape("interval", "body_too_large", 300*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "unsupported_media_type", 50*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "parse_failed", 80*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "fetch_failed", 1500*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "rate_limited", 100*time.Millisecond)
+	scrapeObs.ObserveScrape("interval", "canceled", 12*time.Second) //nolint:misspell // Prometheus/selfobs contract
+	scrapeObs.ObserveScrape("https://untrusted-scrape-target.example.com/metrics", "untrusted-scrape-outcome", 50*time.Millisecond)
+
 	rec1 := httptest.NewRecorder()
 	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body1 := rec1.Body.String()
@@ -260,6 +296,8 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"untrusted-drop-reason",
 		"untrusted-query-endpoint",
 		"untrusted-query-outcome",
+		"untrusted-scrape-target.example.com",
+		"untrusted-scrape-outcome",
 	} {
 		if strings.Contains(body1, leaked) {
 			t.Errorf("metrics output leaked arbitrary label string %q:\n%s", leaked, body1)
@@ -322,6 +360,21 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		`cardiscope_history_query_duration_seconds_bucket{le="15"} 8`,
 		`cardiscope_history_query_duration_seconds_bucket{le="+Inf"} 9`,
 		`cardiscope_history_query_duration_seconds_count 9`,
+		`cardiscope_scrape_requests_total{mode="once",outcome="ok"} 1`,
+		`cardiscope_scrape_requests_total{mode="once",outcome="blocked"} 1`,
+		`cardiscope_scrape_requests_total{mode="once",outcome="redirect_blocked"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="timeout"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="body_too_large"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="unsupported_media_type"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="parse_failed"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="fetch_failed"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="rate_limited"} 1`,
+		`cardiscope_scrape_requests_total{mode="interval",outcome="canceled"} 1`, //nolint:misspell // Prometheus/selfobs contract
+		`cardiscope_scrape_requests_total{mode="unknown",outcome="unknown"} 1`,
+		`cardiscope_scrape_duration_seconds_bucket{le="0.01"} 1`,
+		`cardiscope_scrape_duration_seconds_bucket{le="10"} 10`,
+		`cardiscope_scrape_duration_seconds_bucket{le="+Inf"} 11`,
+		`cardiscope_scrape_duration_seconds_count 11`,
 	}
 	for _, line := range wantLines {
 		if !strings.Contains(body1, line+"\n") {
@@ -331,7 +384,13 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 
 	// 3. Concurrent observations and scrapes are race-free.
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			scrapeObs.ObserveScrape("interval", "ok", 25*time.Millisecond)
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		for range 100 {

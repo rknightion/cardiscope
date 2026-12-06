@@ -99,6 +99,38 @@ curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/ingest/expositio
 
 Use `Content-Type: application/openmetrics-text` for OpenMetrics payloads.
 
+### Active `/metrics` URL scraping (opt-in)
+
+Active scraping is disabled by default (`-scrape-enabled=false`). Enable it with an explicit
+allowlist (`-scrape-allow-hosts`) when you want to preview a `/metrics` exporter directly through
+the **Scrape URL** modal or `/api/v1/sessions/{id}/scrape` endpoints without standing up Grafana
+Alloy.
+
+- **Local workstation (loopback exporter on port 9100):** pin the exact loopback address and port so
+  cardiscope cannot scrape itself:
+
+  ```bash
+  ./bin/cardiscope -scrape-enabled -scrape-allow-private -scrape-allow-hosts 127.0.0.1:9100
+  ```
+
+- **Shared staging host (Admin auth required on non-loopback listeners):**
+
+  ```bash
+  ./bin/cardiscope \
+    -listen 0.0.0.0:8080 \
+    -admin-token-file /run/secrets/cardiscope-admin-token \
+    -cookie-secure \
+    -scrape-enabled \
+    -scrape-allow-private \
+    -scrape-allow-hosts '*.staging.example.com:9100,198.51.100.0/24'
+  ```
+
+Active scraping is restricted to Admin (or loopback) scope, never follows HTTP redirects, ignores
+`HTTP_PROXY`/`HTTPS_PROXY`, validates every resolved IP once at dial time (closing DNS rebinding),
+and unconditionally blocks cloud metadata, link-local, multicast, NAT64, Teredo, and 6to4 ranges.
+Interval targets (`5s` to `3600s`, up to `8` per session / `64` globally) live only in memory and
+use a disjoint `8 MiB` read pool (`ScrapePoolA`) so slow scrapes never starve `POST /api/v1/write`.
+
 ## Exporting rules
 
 From the **Output** view or the `/api/v1/sessions/{id}/emit/*` endpoints (add `?download=true` for
@@ -220,6 +252,9 @@ for the full parser and validation rules.
 | `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history retention: `0s` (disabled, zero disk I/O) or `5m` to `24h` |
 | `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (`10 GiB`) | Global scratch disk budget in bytes (`64 MiB` to `100 GiB`), auto-clamped to `80%` free space (and `min(64 MiB, 50% free)` on Linux `tmpfs` when unset) |
 | `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | Duration to return `503` during graceful shutdown (`0s` to `60s`) |
+| `-scrape-enabled` | `CARDISCOPE_SCRAPE_ENABLED` | `false` | Enable SSRF-hardened active `/metrics` URL scraping (requires `-scrape-allow-hosts`) |
+| `-scrape-allow-hosts` | `CARDISCOPE_SCRAPE_ALLOW_HOSTS` | empty | Comma-separated target allowlist (`host[:port]`, `*.suffix[:port]`, `ip[:port]`, CIDR; `1` to `256` entries when enabled) |
+| `-scrape-allow-private` | `CARDISCOPE_SCRAPE_ALLOW_PRIVATE` | `false` | Allow RFC 1918 / ULA private IPs (and loopback only when an explicit literal loopback rule is in `-scrape-allow-hosts`) |
 | `-log-level` | `CARDISCOPE_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
 | `-forward-url` | `CARDISCOPE_FORWARD_URL` | empty | Startup-only downstream Remote-Write URL (empty disables forwarding; non-loopback `http://` fails closed without `-forward-allow-insecure-http`) |
 | `-forward-protocol` | `CARDISCOPE_FORWARD_PROTOCOL` | `auto` | Downstream wire protocol: `auto` (preserves PRW 2.0 / 1.0) or `prw1` (downgrades to PRW 1.0) |

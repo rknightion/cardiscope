@@ -138,6 +138,21 @@ func (NopForwardObserver) ObserveForwardSeries(int, int, int) {}
 // ObserveForwardBytes is a no-op.
 func (NopForwardObserver) ObserveForwardBytes(string, int) {}
 
+// ScrapeObserver records low-cardinality self-observability counters and
+// histograms for active /metrics URL scraping. Implementations must never
+// record target URLs, hostnames, IPs, or session IDs.
+type ScrapeObserver interface {
+	ObserveScrape(mode, outcome string, dur time.Duration)
+}
+
+// NopScrapeObserver discards all scrape self-observability observations.
+type NopScrapeObserver struct{}
+
+var _ ScrapeObserver = NopScrapeObserver{}
+
+// ObserveScrape is a no-op.
+func (NopScrapeObserver) ObserveScrape(string, string, time.Duration) {}
+
 // HandleHealthz returns an HTTP handler serving unconditional liveness status
 // and the stamped build version. If ver is empty, version.Version is used.
 func HandleHealthz(ver string) http.HandlerFunc {

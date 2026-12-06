@@ -40,6 +40,7 @@ image. Particularly in scope:
 - cross-site scripting (XSS) or injection via untrusted metric names, help strings, or label
   values rendered in the web UI or emitted into Alloy / Adaptive Metrics configs;
 - cross-session data leaks or authentication bypasses;
+- SSRF, DNS-rebinding, redirect, or allowlist bypasses on the opt-in active `/metrics` scraper;
 - raw incoming label values or credentials leaking into `cardiscope`'s own logs, self-telemetry, or
   error responses.
 
@@ -79,6 +80,16 @@ running workbench and any files you explicitly export accordingly.
   from startup configuration before initialising session or history stores, requires Admin scope to
   enable per-session `enforce_forwarding` (default `false`), and bounds Stage 3 verdict expansion
   and Stage 4 encode/wire buffers with process-wide admission pools.
+- **Opt-in active `/metrics` scraper guardrails**: disabled by default (`-scrape-enabled=false`)
+  and refused at startup without an explicit `-scrape-allow-hosts` allowlist, or when combined with
+  unauthenticated non-loopback listeners or relaxed loopback `-allowed-hosts`. Scrape endpoints
+  require Admin (or loopback) scope with CSRF and same-origin browser guards, never forward
+  incoming credentials, block all `3xx` redirects, ignore `HTTP_PROXY`/`HTTPS_PROXY`, validate all
+  DNS answers once before dialling literal IPs (with a `net.Dialer.Control` pre-`connect(2)` check),
+  and unconditionally deny cloud metadata, link-local, multicast, unspecified, NAT64, Teredo, 6to4,
+  and non-`2000::/3` IPv6 ranges even when `-scrape-allow-private` is set. Upstream errors and
+  policy blocks are coalesced into static content-free error codes with zero raw IPs, URLs, or
+  response bodies in API responses, logs, or `/metrics`.
 
 ## Licence
 

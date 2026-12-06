@@ -2026,3 +2026,115 @@ func TestSessionEnforceForwardingDefaultAndAtomicRuleSnapshot(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+type recordingLifecycleHook struct {
+	mu     sync.Mutex
+	opened []string
+	purged []string
+	closed []string
+}
+
+func (r *recordingLifecycleHook) OpenSession(uid string) {
+	r.mu.Lock()
+	r.opened = append(r.opened, uid)
+	r.mu.Unlock()
+}
+
+func (r *recordingLifecycleHook) CancelInflight(uid string) {
+	r.mu.Lock()
+	r.purged = append(r.purged, uid)
+	r.mu.Unlock()
+}
+
+func (r *recordingLifecycleHook) CloseSession(uid string) {
+	r.mu.Lock()
+	r.closed = append(r.closed, uid)
+	r.mu.Unlock()
+}
+
+func (r *recordingLifecycleHook) counts(uid string) (opened, purged, closed int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, u := range r.opened {
+		if u == uid {
+			opened++
+		}
+	}
+	for _, u := range r.purged {
+		if u == uid {
+			purged++
+		}
+	}
+	for _, u := range r.closed {
+		if u == uid {
+			closed++
+		}
+	}
+	return opened, purged, closed
+}
+
+func TestStoreLifecycleHookCallbacks(t *testing.T) {
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	hook := &recordingLifecycleHook{}
+	store := NewStore(StoreOptions{
+		Config:        config.Defaults(),
+		LifecycleHook: hook,
+		Now:           nowFn,
+	})
+
+	// 1. Default loopback session receives OpenSession.
+	defSess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+	if o, p, c := hook.counts(defSess.UID); o != 1 || p != 0 || c != 0 {
+		t.Fatalf("default session hook counts = (%d,%d,%d), want (1,0,0)", o, p, c)
+	}
+
+	// 2. Purge calls CancelInflight (not CloseSession).
+	defSess.Purge()
+	if o, p, c := hook.counts(defSess.UID); o != 1 || p != 1 || c != 0 {
+		t.Fatalf("after Purge hook counts = (%d,%d,%d), want (1,1,0)", o, p, c)
+	}
+
+	// 3. Created session receives OpenSession, then CloseSession on Delete.
+	ttlShort := 15 * time.Minute
+	c1, err := store.Create(CreateSessionParams{ID: "s-del", TTL: &ttlShort})
+	if err != nil {
+		t.Fatalf("Create s-del: %v", err)
+	}
+	if o, p, c := hook.counts(c1.Session.UID); o != 1 || p != 0 || c != 0 {
+		t.Fatalf("s-del after Create = (%d,%d,%d), want (1,0,0)", o, p, c)
+	}
+	if err := store.Delete("s-del"); err != nil {
+		t.Fatalf("Delete s-del: %v", err)
+	}
+	if o, p, c := hook.counts(c1.Session.UID); o != 1 || p != 0 || c != 1 {
+		t.Fatalf("s-del after Delete = (%d,%d,%d), want (1,0,1)", o, p, c)
+	}
+
+	// 4. TTL expiry triggers CloseSession via Sweep.
+	c2, err := store.Create(CreateSessionParams{ID: "s-exp", TTL: &ttlShort})
+	if err != nil {
+		t.Fatalf("Create s-exp: %v", err)
+	}
+	nowMu.Lock()
+	now = now.Add(20 * time.Minute)
+	nowMu.Unlock()
+	store.Sweep(nowFn())
+	if o, p, c := hook.counts(c2.Session.UID); o != 1 || p != 0 || c != 1 {
+		t.Fatalf("s-exp after TTL expiry = (%d,%d,%d), want (1,0,1)", o, p, c)
+	}
+
+	// 5. Store.Close closes remaining default session.
+	store.Close()
+	if o, p, c := hook.counts(defSess.UID); o != 1 || p != 1 || c != 1 {
+		t.Fatalf("default session after Store.Close = (%d,%d,%d), want (1,1,1)", o, p, c)
+	}
+}

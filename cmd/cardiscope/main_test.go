@@ -2180,3 +2180,150 @@ func TestMainDisklessForwardingOptInSecretZeroingAndShutdown(t *testing.T) {
 		t.Errorf("startup logs missing sanitised forwarding metadata:\n%s", logOut)
 	}
 }
+
+func TestRunScrapeStartupRefusalsAndGracefulShutdown(t *testing.T) {
+	t.Run("startup refusals before binding sockets or creating scratch dirs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{"bare wildcard allowlist", []string{"-listen", "127.0.0.1:0", "-scrape-enabled", "-scrape-allow-hosts", "*"}},
+			{"tier 1 IMDS IP", []string{"-listen", "127.0.0.1:0", "-scrape-enabled", "-scrape-allow-private", "-scrape-allow-hosts", "169.254.169.254"}},
+			{"tier 2 loopback without allow-private", []string{"-listen", "127.0.0.1:0", "-scrape-enabled", "-scrape-allow-hosts", "127.0.0.1:9100"}},
+			{"loopback wildcard allowed-hosts conflict", []string{"-listen", "127.0.0.1:0", "-allowed-hosts", "*", "-scrape-enabled", "-scrape-allow-hosts", "exporter.example.com"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dataDir := filepath.Join(t.TempDir(), "should-not-be-created")
+				args := append(append([]string{}, tc.args...), "-data-dir", dataDir)
+				var stdout, stderr bytes.Buffer
+				if err := run(context.Background(), args, envMap(nil), &stdout, &stderr); err == nil {
+					t.Fatalf("run(%v) succeeded, want fail-closed error", args)
+				}
+				if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+					t.Errorf("data-dir %s was created before scrape policy validation failed", dataDir)
+				}
+			})
+		}
+	})
+
+	t.Run("active interval scraper ingests into catalogue and history and shuts down cleanly", func(t *testing.T) {
+		exporter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w, "# TYPE scraped_e2e_total counter\nscraped_e2e_total{env=\"staging\"} 12\n")
+		}))
+		defer exporter.Close()
+
+		_, expPort, err := net.SplitHostPort(strings.TrimPrefix(exporter.URL, "http://"))
+		if err != nil {
+			t.Fatalf("split exporter addr: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		addrCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		var stdout, stderr bytes.Buffer
+
+		go func() {
+			errCh <- runServer(
+				ctx,
+				[]string{
+					"-listen", "127.0.0.1:0",
+					"-data-dir", t.TempDir(),
+					"-scrape-enabled",
+					"-scrape-allow-private",
+					"-scrape-allow-hosts", "127.0.0.1:" + expPort,
+				},
+				envMap(nil),
+				&stdout,
+				&stderr,
+				func(addr string) { addrCh <- addr },
+			)
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-addrCh:
+		case runErr := <-errCh:
+			t.Fatalf("server exited early: %v", runErr)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for server bind")
+		}
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		baseURL := "http://" + boundAddr
+
+		// 1. Create an interval scrape target.
+		createBody := fmt.Sprintf(`{"url":%q,"interval_seconds":5}`, exporter.URL+"/metrics")
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/scrape/targets", strings.NewReader(createBody))
+		if err != nil {
+			t.Fatalf("new create target req: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(session.HeaderCSRF, "1")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /scrape/targets error = %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /scrape/targets status = %d body = %s, want 201", resp.StatusCode, string(respBody))
+		}
+
+		// 2. Wait for immediate first scrape to populate catalogue and /metrics.
+		deadline := time.Now().Add(3 * time.Second)
+		var captured int64
+		for time.Now().Before(deadline) {
+			sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+			if err == nil {
+				var sum api.SummaryResponse
+				if json.NewDecoder(sumResp.Body).Decode(&sum) == nil {
+					captured = sum.Ingest.CapturedSeries
+				}
+				sumResp.Body.Close()
+				if captured >= 1 {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if captured < 1 {
+			t.Fatalf("CapturedSeries = %d after interval scrape, want >= 1", captured)
+		}
+
+		// 3. /metrics exposes scrape gauges and counters without leaking target URL.
+		mResp, err := client.Get(baseURL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics error = %v", err)
+		}
+		mBodyBytes, _ := io.ReadAll(mResp.Body)
+		mResp.Body.Close()
+		mBody := string(mBodyBytes)
+		if !strings.Contains(mBody, "cardiscope_scrape_targets_active 1\n") {
+			t.Errorf("/metrics missing cardiscope_scrape_targets_active 1:\n%s", mBody)
+		}
+		if !strings.Contains(mBody, `cardiscope_scrape_requests_total{mode="interval",outcome="ok"} `) {
+			t.Errorf("/metrics missing interval ok counter:\n%s", mBody)
+		}
+		if strings.Contains(mBody, exporter.URL) || strings.Contains(mBody, "scraped_e2e_total") {
+			t.Errorf("/metrics leaked target URL or scraped metric name:\n%s", mBody)
+		}
+
+		// 4. Graceful shutdown cancels active interval scraper cleanly.
+		cancel()
+		select {
+		case runErr := <-errCh:
+			if runErr != nil {
+				t.Fatalf("graceful shutdown error = %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for graceful shutdown with active interval target")
+		}
+		if !strings.Contains(stderr.String(), `"scrape_enabled":true`) {
+			t.Errorf("startup log missing scrape_enabled=true: %s", stderr.String())
+		}
+	})
+}

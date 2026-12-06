@@ -4,8 +4,10 @@ package ingest
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime"
 	"slices"
@@ -15,11 +17,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
-// ErrUnsupportedMediaType indicates an unsupported exposition Content-Type.
-var ErrUnsupportedMediaType = errors.New("unsupported media type")
+var (
+	// ErrUnsupportedMediaType indicates an unsupported exposition Content-Type.
+	ErrUnsupportedMediaType = errors.New("unsupported media type")
+	// ErrBodyTooLarge indicates that an exposition payload exceeds its byte limit.
+	ErrBodyTooLarge = errors.New("ingest: exposition body exceeds size limit")
+	// ErrBodyReadFailed indicates an I/O error while reading an exposition stream.
+	ErrBodyReadFailed = errors.New("ingest: failed to read exposition body")
+)
 
 // ExpositionParseError reports a content-free parse or validation error on an
 // exposition payload, naming only the 1-based line number and error class.
@@ -58,7 +67,7 @@ func ParseExpositionWithOptions(
 	receivedAt time.Time,
 	opts DecodeOptions,
 ) (*pipeline.Batch, int64, error) {
-	isOpenMetrics, ok := negotiateExpositionMediaType(contentType)
+	isOpenMetrics, ok := NegotiateExpositionMediaType(contentType)
 	if !ok {
 		return nil, 0, &ExpositionParseError{Class: "unsupported_media_type"}
 	}
@@ -157,7 +166,10 @@ func ParseExpositionWithOptions(
 	return batch, budget.estBytes, nil
 }
 
-func negotiateExpositionMediaType(contentType string) (isOpenMetrics bool, ok bool) {
+// NegotiateExpositionMediaType validates an exposition Content-Type header,
+// returning isOpenMetrics=true for application/openmetrics-text and
+// isOpenMetrics=false for text/plain.
+func NegotiateExpositionMediaType(contentType string) (isOpenMetrics bool, ok bool) {
 	if strings.TrimSpace(contentType) == "" {
 		return false, false
 	}
@@ -173,6 +185,118 @@ func negotiateExpositionMediaType(contentType string) (isOpenMetrics bool, ok bo
 	default:
 		return false, false
 	}
+}
+
+// ReadAndParseExposition reads a bounded exposition stream from r using
+// chunked rawPool admission, acquires decodePool for parsing, parses via
+// ParseExpositionWithOptions, releases rawPool immediately upon parse
+// completion, and shrinks decodePool to the retained batch estimate. The
+// caller is responsible for releasing the returned poolBHeld bytes from
+// decodePool once Stage 3-5 pipeline processing finishes.
+func ReadAndParseExposition(
+	ctx context.Context,
+	r io.Reader,
+	contentType string,
+	rawPool, decodePool *limit.BytePool,
+	waitTimeout time.Duration,
+	sessionID string,
+	maxBytes int64,
+	now time.Time,
+	opts DecodeOptions,
+) (batch *pipeline.Batch, poolBHeld int64, err error) {
+	if _, ok := NegotiateExpositionMediaType(contentType); !ok {
+		return nil, 0, &ExpositionParseError{Class: "unsupported_media_type"}
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.MaxRequestBytes
+	}
+
+	var (
+		raw         []byte
+		rawPoolHeld int64
+	)
+	defer func() {
+		if rawPool != nil && rawPoolHeld > 0 {
+			rawPool.Release(sessionID, rawPoolHeld)
+		}
+	}()
+
+	if r != nil {
+		chunk := make([]byte, config.IngestReadChunkBytes)
+		for {
+			remaining := maxBytes - int64(len(raw))
+			if remaining <= 0 {
+				var probe [1]byte
+				n, readErr := r.Read(probe[:])
+				if n > 0 {
+					return nil, 0, ErrBodyTooLarge
+				}
+				if readErr == nil {
+					continue
+				}
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				return nil, 0, fmt.Errorf("%w: %w", ErrBodyReadFailed, readErr)
+			}
+
+			readBuf := chunk
+			if remaining < int64(len(readBuf)) {
+				readBuf = chunk[:int(remaining)]
+			}
+			n, readErr := r.Read(readBuf)
+			if n > 0 {
+				if rawPool != nil {
+					if acqErr := rawPool.Acquire(ctx, sessionID, int64(n), waitTimeout); acqErr != nil {
+						return nil, 0, acqErr
+					}
+					rawPoolHeld += int64(n)
+				}
+				raw = append(raw, readBuf[:n]...)
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				return nil, 0, fmt.Errorf("%w: %w", ErrBodyReadFailed, readErr)
+			}
+		}
+	}
+
+	if len(raw) > 0 && decodePool != nil {
+		if acqErr := decodePool.Acquire(ctx, sessionID, int64(len(raw)), waitTimeout); acqErr != nil {
+			return nil, 0, acqErr
+		}
+		poolBHeld = int64(len(raw))
+	}
+
+	decodeOpts := opts
+	if decodePool != nil && decodeOpts.ReserveExtra == nil {
+		decodeOpts.ReserveExtra = func(delta int64) error {
+			if acqErr := decodePool.TryAcquire(sessionID, delta); acqErr != nil {
+				return acqErr
+			}
+			poolBHeld += delta
+			return nil
+		}
+	}
+
+	batch, estBatchBytes, parseErr := ParseExpositionWithOptions(raw, contentType, now, decodeOpts)
+	if parseErr != nil {
+		if decodePool != nil && poolBHeld > 0 {
+			decodePool.Release(sessionID, poolBHeld)
+		}
+		return nil, 0, parseErr
+	}
+
+	if decodePool != nil {
+		targetHeld := max(estBatchBytes, 0)
+		if targetHeld < poolBHeld {
+			decodePool.ReleasePartial(sessionID, poolBHeld-targetHeld)
+			poolBHeld = targetHeld
+		}
+	}
+	return batch, poolBHeld, nil
 }
 
 func parseExpositionComment(
