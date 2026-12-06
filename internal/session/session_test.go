@@ -1878,3 +1878,46 @@ func TestCSRFPromExemptionAndEncodedBypassPrevention(t *testing.T) {
 		t.Errorf("POST /history/series with Bearer status = %d, want 200", recHistBearer.Code)
 	}
 }
+
+func TestNativeTLSCookieSecureOnLoginAndLogout(t *testing.T) {
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	t.Run("native TLS sets Secure=true on Login and ClearAuthCookie without -cookie-secure", func(t *testing.T) {
+		store := newAuthTestStore(t, nowFn, func(cfg *config.Config) {
+			cfg.CookieSecure = false
+			cfg.TLSCertFile = "/tmp/tls-cert.pem"
+			cfg.TLSKeyFile = "/tmp/tls-key.pem"
+		})
+		_, loginCookie, err := store.Login(testAdminToken())
+		if err != nil {
+			t.Fatalf("Login(admin) error = %v", err)
+		}
+		if !loginCookie.Secure || !loginCookie.HttpOnly || loginCookie.SameSite != http.SameSiteStrictMode {
+			t.Errorf("login cookie = %+v, want Secure=true HttpOnly=true SameSite=Strict", loginCookie)
+		}
+		clearCookie := store.ClearAuthCookie()
+		if !clearCookie.Secure || !clearCookie.HttpOnly || clearCookie.SameSite != http.SameSiteStrictMode || clearCookie.MaxAge != -1 {
+			t.Errorf("clear cookie = %+v, want Secure=true HttpOnly=true SameSite=Strict MaxAge=-1", clearCookie)
+		}
+	})
+
+	t.Run("plaintext without -cookie-secure leaves Secure=false", func(t *testing.T) {
+		store := newAuthTestStore(t, nowFn, func(cfg *config.Config) {
+			cfg.CookieSecure = false
+			cfg.TLSCertFile = ""
+			cfg.TLSKeyFile = ""
+		})
+		_, loginCookie, err := store.Login(testAdminToken())
+		if err != nil {
+			t.Fatalf("Login(admin) error = %v", err)
+		}
+		if loginCookie.Secure {
+			t.Errorf("plaintext login cookie Secure = true, want false")
+		}
+		clearCookie := store.ClearAuthCookie()
+		if clearCookie.Secure {
+			t.Errorf("plaintext clear cookie Secure = true, want false")
+		}
+	})
+}

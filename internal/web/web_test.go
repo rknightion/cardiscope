@@ -5,6 +5,7 @@ package web
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -6364,5 +6365,189 @@ function clickAllActionBtns() {
 	}
 	if res.AfterRefreshSameA.Title != "metric_alpha" || res.AfterRefreshSameA.StatActive != "25" {
 		t.Errorf("afterRefreshSameA did not render updated stats: %+v", res.AfterRefreshSameA)
+	}
+}
+
+func TestIndexSchemeNoHSTSAndOriginSnippet(t *testing.T) {
+	h := SecurityHeaders(NewHandler(Options{ListenAddr: "0.0.0.0:8443"}))
+
+	// 1. Plaintext request (r.TLS == nil) renders http:// and omits HSTS.
+	reqHTTP := httptest.NewRequest(http.MethodGet, "/", nil)
+	recHTTP := httptest.NewRecorder()
+	h.ServeHTTP(recHTTP, reqHTTP)
+	if recHTTP.Code != http.StatusOK {
+		t.Fatalf("GET / plaintext status = %d, want 200", recHTTP.Code)
+	}
+	if hsts := recHTTP.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Errorf("plaintext Strict-Transport-Security = %q, want empty", hsts)
+	}
+	if !strings.Contains(recHTTP.Body.String(), `url              = "http://0.0.0.0:8443/api/v1/write"`) {
+		t.Errorf("plaintext index missing http:// snippet URL")
+	}
+
+	// 2. TLS request (r.TLS != nil) renders https:// and still omits HSTS.
+	reqTLS := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqTLS.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+	recTLS := httptest.NewRecorder()
+	h.ServeHTTP(recTLS, reqTLS)
+	if recTLS.Code != http.StatusOK {
+		t.Fatalf("GET / TLS status = %d, want 200", recTLS.Code)
+	}
+	if hsts := recTLS.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Errorf("TLS Strict-Transport-Security = %q, want empty", hsts)
+	}
+	if !strings.Contains(recTLS.Body.String(), `url              = "https://0.0.0.0:8443/api/v1/write"`) {
+		t.Errorf("TLS index missing https:// snippet URL")
+	}
+	if got := recTLS.Header().Get("Content-Security-Policy"); got != wantStrictCSP {
+		t.Errorf("TLS CSP = %q, want %q", got, wantStrictCSP)
+	}
+
+	// 3. app.js updates #empty-alloy-snippet to window.location.origin on init.
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const snippetEl = getOrCreate("empty-alloy-snippet");
+snippetEl.textContent = 'prometheus.remote_write "cardiscope" {\n  endpoint {\n    url              = "https://0.0.0.0:8443/api/v1/write"\n    protobuf_message = "io.prometheus.write.v2.Request"\n  }\n}';
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  body: new FakeElement("body", "body"),
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+async function fakeFetch(path) {
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "https://staging.example.com:8443" },
+  addEventListener: () => {}
+};
+
+const context = vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+});
+
+vm.runInContext(appCode, context);
+
+setImmediate(() => {
+  process.stdout.write(JSON.stringify({ snippet: snippetEl.textContent }));
+});
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	var out struct {
+		Snippet string `json:"snippet"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &out); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	wantURL := `url              = "https://staging.example.com:8443/api/v1/write"`
+	if !strings.Contains(out.Snippet, wantURL) {
+		t.Errorf("app.js did not rewrite #empty-alloy-snippet to window.location.origin; got:\n%s", out.Snippet)
 	}
 }

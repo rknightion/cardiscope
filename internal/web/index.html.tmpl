@@ -177,7 +177,7 @@
         <p class="helper-note">Point Grafana Alloy at this local receiver, or paste Prometheus/OpenMetrics text to populate the catalogue.</p>
         <pre class="code-block" id="empty-alloy-snippet">prometheus.remote_write "cardiscope" {
   endpoint {
-    url              = "http://{{.ListenAddr}}/api/v1/write"
+    url              = "{{.Scheme}}://{{.ListenAddr}}/api/v1/write"
     protobuf_message = "io.prometheus.write.v2.Request"
   }
 }</pre>
