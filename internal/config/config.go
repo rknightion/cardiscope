@@ -91,6 +91,10 @@ const (
 	WriteAuthFailRateLimit = 20
 	WriteAuthFailRateBurst = 40
 
+	// Native TLS safety caps and certificate reload cadence.
+	MaxTLSPEMBytes    = 1 << 20 // 1 MiB per-file read cap for -tls-cert and -tls-key
+	TLSReloadInterval = 60 * time.Second
+
 	// History storage, spool, and eviction mechanics.
 	HistorySpoolInterval              = 2 * time.Minute
 	HistorySpoolMaxBytes        int64 = 16 << 20 // 16 MiB
@@ -175,6 +179,8 @@ type Config struct {
 	AdminToken           string
 	ResolvedAdminToken   string
 	CookieSecure         bool
+	TLSCertFile          string
+	TLSKeyFile           string
 	DataDir              string
 	HistoryRetention     time.Duration
 	HistoryMaxDiskBytes  int64
@@ -213,6 +219,8 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.DurationVar(&cfg.DefaultSessionTTL, "default-session-ttl", DefaultSessionTTL, "Default TTL for created sessions (15m-24h)")
 	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (>= 32 bytes)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
+	fs.StringVar(&cfg.TLSCertFile, "tls-cert", "", "Path to PEM-encoded TLS server certificate (must be paired with -tls-key)")
+	fs.StringVar(&cfg.TLSKeyFile, "tls-key", "", "Path to unencrypted PEM-encoded TLS private key (must be paired with -tls-cert)")
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
 	fs.DurationVar(&cfg.HistoryRetention, "history-retention", DefaultHistoryRetention, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
 	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
@@ -333,6 +341,16 @@ func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, ge
 			return err
 		}
 	}
+	if !setFlags["tls-cert"] {
+		if v := getenv("CARDISCOPE_TLS_CERT"); v != "" {
+			cfg.TLSCertFile = v
+		}
+	}
+	if !setFlags["tls-key"] {
+		if v := getenv("CARDISCOPE_TLS_KEY"); v != "" {
+			cfg.TLSKeyFile = v
+		}
+	}
 	if !setFlags["data-dir"] {
 		if v := getenv("CARDISCOPE_DATA_DIR"); v != "" {
 			cfg.DataDir = v
@@ -449,6 +467,10 @@ func (c *Config) validateAndResolve() error {
 
 	if !IsLoopbackHost(host) && !c.AllowUnauthenticated && !c.AuthEnabled() {
 		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, configure -admin-token-file / -e CARDISCOPE_ADMIN_TOKEN=..., or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
+	}
+
+	if (c.TLSCertFile != "") != (c.TLSKeyFile != "") {
+		return errors.New("configuration conflict: -tls-cert (CARDISCOPE_TLS_CERT) and -tls-key (CARDISCOPE_TLS_KEY) must both be set together")
 	}
 
 	if c.ShutdownDrainDelay < MinShutdownDrainDelay || c.ShutdownDrainDelay > MaxShutdownDrainDelay {
@@ -574,6 +596,18 @@ func (c Config) SlogLevel() slog.Level {
 // AuthEnabled reports whether token authentication is active.
 func (c Config) AuthEnabled() bool {
 	return c.ResolvedAdminToken != "" || c.AdminToken != "" || c.AdminTokenFile != ""
+}
+
+// TLSEnabled reports whether native TLS termination is configured.
+func (c Config) TLSEnabled() bool {
+	return c.TLSCertFile != "" && c.TLSKeyFile != ""
+}
+
+// EffectiveCookieSecure reports whether login cookies must carry the Secure
+// attribute, either via explicit -cookie-secure or automatically when native
+// TLS is enabled.
+func (c Config) EffectiveCookieSecure() bool {
+	return c.CookieSecure || c.TLSEnabled()
 }
 
 // IsLoopbackHost reports whether host is strictly one of the local loopback

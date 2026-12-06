@@ -676,14 +676,14 @@ func checkPromSameOrigin(r *http.Request) bool {
 		if len(originVals) > 1 {
 			return false
 		}
-		if !isSameOriginHeader(originVals[0], r.Host) {
+		if !isSameOriginHeader(originVals[0], r.Host, r.TLS != nil) {
 			return false
 		}
 	}
 	return true
 }
 
-func isSameOriginHeader(originHeader, reqHost string) bool {
+func isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool {
 	if originHeader == "" || strings.EqualFold(originHeader, "null") {
 		return false
 	}
@@ -692,7 +692,11 @@ func isSameOriginHeader(originHeader, reqHost string) bool {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if isTLS {
+		if scheme != "https" {
+			return false
+		}
+	} else if scheme != "http" && scheme != "https" {
 		return false
 	}
 	if u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(originHeader, "?#") {

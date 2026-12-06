@@ -67,8 +67,11 @@ running workbench and any files you explicitly export accordingly.
   when authentication is disabled, and refuses non-loopback listeners unless authentication or an
   explicit opt-in is configured.
 - **Untrusted endpoint posture**: the remote-write endpoint enforces strict request-size limits,
-  pre-allocation Snappy decoded-size checks, timeouts, and rate limits. Deploy behind a
-  TLS-terminating reverse proxy when exposing outside loopback.
+  pre-allocation Snappy decoded-size checks, timeouts, and rate limits. When exposing `cardiscope`
+  outside loopback, enable native TLS via `-tls-cert` and `-tls-key` (TLS 1.2+ ECDHE AEAD and
+  TLS 1.3, automatic `Secure` login cookies, cross-scheme `Origin` rejection on `/prom/`, `60s`
+  rotation with active-certificate retention on failure, and zero PEM, private-key, or SAN data in
+  logs or errors) or deploy behind a TLS-terminating reverse proxy with `-cookie-secure`.
 
 ## Licence
 

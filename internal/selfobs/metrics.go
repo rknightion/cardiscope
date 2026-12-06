@@ -38,6 +38,7 @@ type MetricsOptions struct {
 	HistoryDiskCapBytes      func() int64
 	HistoryActiveBufferBytes func() int64
 	HistoryQueriesInflight   func() int
+	TLSCertExpiryUnixSeconds func() int64
 }
 
 type requestKey struct {
@@ -105,6 +106,7 @@ type Metrics struct {
 	historyDiskCapBytesFn      func() int64
 	historyActiveBufferBytesFn func() int64
 	historyQueriesInflightFn   func() int
+	tlsCertExpiryUnixSecondsFn func() int64
 
 	mu                    sync.Mutex
 	ingestRequests        map[requestKey]uint64
@@ -118,6 +120,7 @@ type Metrics struct {
 	historySamplesDropped map[string]uint64
 	historyQueries        map[queryKey]uint64
 	historyQueryDuration  durationHistogram
+	tlsCertReloads        map[string]uint64
 }
 
 // NewMetrics constructs a Metrics collector implementing Observer,
@@ -130,6 +133,7 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		historyDiskCapBytesFn:      opts.HistoryDiskCapBytes,
 		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
 		historyQueriesInflightFn:   opts.HistoryQueriesInflight,
+		tlsCertExpiryUnixSecondsFn: opts.TLSCertExpiryUnixSeconds,
 		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
@@ -168,6 +172,10 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		},
 		historyQueries:       make(map[queryKey]uint64),
 		historyQueryDuration: newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels),
+		tlsCertReloads: map[string]uint64{
+			"error": 0,
+			"ok":    0,
+		},
 	}
 }
 
@@ -266,6 +274,17 @@ func (m *Metrics) ObserveQuery(endpoint, outcome string, dur time.Duration) {
 	m.mu.Unlock()
 }
 
+// ObserveTLSCertReload records one runtime TLS certificate reload attempt by result.
+func (m *Metrics) ObserveTLSCertReload(result string) {
+	if m == nil {
+		return
+	}
+	r := normaliseTLSReloadResult(result)
+	m.mu.Lock()
+	m.tlsCertReloads[r]++
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -338,20 +357,25 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.historyQueriesInflightFn != nil {
 		historyQueriesInflight = m.historyQueriesInflightFn()
 	}
+	var tlsCertExpiry int64
+	if m != nil && m.tlsCertExpiryUnixSecondsFn != nil {
+		tlsCertExpiry = m.tlsCertExpiryUnixSecondsFn()
+	}
 
 	ingestH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	predictH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	queryH := newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels)
 
 	var (
-		reqs      []requestSample
-		samples   []labelSample
-		hists     []labelSample
-		sealed    []labelSample
-		evictions []labelSample
-		diskErrs  []labelSample
-		dropped   []labelSample
-		queries   []querySample
+		reqs       []requestSample
+		samples    []labelSample
+		hists      []labelSample
+		sealed     []labelSample
+		evictions  []labelSample
+		diskErrs   []labelSample
+		dropped    []labelSample
+		queries    []querySample
+		tlsReloads []labelSample
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -369,6 +393,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		for k, v := range m.historyQueries {
 			queries = append(queries, querySample{key: k, count: v})
 		}
+		tlsReloads = snapshotCounterMap(m.tlsCertReloads)
 		ingestH = m.ingestDuration.snapshot()
 		predictH = m.predictDuration.snapshot()
 		queryH = m.historyQueryDuration.snapshot()
@@ -393,6 +418,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	sortLabelSamples(evictions)
 	sortLabelSamples(diskErrs)
 	sortLabelSamples(dropped)
+	sortLabelSamples(tlsReloads)
 
 	_, _ = fmt.Fprintf(w, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE go_memstats_heap_inuse_bytes gauge\n")
@@ -484,6 +510,18 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_queries_inflight Current number of admitted in-flight history and PromQL queries.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_queries_inflight gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_history_queries_inflight %d\n", historyQueriesInflight)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_tls_cert_expiry_timestamp_seconds Unix timestamp when the active TLS server certificate expires.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_tls_cert_expiry_timestamp_seconds gauge\n")
+	if tlsCertExpiry > 0 {
+		_, _ = fmt.Fprintf(w, "cardiscope_tls_cert_expiry_timestamp_seconds %d\n", tlsCertExpiry)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_tls_cert_reloads_total Total number of runtime TLS certificate reload attempts by result.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_tls_cert_reloads_total counter\n")
+	for _, r := range tlsReloads {
+		_, _ = fmt.Fprintf(w, "cardiscope_tls_cert_reloads_total{result=%q} %d\n", r.label, r.count)
+	}
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {
@@ -558,6 +596,15 @@ func normaliseQueryOutcome(out string) string {
 	switch out {
 	case "ok", "bad_data", "limit", "timeout", "canceled", "error": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
 		return out
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseTLSReloadResult(r string) string {
+	switch r {
+	case "ok", "error":
+		return r
 	default:
 		return "unknown"
 	}

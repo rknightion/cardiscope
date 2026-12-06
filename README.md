@@ -132,13 +132,23 @@ listeners fail closed at startup until you configure an admin token via `-admin-
 
 ```bash
 cardiscope \
-  -listen 0.0.0.0:8080 \
+  -listen 0.0.0.0:8443 \
   -admin-token-file /run/secrets/cardiscope-admin-token \
-  -cookie-secure
+  -tls-cert /etc/cardiscope/tls/tls.crt \
+  -tls-key /etc/cardiscope/tls/tls.key
 ```
 
-Deploy behind a TLS-terminating reverse proxy (for example `https://cardiscope.example.com`) and
-set `-cookie-secure` so the `cardiscope_sid` login cookie carries the `Secure` attribute.
+Native TLS enforces TLS 1.2 minimum with ECDHE AEAD cipher suites (plus TLS 1.3), negotiates
+HTTP/2 via ALPN, and sets the `Secure` attribute on `cardiscope_sid` login cookies automatically
+without needing `-cookie-secure`. Rotated certificate and private-key PEM files are polled every
+`60s` and swapped in place for new handshakes without restarting `cardiscope` (preserving
+ephemeral in-memory sessions and scratch history; if a reload fails or presents an expired leaf
+certificate, the active certificate remains served). Point Grafana Alloy at the HTTPS endpoint
+(for example `url = "https://cardiscope.example.com:8443/api/v1/write"`).
+
+If you prefer to terminate TLS at an external reverse proxy (for example
+`https://cardiscope.example.com`), omit `-tls-cert` and `-tls-key` and pass `-cookie-secure` so the
+`cardiscope_sid` login cookie still carries the `Secure` attribute.
 
 When authentication is enabled, `cardiscope` enforces three capability scopes:
 
@@ -155,11 +165,14 @@ When authentication is enabled, `cardiscope` enforces three capability scopes:
 
 ### Self-observability
 
-- `GET /healthz`: liveness check (exempt from `Host` guard and auth).
+- `GET /healthz`: liveness check (exempt from `Host` guard and auth). When native TLS is enabled,
+  health and readiness probes share the single HTTPS listener on `-listen`.
 - `GET /readyz`: readiness check; returns `503` while draining during `-shutdown-drain-delay`.
 - `GET /metrics`: Prometheus `0.0.4` self-observability (`cardiscope_*` counters, histograms, and
-  gauges plus Go runtime metrics, with no incoming metric names or label values). Requires an Admin
-  Bearer token when authentication is enabled.
+  gauges plus Go runtime metrics, including `cardiscope_tls_cert_expiry_timestamp_seconds` when
+  native TLS is active and `cardiscope_tls_cert_reloads_total`, with no incoming metric names,
+  label values, or certificate SANs). Requires an Admin Bearer token when authentication is
+  enabled.
 
 ## Configuration
 
@@ -172,7 +185,9 @@ for the full parser and validation rules.
 | `-listen` | `CARDISCOPE_LISTEN` | `127.0.0.1:8080` | HTTP listen address (`host:port`) |
 | `-admin-token-file` | `CARDISCOPE_ADMIN_TOKEN_FILE` | empty | Path to admin token file (`>= 32` bytes; conflicts with `CARDISCOPE_ADMIN_TOKEN`) |
 | none | `CARDISCOPE_ADMIN_TOKEN` | empty | Admin token string (`>= 32` bytes; conflicts with `-admin-token-file`) |
-| `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set `Secure` attribute on login cookies |
+| `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set `Secure` attribute on login cookies (enabled automatically when `-tls-cert` and `-tls-key` are set) |
+| `-tls-cert` | `CARDISCOPE_TLS_CERT` | empty | Path to PEM-encoded TLS server certificate or leaf-first chain (must be paired with `-tls-key`; polled every `60s` for rotation) |
+| `-tls-key` | `CARDISCOPE_TLS_KEY` | empty | Path to unencrypted PEM-encoded TLS private key matching `-tls-cert` (must be paired with `-tls-cert`) |
 | `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with admin token) |
 | `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when auth is disabled |
 | `-max-series-per-session` | `CARDISCOPE_MAX_SERIES_PER_SESSION` | `100000` | Maximum active series per session (`100` to `500000`) |

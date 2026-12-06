@@ -182,6 +182,8 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_history_queries_total",
 		"cardiscope_history_query_duration_seconds",
 		"cardiscope_history_queries_inflight",
+		"cardiscope_tls_cert_expiry_timestamp_seconds",
+		"cardiscope_tls_cert_reloads_total",
 	}
 	for _, name := range wantFamilies {
 		if !strings.Contains(body0, "# HELP "+name+" ") {
@@ -366,4 +368,69 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestTLSMetricsExpiryOmissionPresenceAndReloadNormalisation(t *testing.T) {
+	// 1. Plaintext / unset callback emits HELP/TYPE headers and pre-seeded reload counters at 0,
+	//    but omits any sample line for cardiscope_tls_cert_expiry_timestamp_seconds.
+	mPlain := NewMetrics(MetricsOptions{})
+	var bufPlain strings.Builder
+	mPlain.WritePrometheus(&bufPlain)
+	plain := bufPlain.String()
+
+	if !strings.Contains(plain, "# HELP cardiscope_tls_cert_expiry_timestamp_seconds ") ||
+		!strings.Contains(plain, "# TYPE cardiscope_tls_cert_expiry_timestamp_seconds gauge\n") {
+		t.Fatalf("plaintext /metrics missing expiry HELP/TYPE:\n%s", plain)
+	}
+	if strings.Contains(plain, "\ncardiscope_tls_cert_expiry_timestamp_seconds ") {
+		t.Errorf("plaintext /metrics must omit expiry sample line when TLS is disabled:\n%s", plain)
+	}
+	for _, want := range []string{
+		`cardiscope_tls_cert_reloads_total{result="error"} 0` + "\n",
+		`cardiscope_tls_cert_reloads_total{result="ok"} 0` + "\n",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("plaintext /metrics missing pre-seeded reload line %q:\n%s", want, plain)
+		}
+	}
+
+	// 2. TLS-enabled callback returning positive Unix seconds emits sample line and normalises reload labels.
+	var expiry int64 = 1893456000
+	mTLS := NewMetrics(MetricsOptions{
+		TLSCertExpiryUnixSeconds: func() int64 { return expiry },
+	})
+	// Nil-receiver safety check.
+	var nilMetrics *Metrics
+	nilMetrics.ObserveTLSCertReload("ok")
+
+	mTLS.ObserveTLSCertReload("ok")
+	mTLS.ObserveTLSCertReload("ok")
+	mTLS.ObserveTLSCertReload("error")
+	mTLS.ObserveTLSCertReload("untrusted-cert-san.example.com")
+
+	var bufTLS strings.Builder
+	mTLS.WritePrometheus(&bufTLS)
+	out := bufTLS.String()
+
+	if strings.Contains(out, "untrusted-cert-san") {
+		t.Errorf("/metrics leaked arbitrary reload result label:\n%s", out)
+	}
+	for _, want := range []string{
+		"cardiscope_tls_cert_expiry_timestamp_seconds 1893456000\n",
+		`cardiscope_tls_cert_reloads_total{result="error"} 1` + "\n",
+		`cardiscope_tls_cert_reloads_total{result="ok"} 2` + "\n",
+		`cardiscope_tls_cert_reloads_total{result="unknown"} 1` + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("TLS /metrics missing %q:\n%s", want, out)
+		}
+	}
+
+	// 3. Callback returning 0 omits the expiry sample line.
+	expiry = 0
+	var bufZero strings.Builder
+	mTLS.WritePrometheus(&bufZero)
+	if strings.Contains(bufZero.String(), "\ncardiscope_tls_cert_expiry_timestamp_seconds ") {
+		t.Errorf("zero expiry must omit sample line:\n%s", bufZero.String())
+	}
 }

@@ -5138,6 +5138,26 @@
     });
   }
 
+  function updateEmptyAlloySnippetOrigin() {
+    var el = byId("empty-alloy-snippet");
+    if (!el) {
+      return;
+    }
+    var origin = window.location && window.location.origin;
+    if (!origin || !/^https?:\/\//i.test(origin)) {
+      return;
+    }
+    el.textContent =
+      'prometheus.remote_write "cardiscope" {\n' +
+      "  endpoint {\n" +
+      '    url              = "' +
+      origin +
+      '/api/v1/write"\n' +
+      '    protobuf_message = "io.prometheus.write.v2.Request"\n' +
+      "  }\n" +
+      "}";
+  }
+
   /* Bootstrap */
   async function bootstrap() {
     initTheme();
@@ -5146,6 +5166,7 @@
       return;
     }
 
+    updateEmptyAlloySnippetOrigin();
     bindEvents();
     try {
       var me = await apiFetch("/api/v1/auth/me");

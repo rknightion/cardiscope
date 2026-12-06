@@ -86,6 +86,7 @@ func computeAssetHash(parts ...[]byte) string {
 type pageData struct {
 	Version    string
 	ListenAddr string
+	Scheme     string
 	AssetHash  string
 }
 
@@ -134,10 +135,15 @@ func handleIndex(opts Options) http.HandlerFunc {
 				AssetHash: assetHash,
 			}
 		} else {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
 			tmpl = indexTmpl
 			data = pageData{
 				Version:    version.String(),
 				ListenAddr: opts.ListenAddr,
+				Scheme:     scheme,
 				AssetHash:  assetHash,
 			}
 		}

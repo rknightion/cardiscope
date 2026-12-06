@@ -5,6 +5,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -1271,5 +1272,56 @@ func TestPromAPIHistoryDisabledReturns503(t *testing.T) {
 	var errResp ErrorResponse
 	if err := json.Unmarshal(recHist.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "history_disabled" {
 		t.Fatalf("disabled /history/series body = %s, want history_disabled", recHist.Body.String())
+	}
+}
+
+func TestPromAPIGuardTLSOriginSchemeEnforcement(t *testing.T) {
+	fix := newPromTestFixture(t, nil)
+	sess, _ := fix.store.Get(config.DefaultSessionID)
+	fix.recordFloats(sess, []testFloatEntry{
+		{metric: "tls_origin_up", tsMs: fix.now.UnixMilli(), val: 1},
+	})
+
+	cases := []struct {
+		name       string
+		isTLS      bool
+		reqHost    string
+		origin     string
+		wantStatus int
+	}{
+		{"TLS rejects cross-scheme http origin on explicit port", true, "127.0.0.1:8443", "http://127.0.0.1:8443", http.StatusForbidden},
+		{"TLS rejects cross-scheme http origin on default port", true, "example.com", "http://example.com", http.StatusForbidden},
+		{"TLS accepts matching https origin on explicit port", true, "127.0.0.1:8443", "https://127.0.0.1:8443", http.StatusOK},
+		{"TLS accepts matching https origin on default 443 port", true, "example.com", "https://example.com:443", http.StatusOK},
+		{"TLS rejects https origin with wrong port", true, "127.0.0.1:8443", "https://127.0.0.1:9443", http.StatusForbidden},
+		{"plaintext preserves https origin for reverse proxy", false, "example.com", "https://example.com", http.StatusOK},
+		{"plaintext accepts matching http origin", false, "127.0.0.1:8080", "http://127.0.0.1:8080", http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				target := "/api/v1/sessions/default/prom/api/v1/query"
+				var req *http.Request
+				if method == http.MethodGet {
+					req = httptest.NewRequest(http.MethodGet, target+"?query=tls_origin_up", nil)
+				} else {
+					req = httptest.NewRequest(http.MethodPost, target, strings.NewReader("query=tls_origin_up"))
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				req.Host = tc.reqHost
+				req.Header.Set("Origin", tc.origin)
+				if tc.isTLS {
+					req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+				}
+				rec := httptest.NewRecorder()
+				fix.csrfWrap.ServeHTTP(rec, req)
+				if tc.wantStatus == http.StatusForbidden {
+					assertPromError(t, rec, http.StatusForbidden, "forbidden")
+				} else {
+					assertPromSuccess(t, rec)
+				}
+			}
+		})
 	}
 }
