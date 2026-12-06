@@ -373,16 +373,35 @@ func (m *Manager) ScrapeOnce(ctx context.Context, sink TargetSink, rawURL string
 	m.mu.Unlock()
 	defer st.onceWG.Done()
 
-	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	// Derive attemptCtx directly from inflightCtx so CancelInflight / CloseSession
+	// propagate cancellation synchronously before returning (no AfterFunc goroutine
+	// race against Session.Purge). Preserve any caller deadline and bridge caller
+	// cancellation onto attemptCancel.
+	var (
+		attemptCtx    context.Context
+		attemptCancel context.CancelFunc
+	)
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		attemptCtx, attemptCancel = context.WithDeadline(inflightCtx, deadline)
+	} else {
+		attemptCtx, attemptCancel = context.WithCancel(inflightCtx)
+	}
 	defer attemptCancel()
-	stopWatch := context.AfterFunc(inflightCtx, attemptCancel)
+	stopWatch := context.AfterFunc(ctx, attemptCancel)
 	defer stopWatch()
+	if ctx.Err() != nil {
+		attemptCancel()
+	}
 
 	if acqErr := m.onceSem.Acquire(attemptCtx, config.SemaphoreWaitTimeout); acqErr != nil {
 		dur := m.now().Sub(start)
 		if errors.Is(acqErr, limit.ErrPoolExhausted) {
 			m.scrapeObserver.ObserveScrape("once", "rate_limited", dur)
 			return ScrapeResult{Duration: dur}, ErrRateLimited
+		}
+		if errors.Is(acqErr, context.DeadlineExceeded) {
+			m.scrapeObserver.ObserveScrape("once", "timeout", dur)
+			return ScrapeResult{Duration: dur}, ErrTimeout
 		}
 		m.scrapeObserver.ObserveScrape("once", "canceled", dur) //nolint:misspell // Prometheus/selfobs contract
 		return ScrapeResult{Duration: dur}, ErrCanceled
@@ -549,8 +568,14 @@ func (m *Manager) runTargetLoop(st *sessionState, entry *targetEntry, sink Targe
 		inflightCtx := st.inflightCtx
 		m.mu.Unlock()
 
-		attemptCtx, attemptCancel := context.WithCancel(tCtx)
-		stopWatch := context.AfterFunc(inflightCtx, attemptCancel)
+		// Derive attemptCtx directly from inflightCtx so CancelInflight / CloseSession
+		// propagate purge cancellation synchronously before returning. Target deletion
+		// (tCtx) bridges onto attemptCancel and DeleteTarget awaits <-entry.done.
+		attemptCtx, attemptCancel := context.WithCancel(inflightCtx)
+		stopWatch := context.AfterFunc(tCtx, attemptCancel)
+		if tCtx.Err() != nil {
+			attemptCancel()
+		}
 
 		start := m.now()
 		var (
@@ -633,9 +658,23 @@ func (m *Manager) executeAttempt(ctx context.Context, mode string, sink TargetSi
 		return ScrapeResult{Duration: dur}, err
 	}
 
+	if ctx.Err() != nil {
+		dur := m.now().Sub(start)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			m.scrapeObserver.ObserveScrape(mode, "timeout", dur)
+			return ScrapeResult{Duration: dur}, ErrTimeout
+		}
+		m.scrapeObserver.ObserveScrape(mode, "canceled", dur) //nolint:misspell // Prometheus/selfobs contract
+		return ScrapeResult{Duration: dur}, ErrCanceled
+	}
+
 	recRes, procErr := m.pipeline.ProcessWithRecorder(ctx, batch, sink.Recorder)
 	dur := m.now().Sub(start)
 	if procErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			m.scrapeObserver.ObserveScrape(mode, "timeout", dur)
+			return ScrapeResult{Duration: dur}, ErrTimeout
+		}
 		if errors.Is(ctx.Err(), context.Canceled) {
 			m.scrapeObserver.ObserveScrape(mode, "canceled", dur) //nolint:misspell // Prometheus/selfobs contract
 			return ScrapeResult{Duration: dur}, ErrCanceled

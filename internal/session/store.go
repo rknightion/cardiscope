@@ -153,6 +153,10 @@ func (r sessionRecorder) Record(
 	s.recordMu.RLock()
 	defer s.recordMu.RUnlock()
 
+	if ctx != nil && ctx.Err() != nil {
+		return pipeline.RecordResult{}, ctx.Err()
+	}
+
 	res, admitted, err := s.Catalogue.RecordWithAdmissions(ctx, eval, fwd)
 	if err != nil {
 		return res, err

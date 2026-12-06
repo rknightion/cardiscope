@@ -35,6 +35,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/session"
 )
 
 type fakeResolver struct {
@@ -1179,6 +1180,158 @@ func TestManagerLifecyclePurgePreservationCapsAndCleanup(t *testing.T) {
 	if g := runtime.NumGoroutine(); g > baseGoroutines+6 {
 		t.Errorf("goroutine count = %d, baseline = %d (possible leak)", g, baseGoroutines)
 	}
+}
+
+type gatingRecorder struct {
+	inner   pipeline.Recorder
+	entered chan context.Context
+	proceed chan struct{}
+}
+
+func (g *gatingRecorder) Record(
+	ctx context.Context,
+	eval pipeline.EvaluatedBatch,
+	fwd pipeline.ForwardResult,
+) (pipeline.RecordResult, error) {
+	select {
+	case g.entered <- ctx:
+	default:
+	}
+	<-g.proceed
+	return g.inner.Record(ctx, eval, fwd)
+}
+
+func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = io.WriteString(w, "pre_purge_metric{env=\"dev\"} 1\n")
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	pol, err := ParsePolicy([]string{"127.0.0.1:" + portStr}, true)
+	if err != nil {
+		t.Fatalf("ParsePolicy error = %v", err)
+	}
+
+	mgr := NewManager(ManagerOptions{
+		Policy:   pol,
+		Limiter:  ingest.NewLimiter(),
+		Pipeline: &pipeline.Pipeline{},
+	})
+	defer mgr.Close()
+
+	store := session.NewStore(session.StoreOptions{
+		Config:        config.Defaults(),
+		LifecycleHook: mgr,
+	})
+	defer store.Close()
+
+	sess, ok := store.Get(config.DefaultSessionID)
+	if !ok {
+		t.Fatal("default session missing")
+	}
+
+	// 1. One-shot ScrapeOnce: CancelInflight / Session.Purge must synchronously
+	// cancel attemptCtx before returning so pre-purge batches cannot repopulate
+	// Catalogue after Purge().
+	t.Run("one-shot ScrapeOnce synchronous purge cancellation", func(t *testing.T) {
+		for iter := range 20 {
+			gate := &gatingRecorder{
+				inner:   sess.Recorder(),
+				entered: make(chan context.Context, 1),
+				proceed: make(chan struct{}),
+			}
+			sink := TargetSink{
+				SessionID:  sess.ID,
+				SessionUID: sess.UID,
+				Recorder:   gate,
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, scErr := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/metrics")
+				errCh <- scErr
+			}()
+
+			var attemptCtx context.Context
+			select {
+			case attemptCtx = <-gate.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for ScrapeOnce to reach recorder", iter)
+			}
+
+			// Call Session.Purge() (which calls mgr.CancelInflight then clears Catalogue)
+			// and immediately check attemptCtx.Err() with zero sleep or yield.
+			sess.Purge()
+			syncErr := attemptCtx.Err()
+			close(gate.proceed)
+
+			if !errors.Is(syncErr, context.Canceled) {
+				t.Fatalf("iter %d: attemptCtx.Err() immediately after Session.Purge() = %v, want context.Canceled (asynchronous cancellation race)", iter, syncErr)
+			}
+			select {
+			case scErr := <-errCh:
+				if !errors.Is(scErr, ErrCanceled) {
+					t.Fatalf("iter %d: ScrapeOnce err = %v, want ErrCanceled", iter, scErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for ScrapeOnce completion", iter)
+			}
+			if snap := sess.Catalogue.Summary(time.Now()); snap.CapturedSeries != 0 {
+				t.Fatalf("iter %d: CapturedSeries after Purge = %d, want 0 (pre-purge scrape repopulated catalogue)", iter, snap.CapturedSeries)
+			}
+		}
+	})
+
+	// 2. Interval loop: CancelInflight / Session.Purge must synchronously cancel
+	// the in-flight interval attemptCtx before returning while preserving the target.
+	t.Run("interval loop synchronous purge cancellation", func(t *testing.T) {
+		for iter := range 20 {
+			gate := &gatingRecorder{
+				inner:   sess.Recorder(),
+				entered: make(chan context.Context, 1),
+				proceed: make(chan struct{}),
+			}
+			sink := TargetSink{
+				SessionID:  sess.ID,
+				SessionUID: sess.UID,
+				Recorder:   gate,
+			}
+			url := fmt.Sprintf("%s/interval-%d", srv.URL, iter)
+			st, addErr := mgr.AddTarget(sink, url, 1*time.Hour)
+			if addErr != nil {
+				t.Fatalf("iter %d: AddTarget error = %v", iter, addErr)
+			}
+
+			var attemptCtx context.Context
+			select {
+			case attemptCtx = <-gate.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for interval target to reach recorder", iter)
+			}
+
+			sess.Purge()
+			syncErr := attemptCtx.Err()
+			close(gate.proceed)
+
+			if !errors.Is(syncErr, context.Canceled) {
+				_ = mgr.DeleteTarget(context.Background(), sess.UID, st.ID)
+				t.Fatalf("iter %d: interval attemptCtx.Err() immediately after Session.Purge() = %v, want context.Canceled", iter, syncErr)
+			}
+
+			// Target stays registered across Purge, and deleting it waits cleanly for exit.
+			if got := len(mgr.ListTargets(sess.UID)); got != 1 {
+				t.Fatalf("iter %d: targets after Purge = %d, want 1 preserved", iter, got)
+			}
+			if delErr := mgr.DeleteTarget(context.Background(), sess.UID, st.ID); delErr != nil {
+				t.Fatalf("iter %d: DeleteTarget error = %v", iter, delErr)
+			}
+			if snap := sess.Catalogue.Summary(time.Now()); snap.CapturedSeries != 0 {
+				t.Fatalf("iter %d: CapturedSeries after interval Purge = %d, want 0", iter, snap.CapturedSeries)
+			}
+		}
+	})
 }
 
 func selfSignedCertForHost(t *testing.T, host string) (tls.Certificate, *x509.CertPool) {
