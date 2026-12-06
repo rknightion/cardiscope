@@ -138,6 +138,34 @@ type CompiledStep struct {
 	replacementBytes     []byte
 }
 
+// StaticTarget reports whether the step has a capture-free target label
+// template and returns its expanded literal name (with $$ unescaped to $).
+// Returns ("", false) for non-replace actions or dynamic templates containing
+// capture references.
+func (s CompiledStep) StaticTarget() (string, bool) {
+	if s.Action != ActionReplace || !s.staticTarget {
+		return "", false
+	}
+	return s.staticTargetVal, true
+}
+
+// StaticReplacement reports whether the step has a capture-free replacement
+// template and returns its expanded literal value (with $$ unescaped to $).
+// Returns ("", false) for non-replace actions or dynamic templates containing
+// capture references.
+func (s CompiledStep) StaticReplacement() (string, bool) {
+	if s.Action != ActionReplace || !s.staticReplacement {
+		return "", false
+	}
+	return s.staticReplacementVal, true
+}
+
+// MutatesLabel reports whether this compiled step can add, modify, or delete
+// the given label name.
+func (s CompiledStep) MutatesLabel(name string) bool {
+	return stepMutatesLabel(&s, name)
+}
+
 // CompiledRuleSet holds the ordered relabel steps compiled from the enabled
 // rules of a validated RuleSet.
 type CompiledRuleSet struct {

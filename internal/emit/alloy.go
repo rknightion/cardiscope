@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package emit renders validated RuleSets into copy-ready Grafana Alloy
-// configuration blocks (and in later milestones Adaptive Metrics JSON and
-// Markdown summaries).
+// prometheus.relabel blocks, OpenTelemetry Collector filter/transform
+// processor YAML, Grafana Cloud Adaptive Metrics JSON and Terraform HCL, and
+// Markdown change summaries.
 package emit
 
 import (
@@ -31,8 +32,8 @@ const (
 	DefaultMatcher = `collector.os="linux"`
 )
 
-// ErrInvalidOptions indicates an invalid AlloyOptions parameter (HTTP 400).
-var ErrInvalidOptions = errors.New("invalid alloy emit options")
+// ErrInvalidOptions indicates an invalid emitter options parameter (HTTP 400).
+var ErrInvalidOptions = errors.New("invalid emit options")
 
 var (
 	componentLabelRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)

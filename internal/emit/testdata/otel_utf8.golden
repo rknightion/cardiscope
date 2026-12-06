@@ -1,0 +1,14 @@
+# Add to service.pipelines.metrics.processors in this order: [filter/cardiscope, transform/cardiscope]
+# Note: metric.name matches Prometheus names verbatim; adjust if prometheusreceiver normalises names.
+processors:
+  filter/cardiscope:
+    error_mode: ignore
+    metric_conditions:
+      - conditions:
+          - 'not IsMatch(metric.name, "^(?s:http\\.server\\.duration\\.seconds|métrique\\.café\\+1)$$")'
+  transform/cardiscope:
+    error_mode: ignore
+    metric_statements:
+      - statements:
+          # Drop UTF-8 $ label with 'quotes'
+          - 'delete_key(datapoint.attributes, "k8s.pod.$$name/日本語") where metric.name == "http.server.duration.seconds"'

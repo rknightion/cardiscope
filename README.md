@@ -7,7 +7,9 @@ Point Grafana Alloy (or another Prometheus remote-write sender) at it, or paste 
 exposition snapshot, to inspect incoming metrics, native histograms, and label cardinality in
 memory. You can test keep, drop, and relabel rules interactively, preview active-series and
 cost-shape impact before metrics reach a paid backend, and export copy-ready Grafana Alloy
-`prometheus.relabel` blocks, Grafana Cloud Adaptive Metrics JSON, and Markdown change summaries.
+`prometheus.relabel` blocks, OpenTelemetry Collector `filter`/`transform` processor YAML, Grafana
+Cloud Adaptive Metrics JSON and Terraform HCL (`grafana-adaptive-metrics_rule`), and Markdown
+change summaries.
 
 > **Personal project notice:** `cardiscope` is an independent open-source project maintained by
 > `rknightion`. It is not affiliated with, endorsed by, or a product of Grafana Labs.
@@ -96,6 +98,25 @@ curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/ingest/expositio
 ```
 
 Use `Content-Type: application/openmetrics-text` for OpenMetrics payloads.
+
+## Exporting rules
+
+From the **Output** view or the `/api/v1/sessions/{id}/emit/*` endpoints (add `?download=true` for
+file downloads), `cardiscope` emits five formats from the same session ruleset:
+
+- **Alloy `prometheus.relabel`** (`GET /api/v1/sessions/{id}/emit/alloy`): copy-ready River blocks
+  validated against `alloy fmt` and `alloy validate`, with optional Fleet Management pipeline
+  headers.
+- **OpenTelemetry Collector** (`GET /api/v1/sessions/{id}/emit/otel`): `filter` and `transform`
+  processor YAML (`error_mode: ignore`) using modern OTTL `metric_conditions` and
+  `metric_statements`, with per-rule expressibility diagnostics and optional `processor_name`.
+- **Adaptive Metrics JSON** (`GET /api/v1/sessions/{id}/emit/adaptive-metrics`): Grafana Cloud
+  Adaptive Metrics JSON rules with per-rule expressibility and aggregation selection.
+- **Terraform HCL** (`GET /api/v1/sessions/{id}/emit/terraform`): `terraform fmt`-canonical
+  `grafana-adaptive-metrics_rule` resources for the `grafana/grafana-adaptive-metrics` provider,
+  with optional `segment` and `include_provider=true`.
+- **Markdown summary** (`GET /api/v1/sessions/{id}/emit/summary`): change summary report combining
+  projections, top metrics, active rules, Alloy config, and Adaptive Metrics JSON.
 
 ## Querying rolling history
 
@@ -229,12 +250,19 @@ The task surface is [`justfile`](./justfile) (see [`CONTRIBUTING.md`](./CONTRIBU
 contributor workflow):
 
 ```bash
-just setup </dev/null        # install pinned tools into .tools/ and download Go modules
-just check-fast </dev/null   # forbidden-words, format check, vet, race tests, and build
-just check </dev/null        # full local and CI gate (adds golangci-lint, tidy-check, govulncheck)
-just tools-check </dev/null  # differential relabel and wire-decode tests in tools/relabeldiff
-just bench-load </dev/null   # 100k load-budget tests and throughput benchmarks
-just fuzz </dev/null         # run the three ingest fuzz targets (15s each)
+just setup </dev/null            # install pinned gate tools and emitter validators into .tools/, download Go modules
+just setup-validators </dev/null # install pinned otelcol-contrib, terraform, and Adaptive Metrics provider mirror
+just check-fast </dev/null       # forbidden-words, format check, vet, race tests, and build
+just check </dev/null            # full local and CI gate (adds golangci-lint, tidy-check, govulncheck)
+just tools-check </dev/null      # differential relabel and wire-decode tests in tools/relabeldiff
+just bench-load </dev/null       # 100k load-budget tests and throughput benchmarks
+just fuzz </dev/null             # run the three ingest fuzz targets (15s each)
+```
+
+To fail closed when emitter validator CLIs are missing locally, run:
+
+```bash
+CARDISCOPE_REQUIRE_OTELCOL=1 CARDISCOPE_REQUIRE_TERRAFORM=1 CGO_ENABLED=1 go test -race ./internal/emit/... </dev/null
 ```
 
 ## Licence

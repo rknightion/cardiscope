@@ -2710,3 +2710,104 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 		}
 	})
 }
+
+func TestCompiledStepAccessors(t *testing.T) {
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{ID: "dm", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
+			{ID: "dml-dollar", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "http_requests_total", MatchType: rules.MatchExact, Label: "k8s.pod.$name"},
+			{ID: "dl", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+			{ID: "kl", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|env|job"},
+			{ID: "rep-static-escaped", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "prod", TargetLabel: "tier$$1", Replacement: strPtr("$$cost")},
+			{ID: "rep-static-empty", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "dev", TargetLabel: "debug_flag", Replacement: strPtr("")},
+			{ID: "rep-dynamic-target", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"src"}, Regex: "([^/]+)/(.*)", TargetLabel: "lbl_$1", Replacement: strPtr("$2")},
+			{ID: "rep-default-repl", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "(.*)", TargetLabel: "env_copy"},
+		},
+	}
+
+	compiled, err := rules.Compile(rs)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	steps := compiled.Steps()
+	if len(steps) != len(rs.Rules) {
+		t.Fatalf("got %d steps, want %d", len(steps), len(rs.Rules))
+	}
+
+	// 0: drop_metric -> non-replace, mutates nothing.
+	if tgt, ok := steps[0].StaticTarget(); ok || tgt != "" {
+		t.Errorf("drop_metric StaticTarget() = (%q, %v), want (\"\", false)", tgt, ok)
+	}
+	if repl, ok := steps[0].StaticReplacement(); ok || repl != "" {
+		t.Errorf("drop_metric StaticReplacement() = (%q, %v), want (\"\", false)", repl, ok)
+	}
+	if steps[0].MutatesLabel("__name__") || steps[0].MutatesLabel("env") {
+		t.Errorf("drop_metric should not mutate labels")
+	}
+
+	// 1: drop_metric_label with $ in label -> StaticTarget unescapes $$ -> $, StaticReplacement is "".
+	if tgt, ok := steps[1].StaticTarget(); !ok || tgt != "k8s.pod.$name" {
+		t.Errorf("drop_metric_label StaticTarget() = (%q, %v), want (\"k8s.pod.$name\", true)", tgt, ok)
+	}
+	if repl, ok := steps[1].StaticReplacement(); !ok || repl != "" {
+		t.Errorf("drop_metric_label StaticReplacement() = (%q, %v), want (\"\", true)", repl, ok)
+	}
+	if !steps[1].MutatesLabel("k8s.pod.$name") || steps[1].MutatesLabel("other") || steps[1].MutatesLabel("__name__") {
+		t.Errorf("drop_metric_label MutatesLabel mismatch")
+	}
+
+	// 2: drop_label -> non-replace, mutates matching labels only.
+	if _, ok := steps[2].StaticTarget(); ok {
+		t.Errorf("drop_label StaticTarget() should be false")
+	}
+	if !steps[2].MutatesLabel("tmp_foo") || steps[2].MutatesLabel("env") {
+		t.Errorf("drop_label MutatesLabel mismatch")
+	}
+
+	// 3: keep_labels -> mutates labels NOT matching regex.
+	if steps[3].MutatesLabel("__name__") || steps[3].MutatesLabel("env") || !steps[3].MutatesLabel("pod") {
+		t.Errorf("keep_labels MutatesLabel mismatch")
+	}
+
+	// 4: replace with $$ escaped static target and replacement.
+	if tgt, ok := steps[4].StaticTarget(); !ok || tgt != "tier$1" {
+		t.Errorf("rep-static-escaped StaticTarget() = (%q, %v), want (\"tier$1\", true)", tgt, ok)
+	}
+	if repl, ok := steps[4].StaticReplacement(); !ok || repl != "$cost" {
+		t.Errorf("rep-static-escaped StaticReplacement() = (%q, %v), want (\"$cost\", true)", repl, ok)
+	}
+	if !steps[4].MutatesLabel("tier$1") || steps[4].MutatesLabel("tier$$1") || steps[4].MutatesLabel("env") {
+		t.Errorf("rep-static-escaped MutatesLabel mismatch")
+	}
+
+	// 5: replace with static target and empty replacement.
+	if tgt, ok := steps[5].StaticTarget(); !ok || tgt != "debug_flag" {
+		t.Errorf("rep-static-empty StaticTarget() = (%q, %v), want (\"debug_flag\", true)", tgt, ok)
+	}
+	if repl, ok := steps[5].StaticReplacement(); !ok || repl != "" {
+		t.Errorf("rep-static-empty StaticReplacement() = (%q, %v), want (\"\", true)", repl, ok)
+	}
+
+	// 6: replace with dynamic target and capture replacement -> mutates any label.
+	if tgt, ok := steps[6].StaticTarget(); ok || tgt != "" {
+		t.Errorf("rep-dynamic-target StaticTarget() = (%q, %v), want (\"\", false)", tgt, ok)
+	}
+	if repl, ok := steps[6].StaticReplacement(); ok || repl != "" {
+		t.Errorf("rep-dynamic-target StaticReplacement() = (%q, %v), want (\"\", false)", repl, ok)
+	}
+	if !steps[6].MutatesLabel("anything") || !steps[6].MutatesLabel("__name__") {
+		t.Errorf("rep-dynamic-target should mutate arbitrary labels")
+	}
+
+	// 7: replace with static target and default $1 replacement.
+	if tgt, ok := steps[7].StaticTarget(); !ok || tgt != "env_copy" {
+		t.Errorf("rep-default-repl StaticTarget() = (%q, %v), want (\"env_copy\", true)", tgt, ok)
+	}
+	if repl, ok := steps[7].StaticReplacement(); ok || repl != "" {
+		t.Errorf("rep-default-repl StaticReplacement() = (%q, %v), want (\"\", false)", repl, ok)
+	}
+	if !steps[7].MutatesLabel("env_copy") || steps[7].MutatesLabel("env") {
+		t.Errorf("rep-default-repl MutatesLabel mismatch")
+	}
+}

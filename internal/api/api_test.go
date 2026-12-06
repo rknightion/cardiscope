@@ -1294,6 +1294,8 @@ func TestAuthEndpointsMultiSessionIsolationAndRateLimits(t *testing.T) {
 		{http.MethodPut, "/api/v1/sessions/team-alpha/rules", `{"schema_version":1,"rules":[]}`},
 		{http.MethodPost, "/api/v1/sessions/team-alpha/purge", ""},
 		{http.MethodGet, "/api/v1/sessions/team-alpha/emit/alloy", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/emit/otel", ""},
+		{http.MethodGet, "/api/v1/sessions/team-alpha/emit/terraform", ""},
 		{http.MethodDelete, "/api/v1/sessions/team-alpha", ""},
 		{http.MethodPost, "/api/v1/sessions/team-beta/ingest/exposition", "up 1\n"},
 	}
@@ -1357,6 +1359,18 @@ func TestAuthEndpointsMultiSessionIsolationAndRateLimits(t *testing.T) {
 	if recAlphaSum.Code != http.StatusOK || alphaSum.Ingest.CapturedSeries != 1 {
 		t.Fatalf("alpha summary status=%d ingest=%+v", recAlphaSum.Code, alphaSum.Ingest)
 	}
+	for _, ownPath := range []string{
+		"/api/v1/sessions/team-alpha/emit/otel",
+		"/api/v1/sessions/team-alpha/emit/terraform",
+	} {
+		reqOwn := httptest.NewRequest(http.MethodGet, ownPath, nil)
+		reqOwn.AddCookie(alphaCookie)
+		recOwn := httptest.NewRecorder()
+		h.ServeHTTP(recOwn, reqOwn)
+		if recOwn.Code != http.StatusOK {
+			t.Errorf("session_token GET %s status = %d, want 200 (%s)", ownPath, recOwn.Code, recOwn.Body.String())
+		}
+	}
 
 	// Session Access CANNOT access team-beta, nonexistent sessions, or admin endpoints.
 	forbiddenSessionRoutes := []struct {
@@ -1367,6 +1381,8 @@ func TestAuthEndpointsMultiSessionIsolationAndRateLimits(t *testing.T) {
 		{http.MethodPost, "/api/v1/sessions"},
 		{http.MethodDelete, "/api/v1/sessions/team-alpha"},
 		{http.MethodGet, "/api/v1/sessions/team-beta/summary"},
+		{http.MethodGet, "/api/v1/sessions/team-beta/emit/otel"},
+		{http.MethodGet, "/api/v1/sessions/team-beta/emit/terraform"},
 		{http.MethodGet, "/api/v1/sessions/does-not-exist/summary"},
 		{http.MethodPost, "/api/v1/sessions/team-beta/purge"},
 	}
@@ -2300,5 +2316,195 @@ func TestMetricsOutcomeFilterCrossMetricRenameAndMerge(t *testing.T) {
 	}
 	if !foundPlain {
 		t.Errorf("m_plain_old missing from outcome=kept: %+v", kept.Items)
+	}
+}
+
+func TestEmitOTelAndTerraformEndpoints(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	store := session.NewStore(session.StoreOptions{
+		Config: config.Defaults(),
+		Now:    func() time.Time { return now },
+	})
+	t.Cleanup(store.Close)
+	h := NewHandler(Options{
+		Store: store,
+		Now:   func() time.Time { return now },
+	})
+
+	// 1. Empty ruleset returns non-nil JSON arrays (never null).
+	recEmptyOTel := httptest.NewRecorder()
+	h.ServeHTTP(recEmptyOTel, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/otel", nil))
+	if recEmptyOTel.Code != http.StatusOK {
+		t.Fatalf("empty GET /emit/otel status = %d (%s)", recEmptyOTel.Code, recEmptyOTel.Body.String())
+	}
+	if strings.Contains(recEmptyOTel.Body.String(), `"processor_names":null`) || strings.Contains(recEmptyOTel.Body.String(), `"items":null`) {
+		t.Fatalf("empty /emit/otel returned null array: %s", recEmptyOTel.Body.String())
+	}
+	var emptyOTelResp OTelEmitResponse
+	if err := json.Unmarshal(recEmptyOTel.Body.Bytes(), &emptyOTelResp); err != nil {
+		t.Fatalf("decode empty OTelEmitResponse: %v", err)
+	}
+	if len(emptyOTelResp.ProcessorNames) != 1 || emptyOTelResp.ProcessorNames[0] != "filter/cardiscope" {
+		t.Errorf("empty ProcessorNames = %v, want [filter/cardiscope]", emptyOTelResp.ProcessorNames)
+	}
+
+	recEmptyTF := httptest.NewRecorder()
+	h.ServeHTTP(recEmptyTF, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/terraform", nil))
+	if recEmptyTF.Code != http.StatusOK {
+		t.Fatalf("empty GET /emit/terraform status = %d (%s)", recEmptyTF.Code, recEmptyTF.Body.String())
+	}
+	if strings.Contains(recEmptyTF.Body.String(), `"items":null`) {
+		t.Fatalf("empty /emit/terraform returned null expressibility items: %s", recEmptyTF.Body.String())
+	}
+
+	// 2. Populate catalogue and rules.
+	ingestReq := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/ingest/exposition", strings.NewReader(
+		"# TYPE app_http_requests_total counter\n"+
+			"app_http_requests_total{pod=\"p1\",route=\"/a\"} 10\n"+
+			"app_http_requests_total{pod=\"p2\",route=\"/a\"} 20\n"+
+			"# TYPE debug_events gauge\n"+
+			"debug_events{pod=\"p1\"} 1\n",
+	))
+	ingestReq.Header.Set("Content-Type", "text/plain")
+	ingestReq.Header.Set(session.HeaderCSRF, "1")
+	recIng := httptest.NewRecorder()
+	h.ServeHTTP(recIng, ingestReq)
+	if recIng.Code != http.StatusOK {
+		t.Fatalf("exposition ingest status = %d (%s)", recIng.Code, recIng.Body.String())
+	}
+
+	rulesBody := `{
+		"schema_version": 1,
+		"rules": [
+			{"id": "r1", "kind": "drop_metric", "enabled": true, "metric": "debug_", "match_type": "prefix"},
+			{"id": "r2", "kind": "drop_metric_label", "enabled": true, "metric": "app_http_requests_total", "match_type": "exact", "label": "pod"}
+		]
+	}`
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/default/rules", strings.NewReader(rulesBody))
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set(session.HeaderCSRF, "1")
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, putReq)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /rules status = %d (%s)", recPut.Code, recPut.Body.String())
+	}
+
+	// 3. GET /emit/otel JSON and ?download=true.
+	recOTel := httptest.NewRecorder()
+	h.ServeHTTP(recOTel, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/otel?processor_name=edge_pipe", nil))
+	if recOTel.Code != http.StatusOK {
+		t.Fatalf("GET /emit/otel status = %d (%s)", recOTel.Code, recOTel.Body.String())
+	}
+	var otelResp OTelEmitResponse
+	if err := json.Unmarshal(recOTel.Body.Bytes(), &otelResp); err != nil {
+		t.Fatalf("decode OTelEmitResponse: %v", err)
+	}
+	if len(otelResp.ProcessorNames) != 2 || otelResp.ProcessorNames[0] != "filter/edge_pipe" || otelResp.ProcessorNames[1] != "transform/edge_pipe" {
+		t.Errorf("otel ProcessorNames = %v", otelResp.ProcessorNames)
+	}
+	if len(otelResp.Expressibility.Items) != 2 {
+		t.Errorf("otel Expressibility items = %+v", otelResp.Expressibility.Items)
+	}
+
+	recOTelDL := httptest.NewRecorder()
+	h.ServeHTTP(recOTelDL, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/otel?processor_name=edge_pipe&download=true", nil))
+	if recOTelDL.Code != http.StatusOK {
+		t.Fatalf("GET /emit/otel?download=true status = %d", recOTelDL.Code)
+	}
+	if got := recOTelDL.Header().Get("Content-Type"); got != "application/yaml; charset=utf-8" {
+		t.Errorf("otel download Content-Type = %q, want application/yaml; charset=utf-8", got)
+	}
+	if got := recOTelDL.Header().Get("Content-Disposition"); got != `attachment; filename="otel-collector-processors.yaml"` {
+		t.Errorf("otel download Content-Disposition = %q", got)
+	}
+	if got := recOTelDL.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("otel download X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if recOTelDL.Body.String() != otelResp.Content {
+		t.Errorf("otel download body differs from JSON content")
+	}
+
+	// 4. GET /emit/terraform JSON and ?download=true.
+	recTF := httptest.NewRecorder()
+	h.ServeHTTP(recTF, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/terraform?segment=prod-seg&include_provider=true", nil))
+	if recTF.Code != http.StatusOK {
+		t.Fatalf("GET /emit/terraform status = %d (%s)", recTF.Code, recTF.Body.String())
+	}
+	var tfResp TerraformEmitResponse
+	if err := json.Unmarshal(recTF.Body.Bytes(), &tfResp); err != nil {
+		t.Fatalf("decode TerraformEmitResponse: %v", err)
+	}
+	if !strings.Contains(tfResp.Content, `required_providers`) || !strings.Contains(tfResp.Content, `segment      = "prod-seg"`) {
+		t.Errorf("unexpected terraform content:\n%s", tfResp.Content)
+	}
+	if len(tfResp.Expressibility.Items) != 2 {
+		t.Errorf("terraform Expressibility items = %+v", tfResp.Expressibility.Items)
+	}
+
+	recTFDL := httptest.NewRecorder()
+	h.ServeHTTP(recTFDL, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/emit/terraform?segment=prod-seg&include_provider=true&download=true", nil))
+	if recTFDL.Code != http.StatusOK {
+		t.Fatalf("GET /emit/terraform?download=true status = %d", recTFDL.Code)
+	}
+	if got := recTFDL.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("terraform download Content-Type = %q, want text/plain; charset=utf-8", got)
+	}
+	if got := recTFDL.Header().Get("Content-Disposition"); got != `attachment; filename="adaptive-metrics.tf"` {
+		t.Errorf("terraform download Content-Disposition = %q", got)
+	}
+	if got := recTFDL.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("terraform download X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if recTFDL.Body.String() != tfResp.Content {
+		t.Errorf("terraform download body differs from JSON content")
+	}
+
+	// 5. Invalid options return 400 invalid_request with static content-free messages.
+	badCases := []struct {
+		path    string
+		wantMsg string
+		secret  string
+	}{
+		{"/api/v1/sessions/default/emit/otel?processor_name=1secret_bad_val", "invalid otel emit options", "1secret_bad_val"},
+		{"/api/v1/sessions/default/emit/otel?download=notabool", "invalid download parameter", "notabool"},
+		{"/api/v1/sessions/default/emit/terraform?segment=%20%20%20", "invalid terraform emit options", "   "},
+		{"/api/v1/sessions/default/emit/terraform?segment=bad%0Asecret_seg", "invalid terraform emit options", "secret_seg"},
+		{"/api/v1/sessions/default/emit/terraform?include_provider=notabool", "invalid include_provider parameter", "notabool"},
+		{"/api/v1/sessions/default/emit/terraform?download=notabool", "invalid download parameter", "notabool"},
+	}
+	for _, tc := range badCases {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400 (body=%s)", tc.path, rec.Code, rec.Body.String())
+			continue
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Errorf("GET %s decode ErrorResponse: %v", tc.path, err)
+			continue
+		}
+		if errResp.Error.Code != "invalid_request" || errResp.Error.Message != tc.wantMsg {
+			t.Errorf("GET %s error = %+v, want invalid_request/%q", tc.path, errResp.Error, tc.wantMsg)
+		}
+		if strings.Contains(rec.Body.String(), tc.secret) {
+			t.Errorf("GET %s echoed raw query value %q in error body: %s", tc.path, tc.secret, rec.Body.String())
+		}
+	}
+
+	// 6. Method not allowed and unknown session.
+	for _, path := range []string{"/api/v1/sessions/default/emit/otel", "/api/v1/sessions/default/emit/terraform"} {
+		recPost := httptest.NewRecorder()
+		h.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, path, nil))
+		if recPost.Code != http.StatusMethodNotAllowed {
+			t.Errorf("POST %s status = %d, want 405", path, recPost.Code)
+		}
+	}
+	for _, path := range []string{"/api/v1/sessions/missing/emit/otel", "/api/v1/sessions/missing/emit/terraform"} {
+		recMissing := httptest.NewRecorder()
+		h.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, path, nil))
+		if recMissing.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want 404", path, recMissing.Code)
+		}
 	}
 }

@@ -257,6 +257,19 @@ type AlloyEmitResponse struct {
 	Content string `json:"content"`
 }
 
+// OTelEmitResponse is returned by GET /api/v1/sessions/{id}/emit/otel.
+type OTelEmitResponse struct {
+	Content        string                    `json:"content"`
+	ProcessorNames []string                  `json:"processor_names"`
+	Expressibility emit.ExpressibilityReport `json:"expressibility"`
+}
+
+// TerraformEmitResponse is returned by GET /api/v1/sessions/{id}/emit/terraform.
+type TerraformEmitResponse struct {
+	Content        string                    `json:"content"`
+	Expressibility emit.ExpressibilityReport `json:"expressibility"`
+}
+
 // ExpositionIngestResponse is returned by POST /api/v1/sessions/{id}/ingest/exposition.
 type ExpositionIngestResponse struct {
 	SeriesIngested                   int    `json:"series_ingested"`
@@ -374,7 +387,9 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/sessions/{id}/rules", h.routeRules)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/rules/validate", h.routeRulesValidate)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/alloy", h.routeEmitAlloy)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/otel", h.routeEmitOTel)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/terraform", h.routeEmitTerraform)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/summary", h.routeEmitSummary)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/history/series", h.routeHistorySeries)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query", h.routePromQuery)
@@ -1100,6 +1115,114 @@ func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, AlloyEmitResponse{Content: content})
+}
+
+func (h *Handler) routeEmitOTel(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	download, ok := parseOptionalBool(w, q, "download")
+	if !ok {
+		return
+	}
+
+	opts := emit.OTelOptions{
+		ProcessorName: q.Get("processor_name"),
+	}
+	rs, _ := sess.Rules()
+	res, err := emit.EmitOTel(rs, opts)
+	if err != nil {
+		if errors.Is(err, emit.ErrInvalidOptions) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid otel emit options")
+			return
+		}
+		h.logger.Error("failed to emit otel configuration", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit otel configuration")
+		return
+	}
+	if res.ProcessorNames == nil {
+		res.ProcessorNames = []string{}
+	}
+	if res.Expressibility.Items == nil {
+		res.Expressibility.Items = []emit.RuleExpressibility{}
+	}
+
+	if download {
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="otel-collector-processors.yaml"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, "otel-collector-processors.yaml", time.Time{}, strings.NewReader(res.Content))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, OTelEmitResponse{
+		Content:        res.Content,
+		ProcessorNames: res.ProcessorNames,
+		Expressibility: res.Expressibility,
+	})
+}
+
+func (h *Handler) routeEmitTerraform(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sess, ok := h.lookupSession(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	includeProvider, ok := parseOptionalBool(w, q, "include_provider")
+	if !ok {
+		return
+	}
+	download, ok := parseOptionalBool(w, q, "download")
+	if !ok {
+		return
+	}
+
+	opts, err := emit.ValidateTerraformOptions(emit.TerraformOptions{
+		Segment:         q.Get("segment"),
+		IncludeProvider: includeProvider,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid terraform emit options")
+		return
+	}
+
+	amRules, report, _ := sess.AdaptiveMetrics(h.now())
+	content, err := emit.EmitTerraform(amRules, opts)
+	if err != nil {
+		if errors.Is(err, emit.ErrInvalidOptions) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid terraform emit options")
+			return
+		}
+		h.logger.Error("failed to emit terraform configuration", "session_id", sess.ID)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit terraform configuration")
+		return
+	}
+	if report.Items == nil {
+		report.Items = []emit.RuleExpressibility{}
+	}
+
+	if download {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="adaptive-metrics.tf"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, "adaptive-metrics.tf", time.Time{}, strings.NewReader(content))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, TerraformEmitResponse{
+		Content:        content,
+		Expressibility: report,
+	})
 }
 
 func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) {

@@ -149,7 +149,30 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 
 	for _, tok := range []string{
 		`id="exposition-modal"`,
+		`id="subtab-otel"`,
+		`id="output-panel-otel"`,
+		`id="otel-options-form"`,
+		`id="otel-processor-name"`,
+		`id="btn-regenerate-otel"`,
+		`id="btn-copy-otel"`,
+		`id="btn-download-otel"`,
+		`id="otel-output"`,
+		`id="otel-warn-banner"`,
+		`id="otel-warn-banner-text"`,
+		`id="otel-expressibility-tbody"`,
 		`id="subtab-adaptive"`,
+		`id="subtab-terraform"`,
+		`id="output-panel-terraform"`,
+		`id="tf-choice-banner"`,
+		`id="tf-choice-banner-text"`,
+		`id="tf-options-form"`,
+		`id="tf-segment"`,
+		`id="tf-include-provider"`,
+		`id="btn-regenerate-tf"`,
+		`id="tf-expressibility-tbody"`,
+		`id="btn-copy-tf"`,
+		`id="btn-download-tf"`,
+		`id="tf-output"`,
 		`id="subtab-summary"`,
 		`id="btn-logout"`,
 		`id="session-selector"`,
@@ -208,7 +231,9 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 			}
 			for _, endpoint := range []string{
 				"/ingest/exposition",
+				"/emit/otel",
 				"/emit/adaptive-metrics",
+				"/emit/terraform",
 				"/emit/summary",
 				"/api/v1/auth/login",
 				"/api/v1/auth/logout",
@@ -6549,5 +6574,473 @@ setImmediate(() => {
 	wantURL := `url              = "https://staging.example.com:8443/api/v1/write"`
 	if !strings.Contains(out.Snippet, wantURL) {
 		t.Errorf("app.js did not rewrite #empty-alloy-snippet to window.location.origin; got:\n%s", out.Snippet)
+	}
+}
+
+func TestAppJSOTelAndTerraformOutputTabs(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js output tabs test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.selected = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === ".subtab-btn" && ch.className.split(" ").includes("subtab-btn")) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id === "tab-output") {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", "output");
+    } else if (id === "subtab-alloy") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "alloy");
+    } else if (id === "subtab-otel") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "otel");
+    } else if (id === "subtab-adaptive") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "adaptive");
+    } else if (id === "subtab-terraform") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "terraform");
+    } else if (id === "subtab-summary") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "summary");
+    } else if (id === "otel-processor-name") {
+      node.value = "cardiscope";
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const tabOutput = getOrCreate("tab-output");
+const subtabs = ["subtab-alloy", "subtab-otel", "subtab-adaptive", "subtab-terraform", "subtab-summary"].map(getOrCreate);
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return [tabOutput];
+    if (sel === ".subtab-btn") return subtabs;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+let serverRules = {
+  schema_version: 1,
+  rules: [
+    { id: "r-dml", kind: "drop_metric_label", enabled: true, metric: "rpc_duration", match_type: "exact", label: "pod" }
+  ]
+};
+let serverRev = 1;
+let aggApplied = false;
+const otelFetchLog = [];
+const tfFetchLog = [];
+const putPayloads = [];
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction(rev) {
+  return {
+    rules_revision: rev,
+    before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2,
+    reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null,
+    am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+let blockBetaFetches = false;
+let releaseBetaFetches = null;
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: true, scope: "admin" });
+  }
+  if (path === "/api/v1/sessions") {
+    return jsonResp(200, {
+      sessions: [
+        { id: "alpha", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
+        { id: "beta", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 }
+      ]
+    });
+  }
+  if (path.startsWith("/api/v1/sessions/beta/") && blockBetaFetches) {
+    await new Promise((r) => { releaseBetaFetches = r; });
+  }
+  if (path.endsWith("/summary")) {
+    const sid = path.includes("/beta/") ? "beta" : "alpha";
+    return jsonResp(200, {
+      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: sid === "alpha" ? 2 : 0, metric_count: sid === "alpha" ? 1 : 0 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: sid === "alpha" ? 2 : 0, overflow_estimated_series: 0, metric_count: sid === "alpha" ? 1 : 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction(serverRev)
+    });
+  }
+  if (path.includes("/metrics?")) {
+    return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  }
+  if (path.endsWith("/rules") && method === "GET") {
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+  }
+  if (path.endsWith("/rules") && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    putPayloads.push(body);
+    serverRev++;
+    serverRules = body;
+    aggApplied = true;
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+  }
+  if (path.includes("/emit/alloy")) {
+    return jsonResp(200, { content: "prometheus.relabel \"cardiscope_drop\" {}\n" });
+  }
+  if (path.includes("/emit/otel")) {
+    otelFetchLog.push(path);
+    return jsonResp(200, {
+      content: "processors:\n  filter/cardiscope:\n    error_mode: ignore\n    metric_conditions: []\n",
+      processor_names: ["filter/cardiscope"],
+      expressibility: {
+        items: [
+          { rule_id: "r-dml", status: "warning", reason: "prometheus_resource_label", guidance: "job/instance warning" }
+        ]
+      }
+    });
+  }
+  if (path.includes("/emit/terraform")) {
+    tfFetchLog.push(path);
+    if (!aggApplied) {
+      return jsonResp(200, {
+        content: "# No Adaptive Metrics rules to emit.\n",
+        expressibility: {
+          items: [
+            { rule_id: "r-dml", status: "needs_aggregation_choice", reason: "summary_quantile_series", guidance: "Select aggregations." }
+          ]
+        }
+      });
+    }
+    return jsonResp(200, {
+      content: "resource \"grafana-adaptive-metrics_rule\" \"rpc_duration\" {\n  metric = \"rpc_duration\"\n}\n",
+      expressibility: {
+        items: [
+          { rule_id: "r-dml", status: "exact", reason: "exact" }
+        ]
+      }
+    });
+  }
+  if (path.includes("/emit/adaptive-metrics")) {
+    return jsonResp(200, {
+      rules: aggApplied ? [{ metric: "rpc_duration", drop_labels: ["pod"], aggregations: ["sum", "count"] }] : [],
+      expressibility: {
+        items: [
+          aggApplied
+            ? { rule_id: "r-dml", status: "exact", reason: "exact" }
+            : { rule_id: "r-dml", status: "needs_aggregation_choice", reason: "summary_quantile_series", guidance: "Select aggregations." }
+        ]
+      }
+    });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#output" },
+  addEventListener: () => {}
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+}));
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+
+  // 1. OTel subtab: load, warn banner, dirty-input polling isolation, form submit applies option & syncs download link.
+  getOrCreate("subtab-otel").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+
+  const otelWarnVisible = !byIdMap.get("otel-warn-banner").hidden;
+  const otelRowCount = byIdMap.get("otel-expressibility-tbody").children.length;
+  const otelColCount = byIdMap.get("otel-expressibility-tbody").children[0].children.length;
+
+  // Type dirty text into processor name WITHOUT submitting; trigger poll refresh.
+  getOrCreate("otel-processor-name").value = "dirty_unsaved";
+  getOrCreate("btn-refresh").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  const otelLogBeforeSubmit = otelFetchLog.slice();
+
+  // Now submit form with valid name.
+  getOrCreate("otel-processor-name").value = "edge_collector";
+  getOrCreate("otel-options-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+  const otelDownloadHref = getOrCreate("btn-download-otel").getAttribute("href");
+  const otelLastFetch = otelFetchLog[otelFetchLog.length - 1];
+
+  // 2. Terraform subtab: load, choice banner, dirty segment isolation, include_provider checkbox, form submit, inline aggregation Apply.
+  getOrCreate("subtab-terraform").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+
+  const tfChoiceVisibleBefore = !getOrCreate("tf-choice-banner").hidden;
+  const tfRowCount = getOrCreate("tf-expressibility-tbody").children.length;
+
+  // Type dirty segment without submitting; trigger poll refresh AND toggle include_provider checkbox.
+  getOrCreate("tf-segment").value = "dirty_seg";
+  getOrCreate("btn-refresh").dispatch("click");
+  for (let i = 0; i < 10; i++) await flush();
+  getOrCreate("tf-include-provider").checked = true;
+  getOrCreate("tf-include-provider").dispatch("change");
+  for (let i = 0; i < 10; i++) await flush();
+  const tfLogBeforeSubmit = tfFetchLog.slice();
+
+  // Submit Terraform form to apply segment.
+  getOrCreate("tf-segment").value = "payments";
+  getOrCreate("tf-options-form").dispatch("submit");
+  for (let i = 0; i < 10; i++) await flush();
+  const tfDownloadHref = getOrCreate("btn-download-tf").getAttribute("href");
+  const tfLastFetchAfterSubmit = tfFetchLog[tfFetchLog.length - 1];
+
+  // Select sum + count in Terraform expressibility picker and click Apply.
+  const tfInputs = byIdMap.get("tf-expressibility-tbody").children[0].querySelectorAll("input");
+  const sumCb = tfInputs.find((c) => c.value === "sum");
+  const countCb = tfInputs.find((c) => c.value === "count");
+  sumCb.checked = true; sumCb.dispatch("change");
+  countCb.checked = true; countCb.dispatch("change");
+  const applyBtn = byIdMap.get("tf-expressibility-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  applyBtn.dispatch("click");
+  for (let i = 0; i < 20; i++) await flush();
+
+  const tfChoiceVisibleAfter = !byIdMap.get("tf-choice-banner").hidden;
+  const tfOutputAfterApply = byIdMap.get("tf-output").textContent;
+
+  // 3. Session switch clears OTel & Terraform views and hides banners immediately.
+  byIdMap.get("otel-warn-banner").hidden = false;
+  byIdMap.get("tf-choice-banner").hidden = false;
+  byIdMap.get("am-choice-banner").hidden = false;
+  blockBetaFetches = true;
+  const sel = byIdMap.get("session-selector");
+  sel.value = "beta";
+  sel.dispatch("change", { target: sel });
+  await flush();
+
+  const clearedOnSwitch = {
+    otelOutput: byIdMap.get("otel-output").textContent,
+    tfOutput: byIdMap.get("tf-output").textContent,
+    otelRows: byIdMap.get("otel-expressibility-tbody").children.length,
+    tfRows: byIdMap.get("tf-expressibility-tbody").children.length,
+    otelWarnHidden: byIdMap.get("otel-warn-banner").hidden,
+    tfChoiceHidden: byIdMap.get("tf-choice-banner").hidden,
+    amChoiceHidden: byIdMap.get("am-choice-banner").hidden
+  };
+  if (releaseBetaFetches) releaseBetaFetches();
+
+  process.stdout.write(JSON.stringify({
+    otelWarnVisible,
+    otelRowCount,
+    otelColCount,
+    otelLogBeforeSubmit,
+    otelDownloadHref,
+    otelLastFetch,
+    tfChoiceVisibleBefore,
+    tfRowCount,
+    tfLogBeforeSubmit,
+    tfDownloadHref,
+    tfLastFetchAfterSubmit,
+    putPayloads,
+    tfChoiceVisibleAfter,
+    tfOutputAfterApply,
+    clearedOnSwitch
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		OTelWarnVisible        bool            `json:"otelWarnVisible"`
+		OTelRowCount           int             `json:"otelRowCount"`
+		OTelColCount           int             `json:"otelColCount"`
+		OTelLogBeforeSubmit    []string        `json:"otelLogBeforeSubmit"`
+		OTelDownloadHref       string          `json:"otelDownloadHref"`
+		OTelLastFetch          string          `json:"otelLastFetch"`
+		TFChoiceVisibleBefore  bool            `json:"tfChoiceVisibleBefore"`
+		TFRowCount             int             `json:"tfRowCount"`
+		TFLogBeforeSubmit      []string        `json:"tfLogBeforeSubmit"`
+		TFDownloadHref         string          `json:"tfDownloadHref"`
+		TFLastFetchAfterSubmit string          `json:"tfLastFetchAfterSubmit"`
+		PutPayloads            []rules.RuleSet `json:"putPayloads"`
+		TFChoiceVisibleAfter   bool            `json:"tfChoiceVisibleAfter"`
+		TFOutputAfterApply     string          `json:"tfOutputAfterApply"`
+		ClearedOnSwitch        struct {
+			OTelOutput     string `json:"otelOutput"`
+			TFOutput       string `json:"tfOutput"`
+			OTelRows       int    `json:"otelRows"`
+			TFRows         int    `json:"tfRows"`
+			OTelWarnHidden bool   `json:"otelWarnHidden"`
+			TFChoiceHidden bool   `json:"tfChoiceHidden"`
+			AMChoiceHidden bool   `json:"amChoiceHidden"`
+		} `json:"clearedOnSwitch"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if !res.OTelWarnVisible || res.OTelRowCount != 1 || res.OTelColCount != 3 {
+		t.Errorf("OTel initial render unexpected: warn=%v rows=%d cols=%d", res.OTelWarnVisible, res.OTelRowCount, res.OTelColCount)
+	}
+	for _, u := range res.OTelLogBeforeSubmit {
+		if strings.Contains(u, "dirty_unsaved") {
+			t.Errorf("background poll leaked dirty OTel processor_name: %q", u)
+		}
+	}
+	if !strings.Contains(res.OTelLastFetch, "processor_name=edge_collector") || !strings.Contains(res.OTelDownloadHref, "processor_name=edge_collector") || !strings.Contains(res.OTelDownloadHref, "download=true") {
+		t.Errorf("OTel submit did not apply processor_name: fetch=%q href=%q", res.OTelLastFetch, res.OTelDownloadHref)
+	}
+
+	if !res.TFChoiceVisibleBefore || res.TFRowCount != 1 {
+		t.Errorf("Terraform initial render unexpected: choice=%v rows=%d", res.TFChoiceVisibleBefore, res.TFRowCount)
+	}
+	for _, u := range res.TFLogBeforeSubmit {
+		if strings.Contains(u, "dirty_seg") {
+			t.Errorf("background poll or checkbox toggle leaked dirty Terraform segment: %q", u)
+		}
+	}
+	if len(res.TFLogBeforeSubmit) == 0 || !strings.Contains(res.TFLogBeforeSubmit[len(res.TFLogBeforeSubmit)-1], "include_provider=true") {
+		t.Errorf("toggling include_provider did not fetch with include_provider=true: %v", res.TFLogBeforeSubmit)
+	}
+	if !strings.Contains(res.TFLastFetchAfterSubmit, "segment=payments") || !strings.Contains(res.TFDownloadHref, "segment=payments") || !strings.Contains(res.TFDownloadHref, "include_provider=true") || !strings.Contains(res.TFDownloadHref, "download=true") {
+		t.Errorf("Terraform submit did not apply options: fetch=%q href=%q", res.TFLastFetchAfterSubmit, res.TFDownloadHref)
+	}
+	if len(res.PutPayloads) != 1 || len(res.PutPayloads[0].Rules) != 1 || strings.Join(res.PutPayloads[0].Rules[0].Aggregations, ",") != "sum,count" {
+		t.Errorf("Terraform inline aggregation Apply PUT = %+v, want [sum count]", res.PutPayloads)
+	}
+	if res.TFChoiceVisibleAfter || !strings.Contains(res.TFOutputAfterApply, "grafana-adaptive-metrics_rule") {
+		t.Errorf("Terraform view did not update after Apply: choiceVisible=%v out=%q", res.TFChoiceVisibleAfter, res.TFOutputAfterApply)
+	}
+
+	c := res.ClearedOnSwitch
+	if c.OTelOutput != "" || c.TFOutput != "" || c.OTelRows != 0 || c.TFRows != 0 || !c.OTelWarnHidden || !c.TFChoiceHidden || !c.AMChoiceHidden {
+		t.Errorf("session switch did not clear OTel/Terraform views and hide banners: %+v", c)
 	}
 }
