@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2326,4 +2327,179 @@ func TestRunScrapeStartupRefusalsAndGracefulShutdown(t *testing.T) {
 			t.Errorf("startup log missing scrape_enabled=true: %s", stderr.String())
 		}
 	})
+}
+
+func TestRunScrapeNeverForwardsEvenWhenEnforceForwardingEnabled(t *testing.T) {
+	var downstreamHits atomic.Int64
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downstreamHits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer downstream.Close()
+
+	exporter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = io.WriteString(w, "# TYPE scraped_no_fwd_total counter\nscraped_no_fwd_total{job=\"local\"} 7\n")
+	}))
+	defer exporter.Close()
+
+	_, expPort, err := net.SplitHostPort(strings.TrimPrefix(exporter.URL, "http://"))
+	if err != nil {
+		t.Fatalf("split exporter addr: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		errCh <- runServer(
+			ctx,
+			[]string{
+				"-listen", "127.0.0.1:0",
+				"-data-dir", t.TempDir(),
+				"-forward-url", downstream.URL + "/api/v1/write",
+				"-scrape-enabled",
+				"-scrape-allow-private",
+				"-scrape-allow-hosts", "127.0.0.1:" + expPort,
+			},
+			envMap(nil),
+			&stdout,
+			&stderr,
+			func(addr string) { addrCh <- addr },
+		)
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-addrCh:
+	case runErr := <-errCh:
+		t.Fatalf("server exited early: %v", runErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server bind")
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	baseURL := "http://" + boundAddr
+
+	// 1. Enable enforce_forwarding on the default session.
+	patchReq, err := http.NewRequestWithContext(context.Background(), http.MethodPatch, baseURL+"/api/v1/sessions/default", strings.NewReader(`{"enforce_forwarding":true}`))
+	if err != nil {
+		t.Fatalf("new patch req: %v", err)
+	}
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.Header.Set(session.HeaderCSRF, "1")
+	patchResp, err := client.Do(patchReq)
+	if err != nil {
+		t.Fatalf("PATCH /sessions/default error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, patchResp.Body)
+	patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /sessions/default status = %d, want 200", patchResp.StatusCode)
+	}
+
+	// 2. Prove forwarding IS active on this session via POST /api/v1/write.
+	writeReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/write", bytes.NewReader(makePRW2SnappyAt("forwarded_prw2_total", time.Now().UTC().UnixMilli(), 1)))
+	if err != nil {
+		t.Fatalf("new write req: %v", err)
+	}
+	writeReq.Header.Set("Content-Type", ingest.ContentTypePRW2)
+	writeReq.Header.Set("Content-Encoding", "snappy")
+	writeResp, err := client.Do(writeReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/write error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, writeResp.Body)
+	writeResp.Body.Close()
+	if writeResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/write status = %d, want 204", writeResp.StatusCode)
+	}
+	if got := downstreamHits.Load(); got != 1 {
+		t.Fatalf("downstream hits after PRW2 write = %d, want 1", got)
+	}
+
+	// 3. One-shot scrape MUST ingest into catalogue without forwarding downstream.
+	onceReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+"/metrics")))
+	if err != nil {
+		t.Fatalf("new scrape-once req: %v", err)
+	}
+	onceReq.Header.Set("Content-Type", "application/json")
+	onceReq.Header.Set(session.HeaderCSRF, "1")
+	onceResp, err := client.Do(onceReq)
+	if err != nil {
+		t.Fatalf("POST /scrape error = %v", err)
+	}
+	onceBody, _ := io.ReadAll(onceResp.Body)
+	onceResp.Body.Close()
+	if onceResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /scrape status = %d body = %s, want 200", onceResp.StatusCode, string(onceBody))
+	}
+
+	// 4. Interval scrape MUST also ingest without forwarding downstream.
+	targetReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/sessions/default/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":5}`, exporter.URL+"/metrics")))
+	if err != nil {
+		t.Fatalf("new create target req: %v", err)
+	}
+	targetReq.Header.Set("Content-Type", "application/json")
+	targetReq.Header.Set(session.HeaderCSRF, "1")
+	targetResp, err := client.Do(targetReq)
+	if err != nil {
+		t.Fatalf("POST /scrape/targets error = %v", err)
+	}
+	targetBody, _ := io.ReadAll(targetResp.Body)
+	targetResp.Body.Close()
+	if targetResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /scrape/targets status = %d body = %s, want 201", targetResp.StatusCode, string(targetBody))
+	}
+
+	// Wait for the immediate first interval scrape to complete.
+	deadline := time.Now().Add(3 * time.Second)
+	var intervalOK bool
+	for time.Now().Before(deadline) {
+		mResp, mErr := client.Get(baseURL + "/metrics")
+		if mErr == nil {
+			mBytes, _ := io.ReadAll(mResp.Body)
+			mResp.Body.Close()
+			if strings.Contains(string(mBytes), `cardiscope_scrape_requests_total{mode="interval",outcome="ok"} `) {
+				intervalOK = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !intervalOK {
+		t.Fatal("timed out waiting for immediate interval scrape to succeed")
+	}
+
+	// Verify both scraped series and PRW2 series are in the catalogue while downstream saw ONLY the PRW2 write.
+	sumResp, err := client.Get(baseURL + "/api/v1/sessions/default/summary")
+	if err != nil {
+		t.Fatalf("GET /summary error = %v", err)
+	}
+	var sum api.SummaryResponse
+	if err := json.NewDecoder(sumResp.Body).Decode(&sum); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	sumResp.Body.Close()
+	if sum.Ingest.CapturedSeries < 2 {
+		t.Fatalf("CapturedSeries = %d, want >= 2 (PRW2 + scraped)", sum.Ingest.CapturedSeries)
+	}
+	if got := downstreamHits.Load(); got != 1 {
+		t.Fatalf("downstream hits after one-shot and interval scrapes = %d, want 1 (scrapes must never forward)", got)
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("shutdown error = %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown")
+	}
 }

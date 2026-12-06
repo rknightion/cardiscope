@@ -274,8 +274,8 @@ When `-forward-url` is configured at startup, every session still defaults to pr
 admin (or local loopback user) can opt an individual session into live inline rule enforcement via
 `PATCH /api/v1/sessions/{id}` (`{"enforce_forwarding": true}`) or the sidebar toggle. Surviving
 series are forwarded synchronously to the downstream target before acknowledging the upstream write,
-while `cardiscope` continues displaying pre-rule metrics in the workbench. Pasted exposition
-snapshots remain preview-only and are never forwarded.
+while `cardiscope` continues displaying pre-rule metrics in the workbench. Pasted and actively
+scraped exposition snapshots remain preview-only and are never forwarded.
 
 ## Security, data handling, and limits
 
