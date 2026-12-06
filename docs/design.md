@@ -1304,7 +1304,7 @@ The approved desktop redesign (9 design screens covering the 6 primary views, co
    - Header with revision number, **Import JSON**, **Export JSON**, **Clear all**, and **Copy Alloy rules**; 4-column impact strip (`Before`, `Dropped`, `Collapsed`, `After`); inline **Collisions** warning banner.
    - Ordered rules table (`1..N` with `↑` / `↓` reorder, `Kind`, `Matches`, `Comment`, `Effect` badge, `On` toggle, **Edit**, **Delete**), conditional **Add / Edit rule** form covering all 8 IR kinds with **Dry run** preview and inline `FieldError` list, and **Import rules** (`.json` file upload or paste + **Dry run** + **Replace rules with import**).
 6. **Output (`#output`):**
-   - Three subtabs driven verbatim by the Go backend emitters: **Alloy `prometheus.relabel`** (options form + Fleet Management pipeline wrapper + preserved **Regenerate**, **Copy**, **Download `relabel.alloy`**), **Adaptive Metrics JSON** (inline `needs_aggregation_choice` banner, expressibility table with inline aggregation picker + **Apply**, preserved **Refresh**, **Copy**, **Download JSON**), and **Markdown summary** (preserved **Refresh**, **Copy**, **Download `.md`**).
+   - Three v1 subtabs driven verbatim by the Go backend emitters: **Alloy `prometheus.relabel`** (options form + Fleet Management pipeline wrapper + preserved **Regenerate**, **Copy**, **Download `relabel.alloy`**), **Adaptive Metrics JSON** (inline `needs_aggregation_choice` banner, expressibility table with inline aggregation picker + **Apply**, preserved **Refresh**, **Copy**, **Download JSON**), and **Markdown summary** (preserved **Refresh**, **Copy**, **Download `.md`**). Post-v1 [#21](#10-opentelemetry-collector-and-terraform-emitters-21-internalemit) expands this bar to five subtabs by adding **OpenTelemetry Collector** and **Terraform HCL**.
 7. **Sessions (`#sessions`):**
    - Visible to `admin` and `loopback` scopes (hidden from navigation for `session` scope, which retains **Purge data** and **Included DPM** editing via Overview and sidebar).
    - Sessions table with **Open**, preserved **Purge**, and **Delete** (confirmation dialog; disabled on loopback `default`), **Refresh** button, **Create session** form (`Session ID`, TTL, `Included DPM`), and once-only tokens section/modal (`Ingest token`, `Session token`, and Alloy `prometheus.remote_write` snippet).
@@ -1393,6 +1393,229 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 - Multi-arch `gcr.io/distroless/static-debian13:nonroot` container image (`Dockerfile`): pre-creates `/var/lib/cardiscope` (`0700`, `65532:65532`) in the build stage and copies `/licenses/LICENSE`, plus in `M12-B` `/licenses/uPlot.LICENSE`, `/licenses/HankenGrotesk.OFL.txt`, and `/licenses/JetBrainsMono.OFL.txt`, updating OCI `org.opencontainers.image.licenses` to `"Apache-2.0 AND MIT AND OFL-1.1"`.
 - Container deployment guidance (`README.md` and `Dockerfile` comments): set `GOMEMLIMIT=400MiB`, mount a disk-backed writable scratch volume (e.g. `-v cardiscope-scratch:/var/lib/cardiscope` + `-data-dir /var/lib/cardiscope`), avoid RAM-backed `tmpfs` `/tmp` for multi-GiB disk caps, set `-history-max-disk-bytes` explicitly below the pod's `ephemeral-storage` limit on Kubernetes (where the `80%` free-space clamp sees the node's disk, not the pod's limit), and pass `-history-retention=0s` for diskless `--read-only` deployments.
 - Automated releases use `release-please` and `publish.yml` via the maintainer's OpenBao (secrets broker) `broker-token` GitHub App token service.
+
+### 10. OpenTelemetry Collector and Terraform Emitters (#21) (`internal/emit`)
+
+This post-v1 addition ([#21](https://github.com/rknightion/cardiscope/issues/21); implementation details in [Post-v1 Plan: #21](#post-v1-plan-21-opentelemetry-collector-and-terraform-emitters)) adds two emitters to `internal/emit` over the shared Rule Intermediate Representation (`rules.RuleSet`, `schema_version: 1`): an OpenTelemetry Collector (`otelcol-contrib`) `filter`/`transform` processor YAML emitter and a Terraform HashiCorp Configuration Language (HCL) emitter for Grafana Cloud Adaptive Metrics. Both emitters are verified in tests and CI against pinned upstream CLIs (`otelcol-contrib validate` and offline `terraform fmt -check` + `terraform validate`).
+
+#### Problem Statement
+
+Teams adopting OpenTelemetry Collector pipelines or managing Grafana Cloud Adaptive Metrics through Terraform cannot paste Alloy `prometheus.relabel` River blocks or raw Adaptive Metrics JSON directly into their infrastructure repositories. Translating Prometheus relabel rules to OpenTelemetry Transformation Language (OTTL) or Terraform HCL by hand introduces silent semantic bugs (unanchored OTTL regexes, missing-attribute `nil` mismatches, `confmap` `${...}` interpolation, and mismatched Terraform provider resource types) unless the tool emits canonical syntax and validates it automatically against the upstream CLIs.
+
+#### Goals, Non-Goals, and Compatibility
+
+- **Goals:**
+  - Emit copy-ready OpenTelemetry Collector `filter` and `transform` processor YAML (`processors:` fragment) using modern non-deprecated OTTL syntax (`metric_conditions` and `metric_statements`), with explicit per-rule expressibility diagnostics.
+  - Emit copy-ready, `terraform fmt`-canonical `grafana-adaptive-metrics_rule` HCL blocks from the existing `EmitAdaptiveMetrics` output so JSON and HCL stay consistent.
+  - Expose both emitters through additive `/api/v1/sessions/{id}/emit/*` endpoints and two new subtabs inside the existing embedded Web UI Output view (`#output`), preserving strict Content Security Policy (CSP) and zero frontend build steps.
+  - Validate emitted fixtures against pinned `otelcol-contrib` and offline `terraform` (with a local SHA-256-verified provider filesystem mirror) locally via `just setup` and fail-closed in CI.
+- **Non-Goals:**
+  - Zero new runtime Go module dependencies in `go.mod` (YAML and HCL are rendered with standard-library `strings.Builder` and dedicated escaping helpers, staying within the `25 MiB` static binary budget enforced by `just build`).
+  - No changes to the `schema_version: 1` Rule IR schema, `EmitAlloy`, `EmitAdaptiveMetrics`, `EmitSummary`, `alloy fmt` + `alloy validate`, or `tools/relabeldiff`.
+  - No outbound Grafana Cloud API calls, no Terraform state management, no `grafana-adaptive-metrics_ruleset` emission (avoiding destructive segment-wide overwrites), and no live OpenTelemetry Collector end-to-end ingestion test in this milestone.
+  - No new relabel actions outside the 8 existing Rule IR kinds (`internal/rules/ir.go` defines `drop_metric`, `keep_metrics`, `drop_metric_label`, `drop_label`, `keep_labels`, `drop_series`, `keep_series`, and `replace`, compiling to the 5 Prometheus relabel actions `drop`, `keep`, `replace`, `labeldrop`, and `labelkeep`; actions outside the IR such as `hashmod`, `labelmap`, `lowercase`, `uppercase`, `keepequal`, and `dropequal` remain out of scope).
+- **Shared Seams and Package DAG:**
+  - Package DAG stays strictly unidirectional (`internal/api -> internal/emit -> internal/rules -> internal/catalogue`; `internal/emit` never imports `internal/api` or `internal/session`).
+  - `internal/rules/ir.go` exports three read-only value-receiver methods on `CompiledStep`: `StaticTarget() (string, bool)`, `StaticReplacement() (string, bool)`, and `MutatesLabel(name string) bool` (wrapping `stepMutatesLabel`), so `internal/emit` reuses existing template parsing and label-mutation provenance instead of duplicating them.
+  - `internal/emit` generalises its existing `ErrInvalidOptions` sentinel to `errors.New("invalid emit options")` and reuses `ExpressibilityReport`, `RuleExpressibility`, and internal header/comment validation across Alloy, Adaptive Metrics JSON, OpenTelemetry Collector, and Terraform emitters.
+
+#### Alternatives Considered
+
+1. **Standard-library rendering vs third-party YAML/HCL libraries (`gopkg.in/yaml.v3`, `hashicorp/hcl/v2`):** Emitted YAML and HCL have fixed, shallow schemas. Rendering with `strings.Builder` and explicit escaping helpers adds zero runtime modules to `go.mod`, avoids transitive vulnerability surface in `govulncheck`, and controls exact formatting (`terraform fmt` alignment and YAML single-quoted OTTL readability).
+2. **OTTL `filter`/`transform` (`metric_conditions`/`metric_statements`) vs legacy `filter.metrics` or `metricstransformprocessor`:** Legacy `filter.metrics` is deprecated in `v0.166.0`, and `metricstransformprocessor` uses a narrower custom DSL with weaker regex and label-keep primitives. Modern OTTL `filter` and `transform` are the upstream standard and validate every expression during `otelcol-contrib validate`.
+3. **Read/write filter hoisting + staged processors vs flat single pair or rejecting interleaved rules:** A flat `[filter, transform]` pair silently reorders a filter that depends on an earlier `replace`, while rejecting interleaved rules breaks valid sessions. Hoisting independent filters ahead of non-conflicting transforms collapses typical sessions to one `filter` + one `transform`, while numbered stages preserve exact top-to-bottom semantics when dependencies genuinely interleave.
+4. **Individual `grafana-adaptive-metrics_rule` vs `grafana-adaptive-metrics_ruleset`, `jsondecode`, or `grafana/grafana`:** `grafana/terraform-provider-grafana` defines no Adaptive Metrics resource. `grafana-adaptive-metrics_ruleset` replaces every rule in a segment on apply, making copy-paste hazardous alongside existing rules or recommendations. Emitting individual `grafana-adaptive-metrics_rule` blocks is additive and safe to review per onboarding PR (operators who manage a segment-wide `ruleset` can already feed `adaptive-metrics-rules.json` into `jsondecode(file(...))`).
+5. **Pinned CLI validators vs Go-only syntax checks:** Go unit tests alone cannot catch OTTL parser drift, deprecated processor keys, or Terraform provider schema mismatches. Pinned `otelcol-contrib` and offline `terraform` catch contract regressions automatically.
+
+#### Primary Sources Verified for #21 (2026-12-06)
+
+| Area | Primary Source | Version / Tag Checked | Key Verified Facts |
+| :--- | :--- | :--- | :--- |
+| OTel Collector `filter` & `transform` Processors | [opentelemetry-collector-contrib `processor/filterprocessor/`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.166.0/processor/filterprocessor), [`processor/transformprocessor/`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.166.0/processor/transformprocessor), [`transformprocessor/internal/common/metrics.go`](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/processor/transformprocessor/internal/common/metrics.go) | `v0.166.0` | Legacy `filter.metrics` is deprecated in favour of `filter.metric_conditions`. Advanced Config groups (`- conditions: [...]` and `- statements: [...]`) without explicit `context:` trigger per-group context inference (`metric` vs `datapoint`) while uniformly accepting explicit `metric.name` and `datapoint.attributes[...]` prefixes. Default `error_mode` is `ignore`. |
+| OTTL Grammar, Contexts, & Built-in Functions | [opentelemetry-collector-contrib `pkg/ottl/`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.166.0/pkg/ottl), [`pkg/ottl/contexts/ottldatapoint/README.md`](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/pkg/ottl/contexts/ottldatapoint/README.md), [`pkg/ottl/contexts/ottlmetric/README.md`](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.166.0/pkg/ottl/contexts/ottlmetric/README.md), [`pkg/ottl/ottlfuncs/`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.166.0/pkg/ottl/ottlfuncs) | `v0.166.0` | `participle.Unquote("String")` parses Go-escaped double-quoted strings. `ottldatapoint` exposes `datapoint.attributes[""]` and parent `metric.name` (non-nullable `string` in `ottlmetric`). `IsMatch`, `delete_matching_keys`, `keep_matching_keys`, and `replace_pattern` compile **unanchored** Go RE2 (`regexp.Compile`). `IsMatch` returns `false` when target is missing (`nil`). `Concat` formats missing (`!ok`) elements as literal `"<nil>"`. `replace_pattern` is a no-op on `nil` and calls `Regexp.ReplaceAllString` (same `$1`/`${1}`/`$$` capture syntax as Go `regexp.Expand`). |
+| OTel Collector `confmap` Expansion | [opentelemetry-collector `confmap/resolver.go`](https://github.com/open-telemetry/opentelemetry-collector/blob/main/confmap/resolver.go) | `main` (checked `2026-12-06`) | `Resolver` expands `${...}` embedded URIs/env vars and then runs `strings.ReplaceAll(v, "$$", "$")` on every resolved string value. Doubling `$` -> `$$` prevents `${env:...}`/`${file:...}` expansion and preserves literal `$` (including regex `$` anchors and `$1` replacements). |
+| Grafana Adaptive Metrics Terraform Provider | [grafana/terraform-provider-grafana-adaptive-metrics `docs/resources/rule.md`](https://github.com/grafana/terraform-provider-grafana-adaptive-metrics/blob/v0.4.0/docs/resources/rule.md), [`internal/provider/rule_resource.go`](https://github.com/grafana/terraform-provider-grafana-adaptive-metrics/blob/v0.4.0/internal/provider/rule_resource.go), [`internal/provider/rules_schema.go`](https://github.com/grafana/terraform-provider-grafana-adaptive-metrics/blob/v0.4.0/internal/provider/rules_schema.go), [`internal/provider/provider.go`](https://github.com/grafana/terraform-provider-grafana-adaptive-metrics/blob/v0.4.0/internal/provider/provider.go); checked `grafana/terraform-provider-grafana` `docs/resources` | `v0.4.0` | `grafana/terraform-provider-grafana` defines **no** Adaptive Metrics resources. The official provider is `grafana/grafana-adaptive-metrics` (type name `grafana-adaptive-metrics`), defining `grafana-adaptive-metrics_rule` and `grafana-adaptive-metrics_ruleset`. Verified `rule` attributes: required `metric`; optional `match_type`, `drop`, `drop_labels`, `keep_labels`, `aggregations`, `aggregation_interval`, `aggregation_delay`, `auto_import`, `segment` (no `policy_id`). Individual `_rule` resources conflict with `_ruleset` on the same segment. `provider.Configure` is not invoked during `terraform validate`. |
+| Offline Terraform Validation | [HashiCorp Terraform `v1.17.3`](https://releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_SHA256SUMS), Terraform CLI `filesystem_mirror` unpacked layout | `v1.17.3` | Unpacked mirror layout is `<mirror>/registry.terraform.io/<namespace>/<type>/<version>/<os>_<arch>/`. Combining `TF_CLI_CONFIG_FILE` (`filesystem_mirror` + `direct { exclude = ["*/*"] }`), `CHECKPOINT_DISABLE=1`, `terraform init -backend=false`, `terraform fmt -check`, and `terraform validate -json` validates against provider schemas offline with zero credentials. |
+
+#### OpenTelemetry Collector Emitter (`internal/emit/otel.go`)
+
+`EmitOTel` is a pure function over `rules.RuleSet` (zero catalogue dependency, matching `EmitAlloy`):
+
+```go
+const DefaultOTelProcessorName = "cardiscope"
+
+type OTelOptions struct {
+	ProcessorName string // default "cardiscope"; validated against ^[a-zA-Z][a-zA-Z0-9_-]{0,63}$
+}
+
+type OTelResult struct {
+	Content        string
+	ProcessorNames []string             // ordered processor keys for service.pipelines.metrics.processors
+	Expressibility ExpressibilityReport // one item per enabled IR rule
+}
+
+func ValidateOTelOptions(opts OTelOptions) (OTelOptions, error)
+func EmitOTel(rs rules.RuleSet, opts OTelOptions) (OTelResult, error)
+```
+
+`error_mode` is fixed to `ignore` (OTel's recommended default). Standalone collector pipeline wrapping (`receivers`/`exporters`/`service`) is constructed strictly inside `internal/emit/otel_test.go`, matching `internal/emit/alloy_test.go`.
+
+**RE2 anchoring, predicate definitions, and Prometheus-to-OTel naming:**
+
+1. **RE2 dot-all anchoring (`^(?s:<raw>)$`):** Because `internal/rules` compiles every relabel regex as `^(?s:<raw>)$` while OTTL compiles unanchored Go RE2, every regex emitted into `IsMatch`, `delete_matching_keys`, `keep_matching_keys`, and `replace_pattern` is wrapped as `^(?s:` + rawRegex + `)$`. Exact metric matches simplify to `metric.name == "<metric>"` (and single-entry `keep_metrics` to `metric.name != "<metric>"`).
+2. **Canonical predicates and `nil` restriction:**
+   - `metric.name` is a non-nullable scalar string in `ottlmetric`; the emitter **never** emits `metric.name == nil` or `metric.name != nil`. Nil checks apply strictly to `datapoint.attributes["..."]`.
+   - **`<metricPredicate>`** (used by `drop_metric_label`): `exact` -> `metric.name == "<m>"`; `prefix` -> `IsMatch(metric.name, "^(?s:<esc>.*)$")`; `suffix` -> `IsMatch(metric.name, "^(?s:.*<esc>)$")`.
+   - **`<matchCond(src)>`** (used by `drop_series` and `replace` sub-cases D/E):
+     - If `src == "__name__"`: `IsMatch(metric.name, "^(?s:<re>)$")`.
+     - Else if `!step.Regex.MatchString("")`: `IsMatch(datapoint.attributes["<src>"], "^(?s:<re>)$")`.
+     - Else (`step.Regex.MatchString("")`, matching absent Prometheus labels): `datapoint.attributes["<src>"] == nil or IsMatch(datapoint.attributes["<src>"], "^(?s:<re>)$")`.
+   - **Negated match for `keep_series` (drops non-matches):**
+     - If `label == "__name__"`: `not IsMatch(metric.name, "^(?s:<re>)$")`.
+     - Else if `!step.Regex.MatchString("")`: `datapoint.attributes["<label>"] == nil or not IsMatch(datapoint.attributes["<label>"], "^(?s:<re>)$")`.
+     - Else (`step.Regex.MatchString("")`, keeping absent labels): `datapoint.attributes["<label>"] != nil and not IsMatch(datapoint.attributes["<label>"], "^(?s:<re>)$")`.
+3. **Prometheus metric and resource-label conventions:**
+   - `__name__` always maps to `metric.name`.
+   - `drop_metric_label` reads the unescaped literal label name from `r.Label` (or `step.StaticTarget()`), never the `$$`-escaped Prometheus `step.TargetLabel`.
+   - Prometheus metric names are emitted verbatim; the header comment notes that when `prometheusreceiver` normalises metric names, operators should place the processor before translation or adjust `metric.name`.
+   - Whenever an enabled translatable rule references `"job"` or `"instance"` (or `drop_label` matches `"job"`/`"instance"`, or `keep_labels` excludes `"job"`/`"instance"`), the emitter emits `datapoint.attributes[...]` and downgrades an `"exact"` rule to `"warning"` (`reason: "prometheus_resource_label"`), explaining that `prometheusreceiver` promotes `job` and `instance` to `resource.attributes["service.name"]` and `resource.attributes["service.instance.id"]`. This warning never overrides an `"unsupported"` status.
+
+**Complete 8-kind Rule IR mapping:**
+
+| IR `Kind` | OTel Processor & Inferred Context | Emitted OTTL | Expressibility Status & Rules |
+| :--- | :--- | :--- | :--- |
+| `drop_metric` | `filter` (`metric`) | `<metricPredicate>` (with `regex` -> `IsMatch(metric.name, "^(?s:<re>)$")`) | `exact` (drops at the metric level before iterating datapoints). |
+| `keep_metrics` | `filter` (`metric`) | 1 metric: `metric.name != "<m>"`<br>2+ metrics (sorted, deduped): `not IsMatch(metric.name, "^(?s:<esc1>\|<esc2>...)$")` | `exact`. |
+| `drop_series` | `filter` (`datapoint`, or `metric` if `label == "__name__"`) | `<matchCond(label)>` | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). Parent metric drops automatically if all datapoints drop. |
+| `keep_series` | `filter` (`datapoint`, or `metric` if `label == "__name__"`) | Negated match with `datapoint.attributes[...]` `nil` guard above. | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). |
+| `drop_metric_label` | `transform` (`datapoint`) | `delete_key(datapoint.attributes, "<label>") where <metricPredicate>` | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). |
+| `drop_label` | `transform` (`datapoint`) | `delete_matching_keys(datapoint.attributes, "^(?s:<re>)$")` | `exact` (`warning` `prometheus_resource_label` if regex matches `job` or `instance`). `metric.name` is separate from `datapoint.attributes` and guarded by `rules.Validate`. |
+| `keep_labels` | `transform` (`datapoint`) | `keep_matching_keys(datapoint.attributes, "^(?s:<re>)$")` | `exact` (`warning` `prometheus_resource_label` if regex does not match `job` or `instance`, since `resource.attributes` are unaffected). |
+| `replace` - Sub-case A: dynamic `target_label` (`!step.StaticTarget()`) | Omitted | None | `unsupported` (`dynamic_target_label`): OTTL cannot expand regex captures into dynamic attribute keys. |
+| `replace` - Sub-case B: `target_label == "__name__"` with `source_labels != ["__name__"]` | Omitted | None | `unsupported` (`datapoint_to_metric_name_replace`): `metric.name` is shared across all datapoints of a `pmetric.Metric` and cannot be renamed safely per datapoint. |
+| `replace` - Sub-case C: `len(source_labels) > 1` | Omitted | None | `unsupported` (`multi_source_replace`): OTTL `Concat` formats missing attributes as `"<nil>"` instead of `""`; omit rather than emit wrong semantics. |
+| `replace` - Sub-case D: single source `src`, static target `dst`, static `replacement == ""` | `transform` (`datapoint`) | `delete_key(datapoint.attributes, "<dst>") where <matchCond(src)>` (`rules.Compile` rejects `dst == "__name__"` with empty replacement) | `exact` (plus `prometheus_resource_label` if `src` or `dst` is `job`/`instance`). |
+| `replace` - Sub-case E: single source `src`, static target `dst`, static non-empty `replacement` | `transform` (`metric` if `src == dst == "__name__"`, else `datapoint`) | `set(<dstPath>, "<val>") where <matchCond(src)>` | `exact` (plus `prometheus_resource_label` if `src` or `dst` is `job`/`instance`). |
+| `replace` - Sub-case F: single source `src`, static target `dst`, capture `replacement` | `transform` (`metric` if `src == dst == "__name__"`, else `datapoint`) | - `src == dst == "__name__"`: `replace_pattern(metric.name, "<pat>", "<repl>")`.<br>- `src == "__name__"`, `dst != "__name__"`: 3-statement `datapoint` sequence (`set(dst, metric.name) where IsMatch(metric.name, "<pat>")`, `replace_pattern(dst, "<pat>", "<repl>") where IsMatch(metric.name, "<pat>")`, `delete_key(datapoint.attributes, "<dst>") where IsMatch(metric.name, "<pat>") and dst == ""`).<br>- `src == dst` (attribute): `replace_pattern(dst, "<pat>", "<repl>")` followed by `delete_key(datapoint.attributes, "<dst>") where dst == ""`.<br>- `src != dst` (both attributes): 3-statement `datapoint` sequence (`set(dst, src) where IsMatch(src, "<pat>")`, `replace_pattern(dst, "<pat>", "<repl>") where IsMatch(src, "<pat>")`, `delete_key(datapoint.attributes, "<dst>") where IsMatch(src, "<pat>") and dst == ""`). | - `src == dst == "__name__"`: `warning` (`replace_empty_value_semantics`: empty expansion cannot delete a metric in OTTL).<br>- `src == "__name__"`, `dst != "__name__"`: `exact` (`metric.name` is always present).<br>- Attribute `src`: `exact` if `!step.Regex.MatchString("")`, else `warning` (`missing_attribute_replace`: `replace_pattern` / `IsMatch` does not synthesise an attribute when `src` is `nil`).<br>Adds `prometheus_resource_label` if `src` or `dst` is `job`/`instance`. |
+
+**Read/write filter hoisting, staged processors, omitted-rule barriers, and YAML formatting:**
+
+- **Filter hoisting:** A `filter` rule (`drop_metric`, `keep_metrics`, `drop_series`, `keep_series`) reads a single label (`"__name__"` for `drop_metric`/`keep_metrics`, or `r.Label` for `drop_series`/`keep_series`). Before assigning stages, the emitter scans enabled rules in order and hoists a `filter` rule ahead of immediately preceding `transform` rules whenever **none** of those preceding `transform` rules (and **none** of any intervening omitted `unsupported` rules) can mutate its read label (`!prev.MutatesLabel(readLabel)`). This collapses typical mixed sessions into a single `filter/<name>` followed by `transform/<name>` without changing semantics.
+- **Omitted-rule dependency warnings:** Whenever an enabled rule is omitted as `unsupported` (Sub-cases A, B, or C), its compiled step is recorded in an `omitted` list. Any subsequent translatable rule whose read label (`__name__`, `r.Label`, or `src`) or target label matches `omitted.MutatesLabel(...)` is downgraded to `warning` (`reason: "depends_on_omitted_rule"`, guidance naming the upstream omitted rule's order), receives an inline `# WARNING: depends on omitted rule <order>` comment immediately above its first emitted YAML item, and cannot be hoisted across the omitted rule.
+- **Staged processor keys:** Contiguous `filter` runs emit one processor (metric-context `- conditions:` group before datapoint-context `- conditions:` group); contiguous `transform` runs preserve IR order, splitting `- statements:` groups only on `metric`/`datapoint` context transitions. If at most one `filter` stage and one `transform` stage result, keys are `filter/<name>` and `transform/<name>`; if stages interleave, keys are numbered in execution order (`transform/<name>_1`, `filter/<name>_2`, `transform/<name>_3`). When zero rules translate, `EmitOTel` emits a valid no-op `filter/<name>` (`error_mode: ignore`, `metric_conditions: []`).
+- **YAML layout and diagnostics convention:** Fixed 2-space indentation. Header comments appear in fixed order: (1) `# Add to service.pipelines.metrics.processors in this order:` listing `ProcessorNames`, then (2) `# Note: metric.name matches Prometheus names verbatim; adjust if prometheusreceiver normalises names.` Each rule's sanitised `# <comment>` (if non-empty) and optional `# WARNING:` line appear immediately above that rule's first YAML list item (`- '...'`). `ExpressibilityReport` follows the same convention as `internal/emit/adaptive.go`: clean rules emit `Status: "exact"`, `Reason: "exact"`; multiple reasons on one rule join deterministically with `","` and guidance strings join with `" "`.
+
+#### Terraform Adaptive Metrics HCL Emitter (`internal/emit/terraform.go`)
+
+**Verified provider and resource decision:** Issue [#21](https://github.com/rknightion/cardiscope/issues/21) referred to `grafana_adaptive_metrics_rule`, which does not exist in `grafana/terraform-provider-grafana`. Grafana's official Adaptive Metrics provider is `grafana/grafana-adaptive-metrics` (verified at `v0.4.0`), whose individual rule resource is `grafana-adaptive-metrics_rule`. Emitting this resource type is required for `terraform validate` to pass against the provider schema.
+
+**Decoupled signature (matching `EmitSummary`):**
+
+```go
+const TerraformProviderMinVersion = ">= 0.4.0"
+
+type TerraformOptions struct {
+	Segment         string // optional segment name (trimmed non-empty UTF-8, no control chars, <= 256 B)
+	IncludeProvider bool   // when true, prepends terraform { required_providers { ... } }
+}
+
+func ValidateTerraformOptions(opts TerraformOptions) (TerraformOptions, error)
+func EmitTerraform(amRules []AggregationRule, opts TerraformOptions) (string, error)
+```
+
+`EmitTerraform` consumes the `[]AggregationRule` slice already computed and memoised by `EmitAdaptiveMetrics` (`Session.AdaptiveMetrics(now)` in `internal/api`), keeping JSON and HCL outputs consistent with zero duplicate catalogue scans. `ValidateTerraformOptions` rejects whitespace-only `Segment` values (when `Segment != ""` and `strings.TrimSpace(Segment) == ""`), control characters or invalid UTF-8 (via the existing package helper), and lengths `> 256` bytes. `EmitTerraform` also defensively validates each `AggregationRule` (`Metric != ""` and `MatchType` in `{"", "exact", "prefix", "suffix"}`), returning `ErrInvalidOptions` on malformed caller input.
+
+**Resource schema mapping and block layout:**
+
+- Verified `grafana-adaptive-metrics_rule` attributes emitted in fixed order:
+  1. `metric` (always emitted, HCL-quoted string).
+  2. `match_type` (omitted when `""` or `"exact"`, matching the provider default; `"prefix"` or `"suffix"` when set).
+  3. `drop = true` (emitted only when `AggregationRule.Drop == true`; `drop_labels` and `aggregations` are omitted when `drop = true`).
+  4. `drop_labels = [...]` (emitted only when `!Drop && len(DropLabels) > 0`; `EmitAdaptiveMetrics` never emits `keep_labels` alongside `drop_labels`, guaranteeing mutual exclusivity).
+  5. `aggregations = [...]` (emitted only when `!Drop && len(Aggregations) > 0`).
+  6. `segment = "<segment>"` (emitted only when `TerraformOptions.Segment != ""`).
+- `aggregation_interval`, `aggregation_delay`, and `auto_import` are omitted so Grafana Cloud server defaults and explicit import semantics apply; `policy_id` does not exist on the `v0.4.0` schema.
+- **Top-to-bottom file order:** (1) `#` header comments noting that individual `grafana-adaptive-metrics_rule` blocks conflict with `grafana-adaptive-metrics_ruleset` on the same segment; (2) optional `terraform { required_providers { ... } }` block when `IncludeProvider == true`; (3) `resource "grafana-adaptive-metrics_rule"` blocks separated by one blank line (comment-only valid HCL file when `len(amRules) == 0`). Canonical formatting uses 2-space indentation, `=` aligned to the longest attribute key per block, and trailing `\n` (matching `terraform fmt -check -diff` byte-for-byte):
+
+```hcl
+terraform {
+  required_version = ">= 1.0"
+
+  required_providers {
+    grafana-adaptive-metrics = {
+      source  = "grafana/grafana-adaptive-metrics"
+      version = ">= 0.4.0"
+    }
+  }
+}
+```
+
+**Order-invariant two-pass resource identifier sanitisation:**
+
+1. **Pass 1 (base derivation and frequency count):** For each rule, build seed from `metric` plus `"_prefix"` or `"_suffix"` when `match_type` is `"prefix"` or `"suffix"`. Lowercase ASCII, map bytes outside `[a-z0-9_]` to `_`, collapse consecutive `_`, and trim leading/trailing `_`. If the result is empty, set base to `"rule"`; else if its first byte is `[0-9]`, prepend `"rule_"`. Count occurrences of each base across all rules in the slice.
+2. **Pass 2 (collision-free emission):** If `baseCount[base] == 1`, truncate `base` to `<= 64` ASCII bytes (trimming trailing `_`, falling back to `"rule"`). If `baseCount[base] > 1` (for example `http.requests` and `http_requests`, or distinct non-ASCII UTF-8 metric names), truncate `base` to `<= 55` ASCII bytes (trimming trailing `_`, falling back to `"rule"`) and append `_<8-hex-sha256>` computed over `match_type + "\x00" + metric`, staying `<= 64` bytes total and independent of rule ordering. A `seen` map appends `_2`, `_3`, ... only if a second-order collision still occurs.
+
+#### API Contract (`internal/api`)
+
+Two additive `GET` endpoints (Required Scope: `Admin` or `Session Access`; `Session Ingest` -> `403`, cross-session -> `403`, unknown session -> `404`), reusing `parseOptionalBool` for boolean query flags and `http.ServeContent` for downloads:
+
+| Method and Path | Query Parameters | JSON Response (`download=false`) | Download Response (`download=true`) |
+| :--- | :--- | :--- | :--- |
+| `GET /api/v1/sessions/{id}/emit/otel` | `processor_name`, `download` | `200` `OTelEmitResponse`: `{"content": string, "processor_names": [string], "expressibility": emit.ExpressibilityReport}` | `200` `application/yaml; charset=utf-8`, `Content-Disposition: attachment; filename="otel-collector-processors.yaml"`, `X-Content-Type-Options: nosniff`, raw YAML body. |
+| `GET /api/v1/sessions/{id}/emit/terraform` | `segment`, `include_provider`, `download` | `200` `TerraformEmitResponse`: `{"content": string, "expressibility": emit.ExpressibilityReport}` | `200` `text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="adaptive-metrics.tf"`, `X-Content-Type-Options: nosniff`, raw HCL body. |
+
+`routeEmitTerraform` calls `emit.ValidateTerraformOptions` **before** `sess.AdaptiveMetrics(h.now())` so invalid options fail fast without triggering a catalogue scan. Invalid query booleans or `errors.Is(err, emit.ErrInvalidOptions)` return `400 Bad Request` with static content-free `ErrorResponse` (`"invalid otel emit options"` / `"invalid terraform emit options"`). `ProcessorNames` and `Expressibility.Items` are always marshalled as non-nil JSON arrays (`[]`).
+
+#### Embedded Web UI (`internal/web`)
+
+- Expand `.subtab-bar` in `#view-output` (`internal/web/index.html.tmpl`) from 3 to 5 subtabs:
+  `Alloy prometheus.relabel` (`alloy`) | `OpenTelemetry Collector` (`otel`) | `Adaptive Metrics JSON` (`adaptive`) | `Terraform HCL` (`terraform`) | `Markdown summary` (`summary`).
+- **DOM contracts (reusing `.alloy-split` and `copyElementText`, with zero `app.css` or `web.go` changes):**
+  - `#output-panel-otel` (`subtab-otel`): `#otel-options-form` (`#otel-processor-name`, `#btn-regenerate-otel`), code pane (`#btn-copy-otel`, `#btn-download-otel`, `#otel-output`), `#otel-warn-banner` / `#otel-warn-banner-text` (`◆ WARN` whenever any rule is `warning` or `unsupported`, since OTel has no `needs_aggregation_choice`), and `#otel-expressibility-tbody` (`Rule`, `Status`, `Details`).
+  - `#output-panel-terraform` (`subtab-terraform`): `#tf-choice-banner` / `#tf-choice-banner-text` (mirroring `#am-choice-banner` for `needs_aggregation_choice` rules), `#tf-options-form` (`#tf-segment`, `#tf-include-provider`, `#btn-regenerate-tf`), `#tf-expressibility-tbody` (reusing the shared expressibility renderer and inline `AM_AGGREGATION_CHOICES` picker), and code pane (`#btn-copy-tf`, `#btn-download-tf`, `#tf-output`).
+- **Multi-tab and multi-session state isolation (`internal/web/assets/app.js`):**
+  - Replace scalar `state.lastAMExpressibilityKey` with a per-tbody map `state.lastExpressibilityKeys = Object.create(null)` keyed by `tbodyId` so Adaptive Metrics JSON, Terraform HCL, and OTel Collector tables do not clobber each other's skip-rerender cache; clear the map in `resetSessionContext()` and `applyRuleAggregations()` `onSuccess`.
+  - Extend `clearSessionViews()` to clear `otel-expressibility-tbody`, `tf-expressibility-tbody`, `otel-output`, and `tf-output`, and hide `#otel-warn-banner`, `#tf-choice-banner`, and `#am-choice-banner`.
+  - Store last-applied option snapshots (`state.otelOptions`, `state.tfOptions`) updated on form submit / checkbox change so 5-second background polling never sends dirty in-progress text inputs. Wire all new controls in `bindEvents()` and sync download `href` attributes in `updateExportLinks()`.
+- **CSP invariants:** Zero changes to `ContentSecurityPolicy`, zero inline scripts/styles/`on*` handlers, `textContent`-only rendering.
+
+#### Security, Privacy, and Escaping
+
+- **YAML, OTTL, and `confmap` escaping:**
+  1. Each metric name, label name, regex, and replacement is encoded as a Go-escaped OTTL double-quoted string (`strconv.Quote`), converting control characters (`\r`, `\n`, `\x00`..`\x1f`, `\x7f`) and escaping `\` and `"`.
+  2. Before YAML wrapping, every `$` in the finished OTTL expression is doubled (`$` -> `$$`) so `confmap` does not treat incoming names like `${file:/etc/passwd}` or `${env:SECRET}` as URI/environment expansions, and restores literal `$` anchors and `$1` captures.
+  3. Each OTTL condition/statement is emitted as a YAML single-quoted scalar (`'...'`, doubling internal `'` -> `''`), preventing YAML structural breaks while keeping regex backslashes and OTTL double quotes readable.
+  4. `OTelOptions.ProcessorName` is restricted to `^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`. Comments strip control characters and render as `# <comment>`.
+- **HCL2 escaping:**
+  1. Every HCL string wraps in `"..."`, escapes `\`, `"`, `\n`, `\r`, `\t`, and other control characters (`\u00XX`), and escapes `${` -> `$${` and `%{` -> `%%{` so untrusted UTF-8 metric or label names remain literal strings rather than HCL template interpolations or directives.
+  2. `TerraformOptions.Segment` rejects control characters, invalid UTF-8, whitespace-only strings, and lengths `> 256` bytes.
+- **Content-free logs and errors:** Emit handlers log only `session_id` on `500` errors and never echo raw metric names, label names, regexes, segment strings, or query strings in HTTP error responses, `slog` records, or `/metrics`.
+
+#### Validation Strategy (Pinned Tools, Offline-Safe)
+
+Emitted configs are validated against pinned upstream CLIs locally and in CI while keeping `alloy fmt`, `alloy validate`, and `tools/relabeldiff` intact:
+
+1. **Decoupled validator installation (`justfile` and `.github/workflows/ci.yml`):**
+   - `_tools` remains strictly for fast Go gate tools (`golangci-lint`, `govulncheck`) so `just fmt`, `just fmt-check`, `just lint`, `just audit`, and pre-push `just check-fast` never download validator binaries.
+   - A dedicated `setup-validators` recipe (backed by `_emit_tools`, invoked by `just setup` and reused by `.github/workflows/ci.yml` with `actions/cache` keyed on pinned versions, OS, and arch) installs pinned **`otelcol-contrib` `v0.166.0`**, **`terraform` `v1.17.3`**, and the unpacked **`terraform-provider-grafana-adaptive-metrics` `v0.4.0`** mirror under `.tools/tf-mirror/registry.terraform.io/grafana/grafana-adaptive-metrics/0.4.0/<os>_<arch>/` using `.tools/.<tool>-version` stamp files and portable `sha256sum` / `shasum -a 256` verification against per-platform SHA-256 checksums pinned in `justfile` (for `linux`/`darwin` x `amd64`/`arm64`). Checksum-pinned variables omit `# renovate:` annotations so automated bumps cannot desync versions from checksums. On unsupported local platforms (such as Windows), `setup-validators` logs a clear notice and tests skip unless `CARDISCOPE_REQUIRE_*=1`.
+2. **Test binary & mirror discovery (`internal/emit/{otel,terraform}_test.go`):**
+   - Tests resolve `CARDISCOPE_OTELCOL_BIN` -> `filepath.Join("..", "..", ".tools", "otelcol-contrib")` -> `exec.LookPath("otelcol-contrib")`, and `CARDISCOPE_TERRAFORM_BIN` -> `filepath.Join("..", "..", ".tools", "terraform")` -> `exec.LookPath("terraform")` paired with `CARDISCOPE_TF_MIRROR_DIR` -> `filepath.Join("..", "..", ".tools", "tf-mirror")`.
+   - Mirroring `requireAlloyBinary`, when `CI=true` or `CARDISCOPE_REQUIRE_OTELCOL=1` / `CARDISCOPE_REQUIRE_TERRAFORM=1`, a missing binary or mirror fails (`t.Fatalf`) rather than skipping.
+3. **`otelcol-contrib validate` execution:**
+   - Tests wrap emitted `processors:` fragments in a synthetic `receivers`/`exporters`/`service.pipelines.metrics` harness wired to `res.ProcessorNames` and run `otelcol-contrib validate --config=file:<cfgPath>`.
+   - `otelcol-contrib validate` parses YAML, runs `confmap` expansion (catching unescaped `${env:UNSET}` leaks), and runs `filterprocessor.Config.Validate()` / `transformprocessor.Config.Validate()` to verify OTTL grammar, context inference, function signatures, and RE2 compilation (it does not execute runtime metric traffic).
+4. **Deterministic offline `terraform fmt` + `terraform validate` execution:**
+   - Tests write an isolated `cli.tfrc` in `t.TempDir()` with `filesystem_mirror { path = "<mirror>" include = ["registry.terraform.io/grafana/grafana-adaptive-metrics"] }` and `direct { exclude = ["*/*"] }` (blocking `registry.terraform.io` access) plus `CHECKPOINT_DISABLE=1`.
+   - Every fixture is checked with `terraform fmt -check -diff -no-color` (zero-diff formatting parity).
+   - A shared `terraform init -backend=false -input=false -no-color` workspace is initialised once per test run (plus once for standalone `IncludeProvider: true` fixtures), and each subtest swaps `rules.tf` and runs `terraform -chdir=<dir> validate -json -no-color`, asserting `valid == true` and `error_count == 0` with zero credentials or network access.
+
+#### Risks & Mitigations (#21)
+
+- **Upstream OTel / provider schema drift (`v0.166.0` / `v0.4.0`):** Pinned CLI validation in CI catches breaking schema changes whenever versions are bumped intentionally alongside their checksums.
+- **Large `keep_metrics` (500-entry) OTTL regex compile cost:** `rules.Compile` caps `keep_metrics` at 500 deduplicated exact names; `otelcol-contrib validate` verifies compilation of the 500-entry alternation regex, and `filterprocessor` compiles literal OTTL regexes once at startup rather than per metric.
+- **`prometheusreceiver` `job`/`instance` divergence:** Surfacing `prometheus_resource_label` warnings on every rule touching `job` or `instance` prevents silent misconfiguration when collectors promote those labels to `resource.attributes`.
+- **CI validator binary supply-chain or download failure:** All three binaries are pinned by exact version and SHA-256 checksum inside `justfile`, cached in GitHub Actions by version/OS/arch, and verified in PR 1 with an explicit version/mirror smoke step before PR 2 lands.
+
 
 ### 11. Native TLS Listener Support (#22) (`cmd/cardiscope`, `internal/config`)
 
@@ -1523,7 +1746,7 @@ See [Security Threat Table (`T11`-`T13`)](#security-threat-table) for native TLS
 | T3 | Raw incoming label values, sample values, or query expressions leaking into logs, proxy access logs, error responses, or leftover disk files | Scratch-only `0700`/`0600` spool and `.csg` files wiped on startup (including dead crashed sibling runs), graceful shutdown, purge, and delete (`-history-retention=0s` disables disk I/O); opaque `metric_id`/`label_id` URLs on catalogue routes and `POST` query bodies in the embedded UI; UTF-8-safe byte truncation on `help` (`1024 B`) and `unit` (`128 B`); route-template-only `slog` logging, content-free `/metrics`, and static sanitised error strings (never forwarding raw `promql` `err.Error()`, label values, sample values, query strings, or `sessionUID` paths). |
 | T4 | Cross-team session data access, leaked Alloy token escalation, or cookie hijack on slug reuse | Three distinct stateless token scopes (Admin, Session Access, write-only Session Ingest; `Session Ingest` forbidden from reading history), constant-time SHA-256 comparison, per-incarnation `sessionUID` cookie and scratch-directory binding with immediate revocation, unconditional session-scoped `disk_used_bytes` and `disk_cap_evictions_total` on `/sessions/{id}/summary`, `max_auth_cookies = 1,024` with `64` reserved Admin slots, and decoupled global login and write-auth-failure rate limiters. |
 | T5 | Stored XSS via untrusted metric names, help text, or label values in the UI | Go `html/template` auto-escaping, static embedded assets (`app.css`, `app.js`, `charts.js`, vendored `uPlot 1.6.32`, and self-hosted `.woff2` fonts) with `textContent` DOM rendering, automated static CSP test guarding the vendored minified bundle (`M12-B`), real-browser `securitypolicyviolation` verification (`M12-C`), and strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`). |
-| T6 | Regex Denial of Service (ReDoS) or Alloy River configuration injection | Go `regexp` (RE2 linear-time engine), `max_regex_length = 1,024`, `max_rules_per_session = 200`, strict `ComponentLabel` and `ForwardTo` validation, and control-character rejection/stripping on comments, pipeline names, and matchers. |
+| T6 | Regex Denial of Service (ReDoS) or Alloy River / OTel YAML / Terraform HCL configuration injection | Go `regexp` (RE2 linear-time engine), `max_regex_length = 1,024`, `max_rules_per_session = 200`, strict option validation (`ComponentLabel`, `ForwardTo`, `ProcessorName`, `Segment`), control-character rejection/stripping on comments/pipeline names/matchers, OTTL string quoting + `confmap` `$` -> `$$` escaping + YAML single-quoted scalars, and HCL2 string quoting with `${` -> `$${` / `%{` -> `%%{` escaping (`#21`). |
 | T7 | CSRF or loopback DNS rebinding triggering rule edits, session purge, or query-DoS | `HttpOnly; SameSite=Strict` cookies (`-cookie-secure` for TLS), no Basic Auth on management or query routes, mandatory `X-Cardiscope-CSRF: 1` or `Authorization: Bearer` on all mutating `/api/v1/` routes and authenticated/cookie-bearing `POST /prom/api/v1/*`, Fetch-Metadata (`Sec-Fetch-Site` outside `{"", "same-origin", "none"}`) and `Origin` (`"null"`, malformed, or `host:port` mismatch against `r.Host`) `403` rejection on `GET` and `POST /prom/api/v1/*` whenever the `cardiscope_sid` login cookie is the credential as well as whenever auth is disabled (both loopback and `-allow-unauthenticated`), and strict `Host` validation active whenever auth is disabled. |
 | T8 | Unauthenticated non-loopback network exposure | Default `-listen 127.0.0.1:8080`; fail-closed startup refusing non-loopback listeners unless `-admin-token-file` / `CARDISCOPE_ADMIN_TOKEN` or explicit `-allow-unauthenticated` is set. |
 | T9 | Scratch disk exhaustion, `tmpfs` container cgroup OOM, multi-instance wipe collision, or symlink deletion outside `-data-dir` | Unified lockfile (`flock`/`LockFileEx` via `golang.org/x/sys`) + `.cardiscope-scratch` sentinel + explicit leaf `O_NOFOLLOW`/`fstat` + `<temp>/cardiscope-uid-<euid>` owner/`0700` verification + `os.OpenRoot` across both default temp (`run-<uuid>` dead-sibling sweep) and explicit `-data-dir` (refusing non-empty foreign dirs); cross-platform `80%` free-space clamp and Linux `TMPFS_MAGIC` `min(64 MiB, 50% free)` clamp on unset cap; unified `HistoryDiskBudget` accounting active spools, pending spools, seal temps, and sealed segments (`history_max_concurrent_seals = 2`, scaled `effectiveSpoolMaxBytes`); non-blocking `ENOSPC`/`EIO` degradation; unwritable unset default degrades to `storage_mode: "disabled"`. |
@@ -1541,7 +1764,7 @@ See [Security Threat Table (`T11`-`T13`)](#security-threat-table) for native TLS
 - **`rule_mode=after` models Alloy relabel collisions:** When label-dropping rules collapse distinct counters onto one post-rule label set with staggered scrape timestamps, `rule_mode=after` merges samples deterministically on `/query` and `/query_range` (up to `1,000` colliding series per post-rule series) and emits a collision warning (counter `rate()` charts may show sawtooth reset artefacts, illustrating what Alloy would produce without Adaptive Metrics server-side aggregation).
 - **`tmpfs`, small-disk auto-clamping, and Kubernetes `ephemeral-storage`:** On Linux `tmpfs` mounts (when `-history-max-disk-bytes` is unset) or disks with less free space than the configured cap, `cardiscope` automatically clamps `DiskCapBytes` to protect container memory and disk stability, surfacing the reduced cap in `SummaryResponse.history` and `/metrics`. On Kubernetes, because the `80%` free-space clamp inspects the node's underlying disk rather than the pod's `ephemeral-storage` limit, the `10 GiB` default can trip pod `ephemeral-storage` eviction unless operators set `-history-max-disk-bytes` explicitly below the pod's limit or mount a sized volume.
 - **Single-scrape exposition DPM and historical paste window:** One-shot exposition paste cannot measure sample rate (`estimated_dpm` is `null`), and pasted snapshots carrying timestamps outside `[max(now - min(historyRetention, 30m), diskEvictedUntilMs), now + 10m]` are dropped from history and counted in `history_samples_dropped_out_of_window` while still populating `Catalogue`.
-- **Upstream specification and schema drift:** Prometheus Remote-Write 2.0 is at `v2.0-rc.6`, and Grafana Cloud Adaptive Metrics rule schemas can evolve. Automated CI checks (`tools/relabeldiff` and `alloy validate` against pinned Prometheus `v0.316.0` and Alloy `v1.22.0`) detect regressions when those dependencies are bumped; Grafana Cloud Adaptive Metrics API changes require manual schema review against upstream provider releases.
+- **Upstream specification and schema drift:** Prometheus Remote-Write 2.0 is at `v2.0-rc.6`, and Grafana Cloud Adaptive Metrics rule schemas can evolve. Automated CI checks (`tools/relabeldiff` and `alloy validate` against pinned Prometheus `v0.316.0` and Alloy `v1.22.0`, extended in `#21` with `otelcol-contrib validate` against `v0.166.0` and offline `terraform validate` against Terraform `v1.17.3` + `grafana/grafana-adaptive-metrics` `v0.4.0`) detect regressions when those dependencies are bumped; Grafana Cloud Adaptive Metrics API changes still require checking upstream provider releases.
 - **Full metric data visibility:** `cardiscope` displays all received metric names, labels, values, native histograms, and exemplars as-is in the UI, API, and explicit exports. Operators should restrict access to shared instances with authentication and review exported rules and summaries before committing them to public repositories.
 
 ---
@@ -1561,7 +1784,7 @@ The suites below combine already-verified `v1.0.0-rc.7` baseline tests with plan
    - *Baseline:* identical surviving labels and drop verdicts between `internal/rules` and upstream `model/relabel` across 10,000+ cases, plus baseline PRW 2.0/1.0 and `expfmt` parity.
    - *Planned M9:* extend PRW 2.0/1.0 wire parity to full native histograms (`-4..8`, `-53`, float/int, start timestamps) and exemplars, and extend `expfmt` parity to OpenMetrics exemplars.
    - *Planned M10:* verify identical PromQL instant/range/native-histogram/staleness/reset query results between `internal/history` + `internal/query` and upstream `tsdb.DB` + `promql.Engine`.
-3. **Emitter validation against Alloy CLI (`internal/emit/alloy_test.go`, baseline):** Golden tests verify exact byte-for-byte `alloy fmt` formatting and execute `alloy validate` on a synthetic harness using pinned Alloy `v1.22.0`. Under `CI=true` or `CARDISCOPE_REQUIRE_ALLOY=1`, a missing `alloy` binary fails the test rather than skipping.
+3. **Emitter validation against upstream CLIs (`internal/emit/{alloy,otel,terraform}_test.go`):** Baseline Alloy golden tests verify exact byte-for-byte `alloy fmt` formatting and execute `alloy validate` on a synthetic harness using pinned Alloy `v1.22.0` (failing when missing under `CI=true` or `CARDISCOPE_REQUIRE_ALLOY=1`). Post-v1 `#21` adds matching golden and CLI validation suites against pinned `otelcol-contrib v0.166.0` (`otelcol-contrib validate`) and offline `terraform v1.17.3` + `grafana/grafana-adaptive-metrics v0.4.0` (`terraform fmt -check` + `terraform validate -json`, failing when missing under `CI=true` or `CARDISCOPE_REQUIRE_OTELCOL=1` / `CARDISCOPE_REQUIRE_TERRAFORM=1`).
 4. **Fuzz testing (`internal/ingest/fuzz_test.go`, baseline extended in M9):** Native Go fuzz targets (`FuzzDecodePRW2`, `FuzzDecodePRW1`, `FuzzParseExposition` - extended in M9 to exercise `RetainSamples: true` over native histograms and exemplars) with checked-in seed corpora exercised during `just check` and bounded 15s local runs via `just fuzz`. (Self-written `.csg` scratch files stay covered by targeted corruption unit tests rather than adding a 4th fuzz target.)
 5. **Live Alloy end-to-end test (`test/e2e/alloy_e2e_test.go`, build tag `//go:build e2e`):** Baseline builds `./cmd/cardiscope` into `t.TempDir()`, spawns a local mock `/metrics` server, `cardiscope`, and Grafana Alloy `v1.22.0` (`prometheus.scrape` -> `prometheus.remote_write` PRW 2.0 and 1.0) verifying live relabel parity. Planned M11 adds a separate `TestAlloyNativeHistogramsAndExemplarsE2E` test with a `protowire`-encoded `PrometheusProto` mock target (`scrape_protocols`, `scrape_native_histograms`, `send_native_histograms`, `send_exemplars`) verifying `POST /prom/api/v1/query_range` (`rule_mode=before` and `after`), native histogram `histogram_quantile`, latest exemplar retrieval, and `POST /history/series`.
 6. **Memory, prediction latency, and ingest throughput suite (`//go:build loadbudget`):** Runs without `-race` via `just bench-load`. Baseline `TestBudget100k` verifies post-GC `runtime.MemStats.HeapInuse < 100 MiB` and p95 prediction latency `< 250 ms` on `100,000` standard-shape series (plus adversarial `128`-label, `10,000`-metric, and `catalogue.LabelList` polling checks). Planned M11 adds `TestCombinedBudget100k` (in `internal/session/budget_test.go` to keep the package DAG clean), driving Snappy + `DecodePRW2WithOptions(RetainSamples: true)` + `Pipeline.ProcessWithRecorder(..., sess.Recorder())` over `100,000` series across `20` scrapes and a forced seal with `1h` retention enabled, asserting combined post-GC `HeapInuse < 100 MiB`, `Predict` p95 `< 250 ms`, and sustained PRW 2.0 ingest throughput `>= 50,000 samples/s`.
@@ -1695,7 +1918,7 @@ Post-v1 backlog items (distinct from the pre-v1.0.0 `M12` frontend redesign, whi
 4. **Offline Catalogue Snapshots:** Weighted, cardinality-preserving catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
 5. **Per-Metric Stratified Overflow Sampling:** Add bounded per-metric overflow HLL sketches or soft per-metric caps if operators encounter single-metric floods starving discovery of smaller metrics inside a session.
 6. **Optional YAML Config File and OTLP/HTTP Self-Telemetry:** Add `-config` YAML loading or OTLP/HTTP metric push if operator feedback requests them beyond CLI flags, env vars, and `/metrics` scraping.
-7. **Additional Emitters:** OpenTelemetry Collector `filter`/`transform` processor emitter and Terraform `grafana_adaptive_metrics_rule` HCL emitter.
+7. **Additional Emitters ([#21](https://github.com/rknightion/cardiscope/issues/21), designed in [Section 10](#10-opentelemetry-collector-and-terraform-emitters-21-internalemit)):** OpenTelemetry Collector `filter`/`transform` processor YAML emitter and Terraform `grafana-adaptive-metrics_rule` HCL emitter.
 8. **Kubernetes Deployment Manifests / Helm Chart:** Deferred per [#13](https://github.com/rknightion/cardiscope/issues/13) (Kubernetes/Helm priority question) until real container deployments identify concrete requirements. Native TLS listener support (`-tls-cert`, `-tls-key`, [#22](https://github.com/rknightion/cardiscope/issues/22)) is specified in [Section 11](#11-native-tls-listener-support-22-cmdcardiscope-internalconfig).
 
 ---
@@ -1983,6 +2206,54 @@ Run these checks before merging each applicable milestone PR (stdin from `/dev/n
 7. **Real-browser CSP and dual-theme visual gate (`M12-C`):** Agent-run headless Chromium (or Orca browser) against a live local `cardiscope` binary receiving float, native histogram, and exemplar traffic, verifying zero `securitypolicyviolation` events across render, resize, hover, brush zoom, reset zoom, and theme toggle, and comparing light and dark theme screenshots against the approved desktop design.
 8. **250,000-series container soak (owner-run before tagging `v1.0.0`):** Run the multi-session `512 MiB` / `GOMEMLIMIT=400MiB` / `2 vCPU` soak and fault-injection checklist in [Testing Strategy #7](#testing-strategy).
 9. **Privacy and secret hygiene (every PR):** Run `python3 .github/privacy/sweep --staged` **before committing** (`.github/workflows/privacy-sweep.yml` also runs in CI); `just check </dev/null` runs `forbidden-words` before pushing.
+
+### Post-v1 Plan: #21 (OpenTelemetry Collector and Terraform Emitters)
+
+Issue [#21](https://github.com/rknightion/cardiscope/issues/21) lands in **two sequential pull requests** to honour the repository rule (`AGENTS.md`) that pull requests modifying `.github/workflows/` carry `Task: none, <reason>` + `Refs #21` rather than `Closes #21`:
+
+- **PR 1 (Validator tooling & CI, `Refs #21`):** Adds `setup-validators` / `_emit_tools` to `justfile` (keeping `_tools` fast and untouched for `fmt`/`lint`/`audit`/`check-fast`) installing SHA-256-verified `otelcol-contrib` `v0.166.0`, `terraform` `v1.17.3`, and unpacked `terraform-provider-grafana-adaptive-metrics` `v0.4.0` into `.tools/`, and wires cached `just setup` + version/mirror smoke checks + `CARDISCOPE_REQUIRE_OTELCOL=1` / `CARDISCOPE_REQUIRE_TERRAFORM=1` into `.github/workflows/ci.yml`.
+- **PR 2 (Emitters, API, UI, Docs, and Tests, `Closes #21`):** Implements `CompiledStep` accessors, `internal/emit/{otel,terraform}.go`, API routes, Output subtabs, `README.md` updates, and tests running immediately against PR 1's installed validators in CI.
+
+#### Target Files to Create / Modify (#21)
+
+| File Path | PR | Action | Scope |
+| :--- | :---: | :---: | :--- |
+| `justfile` | PR 1 | Modify | Add checksum-pinned `otelcol_contrib_version := "0.166.0"`, `terraform_version := "1.17.3"`, `tf_am_provider_version := "0.4.0"` (no `# renovate:` annotations) and dedicated `setup-validators` / `_emit_tools` recipe (invoked by `just setup`, not `_tools`) using portable `sha256sum`/`shasum -a 256` and `.tools/.<tool>-version` stamps; leave `just fuzz` ingest-only. |
+| `.github/workflows/ci.yml` | PR 1 | Modify | Cache `.tools/` by pinned validator versions/OS/arch, run `just setup </dev/null`, add smoke step checking `.tools/otelcol-contrib --version`, `.tools/terraform version`, and unpacked provider binary under `.tools/tf-mirror/`, and set `CARDISCOPE_REQUIRE_OTELCOL: "1"`, `CARDISCOPE_REQUIRE_TERRAFORM: "1"`, and `CARDISCOPE_TF_MIRROR_DIR` alongside `CARDISCOPE_REQUIRE_ALLOY: "1"`. |
+| `internal/rules/ir.go` | PR 2 | Modify | Export value-receiver `CompiledStep.StaticTarget() (string, bool)`, `StaticReplacement() (string, bool)`, and `MutatesLabel(name string) bool`. |
+| `internal/rules/rules_test.go` | PR 2 | Modify | Unit tests for `StaticTarget()`, `StaticReplacement()`, and `MutatesLabel(name)` across literals, `$$` escapes, capture templates, and `labeldrop`/`labelkeep`. |
+| `internal/emit/alloy.go` | PR 2 | Modify | Generalise `ErrInvalidOptions` to `errors.New("invalid emit options")` and update the package doc comment for all emitters. |
+| `internal/emit/otel.go` | PR 2 | Create | Implement `OTelOptions`, `OTelResult`, `ValidateOTelOptions`, `EmitOTel`, 8-kind IR-to-OTTL translation, `datapoint.attributes`-only `nil` guards, filter hoisting, omitted-rule barriers/warnings, staged processor numbering, and OTTL/`confmap`/YAML escaping. |
+| `internal/emit/otel_test.go` | PR 2 | Create | `package emit_test` (reusing `strPtr`, `readGolden`): unit, golden, adversarial escaping, `FuzzEmitOTel`, and `otelcol-contrib validate` harness tests. |
+| `internal/emit/terraform.go` | PR 2 | Create | Implement `TerraformOptions`, `ValidateTerraformOptions`, `EmitTerraform`, two-pass order-invariant identifier sanitisation, HCL2 `${`/`%{` escaping, and `terraform fmt`-canonical rendering. |
+| `internal/emit/terraform_test.go` | PR 2 | Create | `package emit_test` (reusing `strPtr`, `readGolden`, `buildFakeCatalogue`): unit, golden, identifier collision, adversarial escaping, `FuzzEmitTerraform`, and shared-init offline `terraform fmt -check` + `terraform validate -json` tests. |
+| `internal/emit/testdata/otel_basic.golden` | PR 2 | Create | Golden fixture for basic OTel `filter` + `transform` rules. |
+| `internal/emit/testdata/otel_interleaved.golden` | PR 2 | Create | Golden fixture for hoisted vs interleaved staged OTel processors and omitted-rule dependency warning. |
+| `internal/emit/testdata/otel_utf8.golden` | PR 2 | Create | Golden fixture for UTF-8 names, `$` escaping, and quotes in OTel YAML. |
+| `internal/emit/testdata/terraform_rules.golden` | PR 2 | Create | Golden fixture for individual `grafana-adaptive-metrics_rule` blocks (`drop`, `drop_labels`, `match_type`, `segment`). |
+| `internal/emit/testdata/terraform_utf8.golden` | PR 2 | Create | Golden fixture for UTF-8 metric names and order-invariant collision suffixes in Terraform HCL. |
+| `internal/emit/testdata/terraform_provider.golden` | PR 2 | Create | Golden fixture with `IncludeProvider: true` (`terraform { required_providers { ... } }`). |
+| `internal/api/api.go` | PR 2 | Modify | Add `OTelEmitResponse`, `TerraformEmitResponse`, and routes `GET /api/v1/sessions/{id}/emit/otel` and `GET /api/v1/sessions/{id}/emit/terraform` (calling `ValidateTerraformOptions` before `sess.AdaptiveMetrics(h.now())`, reusing `parseOptionalBool` and `http.ServeContent`). |
+| `internal/api/api_test.go` | PR 2 | Modify | Tests for JSON and `?download=true` headers/filenames, `400 invalid_request` static errors, empty-ruleset non-nil slices, and three-scope auth. |
+| `internal/web/index.html.tmpl` | PR 2 | Modify | Add `subtab-otel` / `#output-panel-otel` and `subtab-terraform` / `#output-panel-terraform` inside `#view-output` (5 subtabs total, reusing `.alloy-split`). |
+| `internal/web/assets/app.js` | PR 2 | Modify | Replace `state.lastAMExpressibilityKey` with `state.lastExpressibilityKeys`, extend `clearSessionViews()` / `resetSessionContext()` / `bindEvents()` / `updateExportLinks()`, track applied `state.otelOptions`/`state.tfOptions`, add OTel and Terraform loaders/renderers, and share expressibility table rendering + `copyElementText`. |
+| `internal/web/web_test.go` | PR 2 | Modify | Extend `TestIndexStaticAssetsAndContentHash` and `node` `vm` harness tests for OTel/Terraform subtabs, dirty-input polling isolation, session-switch clearing, banners, download `href` sync, and Terraform inline aggregation updates. |
+| `README.md` | PR 2 | Modify | Document `/emit/otel`, `/emit/terraform`, `just setup` validator installation, and `CARDISCOPE_REQUIRE_OTELCOL` / `CARDISCOPE_REQUIRE_TERRAFORM`. |
+
+#### Test Matrix and Verification Commands (#21)
+
+1. **Semantic & golden coverage (`internal/emit/{otel,terraform}_test.go`):**
+   - OTel: all 8 IR kinds (including `drop_series`/`keep_series` with regexes matching and not matching `""`, `label == "__name__"` emitting zero `== nil` checks, `drop_metric_label` reading unescaped `$` labels, `replace` sub-cases A-F including `src == "__name__"` -> attribute `dst`, filter hoisting when preceding transforms do not mutate the read label, interleaved stage numbering when they do, omitted-rule `depends_on_omitted_rule` warnings + hoisting barrier, `prometheus_resource_label` warnings on `job`/`instance` without overriding `unsupported`, empty/disabled ruleset, and invalid `OTelOptions`).
+   - Terraform: `drop = true` omitting `drop_labels`/`aggregations`, `drop_labels` + `aggregations`, `match_type` exact/prefix/suffix, `segment`, `include_provider=true`, two-pass order-invariant identifier collision hashing (`<= 64` bytes regardless of rule order), empty ruleset, and invalid `TerraformOptions` (including whitespace-only `Segment`) / malformed `AggregationRule`.
+2. **Adversarial escaping & fuzz targets (`internal/emit/{otel,terraform}_test.go`):**
+   - Test vectors including `C:\`, `"`, `'`, `${env:SECRET}`, `${file:/etc/passwd}`, `$${var.x}`, `%{if true}`, `$1`, `$$`, `\r\n`, `\x00`, and multi-byte UTF-8 (`métrique.café+1`, `k8s.pod.$name/日本語`) verified structurally and through `otelcol-contrib validate` and offline `terraform fmt -check` + `terraform validate -json`.
+   - Seeded `FuzzEmitOTel` and `FuzzEmitTerraform` targets (seed corpora exercised by `just test` / `just check`; ad-hoc fuzzing via `go test -run=^$ -fuzz=^FuzzEmit -fuzztime=15s ./internal/emit`) asserting no panics, no raw control characters in emitted strings, and no unescaped template interpolation sequences on valid `RuleSet` inputs.
+3. **Verification commands:**
+   - **Local (after `just setup </dev/null`, which does not install `alloy`):**
+     `CARDISCOPE_REQUIRE_OTELCOL=1 CARDISCOPE_REQUIRE_TERRAFORM=1 CGO_ENABLED=1 go test -race -v ./internal/emit/...`
+   - **CI (or local with `alloy` on `PATH`):**
+     `CARDISCOPE_REQUIRE_ALLOY=1 CARDISCOPE_REQUIRE_OTELCOL=1 CARDISCOPE_REQUIRE_TERRAFORM=1 CGO_ENABLED=1 go test -race -v ./internal/emit/...`
+   - **Full repository gates:** `just check </dev/null`, `just tools-check </dev/null`, and `python3 .github/privacy/sweep --staged` before every commit.
 
 ### Post-v1 Plan: #22 (Native TLS Listener Support)
 
