@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klauspost/compress/snappy"
+	"github.com/prometheus/prometheus/model/histogram"
+
+	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/rules"
+)
+
+func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
+	t.Parallel()
+
+	plan := buildSessionPlan("110", "tok", 200)
+	stats := &loaderStats{}
+	loader := newEdgeLoader(nil, plan, 15*time.Second, stats)
+
+	// Test multiple ticks including:
+	// - tick 0: schema 3 exponential + -53 custom + exemplars + OOO + anchors
+	// - tick 4: StaleNaN churn retirement + replacement generation
+	// - tick 6: schema flip (3 -> 2) and shifted bucket offset
+	var sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO bool
+	baseNowMs := time.Now().UnixMilli()
+
+	for _, tick := range []int{0, 4, 6} {
+		nowMs := baseNowMs + int64(tick)*15_000
+		series := loader.buildTickSeries(tick, nowMs)
+		if len(series) == 0 {
+			t.Fatalf("tick %d: built 0 series", tick)
+		}
+
+		// Encode in batches matching production loaderBatchSize and decode via real cardiscope ingest.
+		for start := 0; start < len(series); start += loaderBatchSize {
+			end := min(len(series), start+loaderBatchSize)
+			compressed := encodePRW2Snappy(series[start:end])
+			raw, err := snappy.Decode(nil, compressed)
+			if err != nil {
+				t.Fatalf("tick %d: snappy decode failed: %v", tick, err)
+			}
+			res, err := ingest.DecodePRW2WithOptions(raw, ingest.PRW2ModeNone, ingest.DecodeOptions{
+				RetainSamples: true,
+			})
+			if err != nil {
+				t.Fatalf("tick %d: DecodePRW2 failed: %v", tick, err)
+			}
+			if res.InvalidSeries != 0 {
+				t.Fatalf("tick %d: InvalidSeries = %d (first reason: %s)", tick, res.InvalidSeries, res.FirstInvalidReason)
+			}
+
+			for i := range res.Batch.Histograms {
+				h := res.Batch.Histograms[i].Int
+				if h == nil {
+					continue
+				}
+				switch h.Schema {
+				case 3:
+					sawSchema3 = true
+					if len(h.PositiveBuckets) != 20 {
+						t.Fatalf("tick %d: schema 3 buckets = %d, want 20", tick, len(h.PositiveBuckets))
+					}
+				case 2:
+					sawSchema2 = true
+					if len(h.PositiveBuckets) != 20 {
+						t.Fatalf("tick %d: schema 2 buckets = %d, want 20", tick, len(h.PositiveBuckets))
+					}
+				case histogram.CustomBucketsSchema:
+					sawCustom53 = true
+					if len(h.CustomValues) != len(customHistogramBounds) {
+						t.Fatalf("tick %d: -53 custom values = %d, want %d", tick, len(h.CustomValues), len(customHistogramBounds))
+					}
+				}
+			}
+			for i := range res.Batch.FloatSamples {
+				smp := res.Batch.FloatSamples[i]
+				if math.Float64bits(smp.Value) == ingest.StaleNaNBits {
+					sawStaleNaN = true
+				}
+				if nowMs-smp.TimestampMs >= 5*60*1000 && nowMs-smp.TimestampMs <= 26*60*1000 {
+					sawOOO = true
+				}
+			}
+			if len(res.Batch.Exemplars) > 0 {
+				sawExemplar = true
+			}
+		}
+	}
+
+	if !sawSchema3 || !sawSchema2 || !sawCustom53 || !sawStaleNaN || !sawExemplar || !sawOOO {
+		t.Fatalf("missing edge shape coverage: schema3=%v schema2=%v custom53=%v staleNaN=%v exemplar=%v ooo=%v",
+			sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO)
+	}
+}
+
+func TestSizeSynthkitBlueprintCalibration(t *testing.T) {
+	t.Parallel()
+
+	targets := []int{88_000, 56_000, 44_000, 12_000}
+	for _, target := range targets {
+		sz := sizeSynthkitBlueprint(target)
+		diff := sz.EstimatedCount - target
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 100 {
+			t.Errorf("target=%d: got estimated=%d (nodes=%d replicas=%d), drift=%d > 100",
+				target, sz.EstimatedCount, sz.Nodes, sz.Replicas, diff)
+		}
+	}
+
+	// Minimum clamp for tiny smoke targets.
+	tiny := sizeSynthkitBlueprint(500)
+	if tiny.Nodes < 2 || tiny.Replicas < 2 {
+		t.Fatalf("tiny target produced invalid cluster size: %+v", tiny)
+	}
+}
+
+func TestParseMetricsAndQuantile(t *testing.T) {
+	t.Parallel()
+
+	sample := `# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.
+# TYPE go_memstats_heap_inuse_bytes gauge
+go_memstats_heap_inuse_bytes 209715200
+cardiscope_active_series 249500
+cardiscope_active_sessions 4
+cardiscope_history_disk_used_bytes 419430400
+cardiscope_history_disk_cap_bytes 536870912
+cardiscope_ingest_requests_total{protocol="prw2",status="204"} 1234
+cardiscope_ingest_requests_total{protocol="prw2",status="503"} 2
+cardiscope_history_segments_sealed_total{reason="coalesce"} 12
+cardiscope_history_evictions_total{reason="disk_cap"} 18
+cardiscope_history_query_duration_seconds_bucket{le="0.05"} 10
+cardiscope_history_query_duration_seconds_bucket{le="0.1"} 50
+cardiscope_history_query_duration_seconds_bucket{le="0.25"} 95
+cardiscope_history_query_duration_seconds_bucket{le="0.5"} 99
+cardiscope_history_query_duration_seconds_bucket{le="+Inf"} 100
+cardiscope_history_query_duration_seconds_sum 12.5
+cardiscope_history_query_duration_seconds_count 100
+`
+	snap, err := parseMetricsText(sample)
+	if err != nil {
+		t.Fatalf("parseMetricsText: %v", err)
+	}
+	if snap.HeapInuseBytes != 209715200 || snap.ActiveSeries != 249500 || snap.ActiveSessions != 4 {
+		t.Fatalf("unexpected gauges: %+v", snap)
+	}
+	if snap.Ingest2xxTotal != 1234 || snap.Ingest5xxTotal != 2 {
+		t.Fatalf("unexpected ingest totals: 2xx=%d 5xx=%d", snap.Ingest2xxTotal, snap.Ingest5xxTotal)
+	}
+	if snap.SegmentsSealed["coalesce"] != 12 || snap.Evictions["disk_cap"] != 18 {
+		t.Fatalf("unexpected history counters: sealed=%v evict=%v", snap.SegmentsSealed, snap.Evictions)
+	}
+	p95, ok := snap.QueryDuration.quantile(0.95)
+	if !ok || math.Abs(p95-0.25) > 1e-6 {
+		t.Fatalf("query p95 = (%v, %v), want (0.25, true)", p95, ok)
+	}
+}
+
+func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
+	t.Parallel()
+
+	good := func() soakMeasurements {
+		return soakMeasurements{
+			BinaryChecked:          true,
+			BinaryBytes:            18 * mib,
+			MaxCgroupMemBytes:      420 * mib,
+			CgroupMemSource:        "cgroupv2",
+			MaxHeapInuseBytes:      210 * mib,
+			Ingest2xxTotal:         500,
+			PredictCountClient110k: 20,
+			PredictP95Client110k:   95 * time.Millisecond,
+			PredictCountMetrics:    20,
+			PredictP95Metrics:      100 * time.Millisecond,
+			QueryCountMetrics:      100,
+			QueryP95Metrics:        180 * time.Millisecond,
+			MaxOpenFDs:             64,
+			FDSource:               "procfs",
+			MaxGlobalSeries:        250_000,
+			RequireEvictions:       true,
+			Sessions: map[string]*sessionTracker{
+				"110": {ID: "110", FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
+				"70":  {ID: "70", FinalTruncated: true, SawTruncated: true, MaxEvictions: 3},
+				"55":  {ID: "55", FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
+				"15":  {ID: "15", FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
+			},
+			RequireActiveSeriesFloor: 200_000,
+		}
+	}
+
+	if _, ok := evaluateMainSoak(good()); !ok {
+		t.Fatal("baseline good measurement must pass")
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*soakMeasurements)
+	}{
+		{"binary over 25 MiB", func(m *soakMeasurements) { m.BinaryBytes = 25*mib + 1 }},
+		{"oom killed", func(m *soakMeasurements) { m.OOMKilled = true }},
+		{"cgroup memory over 512 MiB", func(m *soakMeasurements) { m.MaxCgroupMemBytes = 512*mib + 1 }},
+		{"heap inuse at 320 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 320 * mib }},
+		{"server 5xx", func(m *soakMeasurements) { m.Ingest5xxTotal = 1 }},
+		{"proxy 5xx", func(m *soakMeasurements) { m.Proxy5xxTotal = 1 }},
+		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client110k = 250 * time.Millisecond }},
+		{"query p95 >= 500ms", func(m *soakMeasurements) { m.QueryP95Metrics = 500 * time.Millisecond }},
+		{"open FDs > 256", func(m *soakMeasurements) { m.MaxOpenFDs = 257 }},
+		{"15k session truncated", func(m *soakMeasurements) { m.Sessions["15"].SawTruncated = true }},
+		{"110k session not truncated", func(m *soakMeasurements) { m.Sessions["110"].FinalTruncated = false }},
+		{"non-monotonic watermark", func(m *soakMeasurements) { m.Sessions["110"].RetentionStartNonMonotonic = true }},
+		{"leaked canary in stderr", func(m *soakMeasurements) { m.LeakedInStderr = []string{leakCanaryLabelValue} }},
+		{"leaked canary in metrics", func(m *soakMeasurements) { m.LeakedInMetrics = []string{leakCanaryLabelValue} }},
+		{"active series below floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 100_000 }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := good()
+			tc.mutate(&m)
+			if _, ok := evaluateMainSoak(m); ok {
+				t.Fatalf("evaluateMainSoak passed despite fault %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestSynthkitProxyForwardsPromAndDiscardsLokiOTLP(t *testing.T) {
+	t.Parallel()
+
+	var gotPath, gotUser, gotPass, gotCT string
+	var gotBody []byte
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotUser, gotPass, _ = r.BasicAuth()
+		gotCT = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("X-Prometheus-Remote-Write-Samples-Written", "1")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+
+	proxy, err := startSynthkitProxy(backend.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("startSynthkitProxy: %v", err)
+	}
+	defer proxy.close()
+
+	caPEM, err := os.ReadFile(proxy.certPath)
+	if err != nil {
+		t.Fatalf("read proxy CA: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to parse proxy CA PEM")
+	}
+	hc := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+		},
+	}
+
+	// 1. /api/prom/push forwards to /api/v1/write with Basic Auth intact.
+	req, err := http.NewRequest(http.MethodPost, proxy.baseURL+"/api/prom/push", bytes.NewReader([]byte("snappy-payload")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("110", "secret-ingest-tok")
+	req.Header.Set("Content-Type", prw2ContentType)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/prom/push: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	if gotPath != "/api/v1/write" || gotUser != "110" || gotPass != "secret-ingest-tok" || gotCT != prw2ContentType || string(gotBody) != "snappy-payload" {
+		t.Fatalf("forwarded request mismatch: path=%q user=%q pass=%q ct=%q body=%q", gotPath, gotUser, gotPass, gotCT, string(gotBody))
+	}
+	if proxy.prom2xx.Load() != 1 || proxy.prom5xx.Load() != 0 {
+		t.Fatalf("unexpected proxy counters: 2xx=%d 5xx=%d", proxy.prom2xx.Load(), proxy.prom5xx.Load())
+	}
+
+	// 2. /loki/api/v1/push and /otlp/v1/traces are cleanly discarded.
+	for _, path := range []string{"/loki/api/v1/push", "/otlp/v1/traces"} {
+		r, _ := http.NewRequest(http.MethodPost, proxy.baseURL+path, strings.NewReader("{}"))
+		res, err := hc.Do(r)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			t.Fatalf("POST %s status = %d, want 2xx", path, res.StatusCode)
+		}
+	}
+}
+
+func TestDefaultSoakRuleSetValidatesAgainstCardiscopeIR(t *testing.T) {
+	t.Parallel()
+
+	raw, err := json.Marshal(defaultSoakRuleSet())
+	if err != nil {
+		t.Fatalf("marshal defaultSoakRuleSet: %v", err)
+	}
+	rs, err := rules.DecodeRuleSetJSON(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("DecodeRuleSetJSON: %v", err)
+	}
+	if errs := rules.Validate(rs); len(errs) > 0 {
+		t.Fatalf("rules.Validate(defaultSoakRuleSet) failed: %+v", errs)
+	}
+}
