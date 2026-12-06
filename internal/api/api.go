@@ -78,12 +78,13 @@ type AuthMeResponse struct {
 
 // SessionSummary describes a single in-memory session.
 type SessionSummary struct {
-	ID             string     `json:"id"`
-	IncludedDPM    float64    `json:"included_dpm"`
-	CreatedAt      time.Time  `json:"created_at"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	CapturedSeries int64      `json:"captured_series"`
-	MetricCount    int        `json:"metric_count"`
+	ID                string     `json:"id"`
+	IncludedDPM       float64    `json:"included_dpm"`
+	EnforceForwarding bool       `json:"enforce_forwarding"`
+	CreatedAt         time.Time  `json:"created_at"`
+	ExpiresAt         *time.Time `json:"expires_at"`
+	CapturedSeries    int64      `json:"captured_series"`
+	MetricCount       int        `json:"metric_count"`
 }
 
 // SessionsResponse wraps the list returned by GET /api/v1/sessions.
@@ -107,12 +108,22 @@ type CreateSessionResponse struct {
 
 // PatchSessionRequest carries mutable session settings for PATCH /api/v1/sessions/{id}.
 type PatchSessionRequest struct {
-	IncludedDPM *float64 `json:"included_dpm,omitempty"`
+	IncludedDPM       *float64 `json:"included_dpm,omitempty"`
+	EnforceForwarding *bool    `json:"enforce_forwarding,omitempty"`
 }
 
 // PurgeResponse confirms catalogue purge on POST /api/v1/sessions/{id}/purge.
 type PurgeResponse struct {
 	Purged bool `json:"purged"`
+}
+
+// ForwardingStatus reports content-free forwarding configuration and per-session
+// enforcement status (never exposing target URLs, hostnames, or credentials).
+type ForwardingStatus struct {
+	Configured bool   `json:"configured"` // true when -forward-url is set on the instance
+	Active     bool   `json:"active"`     // true when Configured && session enforce_forwarding
+	Mode       string `json:"mode"`       // "preview" | "enforce"
+	Protocol   string `json:"protocol"`   // "" when !Configured; "auto" | "prw1"
 }
 
 // IngestSummary holds session-level ingest and cardinality metrics.
@@ -126,6 +137,7 @@ type IngestSummary struct {
 	EstimatedDPM              *float64 `json:"estimated_dpm"`
 	OutOfOrderSamples         uint64   `json:"out_of_order_samples"`
 	DuplicateTimestampSamples uint64   `json:"duplicate_timestamp_samples"`
+	DownstreamRejectedBatches uint64   `json:"downstream_rejected_batches"`
 }
 
 // SummaryResponse is returned by GET /api/v1/sessions/{id}/summary.
@@ -134,6 +146,7 @@ type SummaryResponse struct {
 	Ingest     IngestSummary     `json:"ingest"`
 	Prediction PredictionSummary `json:"prediction"`
 	History    history.Status    `json:"history"`
+	Forwarding ForwardingStatus  `json:"forwarding"`
 }
 
 // MetricRow represents one metric in the paginated catalogue table.
@@ -300,6 +313,7 @@ type Options struct {
 	Logger        *slog.Logger
 	Now           func() time.Time
 	RetainSamples bool
+	Forwarding    ForwardingStatus
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
@@ -314,6 +328,7 @@ type Handler struct {
 	logger        *slog.Logger
 	now           func() time.Time
 	retainSamples bool
+	forwarding    ForwardingStatus
 	maxBatchBytes int64
 	mux           *http.ServeMux
 }
@@ -357,6 +372,23 @@ func NewHandler(opts Options) *Handler {
 		queryEng = query.NewEngine(qObs)
 	}
 
+	fwdCfg := opts.Forwarding
+	if !fwdCfg.Configured {
+		fwdCfg = ForwardingStatus{
+			Configured: false,
+			Active:     false,
+			Mode:       "preview",
+			Protocol:   "",
+		}
+	} else {
+		if fwdCfg.Protocol == "" {
+			fwdCfg.Protocol = config.DefaultForwardProtocol
+		}
+		if fwdCfg.Mode == "" {
+			fwdCfg.Mode = "preview"
+		}
+	}
+
 	h := &Handler{
 		store:         opts.Store,
 		history:       opts.History,
@@ -368,6 +400,7 @@ func NewHandler(opts Options) *Handler {
 		logger:        logger,
 		now:           nowFn,
 		retainSamples: opts.RetainSamples,
+		forwarding:    fwdCfg,
 		maxBatchBytes: config.MaxBatchBytes,
 		mux:           http.NewServeMux(),
 	}
@@ -605,7 +638,7 @@ func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSession(w, r)
+	sess, scope, ok := h.lookupSessionWithScope(w, r)
 	if !ok {
 		return
 	}
@@ -617,6 +650,22 @@ func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	var req PatchSessionRequest
 	if !decodeStrictJSON(w, r.Body, &req) {
 		return
+	}
+
+	// Authorise and validate all fields before applying mutations so a failing
+	// PATCH never partially updates session settings.
+	if req.EnforceForwarding != nil {
+		if h.store.AuthEnabled() && scope != session.ScopeAdmin {
+			writeError(w, http.StatusForbidden, "forbidden", "admin privileges required to change enforce_forwarding")
+			return
+		}
+		if *req.EnforceForwarding && !h.forwarding.Configured {
+			writeValidationError(w, []FieldError{{
+				Field:   "enforce_forwarding",
+				Message: "forwarding is not configured on this instance",
+			}})
+			return
+		}
 	}
 
 	if req.IncludedDPM != nil {
@@ -632,6 +681,9 @@ func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session")
 			return
 		}
+	}
+	if req.EnforceForwarding != nil {
+		sess.SetEnforceForwarding(*req.EnforceForwarding)
 	}
 
 	snap := sess.Catalogue.Summary(h.now())
@@ -683,6 +735,16 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 	pred := sess.Predict(now)
 	_, _, amProj := sess.AdaptiveMetrics(now)
 
+	fwdStatus := ForwardingStatus{
+		Configured: h.forwarding.Configured,
+		Protocol:   h.forwarding.Protocol,
+		Mode:       "preview",
+	}
+	if fwdStatus.Configured && sess.EnforceForwarding() {
+		fwdStatus.Active = true
+		fwdStatus.Mode = "enforce"
+	}
+
 	writeJSON(w, http.StatusOK, SummaryResponse{
 		Session: buildSessionSummary(sess, catSnap.CapturedSeries, catSnap.MetricCount),
 		Ingest: IngestSummary{
@@ -695,9 +757,11 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			EstimatedDPM:              catSnap.EstimatedDPM,
 			OutOfOrderSamples:         catSnap.OutOfOrderSamples,
 			DuplicateTimestampSamples: catSnap.DuplicateTimestampSamples,
+			DownstreamRejectedBatches: catSnap.DownstreamRejectedBatches,
 		},
 		Prediction: toPredictionSummary(pred, &amProj),
 		History:    h.history.SessionStatus(sess.History, now),
+		Forwarding: fwdStatus,
 	})
 }
 
@@ -1640,26 +1704,31 @@ func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p
 }
 
 func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
+	sess, _, ok := h.lookupSessionWithScope(w, r)
+	return sess, ok
+}
+
+func (h *Handler) lookupSessionWithScope(w http.ResponseWriter, r *http.Request) (*session.Session, session.AuthScope, bool) {
 	if h.store == nil {
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, false
+		return nil, "", false
 	}
 	id := r.PathValue("id")
 	if h.store.AuthEnabled() {
 		p, ok := h.store.AuthenticateRequest(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-			return nil, false
+			return nil, "", false
 		}
 		sess, status := h.resolveSessionForPrincipal(w, id, p, false)
-		return sess, status == 0
+		return sess, p.Scope, status == 0
 	}
 	sess, ok := h.store.Get(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, false
+		return nil, "", false
 	}
-	return sess, true
+	return sess, session.ScopeLoopback, true
 }
 
 func (h *Handler) lookupSessionForExposition(w http.ResponseWriter, r *http.Request) (*session.Session, int) {
@@ -1815,12 +1884,13 @@ func isValidMetricTypeFilter(t string) bool {
 
 func buildSessionSummary(sess *session.Session, capturedSeries int64, metricCount int) SessionSummary {
 	return SessionSummary{
-		ID:             sess.ID,
-		IncludedDPM:    sess.IncludedDPM(),
-		CreatedAt:      sess.CreatedAt,
-		ExpiresAt:      sess.ExpiresAt,
-		CapturedSeries: capturedSeries,
-		MetricCount:    metricCount,
+		ID:                sess.ID,
+		IncludedDPM:       sess.IncludedDPM(),
+		EnforceForwarding: sess.EnforceForwarding(),
+		CreatedAt:         sess.CreatedAt,
+		ExpiresAt:         sess.ExpiresAt,
+		CapturedSeries:    capturedSeries,
+		MetricCount:       metricCount,
 	}
 }
 

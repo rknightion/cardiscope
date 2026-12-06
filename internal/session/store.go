@@ -24,6 +24,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -114,16 +115,20 @@ type Session struct {
 	hasAccessToken  bool
 	rateLimiter     *tokenBucket
 
-	recordMu      sync.RWMutex // lifecycle barrier across Catalogue and History
-	writeMu       sync.Mutex   // serialises SetRules updates
-	mu            sync.RWMutex
-	includedDPM   float64
-	rules         rules.RuleSet
-	compiled      *rules.CompiledRuleSet
-	rulesRevision uint64
-	predCache     *rules.PredictionCache
-	amCache       *amCache
-	observer      selfobs.Observer
+	recordMu          sync.RWMutex // lifecycle barrier across Catalogue and History
+	writeMu           sync.Mutex   // serialises SetRules updates
+	mu                sync.RWMutex
+	includedDPM       float64
+	enforceForwarding bool
+	rules             rules.RuleSet
+	compiled          *rules.CompiledRuleSet
+	rulesRevision     uint64
+	predCache         *rules.PredictionCache
+	amCache           *amCache
+	observer          selfobs.Observer
+	verdictPoolFn     func() *limit.BytePool
+	evaluatorOnce     sync.Once
+	evaluator         pipeline.Evaluator
 }
 
 type sessionRecorder struct {
@@ -205,6 +210,41 @@ func (s *Session) SetIncludedDPM(v float64) error {
 	s.includedDPM = v
 	s.mu.Unlock()
 	return nil
+}
+
+// EnforceForwarding reports whether live Stage 3/4 rule enforcement and
+// Remote-Write forwarding are enabled for this session (default false).
+func (s *Session) EnforceForwarding() bool {
+	s.mu.RLock()
+	v := s.enforceForwarding
+	s.mu.RUnlock()
+	return v
+}
+
+// SetEnforceForwarding updates the session's per-session opt-in enforcement
+// toggle.
+func (s *Session) SetEnforceForwarding(enabled bool) {
+	s.mu.Lock()
+	s.enforceForwarding = enabled
+	s.mu.Unlock()
+}
+
+// Evaluator returns the Stage 3 pipeline.Evaluator for s, snapshotting
+// Session.CompiledRules() once per batch so concurrent PUT /rules updates
+// never split a batch across rule revisions, and charging the Store's shared
+// process-wide ForwardVerdictPool when enforcing.
+func (s *Session) Evaluator() pipeline.Evaluator {
+	s.evaluatorOnce.Do(func() {
+		var pool *limit.BytePool
+		if s.verdictPoolFn != nil {
+			pool = s.verdictPoolFn()
+		}
+		s.evaluator = rules.NewEvaluatorWithPool(func() *rules.CompiledRuleSet {
+			compiled, _ := s.CompiledRules()
+			return compiled
+		}, pool)
+	})
+	return s.evaluator
 }
 
 // Rules returns a defensive copy of the session's current RuleSet and revision.
@@ -653,12 +693,13 @@ func cloneRuleSet(in rules.RuleSet) rules.RuleSet {
 
 // StoreOptions configures an ephemeral in-memory session Store.
 type StoreOptions struct {
-	Config        config.Config
-	History       *history.Manager
-	Observer      selfobs.Observer
-	Logger        *slog.Logger
-	SweepInterval time.Duration
-	Now           func() time.Time
+	Config             config.Config
+	History            *history.Manager
+	Observer           selfobs.Observer
+	Logger             *slog.Logger
+	SweepInterval      time.Duration
+	Now                func() time.Time
+	ForwardVerdictPool *limit.BytePool // optional test override; nil allocates lazily on first ModeEnforce
 }
 
 // Store owns the process-wide catalogue GlobalBudget, active in-memory
@@ -678,6 +719,8 @@ type Store struct {
 	cookies              *cookieStore
 	loginLimiter         *tokenBucket
 	writeAuthFailLimiter *tokenBucket
+	verdictPoolOnce      sync.Once
+	verdictPool          *limit.BytePool
 
 	mu       sync.RWMutex
 	sessions map[string]*Session
@@ -763,6 +806,7 @@ func NewStore(opts StoreOptions) *Store {
 		cookies:              newCookieStore(config.MaxAuthCookies, config.ReservedAdminCookies),
 		loginLimiter:         newTokenBucket(config.LoginRateLimit, config.LoginRateBurst, nowFn),
 		writeAuthFailLimiter: newTokenBucket(config.WriteAuthFailRateLimit, config.WriteAuthFailRateBurst, nowFn),
+		verdictPool:          opts.ForwardVerdictPool,
 		sessions:             make(map[string]*Session),
 	}
 
@@ -853,7 +897,17 @@ func (s *Store) newSession(
 		predCache:       rules.NewPredictionCache(s.observer),
 		amCache:         &amCache{},
 		observer:        s.observer,
+		verdictPoolFn:   s.forwardVerdictPool,
 	}
+}
+
+func (s *Store) forwardVerdictPool() *limit.BytePool {
+	s.verdictPoolOnce.Do(func() {
+		if s.verdictPool == nil {
+			s.verdictPool = limit.NewBytePool(config.ForwardVerdictPoolGlobalBytes, config.ForwardVerdictPoolSessionBytes)
+		}
+	})
+	return s.verdictPool
 }
 
 // Create validates params, mints one-time capability tokens, reserves dynamic
@@ -1233,9 +1287,16 @@ func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
 		if !sess.AllowIngest() {
 			return ingest.SessionTarget{}, ingest.ErrRateLimited
 		}
+		enforce := sess.EnforceForwarding()
+		var eval pipeline.Evaluator
+		if enforce {
+			eval = sess.Evaluator()
+		}
 		return ingest.SessionTarget{
 			SessionID: sess.ID,
 			Recorder:  sess.Recorder(),
+			Enforce:   enforce,
+			Evaluator: eval,
 		}, nil
 	}
 
@@ -1250,8 +1311,15 @@ func (s *Store) ResolveIngest(r *http.Request) (ingest.SessionTarget, error) {
 	if !sess.AllowIngest() {
 		return ingest.SessionTarget{}, ingest.ErrRateLimited
 	}
+	enforce := sess.EnforceForwarding()
+	var eval pipeline.Evaluator
+	if enforce {
+		eval = sess.Evaluator()
+	}
 	return ingest.SessionTarget{
 		SessionID: sess.ID,
 		Recorder:  sess.Recorder(),
+		Enforce:   enforce,
+		Evaluator: eval,
 	}, nil
 }

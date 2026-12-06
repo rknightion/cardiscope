@@ -8,10 +8,61 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/prometheus/prometheus/model/histogram"
 )
+
+// Canonical Prometheus Remote-Write media types and response headers shared
+// across Stage 2 (ingest) and Stage 4 (forward).
+const (
+	ContentTypePRW2         = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
+	ContentTypePRW1         = "application/x-protobuf;proto=prometheus.WriteRequest"
+	HeaderSamplesWritten    = "X-Prometheus-Remote-Write-Samples-Written"
+	HeaderHistogramsWritten = "X-Prometheus-Remote-Write-Histograms-Written"
+	HeaderExemplarsWritten  = "X-Prometheus-Remote-Write-Exemplars-Written"
+)
+
+// Sentinel errors returned by Stage 3 ModeEnforce evaluators and mapped cleanly
+// by Pipeline.ProcessSession.
+var (
+	// ErrEnforceLimitExceeded reports that Stage 3 in-flight rule enforcement
+	// exceeded per-series label count, label byte size, or per-batch verdict
+	// heap bounds (mapped to non-retryable HTTP 413).
+	ErrEnforceLimitExceeded = errors.New("pipeline: enforce evaluation limit exceeded")
+
+	// ErrVerdictPoolExhausted reports that the process-wide Stage 3 verdict
+	// memory pool could not admit expanded verdict bytes for the batch (mapped
+	// to retryable HTTP 429).
+	ErrVerdictPoolExhausted = errors.New("pipeline: verdict memory pool exhausted")
+)
+
+type forwardTimeoutKey struct{}
+
+// WithForwardTimeout attaches a per-request outbound forwarding timeout ceiling
+// to ctx without altering ctx's own cancellation or deadline, allowing Stage 4
+// to clamp its derived HTTP timeout to remaining server write headroom while
+// distinguishing derived timeouts from parent request cancellation.
+func WithForwardTimeout(ctx context.Context, d time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d < 0 {
+		d = 0
+	}
+	return context.WithValue(ctx, forwardTimeoutKey{}, d)
+}
+
+// ForwardTimeoutFromContext extracts a timeout ceiling attached by
+// WithForwardTimeout.
+func ForwardTimeoutFromContext(ctx context.Context) (time.Duration, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	d, ok := ctx.Value(forwardTimeoutKey{}).(time.Duration)
+	return d, ok
+}
 
 // Protocol identifies the ingest wire format that produced a Batch.
 type Protocol uint8
@@ -174,15 +225,55 @@ type EvalStats struct {
 
 // EvaluatedBatch pairs the immutable ingress Batch with optional Stage 3 verdicts.
 type EvaluatedBatch struct {
-	Input    *Batch          // immutable pre-rule ingress batch
-	Verdicts []SeriesVerdict // nil in ModePredictOnly
-	Stats    EvalStats
+	Input           *Batch          // immutable pre-rule ingress batch
+	Verdicts        []SeriesVerdict // nil in ModePredictOnly or after Stage 4 ReleaseVerdicts
+	Stats           EvalStats
+	releaseVerdicts func()
 }
 
-// ForwardResult reports the Stage 4 downstream forwarding outcome to Stage 5.
+// SetVerdictReleaser attaches an idempotent cleanup hook invoked when
+// ReleaseVerdicts clears Verdicts, allowing Stage 3 evaluators to release
+// process-wide verdict-memory pool reservations before network I/O.
+func (e *EvaluatedBatch) SetVerdictReleaser(fn func()) {
+	if e == nil {
+		return
+	}
+	e.releaseVerdicts = fn
+}
+
+// ReleaseVerdicts clears Verdicts on e and invokes any attached verdict-budget
+// release hook at most once while preserving Input and Stats for Stage 5.
+func (e *EvaluatedBatch) ReleaseVerdicts() {
+	if e == nil {
+		return
+	}
+	e.Verdicts = nil
+	if fn := e.releaseVerdicts; fn != nil {
+		e.releaseVerdicts = nil
+		fn()
+	}
+}
+
+// ForwardResult reports the Stage 4 downstream forwarding outcome to Stage 5
+// and the upstream ingest HTTP handler.
 type ForwardResult struct {
-	Accepted  bool // true in v1 NopForwarder
-	Retryable bool // true for v2 downstream 429/5xx; false for non-retryable 400
+	Accepted          bool          // true in NopForwarder or when downstream accepted / all dropped
+	Retryable         bool          // true for downstream 429/5xx/timeout/saturation; false for non-retryable 4xx
+	StatusCode        int           // mapped upstream HTTP status code (0 means handler default)
+	RetryAfter        time.Duration // optional Retry-After hint for 429/503 responses
+	Outcome           string        // low-cardinality outcome class
+	WrittenSamples    uint64        // upstream-reportable PRW 2.0 samples written
+	WrittenHistograms uint64        // upstream-reportable PRW 2.0 histograms written
+	WrittenExemplars  uint64        // upstream-reportable PRW 2.0 exemplars written
+	HasWrittenCounts  bool          // true when Written* counts are authoritative
+}
+
+// ProcessResult aggregates the Stage 3, Stage 4, and Stage 5 outputs of one
+// Pipeline.ProcessSession invocation.
+type ProcessResult struct {
+	EvalStats EvalStats
+	Forward   ForwardResult
+	Record    RecordResult
 }
 
 // RecordResult reports the counts recorded by Stage 5 for PRW 2.0 Written headers
@@ -200,9 +291,12 @@ type Evaluator interface {
 	Evaluate(ctx context.Context, mode EvalMode, batch *Batch) (EvaluatedBatch, error)
 }
 
-// Forwarder is Stage 4 of the ingest pipeline.
+// Forwarder is Stage 4 of the ingest pipeline. Ownership of eval.Verdicts is
+// transferred to Forward so implementations may call eval.ReleaseVerdicts()
+// after encoding and before waiting on downstream network I/O while keeping
+// eval.Input and eval.Stats intact for Stage 5.
 type Forwarder interface {
-	Forward(ctx context.Context, eval EvaluatedBatch) (ForwardResult, error)
+	Forward(ctx context.Context, eval *EvaluatedBatch) (ForwardResult, error)
 }
 
 // Recorder is Stage 5 of the ingest pipeline.
@@ -229,7 +323,8 @@ func (NopEvaluator) Evaluate(_ context.Context, _ EvalMode, batch *Batch) (Evalu
 type NopForwarder struct{}
 
 // Forward immediately reports the batch as accepted without performing I/O.
-func (NopForwarder) Forward(_ context.Context, _ EvaluatedBatch) (ForwardResult, error) {
+func (NopForwarder) Forward(_ context.Context, eval *EvaluatedBatch) (ForwardResult, error) {
+	eval.ReleaseVerdicts()
 	return ForwardResult{Accepted: true}, nil
 }
 
@@ -270,15 +365,58 @@ func (p *Pipeline) Process(ctx context.Context, batch *Batch) (RecordResult, err
 // ProcessWithRecorder executes Stages 3 through 5 using recorder in place of
 // p.Recorder when recorder is non-nil.
 func (p *Pipeline) ProcessWithRecorder(ctx context.Context, batch *Batch, recorder Recorder) (RecordResult, error) {
+	res, err := p.process(ctx, batch, p.Mode, p.Evaluator, p.Forwarder, recorder)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	return res.Record, nil
+}
+
+// ProcessSession executes Stages 3 through 5 for a single session batch.
+// When enforce is false, it runs in ModePredictOnly with NopEvaluator and
+// NopForwarder (zero outbound I/O). When enforce is true, it runs in
+// ModeEnforce with eval (falling back to p.Evaluator) and p.Forwarder.
+//
+// ProcessSession transfers eval.Verdicts ownership to Stage 4 via &eval with
+// no separate alias so Stage 4 can release verdict memory before network I/O,
+// guarantees cleanup on every return path, maps ErrEnforceLimitExceeded to
+// non-retryable 413 (still recording pre-rule ingress in Stage 5), maps
+// ErrVerdictPoolExhausted to retryable 429, and skips Stage 5 cleanly when
+// the parent context is cancelled.
+func (p *Pipeline) ProcessSession(
+	ctx context.Context,
+	batch *Batch,
+	enforce bool,
+	evalStage Evaluator,
+	recorder Recorder,
+) (ProcessResult, error) {
+	if !enforce {
+		return p.process(ctx, batch, ModePredictOnly, NopEvaluator{}, NopForwarder{}, recorder)
+	}
+	if evalStage == nil {
+		evalStage = p.Evaluator
+	}
+	return p.process(ctx, batch, ModeEnforce, evalStage, p.Forwarder, recorder)
+}
+
+func (p *Pipeline) process(
+	ctx context.Context,
+	batch *Batch,
+	mode EvalMode,
+	evalStage Evaluator,
+	fwdStage Forwarder,
+	recorder Recorder,
+) (ProcessResult, error) {
 	if batch == nil {
-		return RecordResult{}, errors.New("pipeline: nil batch")
+		return ProcessResult{}, errors.New("pipeline: nil batch")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	evalStage := p.Evaluator
 	if evalStage == nil {
 		evalStage = NopEvaluator{}
 	}
-	fwdStage := p.Forwarder
 	if fwdStage == nil {
 		fwdStage = NopForwarder{}
 	}
@@ -290,13 +428,98 @@ func (p *Pipeline) ProcessWithRecorder(ctx context.Context, batch *Batch, record
 		recStage = NopRecorder{}
 	}
 
-	eval, err := evalStage.Evaluate(ctx, p.Mode, batch)
+	eval, err := evalStage.Evaluate(ctx, mode, batch)
+	defer eval.ReleaseVerdicts()
 	if err != nil {
-		return RecordResult{}, err
+		if ctx.Err() != nil {
+			return ProcessResult{
+				EvalStats: EvalStats{InputSeries: len(batch.Series)},
+				Forward: ForwardResult{
+					Accepted:  false,
+					Retryable: true,
+					Outcome:   "canceled", //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+				},
+			}, nil
+		}
+		if errors.Is(err, ErrEnforceLimitExceeded) {
+			fallbackEval := EvaluatedBatch{
+				Input: batch,
+				Stats: EvalStats{InputSeries: len(batch.Series)},
+			}
+			fwd := ForwardResult{
+				Accepted:         false,
+				Retryable:        false,
+				StatusCode:       http.StatusRequestEntityTooLarge,
+				Outcome:          "downstream_4xx",
+				HasWrittenCounts: true,
+			}
+			rec, recErr := recStage.Record(ctx, fallbackEval, fwd)
+			if recErr != nil {
+				return ProcessResult{}, recErr
+			}
+			return ProcessResult{
+				EvalStats: fallbackEval.Stats,
+				Forward:   fwd,
+				Record:    rec,
+			}, nil
+		}
+		if errors.Is(err, ErrVerdictPoolExhausted) {
+			return ProcessResult{
+				EvalStats: EvalStats{InputSeries: len(batch.Series)},
+				Forward: ForwardResult{
+					Accepted:         false,
+					Retryable:        true,
+					StatusCode:       http.StatusTooManyRequests,
+					RetryAfter:       time.Second,
+					Outcome:          "saturated",
+					HasWrittenCounts: true,
+				},
+			}, nil
+		}
+		return ProcessResult{}, err
 	}
-	fwd, err := fwdStage.Forward(ctx, eval)
+
+	if ctx.Err() != nil {
+		eval.ReleaseVerdicts()
+		return ProcessResult{
+			EvalStats: eval.Stats,
+			Forward: ForwardResult{
+				Accepted:  false,
+				Retryable: true,
+				Outcome:   "canceled", //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+			},
+		}, nil
+	}
+
+	fwd, err := fwdStage.Forward(ctx, &eval)
 	if err != nil {
-		return RecordResult{}, err
+		if ctx.Err() != nil {
+			return ProcessResult{
+				EvalStats: eval.Stats,
+				Forward: ForwardResult{
+					Accepted:  false,
+					Retryable: true,
+					Outcome:   "canceled", //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+				},
+			}, nil
+		}
+		return ProcessResult{}, err
 	}
-	return recStage.Record(ctx, eval, fwd)
+
+	if ctx.Err() != nil || fwd.Outcome == "canceled" { //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+		return ProcessResult{
+			EvalStats: eval.Stats,
+			Forward:   fwd,
+		}, nil
+	}
+
+	rec, err := recStage.Record(ctx, eval, fwd)
+	if err != nil {
+		return ProcessResult{}, err
+	}
+	return ProcessResult{
+		EvalStats: eval.Stats,
+		Forward:   fwd,
+		Record:    rec,
+	}, nil
 }

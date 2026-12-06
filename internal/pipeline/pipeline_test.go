@@ -71,15 +71,21 @@ func (f *fakeEvaluator) Evaluate(_ context.Context, mode EvalMode, batch *Batch)
 }
 
 type fakeForwarder struct {
-	order   *[]string
-	gotEval EvaluatedBatch
-	result  ForwardResult
-	err     error
+	order         *[]string
+	gotEval       EvaluatedBatch
+	releaseBefore bool
+	result        ForwardResult
+	err           error
 }
 
-func (f *fakeForwarder) Forward(_ context.Context, eval EvaluatedBatch) (ForwardResult, error) {
+func (f *fakeForwarder) Forward(_ context.Context, eval *EvaluatedBatch) (ForwardResult, error) {
 	*f.order = append(*f.order, "forward")
-	f.gotEval = eval
+	if eval != nil {
+		f.gotEval = *eval
+		if f.releaseBefore {
+			eval.ReleaseVerdicts()
+		}
+	}
 	if f.err != nil {
 		return ForwardResult{}, f.err
 	}
@@ -248,4 +254,151 @@ func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 	if gotOverride.SamplesRecorded != 99 || !override.gotFwd.Accepted {
 		t.Errorf("override result=%+v fwd=%+v", gotOverride, override.gotFwd)
 	}
+}
+
+func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
+	batch := &Batch{
+		SessionID: "default",
+		Protocol:  ProtocolPRW2,
+		Series: []SeriesRecord{
+			{
+				Labels:      []LabelPair{{Name: "__name__", Value: "demo_total"}},
+				SampleCount: 2,
+			},
+		},
+	}
+
+	t.Run("enforce false uses predict-only and nop forwarder", func(t *testing.T) {
+		var order []string
+		eval := &fakeEvaluator{order: &order}
+		fwd := &fakeForwarder{order: &order, err: errors.New("must not run")}
+		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
+		p := &Pipeline{Mode: ModeEnforce, Evaluator: eval, Forwarder: fwd, Recorder: rec}
+
+		res, err := p.ProcessSession(context.Background(), batch, false, eval, rec)
+		if err != nil {
+			t.Fatalf("ProcessSession(enforce=false) error = %v", err)
+		}
+		if !reflect.DeepEqual(order, []string{"record"}) {
+			t.Fatalf("order = %v, want [record]", order)
+		}
+		if !res.Forward.Accepted || res.Record.SamplesRecorded != 2 {
+			t.Fatalf("res = %+v, want accepted with 2 samples", res)
+		}
+	})
+
+	t.Run("forwarder releases verdicts before Stage 5 while preserving Input and Stats", func(t *testing.T) {
+		var order []string
+		released := 0
+		evalFn := evalFunc(func(_ context.Context, mode EvalMode, b *Batch) (EvaluatedBatch, error) {
+			order = append(order, "evaluate")
+			if mode != ModeEnforce {
+				t.Errorf("mode = %v, want ModeEnforce", mode)
+			}
+			eb := EvaluatedBatch{
+				Input:    b,
+				Verdicts: []SeriesVerdict{{Mutated: true, OutLabels: []LabelPair{{Name: "__name__", Value: "x"}}}},
+				Stats:    EvalStats{InputSeries: 1, MutatedSeries: 1},
+			}
+			eb.SetVerdictReleaser(func() { released++ })
+			return eb, nil
+		})
+		fwd := &fakeForwarder{order: &order, releaseBefore: true, result: ForwardResult{Accepted: true, Outcome: "ok"}}
+		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
+		p := &Pipeline{Forwarder: fwd, Recorder: rec}
+
+		res, err := p.ProcessSession(context.Background(), batch, true, evalFn, rec)
+		if err != nil {
+			t.Fatalf("ProcessSession(enforce=true) error = %v", err)
+		}
+		if released != 1 {
+			t.Fatalf("verdict releaser called %d times, want 1", released)
+		}
+		if rec.gotEval.Verdicts != nil {
+			t.Fatalf("Stage 5 saw non-nil Verdicts = %+v, want nil after Stage 4 ReleaseVerdicts", rec.gotEval.Verdicts)
+		}
+		if rec.gotEval.Input != batch || rec.gotEval.Stats.MutatedSeries != 1 {
+			t.Fatalf("Stage 5 lost Input or Stats: %+v", rec.gotEval)
+		}
+		if res.EvalStats.MutatedSeries != 1 || res.Forward.Outcome != "ok" {
+			t.Fatalf("res = %+v", res)
+		}
+	})
+
+	t.Run("ErrEnforceLimitExceeded maps to non-retryable 413 and still records pre-rule ingress", func(t *testing.T) {
+		var order []string
+		eval := &fakeEvaluator{order: &order, err: ErrEnforceLimitExceeded}
+		fwd := &fakeForwarder{order: &order}
+		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
+		p := &Pipeline{Forwarder: fwd}
+
+		res, err := p.ProcessSession(context.Background(), batch, true, eval, rec)
+		if err != nil {
+			t.Fatalf("ProcessSession error = %v", err)
+		}
+		if !reflect.DeepEqual(order, []string{"evaluate", "record"}) {
+			t.Fatalf("order = %v, want [evaluate record]", order)
+		}
+		if res.Forward.Accepted || res.Forward.Retryable || res.Forward.StatusCode != 413 || res.Forward.Outcome != "downstream_4xx" || !res.Forward.HasWrittenCounts {
+			t.Fatalf("Forward = %+v, want non-retryable 413 downstream_4xx", res.Forward)
+		}
+		if rec.gotFwd != res.Forward {
+			t.Fatalf("Stage 5 gotFwd = %+v, want %+v", rec.gotFwd, res.Forward)
+		}
+	})
+
+	t.Run("ErrVerdictPoolExhausted maps to retryable 429 and skips Stage 5", func(t *testing.T) {
+		var order []string
+		eval := &fakeEvaluator{order: &order, err: ErrVerdictPoolExhausted}
+		fwd := &fakeForwarder{order: &order}
+		rec := &fakeRecorder{order: &order}
+		p := &Pipeline{Forwarder: fwd}
+
+		res, err := p.ProcessSession(context.Background(), batch, true, eval, rec)
+		if err != nil {
+			t.Fatalf("ProcessSession error = %v", err)
+		}
+		if !reflect.DeepEqual(order, []string{"evaluate"}) {
+			t.Fatalf("order = %v, want [evaluate]", order)
+		}
+		if res.Forward.Accepted || !res.Forward.Retryable || res.Forward.StatusCode != 429 || res.Forward.RetryAfter != time.Second || res.Forward.Outcome != "saturated" {
+			t.Fatalf("Forward = %+v, want retryable 429 saturated", res.Forward)
+		}
+	})
+
+	t.Run("parent cancellation skips Stage 5 cleanly with nil error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var order []string
+		released := 0
+		evalFn := evalFunc(func(_ context.Context, _ EvalMode, b *Batch) (EvaluatedBatch, error) {
+			order = append(order, "evaluate")
+			eb := EvaluatedBatch{Input: b, Verdicts: []SeriesVerdict{{Dropped: true}}}
+			eb.SetVerdictReleaser(func() { released++ })
+			cancel()
+			return eb, nil
+		})
+		fwd := &fakeForwarder{order: &order}
+		rec := &fakeRecorder{order: &order}
+		p := &Pipeline{Forwarder: fwd}
+
+		res, err := p.ProcessSession(ctx, batch, true, evalFn, rec)
+		if err != nil {
+			t.Fatalf("ProcessSession canceled error = %v, want nil", err)
+		}
+		if !reflect.DeepEqual(order, []string{"evaluate"}) {
+			t.Fatalf("order = %v, want [evaluate]", order)
+		}
+		if res.Forward.Outcome != "canceled" { //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+			t.Fatalf("Outcome = %q, want canceled", res.Forward.Outcome)
+		}
+		if released != 1 {
+			t.Fatalf("verdict releaser called %d times, want 1", released)
+		}
+	})
+}
+
+type evalFunc func(ctx context.Context, mode EvalMode, batch *Batch) (EvaluatedBatch, error)
+
+func (f evalFunc) Evaluate(ctx context.Context, mode EvalMode, batch *Batch) (EvaluatedBatch, error) {
+	return f(ctx, mode, batch)
 }

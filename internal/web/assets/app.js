@@ -293,6 +293,59 @@
     return "Sample history degraded (" + errCode + "): scratch disk storage unavailable" + usage + ". Live catalogue and rule preview continue unaffected.";
   }
 
+  function renderForwardingStatus(forwarding, ingest) {
+    var box = byId("sidebar-forwarding");
+    var badge = byId("sidebar-forwarding-badge");
+    var sub = byId("stat-forwarding-sub");
+    var toggle = byId("btn-forwarding-toggle");
+    var rejBanner = byId("banner-downstream-rejected");
+    var rejText = byId("banner-downstream-rejected-text");
+
+    var f = forwarding || null;
+    var configured = Boolean(f && f.configured);
+    var active = Boolean(configured && f.active);
+    var proto = f && f.protocol ? String(f.protocol) : "";
+    state.forwardingActive = active;
+    state.forwardingConfigured = configured;
+
+    if (box) {
+      box.hidden = !configured;
+    }
+    if (configured && badge) {
+      badge.className = active ? "status-badge status-warn" : "status-badge status-ok";
+      var icon = el("span", "", active ? "\u25C6" : "\u25A0");
+      icon.setAttribute("aria-hidden", "true");
+      badge.replaceChildren(icon, active ? " ENFORCE" : " PREVIEW");
+    }
+    if (configured && sub) {
+      if (active) {
+        sub.textContent = proto ? "Forwarding (" + proto + ")" : "Forwarding active";
+      } else {
+        sub.textContent = "Preview only";
+      }
+    }
+    if (toggle) {
+      var canToggle = configured && canManageSessions();
+      toggle.hidden = !canToggle;
+      toggle.textContent = active ? "Disable forwarding" : "Enable forwarding";
+      toggle.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+
+    if (rejBanner && rejText) {
+      var rejected = Number((ingest && ingest.downstream_rejected_batches) || 0);
+      if (rejected > 0) {
+        rejText.textContent =
+          formatInt(rejected) +
+          (rejected === 1 ? " batch" : " batches") +
+          " rejected by downstream target in this session";
+        rejBanner.hidden = false;
+      } else {
+        rejBanner.hidden = true;
+        rejText.textContent = "";
+      }
+    }
+  }
+
   function setSidebarHistoryBadge(level, sym, word) {
     var sb = byId("sidebar-history-badge");
     if (!sb) {
@@ -1322,6 +1375,7 @@
     }
 
     renderHistoryStatus(data.history);
+    renderForwardingStatus(data.forwarding, ingest);
     renderRulesSummaryBadges();
     renderCollisions(pred.collision_warnings || []);
   }
@@ -4758,6 +4812,36 @@
         selectSession(ev.target.value, false);
       }
     });
+
+    var fwdToggle = byId("btn-forwarding-toggle");
+    if (fwdToggle) {
+      fwdToggle.addEventListener("click", async function () {
+        if (!state.sessionId || !state.forwardingConfigured || !canManageSessions()) {
+          return;
+        }
+        var reqEpoch = state.sessionEpoch;
+        var reqSession = state.sessionId;
+        var nextActive = !state.forwardingActive;
+        fwdToggle.disabled = true;
+        try {
+          await apiFetch(sessionBase(), {
+            method: "PATCH",
+            json: { enforce_forwarding: nextActive }
+          });
+          if (!isCurrentSession(reqEpoch, reqSession)) {
+            return;
+          }
+          showToast(nextActive ? "Session forwarding enabled" : "Session forwarding disabled");
+          await loadSummary();
+        } catch (err) {
+          if (isCurrentSession(reqEpoch, reqSession)) {
+            setErrorBanner("Failed to update forwarding: " + err.message);
+          }
+        } finally {
+          fwdToggle.disabled = false;
+        }
+      });
+    }
 
     byId("included-dpm-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();

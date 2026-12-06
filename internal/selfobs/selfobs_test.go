@@ -3,6 +3,7 @@
 package selfobs
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -432,5 +433,63 @@ func TestTLSMetricsExpiryOmissionPresenceAndReloadNormalisation(t *testing.T) {
 	mTLS.WritePrometheus(&bufZero)
 	if strings.Contains(bufZero.String(), "\ncardiscope_tls_cert_expiry_timestamp_seconds ") {
 		t.Errorf("zero expiry must omit sample line:\n%s", bufZero.String())
+	}
+}
+
+func TestForwardMetricsFamiliesAndAllowlists(t *testing.T) {
+	inflight := 3
+	m := NewMetrics(MetricsOptions{
+		ForwardInflight: func() int { return inflight },
+	})
+
+	// Pre-seeded zero families exist before any forwarding occurs.
+	var pre bytes.Buffer
+	m.WritePrometheus(&pre)
+	preText := pre.String()
+	for _, want := range []string{
+		`cardiscope_forward_series_total{outcome="dropped"} 0`,
+		`cardiscope_forward_series_total{outcome="forwarded_mutated"} 0`,
+		`cardiscope_forward_series_total{outcome="forwarded_unchanged"} 0`,
+		`cardiscope_forward_bytes_total{protocol="prw1"} 0`,
+		`cardiscope_forward_bytes_total{protocol="prw2"} 0`,
+		`cardiscope_forward_inflight 3`,
+	} {
+		if !strings.Contains(preText, want) {
+			t.Errorf("pre-seeded /metrics missing %q", want)
+		}
+	}
+
+	// Valid observations + untrusted label values clamped to "unknown".
+	m.ObserveForwardRequest("prw2", "ok", 25*time.Millisecond)
+	m.ObserveForwardRequest("prw1", "canceled", 50*time.Millisecond) //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+	m.ObserveForwardRequest("https://secret.example.com", "raw-error-body", 15*time.Second)
+	m.ObserveForwardSeries(10, 4, 2)
+	m.ObserveForwardSeries(-1, -2, -3)
+	m.ObserveForwardBytes("prw2", 1234)
+	m.ObserveForwardBytes("evil-proto", 50)
+	m.ObserveForwardBytes("prw1", -10)
+
+	var out bytes.Buffer
+	m.WritePrometheus(&out)
+	text := out.String()
+	for _, want := range []string{
+		`cardiscope_forward_requests_total{protocol="prw2",outcome="ok"} 1`,
+		`cardiscope_forward_requests_total{protocol="prw1",outcome="canceled"} 1`,
+		`cardiscope_forward_requests_total{protocol="unknown",outcome="unknown"} 1`,
+		`cardiscope_forward_duration_seconds_bucket{le="20"} 3`,
+		`cardiscope_forward_duration_seconds_count 3`,
+		`cardiscope_forward_series_total{outcome="forwarded_unchanged"} 10`,
+		`cardiscope_forward_series_total{outcome="forwarded_mutated"} 4`,
+		`cardiscope_forward_series_total{outcome="dropped"} 2`,
+		`cardiscope_forward_bytes_total{protocol="prw2"} 1234`,
+		`cardiscope_forward_bytes_total{protocol="unknown"} 50`,
+		`cardiscope_forward_bytes_total{protocol="prw1"} 0`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("/metrics missing %q\nfull output:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "secret.example.com") || strings.Contains(text, "raw-error-body") || strings.Contains(text, "evil-proto") {
+		t.Fatalf("/metrics leaked untrusted label value")
 	}
 }

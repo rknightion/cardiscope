@@ -2548,3 +2548,227 @@ func TestM9PRW2TruncatedMetadataSharesSymbolBacking(t *testing.T) {
 			unsafe.StringData(m0.Unit), unsafe.StringData(m1.Unit))
 	}
 }
+
+type stubForwarder struct {
+	fn func(ctx context.Context, eval *pipeline.EvaluatedBatch) (pipeline.ForwardResult, error)
+}
+
+func (s stubForwarder) Forward(ctx context.Context, eval *pipeline.EvaluatedBatch) (pipeline.ForwardResult, error) {
+	return s.fn(ctx, eval)
+}
+
+type stubEnforceResolver struct {
+	target SessionTarget
+}
+
+func (r stubEnforceResolver) ResolveIngest(_ *http.Request) (SessionTarget, error) {
+	return r.target, nil
+}
+
+type recordingIngestObs struct {
+	selfobs.NopObserver
+	lastStatus    int
+	sampleTotal   uint64
+	histTotal     uint64
+	ingestCountOp int
+}
+
+func (o *recordingIngestObs) ObserveIngestRequest(_ string, status int, _ time.Duration) {
+	o.lastStatus = status
+}
+
+func (o *recordingIngestObs) ObserveIngestCounts(_ string, samples, histograms uint64) {
+	o.ingestCountOp++
+	o.sampleTotal += samples
+	o.histTotal += histograms
+}
+
+func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
+	syms := []string{"", "__name__", "demo_total"}
+	validRaw := encodePRW2Request(syms, []testPRW2Series{{
+		labelRefs: []uint32{1, 2},
+		samples:   []testPRW2Sample{{valueBits: math.Float64bits(1.5), timestamp: 1000}},
+	}}, false)
+	validSnappy := snappy.Encode(nil, validRaw)
+
+	tests := []struct {
+		name           string
+		fwdRes         pipeline.ForwardResult
+		wantStatus     int
+		wantBody       string
+		wantRetryAfter string
+		wantWritten    bool
+		wantWS         string
+		wantCountCalls int
+	}{
+		{
+			name:           "accepted 204 uses ForwardResult written counts and increments ingest counts",
+			fwdRes:         pipeline.ForwardResult{Accepted: true, StatusCode: 204, Outcome: "ok", WrittenSamples: 1, HasWrittenCounts: true},
+			wantStatus:     http.StatusNoContent,
+			wantWritten:    true,
+			wantWS:         "1",
+			wantCountCalls: 1,
+		},
+		{
+			name:           "downstream 429 omits ingest count increment and sets Retry-After + Written 0",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: true, StatusCode: 429, RetryAfter: 5 * time.Second, Outcome: "rate_limited", HasWrittenCounts: true},
+			wantStatus:     http.StatusTooManyRequests,
+			wantBody:       "downstream rate limited\n",
+			wantRetryAfter: "5",
+			wantWritten:    true,
+			wantWS:         "0",
+			wantCountCalls: 0,
+		},
+		{
+			name:           "local Stage 3 verdict pool exhaustion 429 sets Retry-After 1 and static body",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: true, StatusCode: 429, RetryAfter: time.Second, Outcome: "saturated", HasWrittenCounts: true},
+			wantStatus:     http.StatusTooManyRequests,
+			wantBody:       "too many requests\n",
+			wantRetryAfter: "1",
+			wantWritten:    true,
+			wantWS:         "0",
+			wantCountCalls: 0,
+		},
+		{
+			name:           "503 omits Written headers and skips ingest counts",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: true, StatusCode: 503, RetryAfter: 3 * time.Second, Outcome: "downstream_5xx"},
+			wantStatus:     http.StatusServiceUnavailable,
+			wantBody:       "downstream unavailable\n",
+			wantRetryAfter: "3",
+			wantWritten:    false,
+			wantCountCalls: 0,
+		},
+		{
+			name:           "504 timeout returns static body and skips ingest counts",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: true, StatusCode: 504, Outcome: "timeout"},
+			wantStatus:     http.StatusGatewayTimeout,
+			wantBody:       "downstream timeout\n",
+			wantWritten:    false,
+			wantCountCalls: 0,
+		},
+		{
+			name:           "502 downstream error skips ingest counts",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: true, StatusCode: 502, Outcome: "downstream_error"},
+			wantStatus:     http.StatusBadGateway,
+			wantBody:       "downstream unavailable\n",
+			wantWritten:    false,
+			wantCountCalls: 0,
+		},
+		{
+			name:           "non-retryable 400 increments ingest counts and emits Written headers",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: false, StatusCode: 400, Outcome: "downstream_4xx", WrittenSamples: 1, HasWrittenCounts: true},
+			wantStatus:     http.StatusBadRequest,
+			wantBody:       "downstream rejected batch\n",
+			wantWritten:    true,
+			wantWS:         "1",
+			wantCountCalls: 1,
+		},
+		{
+			name:           "non-retryable 413 increments ingest counts and emits Written 0",
+			fwdRes:         pipeline.ForwardResult{Accepted: false, Retryable: false, StatusCode: 413, Outcome: "downstream_4xx", HasWrittenCounts: true},
+			wantStatus:     http.StatusRequestEntityTooLarge,
+			wantBody:       "forwarded batch too large\n",
+			wantWritten:    true,
+			wantWS:         "0",
+			wantCountCalls: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := &recordingIngestObs{}
+			var gotTimeoutHint time.Duration
+			pipe := &pipeline.Pipeline{
+				Mode: pipeline.ModeEnforce,
+				Forwarder: stubForwarder{fn: func(ctx context.Context, eval *pipeline.EvaluatedBatch) (pipeline.ForwardResult, error) {
+					if d, ok := pipeline.ForwardTimeoutFromContext(ctx); ok {
+						gotTimeoutHint = d
+					}
+					eval.ReleaseVerdicts()
+					return tc.fwdRes, nil
+				}},
+			}
+			h := NewHandler(Options{
+				Observer: obs,
+				Pipeline: pipe,
+				Resolver: stubEnforceResolver{target: SessionTarget{
+					SessionID: "default",
+					Recorder:  pipeline.NopRecorder{},
+					Enforce:   true,
+				}},
+				RetainSamples: true,
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(validSnappy))
+			req.Header.Set("Content-Type", ContentTypePRW2)
+			req.Header.Set("Content-Encoding", "snappy")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
+				t.Errorf("body = %q, want %q", rec.Body.String(), tc.wantBody)
+			}
+			if rec.Header().Get("Retry-After") != tc.wantRetryAfter {
+				t.Errorf("Retry-After = %q, want %q", rec.Header().Get("Retry-After"), tc.wantRetryAfter)
+			}
+			if tc.wantWritten {
+				assertWrittenHeaders(t, rec.Header(), tc.wantWS, "0", "0")
+			} else if rec.Header().Get(HeaderSamplesWritten) != "" {
+				t.Errorf("expected Written headers omitted on %d, got %q", tc.wantStatus, rec.Header().Get(HeaderSamplesWritten))
+			}
+			if obs.ingestCountOp != tc.wantCountCalls {
+				t.Errorf("ObserveIngestCounts calls = %d, want %d", obs.ingestCountOp, tc.wantCountCalls)
+			}
+			if gotTimeoutHint != config.ForwardTimeout {
+				t.Errorf("ForwardTimeoutFromContext = %v, want %v", gotTimeoutHint, config.ForwardTimeout)
+			}
+		})
+	}
+
+	t.Run("parent cancel observes 499 when ready and returns 503 when draining", func(t *testing.T) {
+		for _, draining := range []bool{false, true} {
+			obs := &recordingIngestObs{}
+			ready := selfobs.NewReadiness()
+			ctx, cancel := context.WithCancel(context.Background())
+			pipe := &pipeline.Pipeline{
+				Mode: pipeline.ModeEnforce,
+				Forwarder: stubForwarder{fn: func(_ context.Context, _ *pipeline.EvaluatedBatch) (pipeline.ForwardResult, error) {
+					if draining {
+						ready.SetDraining()
+					}
+					cancel()
+					return pipeline.ForwardResult{Accepted: false, Retryable: true, Outcome: "canceled"}, nil //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+				}},
+			}
+			h := NewHandler(Options{
+				Readiness: ready,
+				Observer:  obs,
+				Pipeline:  pipe,
+				Resolver: stubEnforceResolver{target: SessionTarget{
+					SessionID: "default",
+					Recorder:  pipeline.NopRecorder{},
+					Enforce:   true,
+				}},
+				RetainSamples: true,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(validSnappy)).WithContext(ctx)
+			req.Header.Set("Content-Type", ContentTypePRW2)
+			req.Header.Set("Content-Encoding", "snappy")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if draining {
+				if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "5" || obs.lastStatus != http.StatusServiceUnavailable {
+					t.Fatalf("draining cancel: code=%d retry=%q obs=%d", rec.Code, rec.Header().Get("Retry-After"), obs.lastStatus)
+				}
+			} else {
+				if obs.lastStatus != 499 {
+					t.Fatalf("non-draining cancel observed status = %d, want 499", obs.lastStatus)
+				}
+			}
+		}
+	})
+}

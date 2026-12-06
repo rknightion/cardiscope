@@ -7354,3 +7354,252 @@ function flush() {
 		t.Errorf("stale OTel error overwrote newer output: got %q", res.OTelOutAfterStaleError)
 	}
 }
+
+func TestAppJSForwardingUIStatusToggleAndScopeVisibility(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS vm behavioural test")
+	}
+
+	appJSBody, err := fs.ReadFile(embeddedFiles, "assets/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	htmlBody, err := renderIndexForTest(t)
+	if err != nil {
+		t.Fatalf("render index: %v", err)
+	}
+
+	harness := `
+const fs = require("fs");
+const vm = require("vm");
+const appSource = fs.readFileSync(0, "utf8");
+const html = ` + strconv.Quote(htmlBody) + `;
+
+function runScenario(scope, initialActive, rejectedCount) {
+  const byIdMap = new Map();
+  function makeNode(tag, id) {
+    const attrs = Object.create(null);
+    const classes = new Set();
+    const listeners = Object.create(null);
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      id: id || "",
+      hidden: false,
+      disabled: false,
+      value: "",
+      checked: false,
+      dataset: Object.create(null),
+      children: [],
+      _text: "",
+      set textContent(v) { this._text = String(v == null ? "" : v); this.children = []; },
+      get textContent() {
+        if (this.children.length === 0) return this._text;
+        return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+      },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(" "); },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+        toggle: (c, f) => { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); }
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); if (k === "hidden") node.hidden = true; },
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      removeAttribute: (k) => { delete attrs[k]; if (k === "hidden") node.hidden = false; },
+      appendChild: (c) => { node.children.push(c); return c; },
+      append: (...args) => { node.children.push(...args); },
+      replaceChildren: (...args) => { node.children = args; node._text = ""; },
+      contains: () => false,
+      remove: () => {},
+      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      dispatchEvent: (ev) => { (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
+      click: async () => { for (const fn of (listeners["click"] || [])) { await fn({ preventDefault: () => {}, target: node }); } },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      focus: () => {},
+      style: {}
+    };
+    if (id) byIdMap.set(id, node);
+    return node;
+  }
+
+  const idRe = /<([a-z0-9-]+)[^>]*\bid="([^"]+)"[^>]*>/gi;
+  let m;
+  while ((m = idRe.exec(html)) !== null) {
+    const n = makeNode(m[1], m[2]);
+    if (/\bhidden\b/.test(m[0])) n.hidden = true;
+  }
+  const document = {
+    readyState: "complete",
+    hidden: false,
+    activeElement: null,
+    body: Object.assign(makeNode("body", ""), { getAttribute: (k) => (k === "data-page" ? "workbench" : k === "data-listen-addr" ? "127.0.0.1:8080" : null) }),
+    documentElement: makeNode("html", ""),
+    getElementById: (id) => byIdMap.get(id) || makeNode("div", id),
+    createElement: (tag) => makeNode(tag, ""),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {}
+  };
+
+  let active = initialActive;
+  const patches = [];
+  function jsonResp(status, body) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+      json: async () => JSON.parse(JSON.stringify(body)),
+      text: async () => JSON.stringify(body)
+    };
+  }
+  async function fakeFetch(path, opts) {
+    const method = ((opts && opts.method) || "GET").toUpperCase();
+    if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: scope !== "loopback", scope, session_id: "s1" });
+    if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 }] });
+    if (path === "/api/v1/sessions/s1" && method === "PATCH") {
+      const body = JSON.parse(opts.body);
+      patches.push({ headers: opts.headers || {}, body });
+      if (typeof body.enforce_forwarding === "boolean") active = body.enforce_forwarding;
+      return jsonResp(200, { id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 });
+    }
+    if (path.endsWith("/summary")) {
+      return jsonResp(200, {
+        session: { id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 },
+        ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 0, overflow_estimated_series: 0, metric_count: 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0, downstream_rejected_batches: rejectedCount },
+        prediction: { rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0, reduction_percent: 0, before_billable_series_equiv: 0, alloy_projected_dpm: null, alloy_billable_series_equiv: 0, am_projected_series: null, am_projected_dpm: null, am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] },
+        history: { enabled: false },
+        forwarding: { configured: true, active, mode: active ? "enforce" : "preview", protocol: "auto" }
+      });
+    }
+    if (path.includes("/metrics?")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+    if (path.endsWith("/rules")) return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+    return jsonResp(200, {});
+  }
+
+  const win = {
+    document,
+    location: { hash: "#overview", reload: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    matchMedia: () => ({ matches: false }),
+    fetch: fakeFetch,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    addEventListener: () => {},
+    URLSearchParams
+  };
+  win.window = win;
+  const ctx = vm.createContext(Object.assign({}, win, { console, Promise, JSON, Number, String, Boolean, Object, Array, Math, Date, encodeURIComponent }));
+  vm.runInContext(appSource, ctx);
+
+  return (async () => {
+    for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r));
+    const before = {
+      boxHidden: byIdMap.get("sidebar-forwarding").hidden,
+      badgeText: byIdMap.get("sidebar-forwarding-badge").textContent,
+      badgeClass: byIdMap.get("sidebar-forwarding-badge").className,
+      toggleHidden: byIdMap.get("btn-forwarding-toggle").hidden,
+      toggleText: byIdMap.get("btn-forwarding-toggle").textContent,
+      bannerHidden: byIdMap.get("banner-downstream-rejected").hidden,
+      bannerText: byIdMap.get("banner-downstream-rejected-text").textContent,
+      errText: byIdMap.get("banner-error-text").textContent
+    };
+    if (!before.toggleHidden) {
+      await byIdMap.get("btn-forwarding-toggle").click();
+      for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r));
+    }
+    const after = {
+      badgeText: byIdMap.get("sidebar-forwarding-badge").textContent,
+      badgeClass: byIdMap.get("sidebar-forwarding-badge").className,
+      subText: byIdMap.get("stat-forwarding-sub").textContent,
+      toggleText: byIdMap.get("btn-forwarding-toggle").textContent,
+      patches
+    };
+    return { before, after };
+  })();
+}
+
+(async () => {
+  const adminRes = await runScenario("admin", false, 3);
+  const sessRes = await runScenario("session", true, 0);
+  process.stdout.write(JSON.stringify({ adminRes, sessRes }));
+})();
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("forwarding UI harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		AdminRes struct {
+			Before struct {
+				BoxHidden    bool   `json:"boxHidden"`
+				BadgeText    string `json:"badgeText"`
+				BadgeClass   string `json:"badgeClass"`
+				ToggleHidden bool   `json:"toggleHidden"`
+				ToggleText   string `json:"toggleText"`
+				BannerHidden bool   `json:"bannerHidden"`
+				BannerText   string `json:"bannerText"`
+			} `json:"before"`
+			After struct {
+				BadgeText  string `json:"badgeText"`
+				BadgeClass string `json:"badgeClass"`
+				SubText    string `json:"subText"`
+				ToggleText string `json:"toggleText"`
+				Patches    []struct {
+					Headers map[string]string `json:"headers"`
+					Body    map[string]any    `json:"body"`
+				} `json:"patches"`
+			} `json:"after"`
+		} `json:"adminRes"`
+		SessRes struct {
+			Before struct {
+				BoxHidden    bool   `json:"boxHidden"`
+				BadgeText    string `json:"badgeText"`
+				ToggleHidden bool   `json:"toggleHidden"`
+				BannerHidden bool   `json:"bannerHidden"`
+			} `json:"before"`
+		} `json:"sessRes"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode forwarding UI output %q: %v", outBuf.String(), err)
+	}
+
+	if res.AdminRes.Before.BoxHidden || !strings.Contains(res.AdminRes.Before.BadgeText, "PREVIEW") || !strings.Contains(res.AdminRes.Before.BadgeClass, "status-ok") {
+		t.Errorf("admin preview state unexpected: %+v", res.AdminRes.Before)
+	}
+	if res.AdminRes.Before.ToggleHidden || res.AdminRes.Before.ToggleText != "Enable forwarding" {
+		t.Errorf("admin toggle before click unexpected: %+v", res.AdminRes.Before)
+	}
+	if res.AdminRes.Before.BannerHidden || res.AdminRes.Before.BannerText != "3 batches rejected by downstream target in this session" {
+		t.Errorf("downstream rejection banner unexpected: %+v", res.AdminRes.Before)
+	}
+	if len(res.AdminRes.After.Patches) != 1 || res.AdminRes.After.Patches[0].Headers["X-Cardiscope-CSRF"] != "1" || res.AdminRes.After.Patches[0].Body["enforce_forwarding"] != true {
+		t.Errorf("admin toggle PATCH unexpected: %+v", res.AdminRes.After.Patches)
+	}
+	if !strings.Contains(res.AdminRes.After.BadgeText, "ENFORCE") || !strings.Contains(res.AdminRes.After.BadgeClass, "status-warn") || res.AdminRes.After.ToggleText != "Disable forwarding" {
+		t.Errorf("admin enforce state after click unexpected: %+v", res.AdminRes.After)
+	}
+	if res.SessRes.Before.BoxHidden || !strings.Contains(res.SessRes.Before.BadgeText, "ENFORCE") || !res.SessRes.Before.ToggleHidden || !res.SessRes.Before.BannerHidden {
+		t.Errorf("session scope read-only state unexpected: %+v", res.SessRes.Before)
+	}
+}
+
+func renderIndexForTest(t *testing.T) (string, error) {
+	t.Helper()
+	h := NewHandler(Options{ListenAddr: "127.0.0.1:8080"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		return "", errors.New("failed to render index")
+	}
+	return rec.Body.String(), nil
+}

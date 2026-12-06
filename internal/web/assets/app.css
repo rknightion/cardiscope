@@ -351,6 +351,19 @@ a:hover {
   padding: 5px 8px;
 }
 
+.sidebar-forwarding {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--t2o-line);
+}
+
+.sidebar-forwarding-btn {
+  width: 100%;
+  margin-top: 2px;
+}
+
 /* Main workspace */
 .workspace-main {
   flex: 1;

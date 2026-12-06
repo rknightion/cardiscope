@@ -20,6 +20,7 @@ import (
 
 	"github.com/rknightion/cardiscope/internal/api"
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/forward"
 	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
@@ -91,6 +92,7 @@ func runServerWithOptions(
 		histMgr      *history.Manager
 		queryEngine  *query.Engine
 		certReloader *tlsReloader
+		fwd          *forward.RemoteWriteForwarder
 	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
@@ -135,6 +137,12 @@ func runServerWithOptions(
 			}
 			return certReloader.ExpiryUnixSeconds()
 		},
+		ForwardInflight: func() int {
+			if fwd == nil {
+				return 0
+			}
+			return fwd.Inflight()
+		},
 	})
 
 	// Validate and load native TLS certificate and private key BEFORE touching
@@ -158,9 +166,33 @@ func runServerWithOptions(
 			)
 		}
 		if err != nil {
+			cfg.ZeroForwardSecrets()
 			return err
 		}
 	}
+
+	// Construct the downstream forwarder and zero all downstream secret fields
+	// on cfg BEFORE initialising history or session stores so no other
+	// subsystem retains copies of downstream credentials.
+	if cfg.ForwardEnabled() {
+		fwd, err = forward.New(forward.Options{
+			TargetURL:     cfg.ForwardURL,
+			Protocol:      cfg.ForwardProtocol,
+			Timeout:       config.ForwardTimeout,
+			BearerToken:   cfg.ResolvedForwardBearerToken,
+			BasicAuthUser: cfg.ForwardBasicAuthUser,
+			BasicAuthPass: cfg.ResolvedForwardBasicAuthPass,
+			CAPEM:         cfg.ResolvedForwardCAPEM,
+			Observer:      metrics,
+			Logger:        logger,
+		})
+		if err != nil {
+			cfg.ZeroForwardSecrets()
+			return err
+		}
+		defer fwd.Close()
+	}
+	cfg.ZeroForwardSecrets()
 
 	// Initialise history scratch storage BEFORE binding sockets so invalid,
 	// unwritable, locked, or foreign explicit -data-dir values fail closed
@@ -195,7 +227,7 @@ func runServerWithOptions(
 	queryEngine = query.NewEngine(metrics)
 	defer func() { _ = queryEngine.Close() }()
 
-	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, logger)
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, fwd, logger)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
@@ -222,14 +254,22 @@ func runServerWithOptions(
 			printLoopbackBanner(stdout, scheme, boundAddr)
 		}
 	}
-	logger.Info("cardiscope listening",
+	logAttrs := []any{
 		"addr", boundAddr,
 		"scheme", scheme,
 		"tls_enabled", cfg.TLSEnabled(),
 		"version", version.Version,
 		"auth_enabled", cfg.AuthEnabled(),
 		"history_enabled", histMgr.Enabled(),
-	)
+		"forward_enabled", cfg.ForwardEnabled(),
+	}
+	if cfg.ForwardEnabled() {
+		logAttrs = append(logAttrs,
+			"forward_target", cfg.SanitisedForwardURL(),
+			"forward_protocol", cfg.ForwardProtocol,
+		)
+	}
+	logger.Info("cardiscope listening", logAttrs...)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -282,6 +322,7 @@ func buildRouter(
 	store *session.Store,
 	histMgr *history.Manager,
 	queryEngine *query.Engine,
+	fwd *forward.RemoteWriteForwarder,
 	logger *slog.Logger,
 ) http.Handler {
 	mux := http.NewServeMux()
@@ -289,39 +330,57 @@ func buildRouter(
 	mux.HandleFunc("GET /readyz", selfobs.HandleReadyz(readiness))
 	mux.Handle("GET /metrics", store.MetricsGuard(metrics.HandleMetrics()))
 
-	pipe := &pipeline.Pipeline{
+	previewPipeline := &pipeline.Pipeline{
 		Mode:      pipeline.ModePredictOnly,
 		Evaluator: pipeline.NopEvaluator{},
 		Forwarder: pipeline.NopForwarder{},
 	}
+	ingestPipeline := previewPipeline
+	if fwd != nil {
+		ingestPipeline = &pipeline.Pipeline{
+			Mode:      pipeline.ModeEnforce,
+			Forwarder: fwd,
+		}
+	}
+
 	limiter := ingest.NewLimiter()
 	var obs selfobs.Observer = metrics
 	if metrics == nil {
 		obs = selfobs.NopObserver{}
 	}
-	retainSamples := histMgr.Enabled()
+	historyEnabled := histMgr.Enabled()
 
 	ingestHandler := ingest.NewHandler(ingest.Options{
 		Readiness:     readiness,
 		Observer:      obs,
-		Pipeline:      pipe,
+		Pipeline:      ingestPipeline,
 		Resolver:      store,
 		Limiter:       limiter,
 		Logger:        logger,
-		RetainSamples: retainSamples,
+		RetainSamples: historyEnabled || cfg.ForwardEnabled(),
 	})
 	mux.Handle("/api/v1/write", ingestHandler)
+
+	var fwdStatus api.ForwardingStatus
+	if cfg.ForwardEnabled() {
+		fwdStatus = api.ForwardingStatus{
+			Configured: true,
+			Mode:       "preview",
+			Protocol:   cfg.ForwardProtocol,
+		}
+	}
 
 	apiHandler := api.NewHandler(api.Options{
 		Store:         store,
 		History:       histMgr,
 		Query:         queryEngine,
 		Limiter:       limiter,
-		Pipeline:      pipe,
+		Pipeline:      previewPipeline,
 		Readiness:     readiness,
 		Observer:      obs,
 		Logger:        logger,
-		RetainSamples: retainSamples,
+		RetainSamples: historyEnabled,
+		Forwarding:    fwdStatus,
 	})
 	mux.Handle("/api/v1/", session.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

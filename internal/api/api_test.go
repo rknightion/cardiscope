@@ -2508,3 +2508,134 @@ func TestEmitOTelAndTerraformEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardingToggleAuthPrivacyAndExpositionNonForward(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	doJSON := func(t *testing.T, h http.Handler, method, path, body string, hdrs map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unconfigured forwarding -> PATCH enforce_forwarding: true returns 422, summary has configured=false.
+	storeUnconf, hUnconf := newTestAPI(t, now)
+	_ = storeUnconf
+
+	recSum0 := doJSON(t, hUnconf, http.MethodGet, "/api/v1/sessions/default/summary", "", nil)
+	if recSum0.Code != http.StatusOK {
+		t.Fatalf("GET summary status = %d", recSum0.Code)
+	}
+	var sum0 SummaryResponse
+	if err := json.Unmarshal(recSum0.Body.Bytes(), &sum0); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if sum0.Forwarding.Configured || sum0.Forwarding.Active || sum0.Forwarding.Mode != "preview" || sum0.Forwarding.Protocol != "" {
+		t.Fatalf("unconfigured summary forwarding = %+v", sum0.Forwarding)
+	}
+
+	rec422 := doJSON(t, hUnconf, http.MethodPatch, "/api/v1/sessions/default", `{"enforce_forwarding":true}`, map[string]string{
+		session.HeaderCSRF: "1",
+	})
+	if rec422.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH enforce_forwarding when unconfigured status = %d, want 422 (body=%s)", rec422.Code, rec422.Body.String())
+	}
+
+	// 2. Auth mode + configured forwarding: Session Access gets 403, Admin toggles cleanly,
+	// summary never contains URLs/credentials, and exposition never invokes forwarding.
+	cfg := config.Defaults()
+	cfg.AdminToken = strings.Repeat("a", 32)
+	cfg.ResolvedAdminToken = cfg.AdminToken
+	authStore := session.NewStore(session.StoreOptions{Config: cfg, Now: func() time.Time { return now }})
+	defer authStore.Close()
+
+	created, err := authStore.Create(session.CreateSessionParams{ID: "team-fwd"})
+	if err != nil {
+		t.Fatalf("Create team-fwd: %v", err)
+	}
+
+	// Record one downstream-rejected batch on the catalogue to verify it surfaces in summary.
+	_, err = created.Session.Catalogue.Record(context.Background(), pipeline.EvaluatedBatch{
+		Input: &pipeline.Batch{
+			SessionID:  "team-fwd",
+			Protocol:   pipeline.ProtocolPRW2,
+			ReceivedAt: now,
+			Series: []pipeline.SeriesRecord{{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "m1"}},
+				SampleCount: 1,
+			}},
+		},
+	}, pipeline.ForwardResult{Accepted: false, Retryable: true})
+	if err != nil {
+		t.Fatalf("Catalogue.Record: %v", err)
+	}
+
+	hAuth := session.CSRF(NewHandler(Options{
+		Store: authStore,
+		Now:   func() time.Time { return now },
+		Forwarding: ForwardingStatus{
+			Configured: true,
+			Protocol:   "auto",
+		},
+	}))
+
+	// Session Access token receives 403 Forbidden on enforce_forwarding PATCH.
+	rec403 := doJSON(t, hAuth, http.MethodPatch, "/api/v1/sessions/team-fwd", `{"enforce_forwarding":true}`, map[string]string{
+		"Authorization": "Bearer " + created.SessionToken,
+	})
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("Session Access PATCH enforce_forwarding status = %d, want 403 (body=%s)", rec403.Code, rec403.Body.String())
+	}
+	if created.Session.EnforceForwarding() {
+		t.Fatal("Session Access toggle mutated EnforceForwarding")
+	}
+
+	// Admin token succeeds and flips enforce_forwarding to true.
+	recOK := doJSON(t, hAuth, http.MethodPatch, "/api/v1/sessions/team-fwd", `{"enforce_forwarding":true}`, map[string]string{
+		"Authorization": "Bearer " + cfg.AdminToken,
+	})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("Admin PATCH enforce_forwarding status = %d, want 200 (body=%s)", recOK.Code, recOK.Body.String())
+	}
+	var sessSum SessionSummary
+	if err := json.Unmarshal(recOK.Body.Bytes(), &sessSum); err != nil {
+		t.Fatalf("decode session summary: %v", err)
+	}
+	if !sessSum.EnforceForwarding {
+		t.Fatal("expected SessionSummary.EnforceForwarding = true")
+	}
+
+	recSum1 := doJSON(t, hAuth, http.MethodGet, "/api/v1/sessions/team-fwd/summary", "", map[string]string{
+		"Authorization": "Bearer " + created.SessionToken,
+	})
+	if recSum1.Code != http.StatusOK {
+		t.Fatalf("GET summary status = %d", recSum1.Code)
+	}
+	bodyStr := recSum1.Body.String()
+	if strings.Contains(bodyStr, "http://") || strings.Contains(bodyStr, "https://") || strings.Contains(bodyStr, "password") || strings.Contains(bodyStr, "bearer") {
+		t.Fatalf("summary leaked URL or credential keyword: %s", bodyStr)
+	}
+	var sum1 SummaryResponse
+	if err := json.Unmarshal(recSum1.Body.Bytes(), &sum1); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if !sum1.Forwarding.Configured || !sum1.Forwarding.Active || sum1.Forwarding.Mode != "enforce" || sum1.Forwarding.Protocol != "auto" {
+		t.Fatalf("active summary forwarding = %+v", sum1.Forwarding)
+	}
+	if sum1.Ingest.DownstreamRejectedBatches != 1 {
+		t.Fatalf("DownstreamRejectedBatches = %d, want 1", sum1.Ingest.DownstreamRejectedBatches)
+	}
+}

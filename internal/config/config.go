@@ -5,12 +5,14 @@
 package config
 
 import (
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -130,6 +132,24 @@ const (
 	QueryMaxHistogramSteps               = 120
 	QueryMaxHistogramResponseBytes       = 8 << 20 // 8 MiB
 	HistorySeriesMaxPageBuckets          = 2_048
+
+	// Forwarding runtime mechanics and safety caps (#14, #98).
+	ForwardTimeout                       = 10 * time.Second
+	MaxInflightForwards                  = 32
+	MaxInflightForwardsPerSession        = 16
+	MaxConcurrentForwardEncodes          = 4
+	ForwardVerdictPoolGlobalBytes  int64 = 48 << 20 // 48 MiB global Stage 3 verdict budget
+	ForwardVerdictPoolSessionBytes int64 = 32 << 20 // 32 MiB per-session Stage 3 verdict budget
+	ForwardEncodePoolBytes         int64 = 72 << 20 // 72 MiB post-rule protobuf + Snappy budget
+	ForwardWirePoolGlobalBytes     int64 = 16 << 20 // 16 MiB compressed wire body global budget
+	ForwardWirePoolSessionBytes    int64 = 8 << 20  // 8 MiB compressed wire body per-session budget
+	MaxForwardDecodedBytes               = MaxDecodedBytes
+	MaxForwardBodyBytes                  = MaxRequestBytes
+	ForwardSnappySlackBytes              = 64 << 10 // 64 KiB slack threshold for Snappy tight copy
+	MaxForwardCAFileBytes                = 1 << 20  // 1 MiB cap on -forward-ca-file
+	MaxForwardResponseDrainBytes         = 4 << 10  // 4 KiB max downstream response drain
+	DefaultForwardProtocol               = "auto"
+	MaxForwardRetryAfter                 = 60 * time.Second
 )
 
 // Validation bounds for configurable settings.
@@ -164,27 +184,40 @@ const (
 
 // Config holds the parsed and validated runtime configuration for cardiscope.
 type Config struct {
-	ShowVersion          bool
-	Listen               string
-	AllowUnauthenticated bool
-	AllowedHosts         []string
-	ShutdownDrainDelay   time.Duration
-	LogLevel             string
-	MaxSeriesPerSession  int
-	MaxSeriesGlobal      int
-	ActiveWindow         time.Duration
-	MaxSessions          int
-	DefaultSessionTTL    time.Duration
-	AdminTokenFile       string
-	AdminToken           string
-	ResolvedAdminToken   string
-	CookieSecure         bool
-	TLSCertFile          string
-	TLSKeyFile           string
-	DataDir              string
-	HistoryRetention     time.Duration
-	HistoryMaxDiskBytes  int64
-	HistoryMaxDiskSet    bool
+	ShowVersion                  bool
+	Listen                       string
+	AllowUnauthenticated         bool
+	AllowedHosts                 []string
+	ShutdownDrainDelay           time.Duration
+	LogLevel                     string
+	MaxSeriesPerSession          int
+	MaxSeriesGlobal              int
+	ActiveWindow                 time.Duration
+	MaxSessions                  int
+	DefaultSessionTTL            time.Duration
+	AdminTokenFile               string
+	AdminToken                   string
+	ResolvedAdminToken           string
+	CookieSecure                 bool
+	TLSCertFile                  string
+	TLSKeyFile                   string
+	DataDir                      string
+	HistoryRetention             time.Duration
+	HistoryMaxDiskBytes          int64
+	HistoryMaxDiskSet            bool
+	ForwardURL                   string
+	ForwardProtocol              string
+	ForwardProtocolSet           bool
+	ForwardCAFile                string
+	ResolvedForwardCAPEM         []byte
+	ForwardAllowInsecureHTTP     bool
+	ForwardBearerTokenFile       string
+	ForwardBearerToken           string
+	ResolvedForwardBearerToken   string
+	ForwardBasicAuthUser         string
+	ForwardBasicAuthPasswordFile string
+	ForwardBasicAuthPassword     string
+	ResolvedForwardBasicAuthPass string
 }
 
 // Defaults returns a Config populated with built-in default values.
@@ -199,6 +232,7 @@ func Defaults() Config {
 		DefaultSessionTTL:   DefaultSessionTTL,
 		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
+		ForwardProtocol:     DefaultForwardProtocol,
 	}
 }
 
@@ -224,6 +258,13 @@ func newFlagSet(cfg *Config, allowedHostsRaw *string) *flag.FlagSet {
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
 	fs.DurationVar(&cfg.HistoryRetention, "history-retention", DefaultHistoryRetention, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
 	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
+	fs.StringVar(&cfg.ForwardURL, "forward-url", "", "Downstream Prometheus remote-write URL (empty disables forwarding)")
+	fs.StringVar(&cfg.ForwardProtocol, "forward-protocol", DefaultForwardProtocol, "Downstream remote-write wire protocol: auto or prw1")
+	fs.StringVar(&cfg.ForwardCAFile, "forward-ca-file", "", "Optional PEM CA certificate bundle for downstream TLS verification")
+	fs.BoolVar(&cfg.ForwardAllowInsecureHTTP, "forward-allow-insecure-http", false, "Allow non-loopback plaintext http:// downstream forwarding")
+	fs.StringVar(&cfg.ForwardBearerTokenFile, "forward-bearer-token-file", "", "Path to file containing downstream Bearer token")
+	fs.StringVar(&cfg.ForwardBasicAuthUser, "forward-basic-auth-user", "", "Downstream HTTP Basic Auth username")
+	fs.StringVar(&cfg.ForwardBasicAuthPasswordFile, "forward-basic-auth-password-file", "", "Path to file containing downstream HTTP Basic Auth password")
 	return fs
 }
 
@@ -260,6 +301,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	})
 	if setFlags["history-max-disk-bytes"] {
 		cfg.HistoryMaxDiskSet = true
+	}
+	if setFlags["forward-protocol"] {
+		cfg.ForwardProtocolSet = true
 	}
 
 	if getenv != nil {
@@ -369,6 +413,48 @@ func applyEnv(cfg *Config, allowedHostsRaw *string, setFlags map[string]bool, ge
 		if set {
 			cfg.HistoryMaxDiskSet = true
 		}
+	}
+	if !setFlags["forward-url"] {
+		if v := getenv("CARDISCOPE_FORWARD_URL"); v != "" {
+			cfg.ForwardURL = v
+		}
+	}
+	if !setFlags["forward-protocol"] {
+		if v := getenv("CARDISCOPE_FORWARD_PROTOCOL"); v != "" {
+			cfg.ForwardProtocol = v
+			cfg.ForwardProtocolSet = true
+		}
+	}
+	if !setFlags["forward-ca-file"] {
+		if v := getenv("CARDISCOPE_FORWARD_CA_FILE"); v != "" {
+			cfg.ForwardCAFile = v
+		}
+	}
+	if !setFlags["forward-allow-insecure-http"] {
+		if err := envBool(getenv, "CARDISCOPE_FORWARD_ALLOW_INSECURE_HTTP", &cfg.ForwardAllowInsecureHTTP); err != nil {
+			return err
+		}
+	}
+	if !setFlags["forward-bearer-token-file"] {
+		if v := getenv("CARDISCOPE_FORWARD_BEARER_TOKEN_FILE"); v != "" {
+			cfg.ForwardBearerTokenFile = v
+		}
+	}
+	if v := getenv("CARDISCOPE_FORWARD_BEARER_TOKEN"); v != "" {
+		cfg.ForwardBearerToken = v
+	}
+	if !setFlags["forward-basic-auth-user"] {
+		if v := getenv("CARDISCOPE_FORWARD_BASIC_AUTH_USER"); v != "" {
+			cfg.ForwardBasicAuthUser = v
+		}
+	}
+	if !setFlags["forward-basic-auth-password-file"] {
+		if v := getenv("CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD_FILE"); v != "" {
+			cfg.ForwardBasicAuthPasswordFile = v
+		}
+	}
+	if v := getenv("CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD"); v != "" {
+		cfg.ForwardBasicAuthPassword = v
 	}
 	return nil
 }
@@ -504,6 +590,208 @@ func (c *Config) validateAndResolve() error {
 	if c.HistoryMaxDiskBytes < MinHistoryMaxDiskBytes || c.HistoryMaxDiskBytes > MaxHistoryMaxDiskBytes {
 		return fmt.Errorf("invalid -history-max-disk-bytes %d: must be between %d and %d", c.HistoryMaxDiskBytes, MinHistoryMaxDiskBytes, MaxHistoryMaxDiskBytes)
 	}
+	return c.validateAndResolveForward()
+}
+
+func readSecretFile(path, flagName string, maxBytes int64) (string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid %s: must be a regular file", flagName)
+	}
+	// #nosec G304 -- path is explicitly configured by the operator via startup flag.
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if openInfo, statErr := f.Stat(); statErr != nil {
+		return "", fmt.Errorf("invalid %s: %w", flagName, statErr)
+	} else if !openInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid %s: must be a regular file", flagName)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return "", fmt.Errorf("invalid %s: file exceeds %d bytes", flagName, maxBytes)
+	}
+	return strings.TrimRight(string(raw), "\r\n"), nil
+}
+
+func readCAFile(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -forward-ca-file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("invalid -forward-ca-file: must be a regular file")
+	}
+	// #nosec G304 -- path is explicitly configured by the operator via -forward-ca-file.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("invalid -forward-ca-file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if openInfo, statErr := f.Stat(); statErr != nil {
+		return nil, fmt.Errorf("invalid -forward-ca-file: %w", statErr)
+	} else if !openInfo.Mode().IsRegular() {
+		return nil, errors.New("invalid -forward-ca-file: must be a regular file")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, MaxForwardCAFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("invalid -forward-ca-file: %w", err)
+	}
+	if len(raw) > MaxForwardCAFileBytes {
+		return nil, fmt.Errorf("invalid -forward-ca-file: file exceeds %d bytes", MaxForwardCAFileBytes)
+	}
+	if len(raw) == 0 || !x509.NewCertPool().AppendCertsFromPEM(raw) {
+		return nil, errors.New("invalid -forward-ca-file: no valid PEM certificates found")
+	}
+	return raw, nil
+}
+
+func (c *Config) validateAndResolveForward() error {
+	c.ForwardURL = strings.TrimSpace(c.ForwardURL)
+	proto := strings.ToLower(strings.TrimSpace(c.ForwardProtocol))
+	if proto == "" && !c.ForwardProtocolSet {
+		proto = DefaultForwardProtocol
+	}
+	c.ForwardProtocol = proto
+
+	if c.ForwardURL == "" {
+		if c.ForwardProtocolSet ||
+			(c.ForwardProtocol != "" && c.ForwardProtocol != DefaultForwardProtocol) ||
+			c.ForwardCAFile != "" ||
+			len(c.ResolvedForwardCAPEM) > 0 ||
+			c.ForwardAllowInsecureHTTP ||
+			c.ForwardBearerTokenFile != "" ||
+			c.ForwardBearerToken != "" ||
+			c.ResolvedForwardBearerToken != "" ||
+			c.ForwardBasicAuthUser != "" ||
+			c.ForwardBasicAuthPasswordFile != "" ||
+			c.ForwardBasicAuthPassword != "" ||
+			c.ResolvedForwardBasicAuthPass != "" {
+			return errors.New("forwarding options require -forward-url (CARDISCOPE_FORWARD_URL)")
+		}
+		return nil
+	}
+
+	if strings.Contains(c.ForwardURL, "#") {
+		return errors.New("invalid -forward-url: URL fragments are not allowed")
+	}
+	u, err := url.Parse(c.ForwardURL)
+	if err != nil {
+		return errors.New("invalid -forward-url: must be a valid http:// or https:// URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return errors.New("invalid -forward-url: scheme must be http or https")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("invalid -forward-url: host is required")
+	}
+	if u.User != nil {
+		return errors.New("invalid -forward-url: URL userinfo is not allowed; use -forward-basic-auth-user and password file or env")
+	}
+	if scheme == "http" && !IsLoopbackHost(u.Hostname()) && !c.ForwardAllowInsecureHTTP {
+		return errors.New("invalid -forward-url: refusing non-loopback http:// target without -forward-allow-insecure-http")
+	}
+
+	switch c.ForwardProtocol {
+	case "auto", "prw1":
+	default:
+		return fmt.Errorf("invalid -forward-protocol %q: must be auto or prw1", c.ForwardProtocol)
+	}
+
+	if c.ForwardCAFile != "" {
+		pemBytes, caErr := readCAFile(c.ForwardCAFile)
+		if caErr != nil {
+			return caErr
+		}
+		c.ResolvedForwardCAPEM = pemBytes
+	} else if len(c.ResolvedForwardCAPEM) > 0 {
+		if len(c.ResolvedForwardCAPEM) > MaxForwardCAFileBytes {
+			return fmt.Errorf("invalid -forward-ca-file: bundle exceeds %d bytes", MaxForwardCAFileBytes)
+		}
+		if !x509.NewCertPool().AppendCertsFromPEM(c.ResolvedForwardCAPEM) {
+			return errors.New("invalid -forward-ca-file: no valid PEM certificates found")
+		}
+	}
+
+	hasBearer := c.ForwardBearerTokenFile != "" || c.ForwardBearerToken != "" || c.ResolvedForwardBearerToken != ""
+	hasBasic := c.ForwardBasicAuthUser != "" || c.ForwardBasicAuthPasswordFile != "" || c.ForwardBasicAuthPassword != "" || c.ResolvedForwardBasicAuthPass != ""
+	if hasBearer && hasBasic {
+		return errors.New("configuration conflict: cannot combine downstream Bearer token and HTTP Basic Auth")
+	}
+
+	if hasBearer {
+		if c.ForwardBearerTokenFile != "" && c.ForwardBearerToken != "" {
+			return errors.New("configuration conflict: cannot set both -forward-bearer-token-file and CARDISCOPE_FORWARD_BEARER_TOKEN")
+		}
+		var tok string
+		switch {
+		case c.ForwardBearerTokenFile != "":
+			var readErr error
+			tok, readErr = readSecretFile(c.ForwardBearerTokenFile, "-forward-bearer-token-file", maxAdminTokenFileBytes)
+			if readErr != nil {
+				return readErr
+			}
+		case c.ForwardBearerToken != "":
+			tok = strings.TrimRight(c.ForwardBearerToken, "\r\n")
+		default:
+			tok = strings.TrimRight(c.ResolvedForwardBearerToken, "\r\n")
+		}
+		if tok == "" {
+			return errors.New("invalid downstream Bearer token: must not be empty")
+		}
+		if strings.ContainsAny(tok, "\r\n") {
+			return errors.New("invalid downstream Bearer token: must not contain CR or LF characters")
+		}
+		c.ResolvedForwardBearerToken = tok
+	}
+
+	if hasBasic {
+		if c.ForwardBasicAuthUser == "" {
+			return errors.New("invalid -forward-basic-auth-user: username is required when Basic Auth password is set")
+		}
+		if strings.ContainsAny(c.ForwardBasicAuthUser, ":\r\n") {
+			return errors.New("invalid -forward-basic-auth-user: must not contain ':', CR, or LF characters")
+		}
+		if c.ForwardBasicAuthPasswordFile != "" && c.ForwardBasicAuthPassword != "" {
+			return errors.New("configuration conflict: cannot set both -forward-basic-auth-password-file and CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD")
+		}
+		var pass string
+		switch {
+		case c.ForwardBasicAuthPasswordFile != "":
+			var readErr error
+			pass, readErr = readSecretFile(c.ForwardBasicAuthPasswordFile, "-forward-basic-auth-password-file", maxAdminTokenFileBytes)
+			if readErr != nil {
+				return readErr
+			}
+		case c.ForwardBasicAuthPassword != "":
+			pass = strings.TrimRight(c.ForwardBasicAuthPassword, "\r\n")
+		case c.ResolvedForwardBasicAuthPass != "":
+			pass = strings.TrimRight(c.ResolvedForwardBasicAuthPass, "\r\n")
+		default:
+			return errors.New("invalid downstream Basic Auth: password file or CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD is required")
+		}
+		if pass == "" {
+			return errors.New("invalid downstream Basic Auth password: must not be empty")
+		}
+		if strings.ContainsAny(pass, "\r\n") {
+			return errors.New("invalid downstream Basic Auth password: must not contain CR or LF characters")
+		}
+		c.ResolvedForwardBasicAuthPass = pass
+	}
+
 	return nil
 }
 
@@ -520,21 +808,10 @@ func (c Config) ResolveAdminToken() (string, error) {
 	}
 
 	if c.AdminTokenFile != "" {
-		// #nosec G304 -- path is explicitly configured by the operator via -admin-token-file.
-		f, err := os.Open(c.AdminTokenFile)
+		trimmed, err := readSecretFile(c.AdminTokenFile, "-admin-token-file", maxAdminTokenFileBytes)
 		if err != nil {
-			return "", fmt.Errorf("invalid -admin-token-file: %w", err)
+			return "", err
 		}
-		defer func() { _ = f.Close() }()
-
-		raw, err := io.ReadAll(io.LimitReader(f, maxAdminTokenFileBytes+1))
-		if err != nil {
-			return "", fmt.Errorf("invalid -admin-token-file: %w", err)
-		}
-		if len(raw) > maxAdminTokenFileBytes {
-			return "", fmt.Errorf("invalid -admin-token-file: file exceeds %d bytes", maxAdminTokenFileBytes)
-		}
-		trimmed := strings.TrimRight(string(raw), "\r\n")
 		if len(trimmed) < MinAdminTokenBytes {
 			return "", fmt.Errorf("invalid -admin-token-file: admin token must be at least %d bytes", MinAdminTokenBytes)
 		}
@@ -608,6 +885,45 @@ func (c Config) TLSEnabled() bool {
 // TLS is enabled.
 func (c Config) EffectiveCookieSecure() bool {
 	return c.CookieSecure || c.TLSEnabled()
+}
+
+// ForwardEnabled reports whether a downstream remote-write target is configured.
+func (c Config) ForwardEnabled() bool {
+	return strings.TrimSpace(c.ForwardURL) != ""
+}
+
+// SanitisedForwardURL returns scheme://host/path for ForwardURL with any query
+// string, fragment, or userinfo stripped, safe for operator startup logs.
+func (c Config) SanitisedForwardURL() string {
+	raw := strings.TrimSpace(c.ForwardURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	clean := url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return clean.String()
+}
+
+// ZeroForwardSecrets clears all downstream forwarding credential fields and
+// resolved CA PEM bytes from c so downstream subsystems cannot retain copies.
+func (c *Config) ZeroForwardSecrets() {
+	if c == nil {
+		return
+	}
+	c.ForwardBearerToken = ""
+	c.ResolvedForwardBearerToken = ""
+	c.ForwardBasicAuthUser = ""
+	c.ForwardBasicAuthPassword = ""
+	c.ResolvedForwardBasicAuthPass = ""
+	clear(c.ResolvedForwardCAPEM)
+	c.ResolvedForwardCAPEM = nil
 }
 
 // IsLoopbackHost reports whether host is strictly one of the local loopback

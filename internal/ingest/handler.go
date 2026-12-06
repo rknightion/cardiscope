@@ -23,12 +23,12 @@ import (
 
 // Canonical Prometheus Remote-Write media types and response headers.
 const (
-	ContentTypePRW2         = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
-	ContentTypePRW1         = "application/x-protobuf;proto=prometheus.WriteRequest"
+	ContentTypePRW2         = pipeline.ContentTypePRW2
+	ContentTypePRW1         = pipeline.ContentTypePRW1
 	AcceptHeaderValue       = ContentTypePRW2 + ", " + ContentTypePRW1
-	HeaderSamplesWritten    = "X-Prometheus-Remote-Write-Samples-Written"
-	HeaderHistogramsWritten = "X-Prometheus-Remote-Write-Histograms-Written"
-	HeaderExemplarsWritten  = "X-Prometheus-Remote-Write-Exemplars-Written"
+	HeaderSamplesWritten    = pipeline.HeaderSamplesWritten
+	HeaderHistogramsWritten = pipeline.HeaderHistogramsWritten
+	HeaderExemplarsWritten  = pipeline.HeaderExemplarsWritten
 )
 
 // Sentinel errors returned by SessionResolver implementations.
@@ -45,6 +45,8 @@ var (
 type SessionTarget struct {
 	SessionID string
 	Recorder  pipeline.Recorder
+	Enforce   bool
+	Evaluator pipeline.Evaluator
 }
 
 // SessionResolver authenticates a remote-write HTTP request (Step 3), enforces
@@ -78,7 +80,10 @@ func NewStaticSessionResolver(sessionID string, recorder pipeline.Recorder) Stat
 
 // ResolveIngest returns the configured static SessionTarget.
 func (s StaticSessionResolver) ResolveIngest(_ *http.Request) (SessionTarget, error) {
-	return SessionTarget(s), nil
+	return SessionTarget{
+		SessionID: s.SessionID,
+		Recorder:  s.Recorder,
+	}, nil
 }
 
 // Options configures a remote-write Handler.
@@ -147,6 +152,11 @@ func NewHandler(opts Options) *Handler {
 		retainSamples: opts.RetainSamples,
 	}
 }
+
+const (
+	serverWriteTimeout   = 30 * time.Second
+	forwardWriteHeadroom = 2 * time.Second
+)
 
 // ServeHTTP executes Steps 1 through 10 of the remote-write ingest pipeline.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -254,26 +264,89 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decodeRes.Batch.Protocol = proto
 	decodeRes.Batch.ReceivedAt = h.now().UTC()
 
-	var recRes pipeline.RecordResult
+	var procRes pipeline.ProcessResult
 	if len(decodeRes.Batch.Series) > 0 || len(decodeRes.Batch.Metadata) > 0 {
-		recRes, err = h.pipeline.ProcessWithRecorder(r.Context(), decodeRes.Batch, target.Recorder)
+		procCtx := r.Context()
+		if target.Enforce {
+			remaining := serverWriteTimeout - h.now().Sub(start) - forwardWriteHeadroom
+			budget := min(config.ForwardTimeout, remaining)
+			if budget < 0 {
+				budget = 0
+			}
+			procCtx = pipeline.WithForwardTimeout(procCtx, budget)
+		}
+		procRes, err = h.pipeline.ProcessSession(procCtx, decodeRes.Batch, target.Enforce, target.Evaluator, target.Recorder)
 		if err != nil {
 			h.logger.Error("ingest pipeline processing failed", "protocol", protoLabel)
 			writePlain(w, http.StatusInternalServerError, "internal server error\n")
 			observe(http.StatusInternalServerError)
 			return
 		}
-		h.observer.ObserveIngestCounts(protoLabel, recRes.SamplesRecorded, recRes.HistogramsRecorded)
+		if procRes.Forward.Outcome == "canceled" || r.Context().Err() != nil { //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+			if h.readiness.IsDraining() {
+				w.Header().Set("Retry-After", "5")
+				writePlain(w, http.StatusServiceUnavailable, "service unavailable: shutting down\n")
+				observe(http.StatusServiceUnavailable)
+				return
+			}
+			observe(499)
+			return
+		}
+		if procRes.Forward.Accepted || !procRes.Forward.Retryable {
+			h.observer.ObserveIngestCounts(protoLabel, procRes.Record.SamplesRecorded, procRes.Record.HistogramsRecorded)
+		}
+	} else {
+		procRes.Forward.Accepted = true
+	}
+
+	writtenSamples := procRes.Record.SamplesRecorded
+	writtenHistograms := procRes.Record.HistogramsRecorded
+	writtenExemplars := procRes.Record.ExemplarsRecorded
+	if procRes.Forward.HasWrittenCounts {
+		writtenSamples = procRes.Forward.WrittenSamples
+		writtenHistograms = procRes.Forward.WrittenHistograms
+		writtenExemplars = procRes.Forward.WrittenExemplars
+	}
+
+	if !procRes.Forward.Accepted {
+		switch procRes.Forward.StatusCode {
+		case http.StatusTooManyRequests:
+			secs := max(1, int(procRes.Forward.RetryAfter/time.Second))
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			body := "downstream rate limited\n"
+			if procRes.Forward.Outcome == "saturated" {
+				body = "too many requests\n"
+			}
+			writePostNegotiationError(http.StatusTooManyRequests, body, 0, 0, 0)
+		case http.StatusServiceUnavailable:
+			if procRes.Forward.RetryAfter > 0 {
+				secs := max(1, int(procRes.Forward.RetryAfter/time.Second))
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+			}
+			writePlain(w, http.StatusServiceUnavailable, "downstream unavailable\n")
+			observe(http.StatusServiceUnavailable)
+		case http.StatusGatewayTimeout:
+			writePlain(w, http.StatusGatewayTimeout, "downstream timeout\n")
+			observe(http.StatusGatewayTimeout)
+		case http.StatusBadRequest:
+			writePostNegotiationError(http.StatusBadRequest, "downstream rejected batch\n", writtenSamples, writtenHistograms, writtenExemplars)
+		case http.StatusRequestEntityTooLarge:
+			writePostNegotiationError(http.StatusRequestEntityTooLarge, "forwarded batch too large\n", 0, 0, 0)
+		default:
+			writePlain(w, http.StatusBadGateway, "downstream unavailable\n")
+			observe(http.StatusBadGateway)
+		}
+		return
 	}
 
 	if decodeRes.InvalidSeries > 0 {
 		msg := fmt.Sprintf("invalid series: %d skipped (%s)\n", decodeRes.InvalidSeries, decodeRes.FirstInvalidReason)
-		writePostNegotiationError(http.StatusBadRequest, msg, recRes.SamplesRecorded, recRes.HistogramsRecorded, recRes.ExemplarsRecorded)
+		writePostNegotiationError(http.StatusBadRequest, msg, writtenSamples, writtenHistograms, writtenExemplars)
 		return
 	}
 
 	if isPRW2 {
-		setWrittenHeaders(w, recRes.SamplesRecorded, recRes.HistogramsRecorded, recRes.ExemplarsRecorded)
+		setWrittenHeaders(w, writtenSamples, writtenHistograms, writtenExemplars)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	observe(http.StatusNoContent)
