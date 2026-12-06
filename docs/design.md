@@ -1391,6 +1391,79 @@ Fixed internal safety constants (compiled constants in `internal/config`, not CL
 - Container deployment guidance (`README.md` and `Dockerfile` comments): set `GOMEMLIMIT=400MiB`, mount a disk-backed writable scratch volume (e.g. `-v cardiscope-scratch:/var/lib/cardiscope` + `-data-dir /var/lib/cardiscope`), avoid RAM-backed `tmpfs` `/tmp` for multi-GiB disk caps, set `-history-max-disk-bytes` explicitly below the pod's `ephemeral-storage` limit on Kubernetes (where the `80%` free-space clamp sees the node's disk, not the pod's limit), and pass `-history-retention=0s` for diskless `--read-only` deployments.
 - Automated releases use `release-please` and `publish.yml` via the maintainer's OpenBao (secrets broker) `broker-token` GitHub App token service.
 
+### 11. Native TLS Listener Support (#22)
+
+#### Scope and Explicit Non-Goals
+
+Per the 2026-12-06 owner scope decision on [#22](https://github.com/rknightion/cardiscope/issues/22) and [#13](https://github.com/rknightion/cardiscope/issues/13), this feature adds native Transport Layer Security (TLS) termination directly on `cardiscope`'s single HTTP listener via `-tls-cert` and `-tls-key` (and matching `CARDISCOPE_TLS_CERT` / `CARDISCOPE_TLS_KEY` environment variables). It uses Go standard-library packages only (`crypto/tls`, `crypto/x509`, `crypto/sha256`, `net/http`, `os/signal`), adding zero third-party dependencies and keeping the unidirectional `internal/` package DAG unchanged.
+
+Explicit non-goals:
+
+- **No Kubernetes manifests or Helm chart:** Deferred until real container deployments identify concrete requirements; tracked separately from [#22](https://github.com/rknightion/cardiscope/issues/22).
+- **No built-in ACME / Let's Encrypt client:** Operators provision and renew Privacy-Enhanced Mail (PEM) certificate and private-key files externally (for example cert-manager, step-ca, OpenBao/Vault PKI, or `certbot`) and mount or write them on disk.
+- **No mutual TLS (mTLS) client-certificate authentication:** Authentication remains the existing three-scope stateless capability token model (Admin, Session Access, Session Ingest).
+- **No dual HTTP+HTTPS listener or automatic HTTP-to-HTTPS redirect server:** `cardiscope` keeps one listener bound to `-listen`. When native TLS is enabled, every route on that listener (`/`, `/assets/*`, `/api/v1/write`, `/api/v1/*`, `/healthz`, `/readyz`, `/metrics`) is served over HTTPS only; plaintext HTTP traffic sent to the TLS port receives Go `net/http`'s built-in `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`).
+- **No cipher-suite or TLS-version CLI knobs:** A fixed secure modern baseline (`tls.VersionTLS12` minimum with Go's safe default cipher suites) prevents misconfiguration foot-guns.
+- **No `-trust-proxy` flag and no automatic `Strict-Transport-Security` (HSTS) header:** Rationale detailed under Cookie, Origin, and Header Semantics below.
+
+#### Configuration Contract (`internal/config`)
+
+Precedence remains **CLI flags > `CARDISCOPE_*` environment variables > built-in defaults**, extending the configuration surface from 16 to 18 CLI flags (plus environment-only `CARDISCOPE_ADMIN_TOKEN`):
+
+| CLI Flag | Environment Variable | Go Type | Default | Constraint |
+| :--- | :--- | :--- | :--- | :--- |
+| `-tls-cert` | `CARDISCOPE_TLS_CERT` | `string` | `""` | Path to PEM-encoded server certificate (or leaf-first full certificate chain); must be paired with `-tls-key`. |
+| `-tls-key` | `CARDISCOPE_TLS_KEY` | `string` | `""` | Path to PEM-encoded private key matching `-tls-cert`; must be paired with `-tls-cert`. |
+
+Compiled safety constants added to `internal/config`:
+
+- `MaxTLSPEMBytes = 1 << 20` (`1 MiB` per file read cap for `-tls-cert` and `-tls-key`, mirroring `maxAdminTokenFileBytes = 64 KiB` to prevent startup or reload OOM on huge files or special devices).
+- `TLSReloadInterval = 60 * time.Second` (background certificate-rotation poll cadence on all platforms).
+
+Validation and interaction rules:
+
+1. **Fail-closed partial configuration (`internal/config`):** In `Config.validateAndResolve()`, setting only one of `TLSCertFile` or `TLSKeyFile` (via CLI flag or environment variable) fails startup immediately with a configuration conflict error naming both `-tls-cert` (`CARDISCOPE_TLS_CERT`) and `-tls-key` (`CARDISCOPE_TLS_KEY`). Setting both to the same path is permitted to support combined single-file PEM bundles containing both certificate chain and private key. `Config.Parse` performs structural validation only (no filesystem access, matching `-data-dir`), keeping unit tests for flag/env precedence filesystem-free.
+2. **Fail-closed PEM loading before storage or socket binding (`cmd/cardiscope`):** When `cfg.TLSEnabled()` (`cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""`) is true, `runServer` constructs `tlsReloader` **before** calling `history.NewManager` and **before** `lc.Listen`. Missing files, unreadable files, non-regular files (directories, FIFOs, sockets, or devices checked via `f.Stat()` on the opened descriptor so symlinks to regular files such as Kubernetes Secret mounts and `certbot/live/` symlinks work), files exceeding `MaxTLSPEMBytes`, malformed PEM blocks, empty certificate chains, unsupported key types, or certificate/key mismatches abort startup before touching `-data-dir` or opening any listening socket.
+3. **Orthogonality with `-listen` and non-loopback auth guards:** Enabling native TLS never relaxes the non-loopback authentication guard (`0.0.0.0:8443` without `-admin-token-file`/`CARDISCOPE_ADMIN_TOKEN` or `-allow-unauthenticated` still fails closed) and never disables `session.HostGuard` when authentication is disabled. The default `-listen` address remains `127.0.0.1:8080` (no implicit port rewrite). Loopback with native TLS (`-listen 127.0.0.1:8443 -tls-cert ... -tls-key ...`) is valid for local HTTPS testing.
+
+#### TLS Posture, HTTP/2, and Runtime Certificate Rotation (`cmd/cardiscope`)
+
+- **Protocol version, cipher suites, and ALPN:** `srv.TLSConfig` sets `MinVersion: tls.VersionTLS12` (rejecting TLS 1.0 and TLS 1.1 and satisfying `gosec G402`), leaves `CipherSuites` `nil` so Go's standard library selects its safe hardware-accelerated defaults (excluding CBC/RC4/3DES/export insecure suites, supporting TLS 1.2 AEAD suites and TLS 1.3 with post-quantum hybrid X25519MLKEM768 key exchange, and staying compatible with Prometheus, Grafana Alloy, `curl`, and browsers), and leaves `Certificates` empty while setting `GetCertificate: tlsReloader.GetCertificate`. Starting the server via `srv.ServeTLS(ln, "", "")` (verified against Go `1.27.4` `net/http/server.go`) automatically invokes `setupHTTP2_ServeTLS()` and `adjustNextProtos` to negotiate Application-Layer Protocol Negotiation (ALPN) `h2` and `http/1.1` while invoking `GetCertificate` on every handshake - including non-Server Name Indication (SNI) IP-literal clients such as `https://127.0.0.1:8443/api/v1/write`.
+- **Handshake timeout and slowloris bounds:** Go's `net/http` `Server.tlsHandshakeTimeout()` uses `min(ReadHeaderTimeout, ReadTimeout, WriteTimeout)`. With `cardiscope`'s existing `ReadHeaderTimeout: 10s`, `ReadTimeout: 30s`, and `WriteTimeout: 30s`, every TLS handshake (`tlsConn.HandshakeContext`) is automatically capped at `10s` for both read and write deadlines, closing stalled ClientHello connections promptly.
+- **Lock-free hot-path certificate delivery:** `tlsReloader` stores the active `*tls.Certificate` in an `atomic.Pointer[tls.Certificate]` and the leaf certificate's Unix `NotAfter` timestamp in an `atomic.Int64`. `GetCertificate(*tls.ClientHelloInfo)` performs a single lock-free `atomic.Pointer.Load()` with zero disk I/O and zero mutex contention during handshakes.
+- **Safe runtime certificate reload (without wiping ephemeral sessions):** Because `cardiscope` holds ephemeral in-memory sessions, rules, and scratch history, restarting the process to rotate short-lived internal PKI certificates (for example 24-hour certificates rotated at 16 hours) would wipe active onboarding reviews (CUJ 2). `tlsReloader` therefore supports two reload triggers sharing a single mutex-serialised `reload(force bool) error` method:
+  1. **Periodic poll (`TLSReloadInterval = 60s`, all platforms including Windows and container Secret symlink swaps):** Calls `reload(false)`. Reads both files (bounded to `MaxTLSPEMBytes` each), computes SHA-256 digests of the raw PEM bytes, and returns immediately with no parse, no log, and no metric increment if both digests match the currently active pair. Hashing raw bytes avoids 1-second `mtime` granularity blind spots and catches atomic symlink swaps (`..data` in container Secret mounts) reliably.
+  2. **Explicit `SIGHUP` (`cmd/cardiscope/tls_unix.go`, `//go:build !windows`; no-op stub in `cmd/cardiscope/tls_windows.go`, `//go:build windows`):** Calls `reload(true)`, unconditionally re-reading and re-validating both files so operators running `systemd` or `certbot` deploy hooks get immediate rotation and observable feedback.
+- **Fail-safe reload behaviour:** On any read error, non-regular file, oversized file, PEM parse error, or mid-rotation cert/key mismatch (for example a non-atomic rotator writing `cert.pem` shortly before `key.pem`), `reload` leaves the active `atomic.Pointer[tls.Certificate]` and stored SHA-256 digests **unchanged**, increments `cardiscope_tls_cert_reloads_total{result="error"}`, and logs a content-free `slog.Warn` with a fixed low-cardinality `reason`. Existing TLS/HTTP2 connections continue uninterrupted, new handshakes keep using the last known good certificate, and the next poll reloads cleanly once both files match. On success, `reload` swaps `atomic.Pointer` and `NotAfter`, updates the stored digests, increments `cardiscope_tls_cert_reloads_total{result="ok"}`, and logs `slog.Info` with `not_after` only.
+- **Clean lifecycle teardown:** `tlsReloader.Start(ctx)` runs a single background goroutine cancelled by `defer tlsReloader.Close()` (via `sync.Once` + child context cancellation + `stopSignal` + waiting on `done`), ensuring zero leaked goroutines or dangling `os/signal` registrations on graceful shutdown or early startup error.
+
+#### Cookie, Origin, Header, and UI Scheme Semantics
+
+- **Automatic `Secure` cookies on native TLS (still zero trust in `X-Forwarded-Proto`):** `Config.EffectiveCookieSecure() bool` returns `c.CookieSecure || c.TLSEnabled()`. Both `(*session.Store).Login` and `(*session.Store).ClearAuthCookie` (`internal/session/auth.go`) set `http.Cookie.Secure` from `s.cfg.EffectiveCookieSecure()`. Operators enabling `-tls-cert`/`-tls-key` automatically receive `HttpOnly; SameSite=Strict; Secure` cookies without needing a redundant `-cookie-secure` flag, while reverse-proxy deployments (where native TLS is off) continue using explicit `-cookie-secure`. `cardiscope` still has no `-trust-proxy` flag and never inspects `X-Forwarded-Proto`.
+- **Cross-scheme `Origin` enforcement when `r.TLS != nil`:** `checkPromSameOrigin(r)` (`internal/api/prom_api.go`) passes `r.TLS != nil` into `isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool`. When `isTLS == true`, `Origin` must have scheme `"https"` (default port `"443"`), rejecting cross-scheme `http://` browser requests with Prometheus envelope `403` (`"forbidden"`). When `isTLS == false`, existing behaviour (`"http"` or `"https"` accepted for reverse-proxy TLS compatibility) is preserved. `session.CSRF` and `session.HostGuard` operate identically over HTTP/1.1 and HTTP/2 (`net/http` populates `r.Host` from HTTP/2 `:authority`).
+- **Why `Strict-Transport-Security` (HSTS) is intentionally not emitted:** Per RFC 6797 Section 8.3, HSTS applies to an entire hostname across **all ports**. Because `cardiscope` is an ephemeral workbench frequently run on `127.0.0.1`, `localhost`, or internal staging hosts with self-signed or short-lived certificates, emitting HSTS automatically would poison browser caches for other plaintext HTTP tools on sibling ports of the same host and block browser overrides for self-signed dev certificates. Internet-facing deployments that want HSTS should set it at their outer ingress/reverse proxy, which owns domain-wide policy.
+- **Consistent `https://` scheme in banner, logs, and UI snippets:**
+  - `printLoopbackBanner` (`cmd/cardiscope/main.go`) prints `https://<boundAddr>` and `url = "https://<boundAddr>/api/v1/write"` when `cfg.TLSEnabled()` is true.
+  - `web.Options` (`internal/web/web.go`) gains `TLSEnabled bool`; `handleIndex` sets `pageData.Scheme` to `"https"` when `opts.TLSEnabled || r.TLS != nil` (else `"http"`), populating `data-scheme="{{.Scheme}}"` on `<body>` and `url = "{{.Scheme}}://{{.ListenAddr}}/api/v1/write"` in `#empty-alloy-snippet` (`internal/web/index.html.tmpl`), and updating the fallback origin in `internal/web/assets/app.js` (`openSessionTokensModal`) to honour `data-scheme`.
+
+#### Logging, Self-Telemetry, and Operational Hygiene
+
+- **Structured JSON server error logging:** `http.Server.ErrorLog` is wired to `slog.NewLogLogger(logger.Handler(), slog.LevelDebug)` so Go `net/http` TLS handshake messages emit valid JSON on `stderr` rather than unformatted stdlib `log` lines, staying quiet at default `info` level during TCP health-check `EOF`s while remaining inspectable with `-log-level debug`.
+- **Content-free startup and reload logging:** Startup `slog.Info("cardiscope listening", ...)` adds `"scheme"` (`"http"` or `"https"`) and `"tls_enabled"` (`bool`). Startup errors name the offending flag (`invalid -tls-cert`, `invalid -tls-key`, or `invalid TLS keypair`) and error category without ever printing PEM blocks, private key bytes, or passphrases. Runtime reload logs record only fixed `reason` strings (`"read_cert"`, `"read_key"`, `"file_too_large"`, `"invalid_keypair"`, `"invalid_leaf"`) on failure and RFC 3339 `not_after` on success (never logging subject CN/SAN hostnames or key material). Startup logs a non-fatal `slog.Warn` if the leaf certificate is already expired (`now > NotAfter`) or not yet valid (`now < NotBefore`).
+- **Advisory private-key permission check (Unix only):** On `!windows` builds, startup inspects `f.Stat()` on the opened key file descriptor (following symlinks to the target file's actual permissions rather than the symlink mode, with no second `stat` TOCTOU) and logs a non-fatal `slog.Warn` if world permissions are set (`mode.Perm()&0o007 != 0`, recommending `0600` or `0400`). Group-readable modes such as `0440` or `0640` do not warn or fail closed because `distroless:nonroot` (`65532:65532`) container secret mounts and Debian `ssl-cert` groups legitimately rely on group read access.
+- **Self-telemetry (`internal/selfobs`):** Follows the existing narrow consumer-side observer pattern (`TLSObserver` + `NopTLSObserver` in `internal/selfobs/probes.go`, `MetricsOptions.TLSCertExpiryUnixSeconds func() int64` in `internal/selfobs/metrics.go`), adding two low-cardinality families (19 total `cardiscope_*` families):
+  - `cardiscope_tls_cert_expiry_timestamp_seconds` (gauge): leaf certificate `NotAfter` Unix timestamp in seconds (`0` when native TLS is disabled).
+  - `cardiscope_tls_cert_reloads_total{result}` (counter, pre-seeded with `result` in `{"ok","error"}`): total runtime certificate reload attempts (periodic rotations and `SIGHUP`).
+- **Probes and graceful shutdown:** `/healthz` and `/readyz` share the TLS listener when native TLS is enabled; container or load-balancer health probes must use HTTPS against the listener port. On `SIGINT`/`SIGTERM`, `/readyz` and `/api/v1/write` return `503` over HTTPS during `-shutdown-drain-delay`, active query contexts cancel immediately before `srv.Shutdown` (`5s` timeout), and `tlsReloader.Close()` stops the background reloader cleanly before exit.
+
+#### Threat Model Additions (`T11`-`T13`)
+
+| ID | Threat | Mitigation |
+| :--- | :--- | :--- |
+| T11 | TLS protocol downgrade, weak ciphers, or slow-handshake connection exhaustion | `MinVersion: tls.VersionTLS12` rejects TLS 1.0/1.1; nil `CipherSuites` uses Go stdlib safe AEAD/TLS 1.3 defaults; `http.Server.ReadHeaderTimeout = 10s` bounds `tlsConn.HandshakeContext` (`min(10s, 30s, 30s) = 10s`) on stalled ClientHello connections. |
+| T12 | Private-key disclosure in logs/errors, oversized PEM OOM, or broken certificate rotation causing downtime | Bounded `1 MiB` (`MaxTLSPEMBytes`) regular-file reads on startup and reload; errors and structured logs never emit PEM blocks, private keys, or subject/SAN strings; Unix startup warns on world-accessible key modes (`mode&0o007 != 0`); failed runtime reloads retain the active `*tls.Certificate` atomically and increment `cardiscope_tls_cert_reloads_total{result="error"}`. |
+| T13 | Login cookie downgrade, cross-scheme browser CSRF on native TLS, or HSTS cross-port lockout | `Config.EffectiveCookieSecure()` enforces `; Secure` on `cardiscope_sid` login and logout cookies whenever native TLS is active (still ignoring `X-Forwarded-Proto`); `isSameOriginHeader` requires `"https"` `Origin` when `r.TLS != nil`; omitting automatic HSTS prevents host-wide cross-port browser lockout on loopback/staging hosts; TLS never bypasses the non-loopback auth guard or `HostGuard`. |
+
 ---
 
 ## Risks & Limits
@@ -1861,3 +1934,98 @@ Run these checks before merging each applicable milestone PR (stdin from `/dev/n
 7. **Real-browser CSP and dual-theme visual gate (`M12-C`):** Agent-run headless Chromium (or Orca browser) against a live local `cardiscope` binary receiving float, native histogram, and exemplar traffic, verifying zero `securitypolicyviolation` events across render, resize, hover, brush zoom, reset zoom, and theme toggle, and comparing light and dark theme screenshots against the approved desktop design.
 8. **250,000-series container soak (owner-run before tagging `v1.0.0`):** Run the multi-session `512 MiB` / `GOMEMLIMIT=400MiB` / `2 vCPU` soak and fault-injection checklist in [Testing Strategy #7](#testing-strategy).
 9. **Privacy and secret hygiene (every PR):** Run `python3 .github/privacy/sweep --staged` **before committing** (`.github/workflows/privacy-sweep.yml` also runs in CI); `just check </dev/null` runs `forbidden-words` before pushing.
+
+### Post-v1 Plan: #22 (Native TLS Listener Support)
+
+Delivered as one cohesive, self-contained PR closing [#22](https://github.com/rknightion/cardiscope/issues/22) after this design passes EGM review. Because the PR modifies `internal/session/auth.go` (a `guarded-path` in `LOOP.md`), it requires an explicit security review verdict at PR open. All test certificates and private keys are generated ephemerally at test runtime via `crypto/ecdsa` + `crypto/x509` + `encoding/pem` inside `t.TempDir()` so zero private-key PEM fixtures are ever committed to git.
+
+#### Execution Specification
+
+1. **Configuration (`internal/config/config.go`):**
+   - Add exported constants: `MaxTLSPEMBytes = 1 << 20` and `TLSReloadInterval = 60 * time.Second`.
+   - Add exported fields on `Config`: `TLSCertFile string` and `TLSKeyFile string`.
+   - Register `-tls-cert` and `-tls-key` in `newFlagSet`, wire `CARDISCOPE_TLS_CERT` and `CARDISCOPE_TLS_KEY` in `applyEnv` respecting `setFlags`, and add `func (c Config) TLSEnabled() bool` (`return c.TLSCertFile != "" && c.TLSKeyFile != ""`) and `func (c Config) EffectiveCookieSecure() bool` (`return c.CookieSecure || c.TLSEnabled()`).
+   - In `validateAndResolve()`, reject `(c.TLSCertFile != "") != (c.TLSKeyFile != "")` with a configuration conflict error naming both `-tls-cert` (`CARDISCOPE_TLS_CERT`) and `-tls-key` (`CARDISCOPE_TLS_KEY`), without changing non-loopback auth enforcement.
+2. **Session cookie security (`internal/session/auth.go`):**
+   - Replace `Secure: s.cfg.CookieSecure` with `Secure: s.cfg.EffectiveCookieSecure()` in both `(*Store).Login` and `(*Store).ClearAuthCookie` (keeping `#nosec G124` justification updated to note native TLS or explicit `-cookie-secure`, and never reading `X-Forwarded-Proto`).
+3. **Cross-scheme Origin check on `/prom/` (`internal/api/prom_api.go`):**
+   - Update `isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool` and pass `r.TLS != nil` from `checkPromSameOrigin(r)`. When `isTLS` is true, reject any `Origin` whose scheme is not `"https"` (`403` Prometheus JSON `"forbidden"`).
+4. **Scheme-aware UI snippets (`internal/web/web.go`, `internal/web/index.html.tmpl`, `internal/web/assets/app.js`):**
+   - Add `TLSEnabled bool` to `web.Options` and `Scheme string` to `pageData` (`"https"` when `opts.TLSEnabled || r.TLS != nil`, else `"http"`).
+   - Add `data-scheme="{{.Scheme}}"` to `<body>` and update `#empty-alloy-snippet` URL to `"{{.Scheme}}://{{.ListenAddr}}/api/v1/write"` in `internal/web/index.html.tmpl`; update the fallback in `openSessionTokensModal` in `internal/web/assets/app.js` to read `data-scheme`. Keep `web.SecurityHeaders` free of `Strict-Transport-Security`.
+5. **Self-observability (`internal/selfobs/probes.go`, `internal/selfobs/metrics.go`):**
+   - Add `TLSObserver` (`ObserveTLSCertReload(result string)`) and `NopTLSObserver` in `internal/selfobs/probes.go`.
+   - Add `TLSCertExpiryUnixSeconds func() int64` on `MetricsOptions`, implement `ObserveTLSCertReload` on `*Metrics` (normalising `result` to `{"ok","error"}`), pre-seed `tlsCertReloads` with `"ok": 0` and `"error": 0`, and emit `cardiscope_tls_cert_expiry_timestamp_seconds` (gauge) and `cardiscope_tls_cert_reloads_total{result}` (counter) in `WritePrometheus`.
+6. **TLS loader, reloader, and server wiring (`cmd/cardiscope/`):**
+   - Create `cmd/cardiscope/tls.go`:
+     - `type tlsReloader struct` holding `certFile`, `keyFile`, `interval time.Duration`, `obs selfobs.TLSObserver`, `logger *slog.Logger`, `now func() time.Time`, `current atomic.Pointer[tls.Certificate]`, `expiryUnix atomic.Int64`, `reloadMu sync.Mutex`, `certHash [32]byte`, `keyHash [32]byte`, `cancel context.CancelFunc`, `done chan struct{}`, `stopOnce sync.Once`.
+     - `newTLSReloader(certFile, keyFile string, obs selfobs.TLSObserver, logger *slog.Logger) (*tlsReloader, error)` (plus internal `newTLSReloaderWithOptions` for fast poll intervals and deterministic clock in tests): reads regular files bounded to `config.MaxTLSPEMBytes` (`#nosec G304` operator-configured paths), validates `tls.X509KeyPair`, resolves `cert.Leaf` (`x509.ParseCertificate` fallback if nil), checks validity window (`slog.Warn` if expired/not-yet-valid), calls `checkKeyFilePermissions(keyInfo.Mode(), logger)` using the already-opened `f.Stat()`, and stores initial cert, hashes, and `expiryUnix`.
+     - `(*tlsReloader).TLSConfig() *tls.Config`: returns `&tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: r.GetCertificate}`.
+     - `(*tlsReloader).GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error)`: lock-free `r.current.Load()`.
+     - `(*tlsReloader).ExpiryUnixSeconds() int64`: `r.expiryUnix.Load()`.
+     - `(*tlsReloader).Reload(force bool) error`: mutex-serialised reload; skips parse when `!force` and SHA-256 hashes match; on failure preserves active cert and hashes, calls `obs.ObserveTLSCertReload("error")`, logs content-free `slog.Warn` with classified `reason`; on success atomically swaps cert and `expiryUnix`, updates hashes, calls `obs.ObserveTLSCertReload("ok")`, logs `slog.Info` with `not_after`.
+     - `(*tlsReloader).Start(ctx context.Context)` and `(*tlsReloader).Close()`: spawns background goroutine listening on `time.NewTicker(r.interval)` (`Reload(false)`) and `sighupCh` (`Reload(true)`), shutting down cleanly and calling `stopSignal(sighupCh)` on `Close()` (`Close()` is idempotent via `sync.Once` and safe even if `Start()` was never called).
+   - Create `cmd/cardiscope/tls_unix.go` (`//go:build !windows`): `notifySIGHUP`, `stopSignal`, and `checkKeyFilePermissions(mode fs.FileMode, logger *slog.Logger)` (warns when `mode.Perm()&0o007 != 0`).
+   - Create `cmd/cardiscope/tls_windows.go` (`//go:build windows`): no-op `notifySIGHUP`, `stopSignal`, and `checkKeyFilePermissions`.
+   - Modify `cmd/cardiscope/main.go`:
+     - Forward-declare `var certReloader *tlsReloader` and wire `TLSCertExpiryUnixSeconds` callback on `selfobs.MetricsOptions`.
+     - When `cfg.TLSEnabled()`, call `certReloader, err = newTLSReloader(...)` **before** `history.NewManager` and `lc.Listen`; set `srv.TLSConfig = certReloader.TLSConfig()`, start `certReloader.Start(ctx)`, register `defer certReloader.Close()`, and run `srv.ServeTLS(ln, "", "")` (else `srv.Serve(ln)`).
+     - Set `srv.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelDebug)`.
+     - Pass `TLSEnabled: cfg.TLSEnabled()` into `web.Options`; update `printLoopbackBanner(stdout, scheme, boundAddr)` and startup `logger.Info("cardiscope listening", ..., "scheme", scheme, "tls_enabled", cfg.TLSEnabled())`.
+7. **Documentation (`README.md`, `SECURITY.md`, `Dockerfile`):**
+   - Update `README.md` with `-tls-cert` / `-tls-key` (`CARDISCOPE_TLS_CERT` / `CARDISCOPE_TLS_KEY`), native TLS staging example, Alloy `https://` endpoint note, HTTPS `/healthz`/`/readyz` probe note, and certificate rotation (`60s` poll or `SIGHUP`).
+   - Update `SECURITY.md` runtime network section to document native TLS termination alongside reverse-proxy TLS termination.
+   - Update `Dockerfile` operational comments to mention mounting certificates readable by `65532:65532` (`0400`/`0440`) with `-tls-cert` and `-tls-key`.
+
+#### Target Files to Create / Modify (`#22`)
+
+| File Path | Action | Scope |
+| :--- | :---: | :--- |
+| `internal/config/config.go` | Modify | Add `MaxTLSPEMBytes`, `TLSReloadInterval`, `TLSCertFile`, `TLSKeyFile`, `-tls-cert`/`-tls-key` flags, `CARDISCOPE_TLS_CERT`/`CARDISCOPE_TLS_KEY` env vars, `TLSEnabled()`, `EffectiveCookieSecure()`, and fail-closed partial-pair validation. |
+| `internal/config/config_test.go` | Modify | Unit tests for TLS flag/env precedence, partial-pair fail-closed rejection, non-loopback auth guard still enforced with TLS, `TLSEnabled()`, and `EffectiveCookieSecure()`. |
+| `internal/session/auth.go` | Modify | Use `s.cfg.EffectiveCookieSecure()` on `Login` and `ClearAuthCookie` cookies (guarded path; requires security review). |
+| `internal/session/session_test.go` | Modify | Tests confirming `Secure=true` login/logout cookies when TLS is enabled even with `CookieSecure=false`, and `Secure=false` when both are disabled. |
+| `internal/api/prom_api.go` | Modify | Pass `r.TLS != nil` into `isSameOriginHeader`; require `"https"` `Origin` scheme on native TLS. |
+| `internal/api/prom_api_test.go` | Modify | Tests verifying `Origin: http://...` is rejected (`403`) when `r.TLS != nil`, `Origin: https://...` succeeds, and reverse-proxy `r.TLS == nil` behaviour is unchanged. |
+| `internal/web/web.go` | Modify | Add `Options.TLSEnabled` and `pageData.Scheme` (`"https"` when `opts.TLSEnabled \|\| r.TLS != nil`). |
+| `internal/web/index.html.tmpl` | Modify | Add `data-scheme="{{.Scheme}}"` and render `"{{.Scheme}}://{{.ListenAddr}}/api/v1/write"` in `#empty-alloy-snippet`. |
+| `internal/web/assets/app.js` | Modify | Use `data-scheme` fallback in `openSessionTokensModal`. |
+| `internal/web/web_test.go` | Modify | Tests for `https://` snippet rendering when `TLSEnabled: true`, `http://` default, and absence of `Strict-Transport-Security` header. |
+| `internal/selfobs/probes.go` | Modify | Add `TLSObserver` and `NopTLSObserver`. |
+| `internal/selfobs/metrics.go` | Modify | Add `MetricsOptions.TLSCertExpiryUnixSeconds`, `ObserveTLSCertReload`, `cardiscope_tls_cert_expiry_timestamp_seconds`, and `cardiscope_tls_cert_reloads_total{result}`. |
+| `internal/selfobs/selfobs_test.go` | Modify | Update `wantFamilies` (19 `cardiscope_*` families), add `NopTLSObserver` and TLS gauge/counter exposition assertions. |
+| `cmd/cardiscope/tls.go` | Create | `tlsReloader` (bounded regular-file PEM loader, `tls.VersionTLS12` config, lock-free `GetCertificate`, SHA-256 periodic poll + `SIGHUP` reload, fail-safe retention on error, expiry warning, clean `Close()`). |
+| `cmd/cardiscope/tls_unix.go` | Create | `//go:build !windows` `SIGHUP` registration and world-accessible private-key permission warning (`mode&0o007 != 0`). |
+| `cmd/cardiscope/tls_windows.go` | Create | `//go:build windows` no-op stubs for `SIGHUP` and key permission check. |
+| `cmd/cardiscope/tls_test.go` | Create | Unit and `-race` tests for `tlsReloader` (bounded reads, non-regular file rejection, bad PEM, keypair mismatch, periodic rotation, `SIGHUP` rotation on Unix, failed reload retains last good cert + increments error counter, expired-cert warning, world-readable key warning, zero key leakage in logs/errors, clean `Close()`). |
+| `cmd/cardiscope/main.go` | Modify | Wire `tlsReloader` before `history.NewManager`/`lc.Listen`, `srv.TLSConfig`, `srv.ErrorLog`, `srv.ServeTLS(ln, "", "")`, `https://` loopback banner, startup log fields, and `web.Options.TLSEnabled`. |
+| `cmd/cardiscope/main_test.go` | Modify | End-to-end native TLS server tests (`-race`): TLS 1.2 & 1.3 handshakes, HTTP/2 ALPN, TLS 1.1 rejection, plaintext HTTP -> `400`, fail-closed partial/missing/bad-PEM/mismatch startup before socket bind or `-data-dir` creation, `POST /api/v1/write` PRW 2.0 ingest + `/healthz` + `/readyz` + `/metrics` over HTTPS, `cardiscope_sid` `Secure` cookie over native TLS without `-cookie-secure`, live cert rotation over running HTTPS server, and graceful drain `503` + shutdown over HTTPS. |
+| `README.md` | Modify | Document `-tls-cert`/`-tls-key` (`18` CLI flags), native TLS staging deployment, Alloy HTTPS config, HTTPS health probes, and certificate reload. |
+| `SECURITY.md` | Modify | Document native TLS listener alongside reverse-proxy TLS deployment. |
+| `Dockerfile` | Modify | Update operational comments for mounting TLS cert/key files readable by `65532:65532`. |
+
+#### Test Matrix (`#22`)
+
+1. **Config precedence and fail-closed validation (`internal/config/config_test.go`):** `-tls-cert` only -> error; `-tls-key` only -> error; `CARDISCOPE_TLS_CERT` only -> error; CLI flag overrides `CARDISCOPE_TLS_*` env; non-loopback with TLS and no auth/`-allow-unauthenticated` -> error; `TLSEnabled()` and `EffectiveCookieSecure()` truth table.
+2. **TLS handshake protocol enforcement (`cmd/cardiscope/main_test.go`):** Client pinned to `tls.VersionTLS13` succeeds; client pinned to `tls.VersionTLS12` succeeds; client pinned to `tls.VersionTLS11` fails TLS handshake; plaintext HTTP client receives `400 Bad Request`; HTTP/2 (`h2`) negotiated via ALPN over TLS; IP-literal connection without SNI succeeds.
+3. **Startup fail-closed PEM validation (`cmd/cardiscope/main_test.go`, `cmd/cardiscope/tls_test.go`):** Missing cert/key file, unreadable file, directory path, file > `MaxTLSPEMBytes` (`1 MiB`), corrupted PEM, empty file, cert/key mismatch, and combined single-file PEM bundle (valid). Verify `-data-dir` is not created when startup fails on invalid TLS files, and error output never echoes PEM/private-key material.
+4. **Runtime certificate rotation and fail-safe retention (`cmd/cardiscope/tls_test.go`, `cmd/cardiscope/main_test.go`):**
+   - Replace cert+key on disk (and via symlink swap on Unix) -> periodic poll detects SHA-256 change, new TLS client sees new certificate serial, `cardiscope_tls_cert_reloads_total{result="ok"}` increments, and `cardiscope_tls_cert_expiry_timestamp_seconds` updates.
+   - Unchanged files on periodic poll -> zero reload counter increment.
+   - `SIGHUP` on Unix (`!windows`) -> immediate reload and counter increment.
+   - Corrupt or mismatched cert/key during reload -> existing active certificate remains served to new TLS clients, `cardiscope_tls_cert_reloads_total{result="error"}` increments, structured log contains fixed `reason` only (zero PEM/key/SAN leakage), and subsequent valid write recovers cleanly.
+   - Concurrent TLS handshakes + concurrent `Reload` calls under `-race` -> zero data races.
+5. **Cookie, Origin, and Header security (`internal/session/session_test.go`, `internal/api/prom_api_test.go`, `internal/web/web_test.go`, `cmd/cardiscope/main_test.go`):**
+   - Native TLS login (`POST /api/v1/auth/login`) and logout set `Secure; HttpOnly; SameSite=Strict` on `cardiscope_sid` even when `-cookie-secure` is unset; `X-Forwarded-Proto: https` on plaintext HTTP still never sets `Secure`.
+   - `/prom/api/v1/query` with `r.TLS != nil` rejects `Origin: http://...` (`403` Prometheus JSON `"forbidden"`) and accepts matching `Origin: https://...`.
+   - `Strict-Transport-Security` header is absent on HTTPS responses; CSP and other `SecurityHeaders` remain intact; loopback banner and `#empty-alloy-snippet` render `https://`.
+6. **End-to-end HTTPS server routes and graceful drain (`cmd/cardiscope/main_test.go`):** `GET /healthz`, `GET /readyz`, `GET /metrics` (Admin Bearer over HTTPS), `POST /api/v1/write` (PRW 2.0 over HTTPS), and `SIGINT`/`SIGTERM` drain returning `503` on `/readyz` and `/api/v1/write` over HTTPS before clean shutdown.
+
+#### Verification Commands (`#22`)
+
+Run before opening and merging the implementation PR (stdin from `/dev/null` for `just`):
+
+1. `just check </dev/null` (runs `forbidden-words`, `fmt-check`, `lint` including `gosec G402`/`G304`/`G124` and UK `misspell`, `vet`, `CGO_ENABLED=1 go test -race ./...`, `tidy-check`, `govulncheck ./...`, and `CGO_ENABLED=0` static binary build `<= 25 MiB`).
+2. `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` and `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...` (verifying `tls_unix.go` and `tls_windows.go` build-tag splits).
+3. `python3 .github/privacy/sweep --staged` before committing (confirming zero committed PEM keys or real identifiers).
+4. Hosted or fresh security review verdict at PR open (required by `LOOP.md` `guarded-paths` for `internal/session/auth.go`).
