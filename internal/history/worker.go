@@ -279,10 +279,23 @@ func (m *Manager) releaseFileRefs(refs ...*fileRef) {
 	}
 }
 
+func (m *Manager) finishSealAndRelease(sess *SessionStore, segSeq uint64, refs ...*fileRef) {
+	m.releaseFileRefs(refs...)
+	sess.metaMu.Lock()
+	sess.removeFinishingSealSeqLocked(segSeq)
+	sess.broadcastSealWaitLocked()
+	sess.metaMu.Unlock()
+}
+
 func (m *Manager) sealPendingSpool(job claimedSealJob) {
 	sess := job.sess
 	sp := job.spool
-	defer m.releaseFileRefs(sp.fileRef)
+	workerRefReleased := false
+	defer func() {
+		if !workerRefReleased {
+			m.releaseFileRefs(sp.fileRef)
+		}
+	}()
 
 	maxSegSeries := 2 * m.cfg.MaxSeriesPerSession
 	if maxSegSeries <= 0 {
@@ -373,20 +386,28 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 			m.logger.Warn("discarding corrupt history spool during seal")
 		}
 
-		var detachRef *fileRef
+		var detachRefs []*fileRef
+		addedFinishing := false
 		sess.metaMu.Lock()
 		if !sess.closed && sess.purgeGen == job.purgeGen {
 			if sess.removePendingSpoolLocked(job.entry) {
 				_ = sp.fileRef.MarkDeleted()
-				detachRef = sp.fileRef
+				detachRefs = append(detachRefs, sp.fileRef)
+				sess.addFinishingSealSeqLocked(sp.segmentSeq)
+				addedFinishing = true
 			}
 			sess.recomputeRetainedLocked()
 			sess.updateActiveRAMLocked()
-			sess.broadcastSealWaitLocked()
 		}
 		sess.metaMu.Unlock()
 
-		m.releaseFileRefs(detachRef)
+		if addedFinishing {
+			detachRefs = append(detachRefs, sp.fileRef)
+			workerRefReleased = true
+			m.finishSealAndRelease(sess, sp.segmentSeq, detachRefs...)
+		} else {
+			m.releaseFileRefs(detachRefs...)
+		}
 		return
 	}
 
@@ -397,6 +418,7 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 
 	var toRelease []*fileRef
 	committed := false
+	addedFinishing := false
 
 	sess.metaMu.Lock()
 	if sess.closed || sess.purgeGen != job.purgeGen {
@@ -416,14 +438,21 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 		if sess.removePendingSpoolLocked(job.entry) {
 			_ = sp.fileRef.MarkDeleted()
 			toRelease = append(toRelease, sp.fileRef)
+			sess.addFinishingSealSeqLocked(sp.segmentSeq)
+			addedFinishing = true
 		}
 		sess.recomputeRetainedLocked()
 		sess.updateActiveRAMLocked()
-		sess.broadcastSealWaitLocked()
 	}
 	sess.metaMu.Unlock()
 
-	m.releaseFileRefs(toRelease...)
+	if addedFinishing {
+		toRelease = append(toRelease, sp.fileRef)
+		workerRefReleased = true
+		m.finishSealAndRelease(sess, sp.segmentSeq, toRelease...)
+	} else {
+		m.releaseFileRefs(toRelease...)
+	}
 
 	if committed && len(newSegs) > 0 {
 		reason := job.reason

@@ -1332,13 +1332,16 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 
 	sess.Purge()
 
-	// Wait briefly for any cancelled mid-seal worker to finish aborting.
-	deadline := time.Now().Add(2 * time.Second)
+	// Wait for any cancelled mid-seal worker to finish aborting and releasing its spool ref.
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if sess.liveRefs.Load() == 0 && mgr.budget.SessionTotal(sess.uid) == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if refs, used := sess.liveRefs.Load(), mgr.budget.SessionTotal(sess.uid); refs != 0 || used != 0 {
+		t.Fatalf("timed out waiting for purged session refs to drain: liveRefs=%d budget=%d", refs, used)
 	}
 
 	st := mgr.SessionStatus(sess, now)
@@ -1387,6 +1390,73 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	if got := sess.liveRefs.Load(); got != 0 {
 		t.Fatalf("liveRefs after Snapshot.Release = %d, want 0", got)
 	}
+	if _, err := mgr.root.Stat(sessDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session dir still exists after Snapshot.Release: err=%v", err)
+	}
+	if got := mgr.budget.GlobalTotal(); got != 0 {
+		t.Fatalf("diskBudget leaked %d bytes after Close + Snapshot.Release", got)
+	}
+}
+
+func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+
+	// Restore removeFileInRootFn only after mgr.Close() stops all workers.
+	prevRemove := removeFileInRootFn
+	defer func() { removeFileInRootFn = prevRemove }()
+	removeFileInRootFn = func(root *os.Root, relPath string) error {
+		if strings.HasSuffix(relPath, ".s2") {
+			time.Sleep(30 * time.Millisecond)
+		}
+		return prevRemove(root, relPath)
+	}
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+	cfg.HistoryMaxDiskBytes = 64 << 20
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.OpenSession("sess-forceseal-release")
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	b := makeTestFloatBatch("sess-forceseal-release", now, []pipeline.LabelPair{{Name: "__name__", Value: "sealed_metric"}}, []pipeline.FloatSample{{TimestampMs: nowMs, Value: 42}})
+	sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
+	if err := sess.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+
+	snap, err := sess.Snapshot(nowMs-60_000, nowMs+60_000)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	sess.Close()
+
+	names, err := snap.MetricNames(context.Background(), nil, nil, "sess-forceseal-release")
+	if err != nil || !slices.Equal(names, []string{"sealed_metric"}) {
+		snap.Release()
+		t.Fatalf("pinned snapshot MetricNames = (%v, %v), want [sealed_metric]", names, err)
+	}
+
+	// ForceSeal already waited for the worker to release the replaced spool ref,
+	// so Release() on the pinned snapshot must drop liveRefs to 0 synchronously.
+	snap.Release()
+
+	if got := sess.liveRefs.Load(); got != 0 {
+		t.Fatalf("liveRefs after Snapshot.Release = %d, want 0", got)
+	}
+	sessDir := path.Join(sessionsDirname, "sess-forceseal-release")
 	if _, err := mgr.root.Stat(sessDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("session dir still exists after Snapshot.Release: err=%v", err)
 	}
