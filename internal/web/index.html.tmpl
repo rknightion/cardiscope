@@ -745,7 +745,7 @@
       </section>
     </section>
 
-    <!-- View 6: Output (Alloy, Adaptive Metrics, Markdown Summary) -->
+    <!-- View 6: Output (Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform HCL, Markdown Summary) -->
     <section id="view-output" role="tabpanel" aria-labelledby="tab-output" hidden>
       <header class="view-header">
         <h1>Output</h1>
@@ -754,7 +754,9 @@
 
       <div class="subtab-bar" role="tablist" aria-label="Output format">
         <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-otel" data-output-tab="otel" aria-selected="false" aria-controls="output-panel-otel">OpenTelemetry Collector</button>
         <button class="subtab-btn" type="button" role="tab" id="subtab-adaptive" data-output-tab="adaptive" aria-selected="false" aria-controls="output-panel-adaptive">Adaptive Metrics JSON</button>
+        <button class="subtab-btn" type="button" role="tab" id="subtab-terraform" data-output-tab="terraform" aria-selected="false" aria-controls="output-panel-terraform">Terraform HCL</button>
         <button class="subtab-btn" type="button" role="tab" id="subtab-summary" data-output-tab="summary" aria-selected="false" aria-controls="output-panel-summary">Markdown summary</button>
       </div>
 
@@ -796,6 +798,51 @@
         </div>
       </div>
 
+      <div id="output-panel-otel" role="tabpanel" aria-labelledby="subtab-otel" hidden>
+        <div class="banner banner-warn" id="otel-warn-banner" role="status" hidden>
+          <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+          <span class="banner-text" id="otel-warn-banner-text"></span>
+        </div>
+
+        <div class="alloy-split">
+          <form class="alloy-options" id="otel-options-form">
+            <label class="field">
+              <span class="micro-label">Processor name</span>
+              <input class="mono" id="otel-processor-name" type="text" value="cardiscope">
+            </label>
+            <div class="toolbar-group">
+              <button class="btn" id="btn-regenerate-otel" type="submit">Regenerate</button>
+            </div>
+          </form>
+
+          <div class="alloy-code-pane">
+            <div class="toolbar-group">
+              <button class="btn btn-primary" id="btn-copy-otel" type="button">Copy YAML</button>
+              <a class="btn" id="btn-download-otel" href="/api/v1/sessions/default/emit/otel?download=true">Download otel-collector-processors.yaml</a>
+            </div>
+            <pre class="code-block" id="otel-output"></pre>
+          </div>
+        </div>
+
+        <section class="section-band">
+          <div class="section-head">
+            <h2>Rule expressibility</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Status</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="otel-expressibility-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
       <div id="output-panel-adaptive" role="tabpanel" aria-labelledby="subtab-adaptive" hidden>
         <div class="banner banner-warn" id="am-choice-banner" role="status" hidden>
           <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
@@ -831,6 +878,56 @@
             <a class="btn" id="btn-download-am" href="/api/v1/sessions/default/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
           </div>
           <pre class="code-block" id="am-output"></pre>
+        </section>
+      </div>
+
+      <div id="output-panel-terraform" role="tabpanel" aria-labelledby="subtab-terraform" hidden>
+        <div class="banner banner-warn" id="tf-choice-banner" role="status" hidden>
+          <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+          <span class="banner-text" id="tf-choice-banner-text"></span>
+        </div>
+
+        <div class="alloy-split">
+          <form class="alloy-options" id="tf-options-form">
+            <label class="field">
+              <span class="micro-label">Segment (optional)</span>
+              <input class="mono" id="tf-segment" type="text" placeholder="default">
+            </label>
+            <label class="field-check">
+              <input id="tf-include-provider" type="checkbox">
+              Include required_providers block
+            </label>
+            <div class="toolbar-group">
+              <button class="btn" id="btn-regenerate-tf" type="submit">Regenerate</button>
+            </div>
+          </form>
+
+          <div class="alloy-code-pane">
+            <div class="toolbar-group">
+              <button class="btn btn-primary" id="btn-copy-tf" type="button">Copy HCL</button>
+              <a class="btn" id="btn-download-tf" href="/api/v1/sessions/default/emit/terraform?download=true">Download adaptive-metrics.tf</a>
+            </div>
+            <pre class="code-block" id="tf-output"></pre>
+          </div>
+        </div>
+
+        <section class="section-band">
+          <div class="section-head">
+            <h2>Rule expressibility</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Status</th>
+                  <th>Details</th>
+                  <th>Aggregation</th>
+                </tr>
+              </thead>
+              <tbody id="tf-expressibility-tbody"></tbody>
+            </table>
+          </div>
         </section>
       </div>
 

@@ -1,0 +1,22 @@
+# Add to service.pipelines.metrics.processors in this order: [filter/cardiscope, transform/cardiscope]
+# Note: metric.name matches Prometheus names verbatim; adjust if prometheusreceiver normalises names.
+processors:
+  filter/cardiscope:
+    error_mode: ignore
+    metric_conditions:
+      - conditions:
+          # Drop noisy debug metrics
+          - 'IsMatch(metric.name, "^(?s:debug_.*)$$")'
+      - conditions:
+          - 'IsMatch(datapoint.attributes["env"], "^(?s:dev|sandbox)$$")'
+          - 'datapoint.attributes["cluster"] == nil or not IsMatch(datapoint.attributes["cluster"], "^(?s:eu-.*)$$")'
+  transform/cardiscope:
+    error_mode: ignore
+    metric_statements:
+      - statements:
+          # Drop pod label on request counter
+          - 'delete_key(datapoint.attributes, "pod") where metric.name == "app_http_requests_total"'
+          - 'delete_matching_keys(datapoint.attributes, "^(?s:tmp_.*)$$")'
+          - 'keep_matching_keys(datapoint.attributes, "^(?s:__name__|job|instance|env|service|cluster)$$")'
+          - 'replace_pattern(datapoint.attributes["service"], "^(?s:legacy-(.*))$$", "v2-$$1")'
+          - 'delete_key(datapoint.attributes, "service") where datapoint.attributes["service"] == ""'

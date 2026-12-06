@@ -179,7 +179,7 @@ func TestEmitAlloyGoldensAndCLI(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: 1,
 			Rules: []rules.Rule{
-				{ID: "c1", Kind: rules.KindDropLabel, Enabled: true, Comment: "\r\n\t\x00\x7f   ", Regex: "tmp_.*"},
+				{ID: "c1", Kind: rules.KindDropLabel, Enabled: true, Comment: "\r\n\t\x00\x7f\u0085\u2028\u2029   ", Regex: "tmp_.*"},
 			},
 		}
 		got, err := emit.EmitAlloy(rs, emit.AlloyOptions{})

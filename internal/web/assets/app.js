@@ -78,12 +78,19 @@
     pendingPurgeSessionId: null,
     pendingDeleteSessionId: null,
     amDraftAggs: Object.create(null),
-    lastAMExpressibilityKey: "",
+    lastExpressibilityKeys: Object.create(null),
+    otelOptions: { processorName: "cardiscope" },
+    tfOptions: { segment: "", includeProvider: false },
     toastTimer: null
   };
 
   var metricChartSeq = 0;
   var exploreQuerySeq = 0;
+  var alloyOutputSeq = 0;
+  var otelOutputSeq = 0;
+  var amOutputSeq = 0;
+  var tfOutputSeq = 0;
+  var summaryOutputSeq = 0;
 
   function byId(id) {
     return document.getElementById(id);
@@ -683,9 +690,17 @@
     if (dlAlloy) {
       dlAlloy.setAttribute("href", buildAlloyURL(true));
     }
+    var dlOTel = byId("btn-download-otel");
+    if (dlOTel) {
+      dlOTel.setAttribute("href", buildOTelURL(true));
+    }
     var dlAM = byId("btn-download-am");
     if (dlAM) {
       dlAM.setAttribute("href", sessionBase() + "/emit/adaptive-metrics?download=true");
+    }
+    var dlTF = byId("btn-download-tf");
+    if (dlTF) {
+      dlTF.setAttribute("href", buildTerraformURL(true));
     }
     var dlSum = byId("btn-download-summary");
     if (dlSum) {
@@ -994,7 +1009,9 @@
       "metrics-tbody",
       "labels-tbody",
       "rules-list",
+      "otel-expressibility-tbody",
       "am-expressibility-tbody",
+      "tf-expressibility-tbody",
       "metric-detail-labels",
       "metric-series-tbody",
       "metric-histogram-tbody",
@@ -1009,7 +1026,9 @@
     });
     [
       "alloy-output",
+      "otel-output",
       "am-output",
+      "tf-output",
       "summary-output",
       "rule-dryrun-summary",
       "import-dryrun-summary",
@@ -1025,7 +1044,14 @@
         node.textContent = "";
       }
     });
-    ["metric-histogram-section", "metric-exemplar-section", "metric-chart-stats-wrap"].forEach(function (id) {
+    [
+      "metric-histogram-section",
+      "metric-exemplar-section",
+      "metric-chart-stats-wrap",
+      "otel-warn-banner",
+      "am-choice-banner",
+      "tf-choice-banner"
+    ].forEach(function (id) {
       var node = byId(id);
       if (node) {
         node.hidden = true;
@@ -1051,6 +1077,11 @@
     metricChartSeq++;
     state.metricDetail.seriesSeq++;
     exploreQuerySeq++;
+    alloyOutputSeq++;
+    otelOutputSeq++;
+    amOutputSeq++;
+    tfOutputSeq++;
+    summaryOutputSeq++;
     destroyMetricChart();
     destroyExploreChart();
     stopExploreAutoRefresh();
@@ -1076,7 +1107,7 @@
     state.explore.zoomBounds = null;
     state.explore.lastFormatted = null;
     state.amDraftAggs = Object.create(null);
-    state.lastAMExpressibilityKey = "";
+    state.lastExpressibilityKeys = Object.create(null);
     state.metrics.page = 1;
     state.metrics.total = 0;
     state.metrics.items = [];
@@ -3958,6 +3989,7 @@
   }
 
   async function loadAlloyOutput() {
+    var seq = ++alloyOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -3967,12 +3999,12 @@
     var out = byId("alloy-output");
     try {
       var resp = await apiFetch(buildAlloyURL(false));
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== alloyOutputSeq) {
         return;
       }
       out.textContent = resp.content || "";
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === alloyOutputSeq) {
         out.textContent = "// Error generating Alloy configuration: " + err.message;
       }
     }
@@ -4040,7 +4072,7 @@
         toast: "Updated Adaptive Metrics aggregations",
         onSuccess: function () {
           delete state.amDraftAggs[ruleID];
-          state.lastAMExpressibilityKey = "";
+          state.lastExpressibilityKeys = Object.create(null);
         }
       };
     });
@@ -4063,49 +4095,55 @@
     });
   }
 
-  function renderAdaptiveMetricsOutput(resp) {
-    var out = byId("am-output");
-    var rulesArr = (resp && resp.rules) || [];
-    out.textContent = JSON.stringify(rulesArr, null, 2);
-
-    var tbody = byId("am-expressibility-tbody");
-    var items = (resp && resp.expressibility && resp.expressibility.items) || [];
-
+  function renderChoiceBanner(bannerId, textId, items, outputLabel) {
     var needChoiceCount = items.filter(function (i) {
       return i.status === "needs_aggregation_choice";
     }).length;
-    var choiceBanner = byId("am-choice-banner");
-    var choiceText = byId("am-choice-banner-text");
+    var choiceBanner = byId(bannerId);
+    var choiceText = byId(textId);
     if (choiceBanner && choiceText) {
       if (needChoiceCount > 0) {
         choiceText.textContent =
           needChoiceCount +
           " rule" +
           (needChoiceCount === 1 ? " needs" : "s need") +
-          " an aggregation choice. Until chosen, it is omitted from the JSON and estimate.";
+          " an aggregation choice. Until chosen, it is omitted from the " +
+          outputLabel +
+          " and estimate.";
         choiceBanner.hidden = false;
       } else {
         choiceBanner.hidden = true;
       }
     }
+  }
 
-    var expKey = JSON.stringify({ rev: state.rulesRevision, items: items });
-    var hasDrafts = Object.keys(state.amDraftAggs).length > 0;
-    var activeInside =
-      typeof tbody.contains === "function" &&
-      document.activeElement &&
-      tbody.contains(document.activeElement);
-    if (expKey === state.lastAMExpressibilityKey && (hasDrafts || activeInside)) {
+  function renderExpressibilityTable(tbodyId, items, showAggPicker) {
+    var tbody = byId(tbodyId);
+    if (!tbody) {
       return;
     }
-    state.lastAMExpressibilityKey = expKey;
-    pruneAMDrafts(items);
+
+    var expKey = JSON.stringify({ rev: state.rulesRevision, items: items });
+    if (showAggPicker) {
+      var hasDrafts = Object.keys(state.amDraftAggs).length > 0;
+      var activeInside =
+        typeof tbody.contains === "function" &&
+        document.activeElement &&
+        tbody.contains(document.activeElement);
+      if (expKey === state.lastExpressibilityKeys[tbodyId] && (hasDrafts || activeInside)) {
+        return;
+      }
+      pruneAMDrafts(items);
+    } else if (expKey === state.lastExpressibilityKeys[tbodyId]) {
+      return;
+    }
+    state.lastExpressibilityKeys[tbodyId] = expKey;
 
     tbody.replaceChildren();
     if (items.length === 0) {
       var emptyTr = el("tr");
       var emptyTd = el("td", "meta", "No enabled rules to translate.");
-      emptyTd.setAttribute("colspan", "4");
+      emptyTd.setAttribute("colspan", showAggPicker ? "4" : "3");
       emptyTr.append(emptyTd);
       tbody.append(emptyTr);
       return;
@@ -4130,67 +4168,191 @@
       }
       tr.append(el("td", "helper-note", detailText));
 
-      var actionTd = el("td");
-      if (
-        item.status === "needs_aggregation_choice" &&
-        found &&
-        found.rule.kind === "drop_metric_label"
-      ) {
-        var picker = el("div", "agg-picker");
-        var draft = state.amDraftAggs[item.rule_id];
-        var existing = Array.isArray(draft)
-          ? draft
-          : Array.isArray(found.rule.aggregations)
-            ? found.rule.aggregations
-            : [];
-        var checks = [];
-        AM_AGGREGATION_CHOICES.forEach(function (fn) {
-          var lbl = el("label", "agg-option");
-          var cb = el("input");
-          cb.type = "checkbox";
-          cb.value = fn;
-          cb.checked = existing.indexOf(fn) !== -1;
-          cb.addEventListener("change", function () {
-            var current = checks
+      if (showAggPicker) {
+        var actionTd = el("td");
+        if (
+          item.status === "needs_aggregation_choice" &&
+          found &&
+          found.rule.kind === "drop_metric_label"
+        ) {
+          var picker = el("div", "agg-picker");
+          var draft = state.amDraftAggs[item.rule_id];
+          var existing = Array.isArray(draft)
+            ? draft
+            : Array.isArray(found.rule.aggregations)
+              ? found.rule.aggregations
+              : [];
+          var checks = [];
+          AM_AGGREGATION_CHOICES.forEach(function (fn) {
+            var lbl = el("label", "agg-option");
+            var cb = el("input");
+            cb.type = "checkbox";
+            cb.value = fn;
+            cb.checked = existing.indexOf(fn) !== -1;
+            cb.addEventListener("change", function () {
+              var current = checks
+                .filter(function (c) {
+                  return c.checked;
+                })
+                .map(function (c) {
+                  return c.value;
+                });
+              if (current.length > 0) {
+                state.amDraftAggs[item.rule_id] = current;
+              } else {
+                delete state.amDraftAggs[item.rule_id];
+              }
+            });
+            checks.push(cb);
+            lbl.append(cb, fn);
+            picker.append(lbl);
+          });
+          var applyBtn = el("button", "btn btn-sm btn-primary", "Apply");
+          applyBtn.type = "button";
+          applyBtn.addEventListener("click", function () {
+            var chosen = checks
               .filter(function (c) {
                 return c.checked;
               })
               .map(function (c) {
                 return c.value;
               });
-            if (current.length > 0) {
-              state.amDraftAggs[item.rule_id] = current;
-            } else {
-              delete state.amDraftAggs[item.rule_id];
-            }
+            applyRuleAggregations(item.rule_id, chosen);
           });
-          checks.push(cb);
-          lbl.append(cb, fn);
-          picker.append(lbl);
-        });
-        var applyBtn = el("button", "btn btn-sm btn-primary", "Apply");
-        applyBtn.type = "button";
-        applyBtn.addEventListener("click", function () {
-          var chosen = checks
-            .filter(function (c) {
-              return c.checked;
-            })
-            .map(function (c) {
-              return c.value;
-            });
-          applyRuleAggregations(item.rule_id, chosen);
-        });
-        picker.append(applyBtn);
-        actionTd.append(picker);
-      } else {
-        actionTd.append(el("span", "meta", "-"));
+          picker.append(applyBtn);
+          actionTd.append(picker);
+        } else {
+          actionTd.append(el("span", "meta", "-"));
+        }
+        tr.append(actionTd);
       }
-      tr.append(actionTd);
+
       tbody.append(tr);
     });
   }
 
+  function buildOTelURL(download) {
+    var params = new URLSearchParams();
+    var proc = (state.otelOptions && state.otelOptions.processorName) || "";
+    if (proc) {
+      params.set("processor_name", proc);
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    var qs = params.toString();
+    return sessionBase() + "/emit/otel" + (qs ? "?" + qs : "");
+  }
+
+  function renderOTelOutput(resp) {
+    var out = byId("otel-output");
+    if (out) {
+      out.textContent = (resp && resp.content) || "";
+    }
+    var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+    var warnCount = items.filter(function (i) {
+      return i.status === "warning" || i.status === "unsupported";
+    }).length;
+    var warnBanner = byId("otel-warn-banner");
+    var warnText = byId("otel-warn-banner-text");
+    if (warnBanner && warnText) {
+      if (warnCount > 0) {
+        warnText.textContent =
+          warnCount +
+          " rule" +
+          (warnCount === 1 ? " has" : "s have") +
+          " warnings or cannot be translated to OpenTelemetry Collector OTTL. Review details below.";
+        warnBanner.hidden = false;
+      } else {
+        warnBanner.hidden = true;
+      }
+    }
+    renderExpressibilityTable("otel-expressibility-tbody", items, false);
+  }
+
+  async function loadOTelOutput() {
+    var seq = ++otelOutputSeq;
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
+    updateExportLinks();
+    var out = byId("otel-output");
+    try {
+      var resp = await apiFetch(buildOTelURL(false));
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== otelOutputSeq) {
+        return;
+      }
+      renderOTelOutput(resp);
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === otelOutputSeq && out) {
+        out.textContent = "# Error generating OpenTelemetry Collector YAML: " + err.message;
+      }
+    }
+  }
+
+  function buildTerraformURL(download) {
+    var params = new URLSearchParams();
+    var seg = (state.tfOptions && state.tfOptions.segment) || "";
+    var incProv = Boolean(state.tfOptions && state.tfOptions.includeProvider);
+    if (seg) {
+      params.set("segment", seg);
+    }
+    if (incProv) {
+      params.set("include_provider", "true");
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    var qs = params.toString();
+    return sessionBase() + "/emit/terraform" + (qs ? "?" + qs : "");
+  }
+
+  function renderTerraformOutput(resp) {
+    var out = byId("tf-output");
+    if (out) {
+      out.textContent = (resp && resp.content) || "";
+    }
+    var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+    renderChoiceBanner("tf-choice-banner", "tf-choice-banner-text", items, "HCL");
+    renderExpressibilityTable("tf-expressibility-tbody", items, true);
+  }
+
+  async function loadTerraformOutput() {
+    var seq = ++tfOutputSeq;
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (!reqSession) {
+      return;
+    }
+    updateExportLinks();
+    var out = byId("tf-output");
+    try {
+      var resp = await apiFetch(buildTerraformURL(false));
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== tfOutputSeq) {
+        return;
+      }
+      renderTerraformOutput(resp);
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === tfOutputSeq && out) {
+        out.textContent = "# Error generating Terraform HCL: " + err.message;
+      }
+    }
+  }
+
+  function renderAdaptiveMetricsOutput(resp) {
+    var out = byId("am-output");
+    var rulesArr = (resp && resp.rules) || [];
+    out.textContent = JSON.stringify(rulesArr, null, 2);
+
+    var items = (resp && resp.expressibility && resp.expressibility.items) || [];
+    renderChoiceBanner("am-choice-banner", "am-choice-banner-text", items, "JSON");
+    renderExpressibilityTable("am-expressibility-tbody", items, true);
+  }
+
   async function loadAdaptiveMetricsOutput() {
+    var seq = ++amOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4200,18 +4362,19 @@
     var out = byId("am-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/adaptive-metrics");
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== amOutputSeq) {
         return;
       }
       renderAdaptiveMetricsOutput(resp);
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === amOutputSeq) {
         out.textContent = "// Error generating Adaptive Metrics JSON: " + err.message;
       }
     }
   }
 
   async function loadSummaryOutput() {
+    var seq = ++summaryOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4221,19 +4384,25 @@
     var out = byId("summary-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/summary");
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== summaryOutputSeq) {
         return;
       }
       out.textContent = (resp && resp.markdown) || "";
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === summaryOutputSeq) {
         out.textContent = "# Error generating summary\n\n" + err.message;
       }
     }
   }
 
   function switchOutputSubTab(subtab) {
-    if (subtab !== "alloy" && subtab !== "adaptive" && subtab !== "summary") {
+    if (
+      subtab !== "alloy" &&
+      subtab !== "otel" &&
+      subtab !== "adaptive" &&
+      subtab !== "terraform" &&
+      subtab !== "summary"
+    ) {
       subtab = "alloy";
     }
     state.outputSubTab = subtab;
@@ -4241,7 +4410,7 @@
       var selected = btn.getAttribute("data-output-tab") === subtab;
       btn.setAttribute("aria-selected", selected ? "true" : "false");
     });
-    ["alloy", "adaptive", "summary"].forEach(function (name) {
+    ["alloy", "otel", "adaptive", "terraform", "summary"].forEach(function (name) {
       var panel = byId("output-panel-" + name);
       if (panel) {
         panel.hidden = name !== subtab;
@@ -4251,8 +4420,12 @@
   }
 
   async function refreshOutputSubTab() {
-    if (state.outputSubTab === "adaptive") {
+    if (state.outputSubTab === "otel") {
+      await loadOTelOutput();
+    } else if (state.outputSubTab === "adaptive") {
       await loadAdaptiveMetricsOutput();
+    } else if (state.outputSubTab === "terraform") {
+      await loadTerraformOutput();
     } else if (state.outputSubTab === "summary") {
       await loadSummaryOutput();
     } else {
@@ -5009,9 +5182,30 @@
     byId("btn-copy-alloy").addEventListener("click", function () {
       copyElementText("alloy-output", "Alloy configuration");
     });
+    byId("otel-options-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      state.otelOptions.processorName = (byId("otel-processor-name").value || "").trim();
+      loadOTelOutput();
+    });
+    byId("btn-copy-otel").addEventListener("click", function () {
+      copyElementText("otel-output", "OpenTelemetry Collector YAML");
+    });
     byId("btn-refresh-am").addEventListener("click", loadAdaptiveMetricsOutput);
     byId("btn-copy-am").addEventListener("click", function () {
       copyElementText("am-output", "Adaptive Metrics JSON");
+    });
+    byId("tf-options-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      state.tfOptions.segment = (byId("tf-segment").value || "").trim();
+      state.tfOptions.includeProvider = Boolean(byId("tf-include-provider").checked);
+      loadTerraformOutput();
+    });
+    byId("tf-include-provider").addEventListener("change", function () {
+      state.tfOptions.includeProvider = Boolean(byId("tf-include-provider").checked);
+      loadTerraformOutput();
+    });
+    byId("btn-copy-tf").addEventListener("click", function () {
+      copyElementText("tf-output", "Terraform HCL");
     });
     byId("btn-refresh-summary").addEventListener("click", loadSummaryOutput);
     byId("btn-copy-summary").addEventListener("click", function () {
