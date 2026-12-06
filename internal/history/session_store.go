@@ -65,6 +65,7 @@ type SessionStore struct {
 	activeSpool            *activeSpool
 	activeSpoolRAMBytes    int64
 	pendingSpools          []*pendingSpoolEntry
+	finishingSealSeqs      []uint64
 	sealedSegments         []*sealedSegment
 	diskEvictedUntilMs     int64
 	diskCapEvictionsTotal  uint64
@@ -186,6 +187,20 @@ func (s *SessionStore) broadcastSealWaitLocked() {
 		close(s.sealWaitCh)
 	}
 	s.sealWaitCh = make(chan struct{})
+}
+
+func (s *SessionStore) addFinishingSealSeqLocked(seq uint64) {
+	s.finishingSealSeqs = append(s.finishingSealSeqs, seq)
+}
+
+func (s *SessionStore) removeFinishingSealSeqLocked(seq uint64) {
+	for i, cur := range s.finishingSealSeqs {
+		if cur == seq {
+			copy(s.finishingSealSeqs[i:], s.finishingSealSeqs[i+1:])
+			s.finishingSealSeqs = s.finishingSealSeqs[:len(s.finishingSealSeqs)-1]
+			return
+		}
+	}
 }
 
 func (s *SessionStore) removePendingSpoolLocked(target *pendingSpoolEntry) bool {
@@ -735,6 +750,10 @@ func (s *SessionStore) ForceSeal(ctx context.Context) error {
 		targetSeq = s.pendingSpools[len(s.pendingSpools)-1].spool.segmentSeq
 		hasTarget = true
 	}
+	if !hasTarget && len(s.finishingSealSeqs) > 0 {
+		targetSeq = slices.Max(s.finishingSealSeqs)
+		hasTarget = true
+	}
 	s.metaMu.Unlock()
 
 	if discardRef != nil {
@@ -761,6 +780,14 @@ func (s *SessionStore) ForceSeal(ctx context.Context) error {
 			if pe != nil && pe.spool != nil && pe.spool.segmentSeq <= targetSeq {
 				stillPending = true
 				break
+			}
+		}
+		if !stillPending {
+			for _, seq := range s.finishingSealSeqs {
+				if seq <= targetSeq {
+					stillPending = true
+					break
+				}
 			}
 		}
 		if !stillPending {
