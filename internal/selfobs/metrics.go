@@ -24,6 +24,8 @@ var (
 	queryDurationBucketLabels   = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "15"}
 	forwardDurationBuckets      = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20}
 	forwardDurationBucketLabels = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "20"}
+	scrapeDurationBuckets       = []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+	scrapeDurationBucketLabels  = []string{"0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10"}
 )
 
 var (
@@ -31,6 +33,7 @@ var (
 	_ HistoryObserver = (*Metrics)(nil)
 	_ QueryObserver   = (*Metrics)(nil)
 	_ ForwardObserver = (*Metrics)(nil)
+	_ ScrapeObserver  = (*Metrics)(nil)
 )
 
 // MetricsOptions configures live gauge callbacks for Metrics.
@@ -43,6 +46,8 @@ type MetricsOptions struct {
 	HistoryQueriesInflight   func() int
 	TLSCertExpiryUnixSeconds func() int64
 	ForwardInflight          func() int
+	ScrapeTargetsActive      func() int
+	ScrapeInflight           func() int
 }
 
 type requestKey struct {
@@ -58,6 +63,11 @@ type queryKey struct {
 type forwardRequestKey struct {
 	protocol string
 	outcome  string
+}
+
+type scrapeKey struct {
+	mode    string
+	outcome string
 }
 
 type durationHistogram struct {
@@ -117,6 +127,8 @@ type Metrics struct {
 	historyQueriesInflightFn   func() int
 	tlsCertExpiryUnixSecondsFn func() int64
 	forwardInflightFn          func() int
+	scrapeTargetsActiveFn      func() int
+	scrapeInflightFn           func() int
 
 	mu                    sync.Mutex
 	ingestRequests        map[requestKey]uint64
@@ -135,10 +147,12 @@ type Metrics struct {
 	forwardDuration       durationHistogram
 	forwardSeries         map[string]uint64
 	forwardBytes          map[string]uint64
+	scrapeRequests        map[scrapeKey]uint64
+	scrapeDuration        durationHistogram
 }
 
 // NewMetrics constructs a Metrics collector implementing Observer,
-// HistoryObserver, and QueryObserver.
+// HistoryObserver, QueryObserver, and ScrapeObserver.
 func NewMetrics(opts MetricsOptions) *Metrics {
 	return &Metrics{
 		activeSeriesFn:             opts.ActiveSeries,
@@ -149,6 +163,8 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		historyQueriesInflightFn:   opts.HistoryQueriesInflight,
 		tlsCertExpiryUnixSecondsFn: opts.TLSCertExpiryUnixSeconds,
 		forwardInflightFn:          opts.ForwardInflight,
+		scrapeTargetsActiveFn:      opts.ScrapeTargetsActive,
+		scrapeInflightFn:           opts.ScrapeInflight,
 		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
@@ -202,6 +218,8 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 			"prw1": 0,
 			"prw2": 0,
 		},
+		scrapeRequests: make(map[scrapeKey]uint64),
+		scrapeDuration: newDurationHistogram(scrapeDurationBuckets, scrapeDurationBucketLabels),
 	}
 }
 
@@ -354,6 +372,20 @@ func (m *Metrics) ObserveForwardBytes(protocol string, compressedBytes int) {
 	m.mu.Unlock()
 }
 
+// ObserveScrape records one completed active scrape attempt by mode, outcome,
+// and latency using fixed low-cardinality labels.
+func (m *Metrics) ObserveScrape(mode, outcome string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	md := normaliseScrapeMode(mode)
+	out := normaliseScrapeOutcome(outcome)
+	m.mu.Lock()
+	m.scrapeRequests[scrapeKey{mode: md, outcome: out}]++
+	m.scrapeDuration.observe(dur.Seconds())
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -378,6 +410,11 @@ type querySample struct {
 
 type forwardRequestSample struct {
 	key   forwardRequestKey
+	count uint64
+}
+
+type scrapeSample struct {
+	key   scrapeKey
 	count uint64
 }
 
@@ -439,11 +476,20 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.forwardInflightFn != nil {
 		forwardInflight = m.forwardInflightFn()
 	}
+	var scrapeTargetsActive int
+	if m != nil && m.scrapeTargetsActiveFn != nil {
+		scrapeTargetsActive = m.scrapeTargetsActiveFn()
+	}
+	var scrapeInflight int
+	if m != nil && m.scrapeInflightFn != nil {
+		scrapeInflight = m.scrapeInflightFn()
+	}
 
 	ingestH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	predictH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	queryH := newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels)
 	forwardH := newDurationHistogram(forwardDurationBuckets, forwardDurationBucketLabels)
+	scrapeH := newDurationHistogram(scrapeDurationBuckets, scrapeDurationBucketLabels)
 
 	var (
 		reqs       []requestSample
@@ -458,6 +504,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		fwdReqs    []forwardRequestSample
 		fwdSeries  []labelSample
 		fwdBytes   []labelSample
+		scrapes    []scrapeSample
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -482,10 +529,15 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		}
 		fwdSeries = snapshotCounterMap(m.forwardSeries)
 		fwdBytes = snapshotCounterMap(m.forwardBytes)
+		scrapes = make([]scrapeSample, 0, len(m.scrapeRequests))
+		for k, v := range m.scrapeRequests {
+			scrapes = append(scrapes, scrapeSample{key: k, count: v})
+		}
 		ingestH = m.ingestDuration.snapshot()
 		predictH = m.predictDuration.snapshot()
 		queryH = m.historyQueryDuration.snapshot()
 		forwardH = m.forwardDuration.snapshot()
+		scrapeH = m.scrapeDuration.snapshot()
 		m.mu.Unlock()
 	}
 
@@ -503,6 +555,12 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	})
 	slices.SortFunc(fwdReqs, func(a, b forwardRequestSample) int {
 		if c := cmp.Compare(a.key.protocol, b.key.protocol); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.outcome, b.key.outcome)
+	})
+	slices.SortFunc(scrapes, func(a, b scrapeSample) int {
+		if c := cmp.Compare(a.key.mode, b.key.mode); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.key.outcome, b.key.outcome)
@@ -643,6 +701,22 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_inflight Current number of in-flight downstream remote-write requests.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_inflight gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_forward_inflight %d\n", forwardInflight)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_requests_total Total number of active scrape attempts by mode and outcome.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_scrape_requests_total counter\n")
+	for _, s := range scrapes {
+		_, _ = fmt.Fprintf(w, "cardiscope_scrape_requests_total{mode=%q,outcome=%q} %d\n", s.key.mode, s.key.outcome, s.count)
+	}
+
+	writeHistogram(w, "cardiscope_scrape_duration_seconds", "Active scrape execution duration in seconds.", scrapeH)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_targets_active Current number of active interval scrape targets across all sessions.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_scrape_targets_active gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_scrape_targets_active %d\n", scrapeTargetsActive)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_inflight Current number of admitted in-flight active scrapes.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_scrape_inflight gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_scrape_inflight %d\n", scrapeInflight)
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {
@@ -731,6 +805,15 @@ func normaliseTLSReloadResult(r string) string {
 	}
 }
 
+func normaliseScrapeMode(mode string) string {
+	switch mode {
+	case "once", "interval":
+		return mode
+	default:
+		return "unknown"
+	}
+}
+
 func normaliseForwardProtocol(p string) string {
 	switch p {
 	case "prw2", "prw1":
@@ -743,6 +826,15 @@ func normaliseForwardProtocol(p string) string {
 func normaliseForwardOutcome(out string) string {
 	switch out {
 	case "ok", "all_dropped", "rate_limited", "downstream_5xx", "downstream_4xx", "timeout", "canceled", "downstream_error", "saturated": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+		return out
+	default:
+		return "unknown"
+	}
+}
+
+func normaliseScrapeOutcome(out string) string {
+	switch out {
+	case "ok", "blocked", "redirect_blocked", "timeout", "body_too_large", "unsupported_media_type", "parse_failed", "fetch_failed", "rate_limited", "canceled": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
 		return out
 	default:
 		return "unknown"

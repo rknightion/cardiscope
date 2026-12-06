@@ -13,6 +13,8 @@
     sessionIncarnation: "",
     scope: "loopback",
     authEnabled: false,
+    scrapeEnabled: false,
+    scrapeTargets: [],
     sessions: [],
     activeTab: "overview",
     outputSubTab: "alloy",
@@ -946,6 +948,7 @@
   }
 
   function closeAllModals() {
+    closeScrapeModal();
     closeExpositionModal();
     closeSessionTokensModal();
     closePurgeModal();
@@ -1167,6 +1170,8 @@
     state.labels.page = 1;
     state.labels.total = 0;
     state.labels.items = [];
+    state.scrapeTargets = [];
+    renderScrapeTargetsTable();
     needsPostEditRefresh = false;
     var selectAll = byId("metrics-select-all");
     if (selectAll) {
@@ -4520,6 +4525,259 @@
     }
   }
 
+  /* Active /metrics URL scraper modal */
+  function setScrapeFeedback(elementId, msg, isError) {
+    var box = byId(elementId);
+    if (!box) {
+      return;
+    }
+    if (!msg) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.className = isError ? "banner banner-fail" : "banner banner-info";
+    box.textContent = msg;
+    box.hidden = false;
+  }
+
+  function isScrapeModalOpen() {
+    var bd = byId("scrape-modal-backdrop");
+    return Boolean(bd && !bd.hidden);
+  }
+
+  function openScrapeModal() {
+    if (!state.scrapeEnabled) {
+      return;
+    }
+    setScrapeFeedback("scrape-once-feedback", "", false);
+    setScrapeFeedback("scrape-target-feedback", "", false);
+    var bd = byId("scrape-modal-backdrop");
+    if (bd) {
+      bd.hidden = false;
+    }
+    var inp = byId("scrape-once-url");
+    if (inp && typeof inp.focus === "function") {
+      inp.focus();
+    }
+    loadScrapeTargets();
+  }
+
+  function closeScrapeModal() {
+    var bd = byId("scrape-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+  }
+
+  function buildScrapeStatusCell(target) {
+    var td = el("td");
+    var st = String(target.last_status || "pending");
+    var badge = el("span", "status-badge");
+    var sym = el("span");
+    sym.setAttribute("aria-hidden", "true");
+    if (st === "ok") {
+      badge.className = "status-badge status-ok";
+      sym.textContent = "\u25A0";
+      badge.append(sym, " OK");
+    } else if (st === "error") {
+      badge.className = "status-badge status-fail";
+      sym.textContent = "\u25CF";
+      badge.append(sym, " FAIL");
+    } else {
+      badge.className = "status-badge status-warn";
+      sym.textContent = "\u25C6";
+      badge.append(sym, " PENDING");
+    }
+    td.append(badge);
+    if (st === "error" && target.last_error_code) {
+      td.append(el("span", "scrape-err-code", target.last_error_code));
+    }
+    return td;
+  }
+
+  function renderScrapeTargetsTable() {
+    var tbody = byId("scrape-targets-tbody");
+    if (!tbody) {
+      return;
+    }
+    var targets = Array.isArray(state.scrapeTargets) ? state.scrapeTargets : [];
+    if (targets.length === 0) {
+      var emptyTr = el("tr");
+      var emptyTd = el("td", "meta", "No active interval scrape targets for this session.");
+      emptyTd.setAttribute("colspan", "5");
+      emptyTr.append(emptyTd);
+      tbody.replaceChildren(emptyTr);
+      return;
+    }
+    var rows = targets.map(function (t) {
+      var tr = el("tr");
+      tr.append(el("td", "mono scrape-url-cell", t.url || ""));
+      tr.append(el("td", "col-num mono", String(t.interval_seconds || 15) + "s"));
+      tr.append(buildScrapeStatusCell(t));
+      tr.append(el("td", "col-num mono", formatInt(t.last_series_ingested || 0)));
+
+      var actTd = el("td", "col-num");
+      var stopBtn = el("button", "btn btn-sm btn-danger", "Stop");
+      stopBtn.type = "button";
+      stopBtn.addEventListener("click", function () {
+        deleteScrapeTarget(t.id, stopBtn);
+      });
+      actTd.append(stopBtn);
+      tr.append(actTd);
+      return tr;
+    });
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  async function loadScrapeTargets() {
+    if (!state.scrapeEnabled || !state.sessionId) {
+      state.scrapeTargets = [];
+      renderScrapeTargetsTable();
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    try {
+      var resp = await apiFetch(sessionBase() + "/scrape/targets");
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      state.scrapeTargets = Array.isArray(resp.targets) ? resp.targets : [];
+      renderScrapeTargetsTable();
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setScrapeFeedback("scrape-target-feedback", "Failed to load targets: " + err.message, true);
+      }
+    }
+  }
+
+  async function submitScrapeOnce(ev) {
+    ev.preventDefault();
+    if (!state.scrapeEnabled || !state.sessionId) {
+      setScrapeFeedback("scrape-once-feedback", "Active scraping is unavailable for this session.", true);
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    var urlInput = byId("scrape-once-url");
+    var rawUrl = urlInput ? String(urlInput.value || "").trim() : "";
+    if (!rawUrl) {
+      setScrapeFeedback("scrape-once-feedback", "Enter a target /metrics URL first.", true);
+      return;
+    }
+    var submitBtn = byId("btn-submit-scrape-once");
+    if (submitBtn) {
+      submitBtn.disabled = true;
+    }
+    try {
+      var resp = await apiFetch(sessionBase() + "/scrape", {
+        method: "POST",
+        json: { url: rawUrl }
+      });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      var msg =
+        "Scraped " +
+        formatInt(resp.series_ingested) +
+        " series across " +
+        formatInt(resp.metrics_updated) +
+        " metric(s) in " +
+        formatInt(resp.duration_ms) +
+        " ms.";
+      setScrapeFeedback("scrape-once-feedback", msg, false);
+      showToast("Scraped " + formatInt(resp.series_ingested) + " series");
+      await refreshAll();
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setScrapeFeedback("scrape-once-feedback", "Scrape failed: " + err.message, true);
+      }
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+      }
+    }
+  }
+
+  async function submitAddScrapeTarget(ev) {
+    ev.preventDefault();
+    if (!state.scrapeEnabled || !state.sessionId) {
+      setScrapeFeedback("scrape-target-feedback", "Active scraping is unavailable for this session.", true);
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    var urlInput = byId("scrape-target-url");
+    var intInput = byId("scrape-target-interval");
+    var rawUrl = urlInput ? String(urlInput.value || "").trim() : "";
+    if (!rawUrl) {
+      setScrapeFeedback("scrape-target-feedback", "Enter a target /metrics URL first.", true);
+      return;
+    }
+    var intervalSec = intInput ? parseInt(intInput.value, 10) : 15;
+    if (Number.isNaN(intervalSec)) {
+      intervalSec = 15;
+    }
+    var addBtn = byId("btn-add-scrape-target");
+    if (addBtn) {
+      addBtn.disabled = true;
+    }
+    try {
+      await apiFetch(sessionBase() + "/scrape/targets", {
+        method: "POST",
+        json: { url: rawUrl, interval_seconds: intervalSec }
+      });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      if (urlInput) {
+        urlInput.value = "";
+      }
+      setScrapeFeedback("scrape-target-feedback", "Interval scrape target started.", false);
+      showToast("Scrape target added");
+      await loadScrapeTargets();
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setScrapeFeedback("scrape-target-feedback", "Could not add target: " + err.message, true);
+      }
+    } finally {
+      if (addBtn) {
+        addBtn.disabled = false;
+      }
+    }
+  }
+
+  async function deleteScrapeTarget(targetId, btn) {
+    if (!state.scrapeEnabled || !state.sessionId || !targetId) {
+      return;
+    }
+    var reqEpoch = state.sessionEpoch;
+    var reqSession = state.sessionId;
+    if (btn) {
+      btn.disabled = true;
+    }
+    try {
+      await apiFetch(sessionBase() + "/scrape/targets/" + encodeURIComponent(targetId), {
+        method: "DELETE"
+      });
+      if (!isCurrentSession(reqEpoch, reqSession)) {
+        return;
+      }
+      setScrapeFeedback("scrape-target-feedback", "Interval scrape target stopped.", false);
+      showToast("Scrape target stopped");
+      await loadScrapeTargets();
+    } catch (err) {
+      if (isCurrentSession(reqEpoch, reqSession)) {
+        setScrapeFeedback("scrape-target-feedback", "Could not stop target: " + err.message, true);
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  }
+
   async function submitExpositionPayload(ev) {
     ev.preventDefault();
     if (!state.sessionId) {
@@ -4723,6 +4981,9 @@
       await refreshActiveTab();
       if (!isCurrentSession(reqEpoch, reqSession)) {
         return;
+      }
+      if (state.scrapeEnabled && isScrapeModalOpen()) {
+        await loadScrapeTargets();
       }
       state.lastRefreshAt = new Date();
       setErrorBanner("");
@@ -5141,6 +5402,17 @@
       }
     });
 
+    /* Scrape URL modal */
+    byId("btn-open-scrape-modal").addEventListener("click", openScrapeModal);
+    byId("btn-close-scrape-modal").addEventListener("click", closeScrapeModal);
+    byId("scrape-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("scrape-modal-backdrop")) {
+        closeScrapeModal();
+      }
+    });
+    byId("scrape-once-form").addEventListener("submit", submitScrapeOnce);
+    byId("scrape-target-form").addEventListener("submit", submitAddScrapeTarget);
+
     /* Paste Metrics modal */
     byId("btn-open-exposition-modal").addEventListener("click", openExpositionModal);
     byId("btn-close-exposition-modal").addEventListener("click", closeExpositionModal);
@@ -5369,6 +5641,7 @@
       if (ev.key === "Tab") {
         var openModal = null;
         [
+          "scrape-modal-backdrop",
           "exposition-modal-backdrop",
           "purge-modal-backdrop",
           "delete-session-modal-backdrop",
@@ -5451,9 +5724,11 @@
       state.authEnabled = Boolean(me.auth_enabled);
       state.scope = me.scope || "loopback";
       state.sessionId = me.session_id || (state.authEnabled ? "" : "default");
+      state.scrapeEnabled = Boolean(me.scrape_enabled);
 
       byId("btn-logout").hidden = !state.authEnabled;
       byId("tab-sessions").hidden = !canManageSessions();
+      byId("btn-open-scrape-modal").hidden = !state.scrapeEnabled;
       if (state.scope === "admin") {
         await loadSessions();
       }

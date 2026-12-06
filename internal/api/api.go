@@ -27,6 +27,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/scrape"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
 )
@@ -71,9 +72,10 @@ type LoginRequest struct {
 
 // AuthMeResponse reports the caller's active authentication scope and session.
 type AuthMeResponse struct {
-	AuthEnabled bool   `json:"auth_enabled"`
-	Scope       string `json:"scope"`
-	SessionID   string `json:"session_id,omitempty"`
+	AuthEnabled   bool   `json:"auth_enabled"`
+	Scope         string `json:"scope"`
+	SessionID     string `json:"session_id,omitempty"`
+	ScrapeEnabled bool   `json:"scrape_enabled"`
 }
 
 // SessionSummary describes a single in-memory session.
@@ -306,6 +308,7 @@ type Options struct {
 	Store         *session.Store
 	History       *history.Manager
 	Query         *query.Engine
+	Scraper       *scrape.Manager
 	Limiter       *ingest.Limiter
 	Pipeline      *pipeline.Pipeline
 	Readiness     *selfobs.Readiness
@@ -321,6 +324,7 @@ type Handler struct {
 	store         *session.Store
 	history       *history.Manager
 	query         *query.Engine
+	scraper       *scrape.Manager
 	limiter       *ingest.Limiter
 	pipeline      *pipeline.Pipeline
 	readiness     *selfobs.Readiness
@@ -393,6 +397,7 @@ func NewHandler(opts Options) *Handler {
 		store:         opts.Store,
 		history:       opts.History,
 		query:         queryEng,
+		scraper:       opts.Scraper,
 		limiter:       limiter,
 		pipeline:      pipe,
 		readiness:     readiness,
@@ -411,6 +416,9 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/sessions", h.routeSessions)
 	h.mux.HandleFunc("/api/v1/sessions/{id}", h.routeSessionByID)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/ingest/exposition", h.routeIngestExposition)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape", h.routeScrapeOnce)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape/targets", h.routeScrapeTargets)
+	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape/targets/{target_id}", h.routeScrapeTargetByID)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/purge", h.routePurge)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/summary", h.routeSummary)
 	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics", h.routeMetrics)
@@ -457,9 +465,10 @@ func (h *Handler) routeAuthMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.store == nil || !h.store.AuthEnabled() {
 		writeJSON(w, http.StatusOK, AuthMeResponse{
-			AuthEnabled: false,
-			Scope:       string(session.ScopeLoopback),
-			SessionID:   config.DefaultSessionID,
+			AuthEnabled:   false,
+			Scope:         string(session.ScopeLoopback),
+			SessionID:     config.DefaultSessionID,
+			ScrapeEnabled: h.scrapeEnabledForScope(session.ScopeLoopback),
 		})
 		return
 	}
@@ -469,9 +478,10 @@ func (h *Handler) routeAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, AuthMeResponse{
-		AuthEnabled: true,
-		Scope:       string(p.Scope),
-		SessionID:   p.SessionID,
+		AuthEnabled:   true,
+		Scope:         string(p.Scope),
+		SessionID:     p.SessionID,
+		ScrapeEnabled: h.scrapeEnabledForScope(p.Scope),
 	})
 }
 
@@ -514,9 +524,10 @@ func (h *Handler) routeAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	http.SetCookie(w, cookie)
 	writeJSON(w, http.StatusOK, AuthMeResponse{
-		AuthEnabled: true,
-		Scope:       string(p.Scope),
-		SessionID:   p.SessionID,
+		AuthEnabled:   true,
+		Scope:         string(p.Scope),
+		SessionID:     p.SessionID,
+		ScrapeEnabled: h.scrapeEnabledForScope(p.Scope),
 	})
 }
 
@@ -1384,115 +1395,43 @@ func (h *Handler) parseExpositionRequest(
 	now time.Time,
 	poolBHeld *int64,
 ) (*pipeline.Batch, int, string, string) {
-	rawBody, poolAHeld, status, errCode, errMsg := h.readExpositionBody(r, sessionID)
-	if status != 0 {
-		return nil, status, errCode, errMsg
-	}
-	if poolAHeld > 0 {
-		defer h.limiter.PoolA.Release(sessionID, poolAHeld)
-	}
-	if len(rawBody) > 0 {
-		if acqErr := h.limiter.PoolB.Acquire(r.Context(), sessionID, int64(len(rawBody)), h.limiter.WaitTimeout); acqErr != nil {
-			return nil, http.StatusTooManyRequests, "rate_limited", "too many requests"
-		}
-		*poolBHeld = int64(len(rawBody))
-	}
-
-	decodeOpts := ingest.DecodeOptions{
-		RetainSamples: h.retainSamples,
-		MaxBatchBytes: h.maxBatchBytes,
-		ReserveExtra: func(delta int64) error {
-			if err := h.limiter.PoolB.TryAcquire(sessionID, delta); err != nil {
-				return err
-			}
-			*poolBHeld += delta
-			return nil
+	batch, heldB, err := ingest.ReadAndParseExposition(
+		r.Context(),
+		r.Body,
+		contentType,
+		h.limiter.PoolA,
+		h.limiter.PoolB,
+		h.limiter.WaitTimeout,
+		sessionID,
+		config.MaxRequestBytes,
+		now,
+		ingest.DecodeOptions{
+			RetainSamples: h.retainSamples,
+			MaxBatchBytes: h.maxBatchBytes,
 		},
-	}
-	batch, estBatchBytes, parseErr := ingest.ParseExpositionWithOptions(rawBody, contentType, now, decodeOpts)
-	if parseErr != nil {
+	)
+	if err != nil {
 		switch {
-		case errors.Is(parseErr, ingest.ErrUnsupportedMediaType):
+		case errors.Is(err, ingest.ErrUnsupportedMediaType):
 			return nil, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be text/plain or application/openmetrics-text"
-		case errors.Is(parseErr, ingest.ErrBatchTooLarge):
+		case errors.Is(err, ingest.ErrBodyTooLarge):
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit"
+		case errors.Is(err, ingest.ErrBatchTooLarge):
 			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "decoded batch exceeds size limit"
-		case errors.Is(parseErr, limit.ErrPoolExhausted), errors.Is(parseErr, limit.ErrPoolLimitExceeded):
+		case errors.Is(err, ingest.ErrBodyReadFailed):
+			return nil, http.StatusBadRequest, "invalid_request", "failed to read request body"
+		case errors.Is(err, limit.ErrPoolExhausted), errors.Is(err, limit.ErrPoolLimitExceeded):
 			return nil, http.StatusTooManyRequests, "rate_limited", "too many requests"
 		default:
-			return nil, http.StatusBadRequest, "invalid_request", parseErr.Error()
+			var expErr *ingest.ExpositionParseError
+			if errors.As(err, &expErr) {
+				return nil, http.StatusBadRequest, "invalid_request", expErr.Error()
+			}
+			return nil, http.StatusTooManyRequests, "rate_limited", "too many requests"
 		}
 	}
-
-	// rawBody is no longer referenced once parsing completes; shrink Pool B
-	// down to the estimated Go-heap footprint retained on Batch during Stage 3-5.
-	targetHeld := max(estBatchBytes, 0)
-	if targetHeld < *poolBHeld {
-		h.limiter.PoolB.ReleasePartial(sessionID, *poolBHeld-targetHeld)
-		*poolBHeld = targetHeld
-	}
+	*poolBHeld = heldB
 	return batch, 0, "", ""
-}
-
-func (h *Handler) readExpositionBody(r *http.Request, sessionID string) ([]byte, int64, int, string, string) {
-	if r.Body == nil {
-		return nil, 0, 0, "", ""
-	}
-
-	var (
-		raw       []byte
-		poolAHeld int64
-	)
-	if r.ContentLength > 0 && r.ContentLength <= config.MaxRequestBytes {
-		raw = make([]byte, 0, min(int(r.ContentLength), config.IngestReadChunkBytes))
-	}
-	releaseOnErr := func() {
-		if poolAHeld > 0 {
-			h.limiter.PoolA.Release(sessionID, poolAHeld)
-			poolAHeld = 0
-		}
-	}
-
-	chunk := make([]byte, config.IngestReadChunkBytes)
-	for {
-		remaining := config.MaxRequestBytes - len(raw)
-		if remaining == 0 {
-			var probe [1]byte
-			n, err := r.Body.Read(probe[:])
-			if n > 0 {
-				releaseOnErr()
-				return nil, 0, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds size limit"
-			}
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, io.EOF) {
-				return raw, poolAHeld, 0, "", ""
-			}
-			releaseOnErr()
-			return nil, 0, http.StatusBadRequest, "invalid_request", "failed to read request body"
-		}
-
-		readBuf := chunk
-		if remaining < len(readBuf) {
-			readBuf = chunk[:remaining]
-		}
-		n, err := r.Body.Read(readBuf)
-		if n > 0 {
-			if acqErr := h.limiter.PoolA.Acquire(r.Context(), sessionID, int64(n), h.limiter.WaitTimeout); acqErr != nil {
-				releaseOnErr()
-				return nil, 0, http.StatusTooManyRequests, "rate_limited", "too many requests"
-			}
-			poolAHeld += int64(n)
-			raw = append(raw, readBuf[:n]...)
-		}
-		if errors.Is(err, io.EOF) {
-			return raw, poolAHeld, 0, "", ""
-		}
-		if err != nil {
-			releaseOnErr()
-			return nil, 0, http.StatusBadRequest, "invalid_request", "failed to read request body"
-		}
-	}
 }
 
 func countDistinctBatchMetrics(batch *pipeline.Batch) int {
@@ -1648,24 +1587,36 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, SummaryEmitResponse{Markdown: md})
 }
 
-func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+func (h *Handler) scrapeEnabledForScope(scope session.AuthScope) bool {
+	return h.scraper != nil && (scope == session.ScopeAdmin || scope == session.ScopeLoopback)
+}
+
+func (h *Handler) requireAdminPrincipal(w http.ResponseWriter, r *http.Request) (session.Principal, bool) {
 	if h.store == nil {
 		writeError(w, http.StatusNotFound, "not_found", "session store unavailable")
-		return false
+		return session.Principal{}, false
 	}
 	if !h.store.AuthEnabled() {
-		return true
+		return session.Principal{
+			Scope:     session.ScopeLoopback,
+			SessionID: config.DefaultSessionID,
+		}, true
 	}
 	p, ok := h.store.AuthenticateRequest(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-		return false
+		return session.Principal{}, false
 	}
 	if p.Scope != session.ScopeAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "admin privileges required")
-		return false
+		return session.Principal{}, false
 	}
-	return true
+	return p, true
+}
+
+func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	_, ok := h.requireAdminPrincipal(w, r)
+	return ok
 }
 
 func (h *Handler) decideSessionForPrincipal(id string, p session.Principal, allowIngest bool) (sess *session.Session, status int, code, msg string) {

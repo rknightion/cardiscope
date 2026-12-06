@@ -25,6 +25,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/query"
+	"github.com/rknightion/cardiscope/internal/scrape"
 	"github.com/rknightion/cardiscope/internal/selfobs"
 	"github.com/rknightion/cardiscope/internal/session"
 	"github.com/rknightion/cardiscope/internal/version"
@@ -86,6 +87,19 @@ func runServerWithOptions(
 		Level: cfg.SlogLevel(),
 	}))
 
+	// Validate active scrape allowlist and IP policy BEFORE opening scratch
+	// history files or listening sockets so invalid rules fail closed early.
+	var scrapePolicy *scrape.Policy
+	if cfg.ScrapeEnabled {
+		scrapePolicy, err = scrape.ParsePolicy(cfg.ScrapeAllowHosts, cfg.ScrapeAllowPrivate)
+		if err != nil {
+			cfg.ZeroForwardSecrets()
+			return err
+		}
+	} else if len(cfg.ScrapeAllowHosts) > 0 || cfg.ScrapeAllowPrivate {
+		logger.Warn("active scraping is disabled; ignoring configured scrape allowlist or private-IP flags")
+	}
+
 	readiness := selfobs.NewReadiness()
 	var (
 		store        *session.Store
@@ -93,6 +107,7 @@ func runServerWithOptions(
 		queryEngine  *query.Engine
 		certReloader *tlsReloader
 		fwd          *forward.RemoteWriteForwarder
+		scrapeMgr    *scrape.Manager
 	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
@@ -142,6 +157,18 @@ func runServerWithOptions(
 				return 0
 			}
 			return fwd.Inflight()
+		},
+		ScrapeTargetsActive: func() int {
+			if scrapeMgr == nil {
+				return 0
+			}
+			return scrapeMgr.ActiveTargets()
+		},
+		ScrapeInflight: func() int {
+			if scrapeMgr == nil {
+				return 0
+			}
+			return scrapeMgr.Inflight()
 		},
 	})
 
@@ -214,12 +241,40 @@ func runServerWithOptions(
 		return fmt.Errorf("listen on %s: %w", cfg.Listen, err)
 	}
 
+	previewPipeline := &pipeline.Pipeline{
+		Mode:      pipeline.ModePredictOnly,
+		Evaluator: pipeline.NopEvaluator{},
+		Forwarder: pipeline.NopForwarder{},
+	}
+	limiter := ingest.NewLimiter()
+	retainSamples := histMgr.Enabled()
+
+	var lifecycleHook session.LifecycleHook
+	if cfg.ScrapeEnabled {
+		// Active scraping always runs on previewPipeline (ModePredictOnly / NopForwarder)
+		// so scraped exposition batches never forward downstream even on sessions with
+		// enforce_forwarding enabled (docs/design.md Sections 12 & 13).
+		scrapeMgr = scrape.NewManager(scrape.ManagerOptions{
+			Policy:         scrapePolicy,
+			Limiter:        limiter,
+			Pipeline:       previewPipeline,
+			Readiness:      readiness,
+			Observer:       metrics,
+			ScrapeObserver: metrics,
+			UserAgent:      "cardiscope/" + version.Version,
+			Logger:         logger,
+			RetainSamples:  retainSamples,
+		})
+		lifecycleHook = scrapeMgr
+	}
+
 	boundAddr := ln.Addr().String()
 	store = session.NewStore(session.StoreOptions{
-		Config:   cfg,
-		History:  histMgr,
-		Observer: metrics,
-		Logger:   logger,
+		Config:        cfg,
+		History:       histMgr,
+		LifecycleHook: lifecycleHook,
+		Observer:      metrics,
+		Logger:        logger,
 	})
 	store.Start(ctx)
 	defer store.Close()
@@ -227,7 +282,13 @@ func runServerWithOptions(
 	queryEngine = query.NewEngine(metrics)
 	defer func() { _ = queryEngine.Close() }()
 
-	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, fwd, logger)
+	// Registered last so LIFO shutdown runs scrapeMgr.Close() immediately after
+	// srv.Shutdown, before queryEngine.Close(), store.Close(), histMgr.Close(), and fwd.Close().
+	if scrapeMgr != nil {
+		defer scrapeMgr.Close()
+	}
+
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, fwd, previewPipeline, limiter, scrapeMgr, logger)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
@@ -262,6 +323,7 @@ func runServerWithOptions(
 		"auth_enabled", cfg.AuthEnabled(),
 		"history_enabled", histMgr.Enabled(),
 		"forward_enabled", cfg.ForwardEnabled(),
+		"scrape_enabled", cfg.ScrapeEnabled,
 	}
 	if cfg.ForwardEnabled() {
 		logAttrs = append(logAttrs,
@@ -323,6 +385,9 @@ func buildRouter(
 	histMgr *history.Manager,
 	queryEngine *query.Engine,
 	fwd *forward.RemoteWriteForwarder,
+	previewPipeline *pipeline.Pipeline,
+	limiter *ingest.Limiter,
+	scrapeMgr *scrape.Manager,
 	logger *slog.Logger,
 ) http.Handler {
 	mux := http.NewServeMux()
@@ -330,10 +395,12 @@ func buildRouter(
 	mux.HandleFunc("GET /readyz", selfobs.HandleReadyz(readiness))
 	mux.Handle("GET /metrics", store.MetricsGuard(metrics.HandleMetrics()))
 
-	previewPipeline := &pipeline.Pipeline{
-		Mode:      pipeline.ModePredictOnly,
-		Evaluator: pipeline.NopEvaluator{},
-		Forwarder: pipeline.NopForwarder{},
+	if previewPipeline == nil {
+		previewPipeline = &pipeline.Pipeline{
+			Mode:      pipeline.ModePredictOnly,
+			Evaluator: pipeline.NopEvaluator{},
+			Forwarder: pipeline.NopForwarder{},
+		}
 	}
 	ingestPipeline := previewPipeline
 	if fwd != nil {
@@ -342,8 +409,9 @@ func buildRouter(
 			Forwarder: fwd,
 		}
 	}
-
-	limiter := ingest.NewLimiter()
+	if limiter == nil {
+		limiter = ingest.NewLimiter()
+	}
 	var obs selfobs.Observer = metrics
 	if metrics == nil {
 		obs = selfobs.NopObserver{}
@@ -374,6 +442,7 @@ func buildRouter(
 		Store:         store,
 		History:       histMgr,
 		Query:         queryEngine,
+		Scraper:       scrapeMgr,
 		Limiter:       limiter,
 		Pipeline:      previewPipeline,
 		Readiness:     readiness,

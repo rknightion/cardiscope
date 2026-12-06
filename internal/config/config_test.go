@@ -860,3 +860,125 @@ func TestParseForwardFlagsEnvAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestScrapeConfigFlagsEnvAndValidation(t *testing.T) {
+	// 1. Defaults: scraping disabled, allowlist empty, allow-private false.
+	def, err := Parse(nil, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(defaults) error = %v", err)
+	}
+	if def.ScrapeEnabled || def.ScrapeAllowPrivate || len(def.ScrapeAllowHosts) != 0 {
+		t.Fatalf("scrape defaults = enabled:%v private:%v hosts:%v, want false/false/empty",
+			def.ScrapeEnabled, def.ScrapeAllowPrivate, def.ScrapeAllowHosts)
+	}
+
+	// 2. Single-flag kill switch: stale allowlist/private env vars are ignored when disabled.
+	killSwitch, err := Parse([]string{"-scrape-enabled=false"}, envMap(map[string]string{
+		"CARDISCOPE_SCRAPE_ENABLED":        "true",
+		"CARDISCOPE_SCRAPE_ALLOW_HOSTS":    "exporter.example.com:9100",
+		"CARDISCOPE_SCRAPE_ALLOW_PRIVATE":  "true",
+		"CARDISCOPE_LISTEN":                "0.0.0.0:8080",
+		"CARDISCOPE_ALLOW_UNAUTHENTICATED": "true",
+	}))
+	if err != nil {
+		t.Fatalf("Parse(kill switch) error = %v", err)
+	}
+	if killSwitch.ScrapeEnabled {
+		t.Fatal("ScrapeEnabled = true, want false when CLI disables it")
+	}
+
+	// 3. Env vars apply when flags omitted, and CLI flags win over env vars.
+	env := envMap(map[string]string{
+		"CARDISCOPE_SCRAPE_ENABLED":       "true",
+		"CARDISCOPE_SCRAPE_ALLOW_HOSTS":   "a.example.com:9100, b.example.com",
+		"CARDISCOPE_SCRAPE_ALLOW_PRIVATE": "true",
+	})
+	fromEnv, err := Parse(nil, env)
+	if err != nil {
+		t.Fatalf("Parse(scrape env) error = %v", err)
+	}
+	if !fromEnv.ScrapeEnabled || !fromEnv.ScrapeAllowPrivate || len(fromEnv.ScrapeAllowHosts) != 2 ||
+		fromEnv.ScrapeAllowHosts[0] != "a.example.com:9100" || fromEnv.ScrapeAllowHosts[1] != "b.example.com" {
+		t.Fatalf("scrape env parsed = %+v", fromEnv)
+	}
+
+	fromCLI, err := Parse([]string{
+		"-scrape-allow-hosts", "cli.example.com:9200",
+		"-scrape-allow-private=false",
+	}, env)
+	if err != nil {
+		t.Fatalf("Parse(scrape CLI over env) error = %v", err)
+	}
+	if !fromCLI.ScrapeEnabled || fromCLI.ScrapeAllowPrivate || len(fromCLI.ScrapeAllowHosts) != 1 || fromCLI.ScrapeAllowHosts[0] != "cli.example.com:9200" {
+		t.Fatalf("scrape CLI override = %+v", fromCLI)
+	}
+
+	// 4. Valid authenticated non-loopback + scraping enabled, and unauthenticated loopback with loopback -allowed-hosts.
+	validToken := strings.Repeat("k", 32)
+	if _, err := Parse([]string{
+		"-listen", "0.0.0.0:8080",
+		"-scrape-enabled",
+		"-scrape-allow-hosts", "exporter.example.com:9100",
+	}, envMap(map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken})); err != nil {
+		t.Fatalf("Parse(auth non-loopback + scrape) error = %v", err)
+	}
+	if _, err := Parse([]string{
+		"-listen", "127.0.0.1:8080",
+		"-allowed-hosts", "localhost:8080,127.0.0.1:8080,[::1]:8080,::1",
+		"-scrape-enabled",
+		"-scrape-allow-hosts", "exporter.example.com:9100",
+	}, envMap(nil)); err != nil {
+		t.Fatalf("Parse(loopback + loopback allowed-hosts + scrape) error = %v", err)
+	}
+
+	// 5. Validation failures.
+	tooManyHosts := make([]string, ScrapeMaxAllowHosts+1)
+	for i := range tooManyHosts {
+		tooManyHosts[i] = "exporter.example.com"
+	}
+	invalidCases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{
+			name: "enabled without allowlist",
+			args: []string{"-scrape-enabled"},
+		},
+		{
+			name: "enabled with whitespace/commas only allowlist",
+			args: []string{"-scrape-enabled", "-scrape-allow-hosts", " , , "},
+		},
+		{
+			name: "allowlist exceeds 256 cap",
+			args: []string{"-scrape-enabled", "-scrape-allow-hosts", strings.Join(tooManyHosts, ",")},
+		},
+		{
+			name: "non-loopback allow-unauthenticated conflict",
+			args: []string{"-listen", "0.0.0.0:8080", "-allow-unauthenticated", "-scrape-enabled", "-scrape-allow-hosts", "exporter.example.com"},
+		},
+		{
+			name: "unauthenticated loopback with wildcard allowed-hosts",
+			args: []string{"-listen", "127.0.0.1:8080", "-allowed-hosts", "*", "-scrape-enabled", "-scrape-allow-hosts", "exporter.example.com"},
+		},
+		{
+			name: "unauthenticated loopback with non-loopback allowed-hosts",
+			args: []string{"-listen", "127.0.0.1:8080", "-allowed-hosts", "cardiscope.example.com:8080", "-scrape-enabled", "-scrape-allow-hosts", "exporter.example.com"},
+		},
+		{
+			name: "invalid bool CARDISCOPE_SCRAPE_ENABLED",
+			env:  map[string]string{"CARDISCOPE_SCRAPE_ENABLED": "definitely"},
+		},
+		{
+			name: "invalid bool CARDISCOPE_SCRAPE_ALLOW_PRIVATE",
+			env:  map[string]string{"CARDISCOPE_SCRAPE_ALLOW_PRIVATE": "definitely"},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse(tc.args, envMap(tc.env)); err == nil {
+				t.Errorf("Parse(%v, %v) succeeded, want error", tc.args, tc.env)
+			}
+		})
+	}
+}
