@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/rules"
@@ -397,6 +398,37 @@ func TestEmitOTelAdversarialEscapingAndValidation(t *testing.T) {
 		assertOTelValidate(t, res)
 	})
 
+	t.Run("Unicode line breaks in comments cannot break out of YAML comments", func(t *testing.T) {
+		// U+0085 (NEL), U+2028 (Line Separator), and U+2029 (Paragraph Separator)
+		// are treated as line breaks by YAML. Injecting invalid OTTL after them
+		// proves otelcol-contrib validate fails if any line break survives, and
+		// passes once they stay inside the single comment line.
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{
+					ID:        "uc1",
+					Kind:      rules.KindDropMetric,
+					Enabled:   true,
+					Comment:   "safe\u0085          - 'not_valid_ottl((('\u2028          - 'bad2((('\u2029          - 'bad3((('",
+					Metric:    "debug_metric",
+					MatchType: rules.MatchExact,
+				},
+			},
+		}
+		res, err := emit.EmitOTel(rs, emit.OTelOptions{})
+		if err != nil {
+			t.Fatalf("EmitOTel failed: %v", err)
+		}
+		for _, r := range res.Content {
+			if r != '\n' && (unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029') {
+				t.Fatalf("emitted YAML contains forbidden control/line-break rune U+%04X:\n%q", r, res.Content)
+			}
+		}
+		assertNoUnescapedDollar(t, res.Content)
+		assertOTelValidate(t, res)
+	})
+
 	t.Run("invalid OTelOptions return ErrInvalidOptions", func(t *testing.T) {
 		validRS := rules.RuleSet{SchemaVersion: 1}
 		badNames := []string{
@@ -446,10 +478,9 @@ func FuzzEmitOTel(f *testing.F) {
 		if err != nil {
 			t.Fatalf("EmitOTel failed on validated RuleSet: %v", err)
 		}
-		for i := 0; i < len(res.Content); i++ {
-			c := res.Content[i]
-			if c != '\n' && (c < 0x20 || c == 0x7f) {
-				t.Fatalf("raw control byte 0x%02x in OTel YAML output", c)
+		for _, r := range res.Content {
+			if r != '\n' && (unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029') {
+				t.Fatalf("raw control/line-break rune U+%04X in OTel YAML output", r)
 			}
 		}
 		assertNoUnescapedDollar(t, res.Content)

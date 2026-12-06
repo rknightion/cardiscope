@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/rknightion/cardiscope/internal/emit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
@@ -378,6 +379,31 @@ func TestEmitTerraformIdentifiersAndValidation(t *testing.T) {
 		tf.assertFmtAndValidate(t, hcl, false)
 	})
 
+	t.Run("Unicode line breaks rejected in Segment and escaped in HCL strings", func(t *testing.T) {
+		tf := newOfflineTFValidator(t)
+		for _, badSeg := range []string{"seg\u0085x", "seg\u2028x", "seg\u2029x"} {
+			if _, err := emit.ValidateTerraformOptions(emit.TerraformOptions{Segment: badSeg}); !errors.Is(err, emit.ErrInvalidOptions) {
+				t.Errorf("ValidateTerraformOptions(%q): expected ErrInvalidOptions, got %v", badSeg, err)
+			}
+		}
+		hcl, err := emit.EmitTerraform([]emit.AggregationRule{
+			{
+				Metric:       "m\u0085a\u2028b\u2029c",
+				DropLabels:   []string{"l\u0085a\u2028b\u2029c"},
+				Aggregations: []string{"sum:counter"},
+			},
+		}, emit.TerraformOptions{})
+		if err != nil {
+			t.Fatalf("EmitTerraform failed: %v", err)
+		}
+		for _, r := range hcl {
+			if r != '\n' && (unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029') {
+				t.Fatalf("HCL output contains raw control/line-break rune U+%04X:\n%q", r, hcl)
+			}
+		}
+		tf.assertFmtAndValidate(t, hcl, false)
+	})
+
 	t.Run("invalid TerraformOptions and malformed AggregationRules return ErrInvalidOptions", func(t *testing.T) {
 		badOpts := []emit.TerraformOptions{
 			{Segment: "   "},
@@ -431,10 +457,9 @@ func FuzzEmitTerraform(f *testing.F) {
 		if err != nil {
 			return
 		}
-		for i := 0; i < len(hcl); i++ {
-			c := hcl[i]
-			if c != '\n' && (c < 0x20 || c == 0x7f) {
-				t.Fatalf("raw control byte 0x%02x in HCL output", c)
+		for _, r := range hcl {
+			if r != '\n' && (unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029') {
+				t.Fatalf("raw control/line-break rune U+%04X in HCL output", r)
 			}
 		}
 		for _, id := range extractTFIdentifiers(hcl) {

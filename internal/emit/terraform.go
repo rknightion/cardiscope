@@ -277,48 +277,44 @@ func hclString(s string) string {
 	b.Grow(len(s) + 2)
 	b.WriteByte('"')
 	for i := 0; i < len(s); {
-		c := s[i]
-		switch c {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch r {
 		case '\\':
 			b.WriteString(`\\`)
-			i++
 		case '"':
 			b.WriteString(`\"`)
-			i++
 		case '\n':
 			b.WriteString(`\n`)
-			i++
 		case '\r':
 			b.WriteString(`\r`)
-			i++
 		case '\t':
 			b.WriteString(`\t`)
-			i++
 		case '$':
 			if i+1 < len(s) && s[i+1] == '{' {
 				b.WriteString("$${")
 				i += 2
-			} else {
-				b.WriteByte('$')
-				i++
+				continue
 			}
+			b.WriteByte('$')
 		case '%':
 			if i+1 < len(s) && s[i+1] == '{' {
 				b.WriteString("%%{")
 				i += 2
-			} else {
-				b.WriteByte('%')
-				i++
+				continue
 			}
+			b.WriteByte('%')
 		default:
-			if c < 0x20 || c == 0x7f {
-				fmt.Fprintf(&b, `\u%04x`, c)
-				i++
+			if isForbiddenLineOrControlRune(r) {
+				if r <= 0xffff {
+					fmt.Fprintf(&b, `\u%04x`, r)
+				} else {
+					fmt.Fprintf(&b, `\U%08x`, r)
+				}
 			} else {
-				b.WriteByte(c)
-				i++
+				b.WriteString(s[i : i+size])
 			}
 		}
+		i += size
 	}
 	b.WriteByte('"')
 	return b.String()

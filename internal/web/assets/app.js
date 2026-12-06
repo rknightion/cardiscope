@@ -86,6 +86,11 @@
 
   var metricChartSeq = 0;
   var exploreQuerySeq = 0;
+  var alloyOutputSeq = 0;
+  var otelOutputSeq = 0;
+  var amOutputSeq = 0;
+  var tfOutputSeq = 0;
+  var summaryOutputSeq = 0;
 
   function byId(id) {
     return document.getElementById(id);
@@ -1072,6 +1077,11 @@
     metricChartSeq++;
     state.metricDetail.seriesSeq++;
     exploreQuerySeq++;
+    alloyOutputSeq++;
+    otelOutputSeq++;
+    amOutputSeq++;
+    tfOutputSeq++;
+    summaryOutputSeq++;
     destroyMetricChart();
     destroyExploreChart();
     stopExploreAutoRefresh();
@@ -3979,6 +3989,7 @@
   }
 
   async function loadAlloyOutput() {
+    var seq = ++alloyOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -3988,12 +3999,12 @@
     var out = byId("alloy-output");
     try {
       var resp = await apiFetch(buildAlloyURL(false));
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== alloyOutputSeq) {
         return;
       }
       out.textContent = resp.content || "";
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === alloyOutputSeq) {
         out.textContent = "// Error generating Alloy configuration: " + err.message;
       }
     }
@@ -4260,6 +4271,7 @@
   }
 
   async function loadOTelOutput() {
+    var seq = ++otelOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4269,12 +4281,12 @@
     var out = byId("otel-output");
     try {
       var resp = await apiFetch(buildOTelURL(false));
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== otelOutputSeq) {
         return;
       }
       renderOTelOutput(resp);
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession) && out) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === otelOutputSeq && out) {
         out.textContent = "# Error generating OpenTelemetry Collector YAML: " + err.message;
       }
     }
@@ -4308,6 +4320,7 @@
   }
 
   async function loadTerraformOutput() {
+    var seq = ++tfOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4317,12 +4330,12 @@
     var out = byId("tf-output");
     try {
       var resp = await apiFetch(buildTerraformURL(false));
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== tfOutputSeq) {
         return;
       }
       renderTerraformOutput(resp);
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession) && out) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === tfOutputSeq && out) {
         out.textContent = "# Error generating Terraform HCL: " + err.message;
       }
     }
@@ -4339,6 +4352,7 @@
   }
 
   async function loadAdaptiveMetricsOutput() {
+    var seq = ++amOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4348,18 +4362,19 @@
     var out = byId("am-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/adaptive-metrics");
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== amOutputSeq) {
         return;
       }
       renderAdaptiveMetricsOutput(resp);
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === amOutputSeq) {
         out.textContent = "// Error generating Adaptive Metrics JSON: " + err.message;
       }
     }
   }
 
   async function loadSummaryOutput() {
+    var seq = ++summaryOutputSeq;
     var reqEpoch = state.sessionEpoch;
     var reqSession = state.sessionId;
     if (!reqSession) {
@@ -4369,12 +4384,12 @@
     var out = byId("summary-output");
     try {
       var resp = await apiFetch(sessionBase() + "/emit/summary");
-      if (!isCurrentSession(reqEpoch, reqSession)) {
+      if (!isCurrentSession(reqEpoch, reqSession) || seq !== summaryOutputSeq) {
         return;
       }
       out.textContent = (resp && resp.markdown) || "";
     } catch (err) {
-      if (isCurrentSession(reqEpoch, reqSession)) {
+      if (isCurrentSession(reqEpoch, reqSession) && seq === summaryOutputSeq) {
         out.textContent = "# Error generating summary\n\n" + err.message;
       }
     }

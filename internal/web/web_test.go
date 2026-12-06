@@ -7044,3 +7044,313 @@ function flush() {
 		t.Errorf("session switch did not clear OTel/Terraform views and hide banners: %+v", c)
 	}
 }
+
+func TestAppJSDiscardsSupersededExportResponses(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for superseded export response test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains() { return false; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+}
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) {
+    const node = new FakeElement("div", id);
+    if (id === "tab-output") {
+      node.className = "tab-btn";
+      node.setAttribute("data-tab", "output");
+    } else if (id === "subtab-otel") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "otel");
+    } else if (id === "subtab-terraform") {
+      node.className = "subtab-btn";
+      node.setAttribute("data-output-tab", "terraform");
+    }
+    byIdMap.set(id, node);
+  }
+  return byIdMap.get(id);
+}
+
+const tabOutput = getOrCreate("tab-output");
+const subtabs = ["subtab-otel", "subtab-terraform"].map(getOrCreate);
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return [tabOutput];
+    if (sel === ".subtab-btn") return subtabs;
+    return [];
+  },
+  addEventListener: () => {}
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function emptyPrediction() {
+  return {
+    rules_revision: 1,
+    before_series: 1, dropped_series: 0, collapsed_series: 0, after_series: 1,
+    reduction_percent: 0, before_billable_series_equiv: 1, alloy_projected_dpm: null,
+    alloy_billable_series_equiv: 1, am_projected_series: 1, am_projected_dpm: null,
+    am_billable_series_equiv: 1, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+const deferred = Object.create(null);
+function defer(key) {
+  return new Promise((resolve) => { deferred[key] = resolve; });
+}
+
+async function fakeFetch(path) {
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+  }
+  if (path === "/api/v1/sessions/default/summary") {
+    return jsonResp(200, {
+      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 1, metric_count: 1 },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 1, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: emptyPrediction()
+    });
+  }
+  if (path === "/api/v1/sessions/default/rules") {
+    return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 1 });
+  }
+  if (path.includes("/emit/alloy")) {
+    return jsonResp(200, { content: "prometheus.relabel \"cardiscope_drop\" {}\n" });
+  }
+  if (path.includes("/emit/terraform")) {
+    if (path.includes("segment=old")) {
+      await defer("tf_old");
+      return jsonResp(200, { content: "segment = \"old\"\n", expressibility: { items: [] } });
+    }
+    if (path.includes("segment=err_old")) {
+      await defer("tf_err_old");
+      return jsonResp(400, { error: { code: "invalid_request", message: "stale error" } });
+    }
+    if (path.includes("segment=new")) {
+      return jsonResp(200, { content: "segment = \"new\"\n", expressibility: { items: [] } });
+    }
+    return jsonResp(200, { content: "# initial tf\n", expressibility: { items: [] } });
+  }
+  if (path.includes("/emit/otel")) {
+    if (path.includes("processor_name=old_proc")) {
+      await defer("otel_old");
+      return jsonResp(200, { content: "processors:\n  filter/old_proc: {}\n", processor_names: ["filter/old_proc"], expressibility: { items: [] } });
+    }
+    if (path.includes("processor_name=err_proc")) {
+      await defer("otel_err_old");
+      return jsonResp(400, { error: { code: "invalid_request", message: "stale otel error" } });
+    }
+    if (path.includes("processor_name=new_proc")) {
+      return jsonResp(200, { content: "processors:\n  filter/new_proc: {}\n", processor_names: ["filter/new_proc"], expressibility: { items: [] } });
+    }
+    return jsonResp(200, { content: "# initial otel\n", processor_names: ["filter/cardiscope"], expressibility: { items: [] } });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#output" },
+  addEventListener: () => {}
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj,
+  document,
+  URLSearchParams,
+  navigator: {},
+  Promise,
+  JSON,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Error
+}));
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+(async () => {
+  for (let i = 0; i < 12; i++) await flush();
+
+  // 1. Overlapping Terraform requests: "old" starts first, "new" finishes first, then "old" resolves last.
+  getOrCreate("subtab-terraform").dispatch("click");
+  for (let i = 0; i < 6; i++) await flush();
+
+  getOrCreate("tf-segment").value = "old";
+  getOrCreate("tf-options-form").dispatch("submit");
+  await flush();
+
+  getOrCreate("tf-segment").value = "new";
+  getOrCreate("tf-options-form").dispatch("submit");
+  for (let i = 0; i < 6; i++) await flush();
+
+  deferred.tf_old();
+  for (let i = 0; i < 6; i++) await flush();
+  const tfOutAfterStaleSuccess = getOrCreate("tf-output").textContent;
+
+  // Also test stale Terraform error does NOT overwrite newer success.
+  getOrCreate("tf-segment").value = "err_old";
+  getOrCreate("tf-options-form").dispatch("submit");
+  await flush();
+
+  getOrCreate("tf-segment").value = "new";
+  getOrCreate("tf-options-form").dispatch("submit");
+  for (let i = 0; i < 6; i++) await flush();
+
+  deferred.tf_err_old();
+  for (let i = 0; i < 6; i++) await flush();
+  const tfOutAfterStaleError = getOrCreate("tf-output").textContent;
+
+  // 2. Overlapping OTel requests: "old_proc" starts first, "new_proc" finishes first, then "old_proc" resolves last.
+  getOrCreate("subtab-otel").dispatch("click");
+  for (let i = 0; i < 6; i++) await flush();
+
+  getOrCreate("otel-processor-name").value = "old_proc";
+  getOrCreate("otel-options-form").dispatch("submit");
+  await flush();
+
+  getOrCreate("otel-processor-name").value = "new_proc";
+  getOrCreate("otel-options-form").dispatch("submit");
+  for (let i = 0; i < 6; i++) await flush();
+
+  deferred.otel_old();
+  for (let i = 0; i < 6; i++) await flush();
+  const otelOutAfterStaleSuccess = getOrCreate("otel-output").textContent;
+
+  // Also test stale OTel error does NOT overwrite newer success.
+  getOrCreate("otel-processor-name").value = "err_proc";
+  getOrCreate("otel-options-form").dispatch("submit");
+  await flush();
+
+  getOrCreate("otel-processor-name").value = "new_proc";
+  getOrCreate("otel-options-form").dispatch("submit");
+  for (let i = 0; i < 6; i++) await flush();
+
+  deferred.otel_err_old();
+  for (let i = 0; i < 6; i++) await flush();
+  const otelOutAfterStaleError = getOrCreate("otel-output").textContent;
+
+  process.stdout.write(JSON.stringify({
+    tfOutAfterStaleSuccess,
+    tfOutAfterStaleError,
+    otelOutAfterStaleSuccess,
+    otelOutAfterStaleError
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		TFOutAfterStaleSuccess   string `json:"tfOutAfterStaleSuccess"`
+		TFOutAfterStaleError     string `json:"tfOutAfterStaleError"`
+		OTelOutAfterStaleSuccess string `json:"otelOutAfterStaleSuccess"`
+		OTelOutAfterStaleError   string `json:"otelOutAfterStaleError"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+
+	if res.TFOutAfterStaleSuccess != "segment = \"new\"\n" {
+		t.Errorf("stale Terraform response overwrote newer output: got %q", res.TFOutAfterStaleSuccess)
+	}
+	if res.TFOutAfterStaleError != "segment = \"new\"\n" {
+		t.Errorf("stale Terraform error overwrote newer output: got %q", res.TFOutAfterStaleError)
+	}
+	if !strings.Contains(res.OTelOutAfterStaleSuccess, "filter/new_proc") {
+		t.Errorf("stale OTel response overwrote newer output: got %q", res.OTelOutAfterStaleSuccess)
+	}
+	if !strings.Contains(res.OTelOutAfterStaleError, "filter/new_proc") {
+		t.Errorf("stale OTel error overwrote newer output: got %q", res.OTelOutAfterStaleError)
+	}
+}

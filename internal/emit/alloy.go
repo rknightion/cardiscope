@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/rknightion/cardiscope/internal/config"
@@ -211,12 +212,16 @@ func formatStringArray(items []string) string {
 	return b.String()
 }
 
+func isForbiddenLineOrControlRune(r rune) bool {
+	return unicode.IsControl(r) || r == '\u0085' || r == '\u2028' || r == '\u2029'
+}
+
 func isSafeHeaderText(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if isForbiddenLineOrControlRune(r) {
 			return false
 		}
 	}
@@ -255,19 +260,21 @@ func hasBalancedQuotes(s string) bool {
 	return quote == 0 && !escaped
 }
 
-// sanitiseComment strips CR, LF, and all ASCII control characters (< 0x20 or
-// 0x7f) and trims surrounding spaces so a comment always renders on one line.
+// sanitiseComment strips all Unicode control characters (including CR, LF,
+// NUL, DEL, and U+0085 NEL) as well as Unicode line/paragraph separators
+// (U+2028, U+2029) and trims surrounding whitespace so a comment always
+// renders on one line across River, YAML, and HCL.
 func sanitiseComment(s string) string {
 	if s == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if isForbiddenLineOrControlRune(r) {
 			continue
 		}
-		b.WriteByte(s[i])
+		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
 }
