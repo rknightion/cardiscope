@@ -387,7 +387,7 @@
         xScale.max = xRange.max;
       }
 
-      var axisFont = "10.5px " + theme.mono;
+      var axisFont = "11px " + theme.mono;
 
       function formatXTicks(ticks) {
         if (!Array.isArray(ticks) || ticks.length === 0) {

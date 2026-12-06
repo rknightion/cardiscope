@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -3604,6 +3605,267 @@ process.stdout.write(JSON.stringify({
 	if !res.IgnoredHiddenResize {
 		t.Error("ResizeObserver must ignore zero-width resize when container is hidden")
 	}
+}
+
+func TestChartsJSAxisFontHiDPIScaling(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for charts.js test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	uplotBody := mustReadEmbedded("assets/vendor/uplot.iife.min.js")
+	chartsBody := mustReadEmbedded("assets/charts.js")
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+async function renderAtDPR(dpr) {
+  const drawnFonts = [];
+  class FakeHTMLElement {
+    constructor(tag) {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.className = "";
+      this.style = {};
+      this.children = [];
+      this.clientWidth = 720;
+      const cls = new Set();
+      this.classList = {
+        add: (...a) => a.forEach((x) => cls.add(x)),
+        remove: (...a) => a.forEach((x) => cls.delete(x)),
+        contains: (x) => cls.has(x)
+      };
+    }
+    setAttribute() {}
+    addEventListener() {}
+    removeEventListener() {}
+    insertBefore(n) { this.children.push(n); return n; }
+    append(...nodes) { this.children.push(...nodes); }
+    appendChild(n) { this.children.push(n); return n; }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    remove() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 720, height: 240 }; }
+  }
+  class FakeCanvas extends FakeHTMLElement {
+    constructor() { super("canvas"); }
+    getContext() {
+      return {
+        font: "",
+        save() {},
+        restore() {},
+        scale() {},
+        translate() {},
+        clearRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        setLineDash() {},
+        measureText(txt) { return { width: String(txt).length * 6 }; },
+        fillText() { drawnFonts.push(this.font); },
+        rect() {},
+        clip() {},
+        closePath() {},
+        arc() {}
+      };
+    }
+  }
+  class FakePath2D {
+    moveTo() {}
+    lineTo() {}
+    rect() {}
+    arc() {}
+    closePath() {}
+    bezierCurveTo() {}
+    quadraticCurveTo() {}
+  }
+
+  let monoFont = "JetBrains Mono";
+  const doc = {
+    documentElement: new FakeHTMLElement("html"),
+    createElement: (tag) => String(tag).toLowerCase() === "canvas" ? new FakeCanvas() : new FakeHTMLElement(tag),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const win = {
+    devicePixelRatio: dpr,
+    document: doc,
+    navigator: { userAgent: "node" },
+    matchMedia: () => ({ addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
+    CustomEvent: class CustomEvent { constructor(typ) { this.type = typ; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: () => ({
+      getPropertyValue: (k) => (k === "--t2o-mono" ? monoFont : "")
+    }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {}
+  };
+
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    HTMLElement: FakeHTMLElement,
+    Path2D: FakePath2D,
+    devicePixelRatio: dpr,
+    matchMedia: win.matchMedia,
+    CustomEvent: win.CustomEvent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame
+  });
+
+  vm.runInContext(payload.uplot, ctx);
+  win.uPlot = ctx.uPlot;
+  vm.runInContext(payload.charts, ctx);
+
+  const C = win.CardiscopeCharts;
+  const formatted = C.formatPromMatrixToUPlot([
+    { metric: { __name__: "up" }, values: [[1700000000, "1"], [1700000060, "2"], [1700000120, "3"]] }
+  ]);
+  const container = new FakeHTMLElement("div");
+  const handle = C.renderTimeSeries(container, formatted, { height: 240 });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  const initialFonts = drawnFonts.slice();
+  const xFont = handle.uplot.axes[0].font.slice();
+  const yFont = handle.uplot.axes[1].font.slice();
+
+  drawnFonts.length = 0;
+  monoFont = "ui-monospace, monospace";
+  C.applyTheme();
+  await new Promise((resolve) => setImmediate(resolve));
+  const afterThemeFonts = drawnFonts.slice();
+
+  C.destroy(handle);
+  return { xFont, yFont, initialFonts, afterThemeFonts };
+}
+
+(async () => {
+  const dpr1 = await renderAtDPR(1);
+  const dpr2 = await renderAtDPR(2);
+  process.stdout.write(JSON.stringify({ dpr1, dpr2 }));
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+`
+
+	inputBytes, err := json.Marshal(struct {
+		UPlot  string `json:"uplot"`
+		Charts string `json:"charts"`
+	}{
+		UPlot:  string(uplotBody),
+		Charts: string(chartsBody),
+	})
+	if err != nil {
+		t.Fatalf("marshal harness payload: %v", err)
+	}
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(inputBytes)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("charts.js uPlot HiDPI harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		DPR1 struct {
+			XFont           []any    `json:"xFont"`
+			YFont           []any    `json:"yFont"`
+			InitialFonts    []string `json:"initialFonts"`
+			AfterThemeFonts []string `json:"afterThemeFonts"`
+		} `json:"dpr1"`
+		DPR2 struct {
+			XFont           []any    `json:"xFont"`
+			YFont           []any    `json:"yFont"`
+			InitialFonts    []string `json:"initialFonts"`
+			AfterThemeFonts []string `json:"afterThemeFonts"`
+		} `json:"dpr2"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode HiDPI harness output %q: %v", outBuf.String(), err)
+	}
+
+	intPxRe := regexp.MustCompile(`^(\d+)px\s`)
+	extractFontSizes := func(label string, fonts []string) int {
+		t.Helper()
+		if len(fonts) == 0 {
+			t.Fatalf("%s: expected drawn canvas fonts from uPlot, got none", label)
+		}
+		var firstSize int
+		for i, f := range fonts {
+			m := intPxRe.FindStringSubmatch(f)
+			if len(m) != 2 {
+				t.Fatalf("%s: drawn canvas font[%d] = %q does not start with an integer px size (e.g. fractional or malformed HiDPI scaling)", label, i, f)
+			}
+			sz, err := strconv.Atoi(m[1])
+			if err != nil {
+				t.Fatalf("%s: parse font size from %q: %v", label, f, err)
+			}
+			if i == 0 {
+				firstSize = sz
+			} else if sz != firstSize {
+				t.Errorf("%s: drawn canvas font[%d] size = %d, want consistent %d (%q)", label, i, sz, firstSize, f)
+			}
+		}
+		return firstSize
+	}
+
+	dpr1DrawnPx := extractFontSizes("dpr1.initialFonts", res.DPR1.InitialFonts)
+	dpr2DrawnPx := extractFontSizes("dpr2.initialFonts", res.DPR2.InitialFonts)
+	dpr2ThemeDrawnPx := extractFontSizes("dpr2.afterThemeFonts", res.DPR2.AfterThemeFonts)
+
+	if dpr1DrawnPx < 10 {
+		t.Errorf("dpr1 drawn axis font size = %dpx, want >= 10px", dpr1DrawnPx)
+	}
+	if dpr2DrawnPx != dpr1DrawnPx*2 {
+		t.Errorf("dpr2 drawn axis font size = %dpx, want 2x dpr1 (%dpx)", dpr2DrawnPx, dpr1DrawnPx*2)
+	}
+	if dpr2ThemeDrawnPx != dpr1DrawnPx*2 {
+		t.Errorf("dpr2 afterTheme drawn axis font size = %dpx, want 2x dpr1 (%dpx)", dpr2ThemeDrawnPx, dpr1DrawnPx*2)
+	}
+
+	checkAxisFontTuple := func(name string, tuple []any, dpr int, wantCSSPx int) {
+		t.Helper()
+		if len(tuple) != 3 {
+			t.Fatalf("%s: uPlot axis.font tuple len = %d, want 3 (%v)", name, len(tuple), tuple)
+		}
+		fontStr, _ := tuple[0].(string)
+		scaledPx, ok1 := tuple[1].(float64)
+		cssPx, ok2 := tuple[2].(float64)
+		if !ok1 || !ok2 {
+			t.Fatalf("%s: uPlot axis.font pixel entries invalid: %v", name, tuple)
+		}
+		if int(cssPx) != wantCSSPx || float64(int(cssPx)) != cssPx {
+			t.Errorf("%s: uPlot axis.font CSS px = %v, want %d", name, cssPx, wantCSSPx)
+		}
+		if int(scaledPx) != wantCSSPx*dpr || float64(int(scaledPx)) != scaledPx {
+			t.Errorf("%s: uPlot axis.font scaled px = %v, want %d (at dpr=%d)", name, scaledPx, wantCSSPx*dpr, dpr)
+		}
+		wantPrefix := strconv.Itoa(wantCSSPx * dpr)
+		if m := intPxRe.FindStringSubmatch(fontStr); len(m) != 2 || m[1] != wantPrefix {
+			t.Errorf("%s: uPlot axis.font string = %q, want prefix %q", name, fontStr, wantPrefix+"px ")
+		}
+	}
+
+	checkAxisFontTuple("dpr1.xAxis", res.DPR1.XFont, 1, dpr1DrawnPx)
+	checkAxisFontTuple("dpr1.yAxis", res.DPR1.YFont, 1, dpr1DrawnPx)
+	checkAxisFontTuple("dpr2.xAxis", res.DPR2.XFont, 2, dpr1DrawnPx)
+	checkAxisFontTuple("dpr2.yAxis", res.DPR2.YFont, 2, dpr1DrawnPx)
 }
 
 func TestAppJSM12WorkbenchFlows(t *testing.T) {
