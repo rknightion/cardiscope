@@ -829,6 +829,8 @@ Combining measured baseline `Catalogue` figures (`TestBudget100k`: `25.28 MiB` a
 | Query (`max_concurrent_queries = 4`, `QueryMemPool = 32 MiB` + `promql` eval `MaxSamples = 1M`) | `0 MiB` *(quiescent)* / `~4-12 MiB` *(typical)* | `~10-20 MiB` *(typical)* / `~56 MiB` *(est. `32 MiB` pool + `~24 MiB` `promql` eval scratch)* | `limit.CountSemaphore(4)` + resident `limit.BytePool(32 MiB)` + `MaxSamples = 1,000,000` + `2M` hist-bucket guard |
 | **Estimated Combined Go `HeapInuse`** | **`~32-38 MiB` quiescent** (`~45-68 MiB` active; below `< 100 MiB` gate) | **`~115-153 MiB` typical** / **`~237 MiB` standard burst** (`~302 MiB` adversarial burst) | **`GOMEMLIMIT=400MiB`**; total container `VmRSS` (Go heap + Go runtime stacks/metadata + Linux page cache) targeted `<= 512 MiB` and verified empirically in the 250k container soak (see [OQ7](#settled-scope-decisions)) |
 
+*Post-v1 forwarding impact ([#14](https://github.com/rknightion/cardiscope/issues/14)):* `0 B` when `-forward-url` is unset. When active, forwarding adds `~2-4 MiB` *(est.)* typical steady-state and `<= 120 MiB` *(est.)* adversarial burst (`<= 48 MiB` active protobuf + `<= 56 MiB` transient `snappy.MaxEncodedLen` structurally capped by `Pool B = 48 MiB` and `MaxConcurrentForwardEncodes = 4`, plus `16 MiB` `ForwardWirePool`), staying within `GOMEMLIMIT=400MiB` and the `512 MiB` container ceiling (details in [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-write-forwarding-internalforward-internalrules-14)).
+
 ### 7. Versioned JSON API (`/api/v1/`) (`internal/api`)
 
 All `/api/v1/` responses use `application/json; charset=utf-8` except `204 No Content`, `POST /api/v1/write` (`text/plain; charset=utf-8` on errors), and `?download=true` downloads (each download response uses a fixed static filename):
@@ -1733,6 +1735,188 @@ Validation and interaction rules:
 
 See [Security Threat Table (`T11`-`T13`)](#security-threat-table) for native TLS security threats and mitigations.
 
+### 12. In-Flight Rule Enforcement (`ModeEnforce`) and Remote-Write Forwarding (`internal/forward`, `internal/rules`) (#14)
+
+#### Problem Statement
+
+During exporter onboarding, teams preview cardinality and author `prometheus.relabel` rules in `cardiscope`, then cut live traffic over to a downstream Prometheus, Mimir, or Grafana Cloud endpoint. Today, `cardiscope` is preview-only (`ModePredictOnly` with `NopForwarder`): teams cannot validate rule enforcement against live downstream acceptance (such as duplicate-timestamp collisions or ingestion limits) until they edit production collector pipelines.
+
+Issue [#14](https://github.com/rknightion/cardiscope/issues/14) activates Stages 3 and 4 of the five-stage ingest pipeline (`Receiver -> Decoder -> RuleEvaluator -> Forwarder -> SessionRecorder`) so operators can opt individual sessions into live inline rule enforcement and downstream Remote-Write forwarding during cutover windows.
+
+#### CUJ 4 - Live Onboarding Cutover with Inline Rule Enforcement
+
+1. A platform engineer starts `cardiscope` with `-forward-url https://prom.example.com/api/v1/write` and operator credentials (`-forward-basic-auth-user` plus `-forward-basic-auth-password-file` or env var).
+2. A team sends live exporter traffic into its session (`enforce_forwarding` defaults to `false`). No samples leave `cardiscope` while the team inspects metrics, builds drop/relabel rules, and checks predicted active series and data points per minute (DPM).
+3. Once rules are verified, an admin (or local developer in loopback mode) enables `enforce_forwarding: true` on that session via `PATCH /api/v1/sessions/{id}` (or the workbench toggle).
+4. Incoming Remote-Write batches are evaluated in flight against that session's compiled rules and surviving series are forwarded synchronously to the downstream target. The workbench continues showing pre-rule incoming metrics alongside post-rule effects so dropped metrics remain inspectable and toggleable.
+5. After confirming clean downstream ingestion and zero collision rejections, the team copies the Alloy `prometheus.relabel` block into its durable collector repository and stops routing through `cardiscope`.
+
+#### Goals, Non-Goals, and Per-Session Opt-In Behaviour
+
+- **Goals:**
+  1. **Zero-overhead unconfigured default:** When `-forward-url` is unset, `cardiscope` runs in `ModePredictOnly` with `NopEvaluator` and `NopForwarder`, allocates zero forwarding pools or transports, and behaves identically to v1.
+  2. **Per-session opt-in enforcement:** Even when `-forward-url` is set, every session (including loopback `default` and newly created CUJ 2 sessions) starts with `enforce_forwarding: false` so exploratory sessions never leak unfiltered metrics downstream.
+  3. **Upstream relabel parity in flight:** Enforce all 8 Rule IR kinds using the same pure-Go relabel engine in `internal/rules` differentially verified against upstream `prometheus/prometheus` `model/relabel`.
+  4. **Same-protocol lossless re-encoding:** Reuse the float sample, native histogram, exemplar, and metadata payloads already retained on `pipeline.Batch` since M9 (`#15`), encoding directly via `google.golang.org/protobuf/encoding/protowire` and `klauspost/compress/snappy` with zero new external Go modules.
+  5. **At-least-once delivery and bounded RAM:** Never acknowledge (`204 No Content`) a forwarded batch before downstream confirmation, delegating retries to Alloy's WAL-backed queue while staying within `GOMEMLIMIT=400MiB` and the `512 MiB` container ceiling.
+  6. **No user-controlled SSRF surface:** Downstream destination URL, protocol, CA bundle, and credentials are startup-only operator configuration, never editable via API or UI.
+- **Non-Goals (#14):**
+  - Per-session target URLs, API-editable destinations, or multi-tenant `X-Scope-OrgID` routing headers.
+  - Durable disk WAL, startup rule persistence, or an armed/unarmed `503` boot state machine.
+  - Forwarding manually pasted exposition snapshots (`POST /api/v1/sessions/{id}/ingest/exposition`): exposition remains preview-only and is never forwarded.
+  - PRW 1.0 -> PRW 2.0 protocol upgrade (`-forward-protocol=prw2`), new Rule IR kinds outside `schema_version: 1` (such as `hashmod`), or live credential file hot-reload without restart.
+
+#### In-Flight Rule Enforcement (`ModeEnforce` in `internal/rules` and `internal/pipeline`)
+
+- **Per-session opt-in and admin boundary:**
+  - `session.Session` adds `enforceForwarding` (default `false`), exposed via `EnforceForwarding() bool` and `SetEnforceForwarding(bool)`.
+  - `PATCH /api/v1/sessions/{id}` adds optional `enforce_forwarding *bool` on `PatchSessionRequest`. In auth mode, setting `enforce_forwarding` requires **Admin** scope (`Session Access` receives `403 Forbidden` with code `forbidden`); loopback unauthenticated mode permits it. Setting `enforce_forwarding: true` when `-forward-url` is unset returns `422 Unprocessable Entity` (`validation_failed` on field `"enforce_forwarding"`).
+  - Sessions with `enforce_forwarding == false` run `ModePredictOnly` and `NopForwarder` with zero outbound I/O.
+- **Evaluator design (`internal/rules/enforce.go`):**
+  - `Evaluator` implements `pipeline.Evaluator` over a `RuleSource func() *CompiledRuleSet`. `(*session.Session).Evaluator()` snapshots `Session.CompiledRules()` once per batch so concurrent `PUT /rules` updates never split a batch across rule revisions.
+  - When `mode == ModePredictOnly` or the snapshot has `StepCount() == 0`, `Evaluate` returns `EvaluatedBatch{Input: batch, Stats: EvalStats{InputSeries: len(batch.Series)}}` with `Verdicts == nil` (zero allocation).
+  - In `ModeEnforce`, `Evaluate` pools the package-internal `*evalWorkspace` inside `internal/rules` rather than calling `EvalWorkspace.EvalLabels` (avoiding copying labels for unmutated series): dropped series set `SeriesVerdict{Dropped: true}`; unmutated surviving series leave `SeriesVerdict{}` zero-valued so Stage 4 reads `batch.Series[i].Labels` directly; mutated surviving series allocate an exact-sized `OutLabels` slice from `ws.work`. Before returning `*evalWorkspace` to `sync.Pool`, `clear(ws.work[:cap(ws.work)])` drops string references immediately so GC reclaims `Batch` strings.
+  - Covers all 8 Rule IR kinds (`drop`, `keep`, `replace`, `labeldrop`, `labelkeep`), including `__name__` rewrites, label deletion/mutation, anchored dot-all RE2 (`^(?s:...)$`), and empty-`__name__`/empty-label-set drops. Exemplar labels are never mutated.
+- **Stage 3 expansion DoS bounds and verdict heap release:**
+  - Inside `Evaluate`, if any mutated series exceeds `MaxLabelsPerSeries` (`128`), any mutated label exceeds `MaxLabelNameBytes` (`1 KiB`) or `MaxLabelValueBytes` (`4 KiB`), or cumulative verdict Go-heap exceeds `MaxBatchBytes` (`32 MiB`), evaluation aborts with `rules.ErrEnforceLimitExceeded`. `Pipeline` maps this to a non-retryable `ForwardResult{Accepted: false, Retryable: false, StatusCode: 413, Outcome: "downstream_4xx"}` so Stage 5 still records pre-rule ingress for diagnosis without forwarding or exhausting RAM.
+  - Because Stage 5 never reads `eval.Verdicts`, Stage 4 clears `eval.Verdicts = nil` immediately after protobuf encoding completes and before calling `http.Client.Do`.
+- **Metadata and post-rule collisions:**
+  - PRW 2.0 per-series `Metadata` (`Type`, `Help`, `Unit`) is preserved verbatim on surviving series (including after `__name__` rewrites). PRW 1.0 `batch.Metadata` is forwarded verbatim without per-family filtering.
+  - When label drops or `replace` rules collapse distinct incoming series onto one post-rule label set, `RemoteWriteForwarder` emits each surviving `TimeSeries` faithfully (never silently merging or dropping samples). Downstream receivers handle timestamp collisions identically to Alloy, while `Predict` ([Section 4](#4-rule-ir-relabel-engine-predictor-and-emitters-internalrules-internalemit)) collision warnings and `downstream_rejected_batches` alert the operator.
+- **Pre-rule workbench recording and single pipeline seam:**
+  - `ingest.NewHandler` sets `RetainSamples: histMgr.Enabled() || cfg.ForwardEnabled()` so diskless forwarding (`-history-retention=0s`) retains payloads; `api.NewHandler` keeps `RetainSamples: histMgr.Enabled()` because exposition paste is never forwarded.
+  - `Catalogue` and `history.SessionStore` always record pre-rule ingress from immutable `eval.Input`, keeping dropped metrics visible in Overview and Explore and preserving Stage 5 retry-safety (`fwd.Accepted` commits DPM and history; `!fwd.Accepted && fwd.Retryable` indexes unseen series and increments `downstream_rejected_batches` while skipping DPM, anomalies, and history; `!fwd.Accepted && !fwd.Retryable` records series, anomalies, and history for debugging).
+  - `Pipeline` exposes one canonical method `ProcessSession(ctx context.Context, batch *Batch, enforce bool, eval Evaluator, recorder Recorder) (ProcessResult, error)` returning `ProcessResult{EvalStats, Forward, Record}` (`Process` and `ProcessWithRecorder` delegate to it for test compatibility). `ingest.SessionTarget` adds `Enforce bool` and `Evaluator pipeline.Evaluator` (fixing `StaticSessionResolver.ResolveIngest` to return an explicit `SessionTarget` literal). `cmd/cardiscope/main.go` wires separate `ingestPipeline` (with `RemoteWriteForwarder`) and `previewPipeline` (`ModePredictOnly` / `NopForwarder` for `api.Handler`); `RemoteWriteForwarder` also ignores `ProtocolExposition` as defence in depth.
+
+#### Forwarding Semantics, Back-Pressure, Transport, and Memory Budget
+
+- **Synchronous inline forwarding (settled choice):** `RemoteWriteForwarder` performs one bounded synchronous HTTP `POST` per incoming write inside `POST /api/v1/write`, bounded by compiled constant `config.ForwardTimeout = 10s` clamped to `min(ForwardTimeout, remainingWriteHeadroom)` (leaving `2s` headroom before `http.Server.WriteTimeout = 30s`). There is no internal retry loop, no fail-open drop mode, and no stateful circuit breaker: Alloy's WAL owns retries, and recovery begins on the next incoming batch once the downstream target responds again.
+- **Outbound `http.Transport` contract:**
+  - Hardened shared `*http.Transport` (unless overridden via `Options.Transport` in tests): `DialContext` (`5s` dial timeout, `30s` keep-alive), `ForceAttemptHTTP2: true`, `MaxIdleConns: 64`, `MaxIdleConnsPerHost: 32`, `MaxConnsPerHost: 32`, `IdleConnTimeout: 90s`, `TLSHandshakeTimeout: 5s`, `ResponseHeaderTimeout: config.ForwardTimeout`, `ExpectContinueTimeout: 1s`, `DisableCompression: true` (payloads are already Snappy-compressed), `TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs}`, and `Proxy: http.ProxyFromEnvironment`.
+  - **Proxy egress implication:** `Proxy: http.ProxyFromEnvironment` supports operator-configured `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` environments; because proxy variables come solely from process startup environment alongside `-forward-url`, they remain strictly operator-controlled.
+  - `http.Client.CheckRedirect` always returns `http.ErrUseLastResponse` (blocking `3xx` redirects so credentials cannot leak to another host). `Close()` invokes `CloseIdleConnections()` on shutdown.
+  - Every downstream response drains at most `4 KiB` (`io.CopyN(io.Discard, resp.Body, 4096)`) before closing `resp.Body` to recycle connections without buffering unbounded bodies or exposing raw response text.
+- **Memory and concurrency bounds (`internal/limit`, unified with [Section 6](#unified-process-wide-memory-budget)):**
+  - **Per-session forwarding concurrency fairness:** `ForwardInflightPool = limit.NewBytePool(32, 16)` (1 unit permit per active forward; `100ms` wait timeout -> `503` with `Retry-After: 1`), preventing one noisy session from starving other sessions.
+  - **Encode concurrency semaphore:** `ForwardEncodeSem = limit.NewCountSemaphore(4)` (matching 2 vCPU; `100ms` wait -> `503`), held **only** across protobuf encoding, Snappy compression, tight slice copy, and `eval.Verdicts = nil` release (never across network I/O). Encoders enforce `MaxForwardDecodedBytes = 32 MiB` on uncompressed protobuf and `MaxForwardBodyBytes = 8 MiB` on compressed output (`413` on overflow).
+  - **Snappy slice-pinning guard:** Whenever `cap(compressed) - len(compressed) > 64<<10`, copy `compressed` into an exact-length `make([]byte, len(compressed))` slice and drop `protoBuf = nil` and the oversized `snappy` buffer before releasing `ForwardEncodeSem` and calling `http.Client.Do`.
+  - **Wire body pool:** `ForwardWirePool = limit.NewBytePool(16<<20, 8<<20)` (`16 MiB` global / `8 MiB` per session), acquiring `int64(len(compressed))` after tight copy and holding it solely across `http.Client.Do`.
+  - **Strict acyclic admission order (zero deadlock):** `Inflight (64)` -> `Pool A (16 MiB)` [released post-Snappy, see [Section 2](#2-ingest-and-protocol-negotiation-internalingest)] -> `Pool B (48 MiB)` [shrunk to `EstBatchBytes`] -> `ForwardInflightPool (32/16)` -> `ForwardEncodeSem (4)` -> [encode, Snappy, tight copy, `eval.Verdicts = nil`] -> `ForwardWirePool (16 MiB/8 MiB)` -> [release `ForwardEncodeSem` before network I/O].
+  - **Honest peak heap calculation:** Because active Stage 4 requests still hold `Pool B` (`48 MiB` global), simultaneous protobuf payloads across all 4 `ForwardEncodeSem` slots are structurally bounded by `<= 48 MiB` proto plus `<= 56 MiB` transient `snappy.MaxEncodedLen` (`~1.16x`), yielding `<= 104 MiB` transient encode + `<= 16 MiB` `ForwardWirePool` = **`<= 120 MiB` *(est.)* adversarial worst case** (`~2-4 MiB` *(est.)* typical steady-state), keeping `250k`-series burst under `GOMEMLIMIT=400MiB`.
+- **`forward.Options` contract:**
+  ```go
+  type Options struct {
+      TargetURL     string            // validated operator URL
+      Protocol      string            // "auto" | "prw1"
+      Timeout       time.Duration     // defaults to config.ForwardTimeout (10s)
+      BearerToken   string            // mutually exclusive with BasicAuthUser/Pass
+      BasicAuthUser string
+      BasicAuthPass string
+      CAPEM         []byte            // optional pre-validated PEM CA bundle
+      UserAgent     string            // defaults to "cardiscope/" + version.Version
+      Observer      selfobs.ForwardObserver
+      Logger        *slog.Logger
+      Transport     http.RoundTripper // optional test override; nil builds hardened *http.Transport
+      Now           func() time.Time  // optional test clock
+  }
+  ```
+- **PRW 2.0 `Written*` calculation, cancellation, and unified status/outcome mapping:**
+  - `pipeline.ForwardResult` holds `Accepted`, `Retryable`, `StatusCode`, `RetryAfter`, `Outcome` (the exact low-cardinality metric outcome string), `WrittenSamples`, `WrittenHistograms`, `WrittenExemplars`, and `HasWrittenCounts` (`false` in `NopForwarder`, `true` when `RemoteWriteForwarder` computes final upstream-reportable counts).
+  - **All-or-nothing downstream header parsing:** On PRW 2.0 downstream responses (`2xx` except `202`, or `400`/`422`), parse all three `X-Prometheus-Remote-Write-*-Written` headers as base-10 `uint64`. Use downstream counts only when **all three** parse cleanly (`upstreamWritten = dropped + min(ds, kept)`); otherwise fall back consistently (`dropped + kept` on `2xx`, `dropped` on `400`/`422`).
+  - **`Retry-After` parsing:** Parse positive integer delta-seconds only (`strconv.Atoi` after `strings.TrimSpace`), clamped to `[1s, 60s]`. On `429`, default to `1s` when absent/invalid. On downstream `503`, forward clamped value if valid and omit otherwise; on local pool saturation `503`, emit `Retry-After: 1`.
+  - **Parent cancellation vs derived timeout:** When derived `fwdCtx` expires while parent `ctx.Err() == nil`, Stage 4 returns `StatusCode: 504, Outcome: "timeout"` and Stage 5 runs normally. When parent `ctx.Err() != nil` after Stage 3 or Stage 4, `ProcessSession` skips Stage 5 cleanly and returns `Outcome: "canceled"` with `err == nil` (never `500`); `ingest.Handler` returns `503` (`Retry-After: 5`) if `readiness.IsDraining()`, else observes `499`.
+  - **Ingest counter double-count guard:** `ingest.Handler` calls `h.observer.ObserveIngestCounts(...)` only when `procRes.Forward.Accepted || !procRes.Forward.Retryable` so WAL retries never inflate `cardiscope_ingest_samples_total` or `cardiscope_ingest_histograms_total`.
+  - **Authoritative mapping table (unified 9-class `Outcome` taxonomy and exact static `text/plain` error bodies):**
+
+| Stage 4 Condition | `Outcome` | `ForwardResult` | Upstream Status & Static Body | Upstream PRW 2.0 `Written` | Stage 5 Behaviour |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Effective outbound payload empty (all dropped or empty batch) | `"all_dropped"` | `Accepted: true` (no HTTP POST) | `204` (`400` if Stage 2 had invalid series) | `dropped` (= all valid items) | Normal `Catalogue` + `History` |
+| Downstream `2xx` (`200`, `202`, `204`) | `"ok"` | `Accepted: true` | `204` (`400` if Stage 2 had invalid series) | All-3 PRW2 headers: `dropped + min(ds, kept)`; else `dropped + kept` | Normal `Catalogue` + `History` |
+| Downstream `429` | `"rate_limited"` | `Accepted: false, Retryable: true` | `429` + `Retry-After` (`1s..60s`, default `1s`) / `"downstream rate limited\n"` | `0, 0, 0` | Index unseen series, `downstream_rejected_batches++`, skip DPM & `History` |
+| Downstream `503` / `504` / other `5xx` | `"downstream_5xx"` | `Accepted: false, Retryable: true` | `503` (clamped `Retry-After` if valid) / `504` / `502` / `"downstream unavailable\n"` (`504`: `"downstream timeout\n"`) | Omitted | Index unseen series, `downstream_rejected_batches++`, skip DPM & `History` |
+| Derived `fwdCtx` timeout (`ctx.Err() == nil`) | `"timeout"` | `Accepted: false, Retryable: true` | `504` / `"downstream timeout\n"` | Omitted | Index unseen series, `downstream_rejected_batches++`, skip DPM & `History` |
+| Parent `ctx.Err() != nil` | `"canceled"` | `Accepted: false, Retryable: true` | `503` if draining (`Retry-After: 5`), else abort (observe `499`) | Omitted | Skip Stage 5 cleanly (never `500`) |
+| Downstream `401`/`403`, `3xx`, `404`/`405`/`415`, unlisted `4xx`, or transport/TLS/DNS error | `"downstream_error"` | `Accepted: false, Retryable: true` | `502` / `"downstream unavailable\n"` (never `401`/`403`, protecting Alloy WAL) | Omitted | Index unseen series, `downstream_rejected_batches++`, skip DPM & `History` |
+| Downstream `400` / `422` (payload error, e.g. collision or out-of-order [OOO]) | `"downstream_4xx"` | `Accepted: false, Retryable: false` | `400` / `"downstream rejected batch\n"` | All-3 PRW2 headers: `dropped + min(ds, kept)`; else `dropped` | Record series, `downstream_rejected_batches++`, anomalies & `History` |
+| Downstream `413`, local encoded cap (`> 32 MiB` / `> 8 MiB`), or `ErrEnforceLimitExceeded` | `"downstream_4xx"` | `Accepted: false, Retryable: false` | `413` / `"forwarded batch too large\n"` | `0, 0, 0` | Record series, `downstream_rejected_batches++`, anomalies & `History` |
+| `ForwardInflightPool`, `ForwardEncodeSem`, or `ForwardWirePool` saturated | `"saturated"` | `Accepted: false, Retryable: true` | `503` + `Retry-After: 1` / `"downstream unavailable\n"` | Omitted | Index unseen series, `downstream_rejected_batches++`, skip DPM & `History` |
+
+Note: when Stage 2 had `InvalidSeries > 0` and Stage 4 returned retryable failure, the retryable upstream status takes precedence so Alloy retries the valid portion; if Stage 4 succeeded, upstream returns `400` with `ForwardResult.Written*`.
+
+#### Wire Re-Encoding (`internal/forward`)
+
+`internal/forward` is a leaf package importing `internal/pipeline`, `internal/config`, `internal/limit`, `internal/selfobs`, `protowire`, `snappy`, and `prometheus/model/histogram` (zero new Go modules; zero imports of `prompb`, `internal/ingest`, `internal/rules`, `internal/catalogue`, or `internal/history`). Shared PRW media-type and `Written`-header constants move to `internal/pipeline` (with aliases kept in `internal/ingest`).
+
+- **Protocol selection (`-forward-protocol`):**
+  - `auto` (default): preserves incoming protocol (`ProtocolPRW2 -> PRW 2.0`, `ProtocolPRW1 -> PRW 1.0`), lossless for all samples, native histograms, exemplars, and `start_timestamp` (within Stage 2's existing UTF-8 truncation of `Help` at `1024 B` and `Unit` at `128 B`).
+  - `prw1`: forces `prometheus.WriteRequest` output (flattening surviving PRW 2.0 per-series `Metadata` into deduplicated `WriteRequest.metadata` and omitting PRW 2.0 `start_timestamp`, which PRW 1.0 cannot represent).
+  - No silent runtime fallback on `415`: a protocol mismatch returns `502` (`"downstream_error"`) with a content-free `slog.Error` advising `-forward-protocol=prw1`.
+- **Wire encoding invariants (matching `internal/ingest/{prw2,prw1,histogram}.go` and verified in `tools/relabeldiff`):**
+  - **Two-pass PRW 2.0 symbol-table encoding:** Pass 1 encodes surviving `TimeSeries` into a scratch buffer while interning strings into a per-batch symbol table seeded with `symbols[0] = ""`; Pass 2 emits field `4` (`symbols`) first followed by field `5` (`timeseries`), guaranteeing canonical wire order in O(N) without scanning labels twice.
+  - **Bit-exact floating-point and `oneof` preservation:** Every protobuf `double` field (`Sample.value`, `Histogram.sum`, `Histogram.zero_threshold`, `Histogram.zero_count_float`, `Exemplar.value`) emits its tag whenever `math.Float64bits(v) != 0` so `-0.0`, `NaN`, `StaleNaN`, `+Inf`, and `-Inf` round-trip bit-exact. Native histograms always emit `count_int` (tag `1`) for integer histograms or `count_float` (tag `2`) for float histograms even when count is `0`, preserving the protobuf `oneof` mode on zero-count `StaleNaN` histograms.
+  - **Empty outbound payload skip:** If zero surviving `TimeSeries` and zero `WriteRequest.metadata` entries remain to send, skip the HTTP POST and return `Outcome: "all_dropped"`.
+
+#### Configuration, Security Model, and Privacy Invariants
+
+**Operator-only startup configuration (`internal/config`, CLI flags > `CARDISCOPE_*` env > defaults):**
+
+| CLI Flag | Environment Variable | Go Type | Default | Constraint |
+| :--- | :--- | :--- | :--- | :--- |
+| `-forward-url` | `CARDISCOPE_FORWARD_URL` | `string` | `""` | Empty disables forwarding. Valid `https://` or `http://` URL with non-empty host; rejects `userinfo` (`user:pass@host`), `#fragment`, and non-loopback `http://` (checked via `config.IsLoopbackHost(u.Hostname())`) unless `-forward-allow-insecure-http` is set. |
+| `-forward-protocol` | `CARDISCOPE_FORWARD_PROTOCOL` | `string` | `auto` | `auto` \| `prw1`; tracks `ForwardProtocolSet` and fails closed if explicitly set without `-forward-url`. |
+| `-forward-ca-file` | `CARDISCOPE_FORWARD_CA_FILE` | `string` | `""` | Optional PEM CA bundle (`<= 1 MiB`), read and validated once in `validateAndResolve()` into `ResolvedForwardCAPEM` and appended to `x509.SystemCertPool()` (falling back to `x509.NewCertPool()` if unavailable); fails closed if `AppendCertsFromPEM` returns `false`; requires `-forward-url`. |
+| `-forward-allow-insecure-http` | `CARDISCOPE_FORWARD_ALLOW_INSECURE_HTTP` | `bool` | `false` | Explicit opt-in for non-loopback plaintext `http://`; requires `-forward-url`. |
+| `-forward-bearer-token-file` | `CARDISCOPE_FORWARD_BEARER_TOKEN_FILE` | `string` | `""` | Secret file (`<= 64 KiB`, trailing `\r\n` trimmed, non-empty, no interior CR/LF via shared `readSecretFile`); mutually exclusive with env token and Basic auth; requires `-forward-url`. |
+| - | `CARDISCOPE_FORWARD_BEARER_TOKEN` | `string` | `""` | Env-only alternative (no CLI flag); mutually exclusive with token file and Basic auth; requires `-forward-url`. |
+| `-forward-basic-auth-user` | `CARDISCOPE_FORWARD_BASIC_AUTH_USER` | `string` | `""` | HTTP Basic username (rejects `:` and CR/LF); requires non-empty password file or env var; mutually exclusive with Bearer auth; requires `-forward-url`. |
+| `-forward-basic-auth-password-file` | `CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD_FILE` | `string` | `""` | Secret file (`<= 64 KiB`, trailing `\r\n` trimmed, non-empty, no interior CR/LF via shared `readSecretFile`); mutually exclusive with env password and Bearer auth; requires user and `-forward-url`. |
+| - | `CARDISCOPE_FORWARD_BASIC_AUTH_PASSWORD` | `string` | `""` | Env-only alternative (no CLI flag); mutually exclusive with password file and Bearer auth; requires user and `-forward-url`. |
+
+**Security and privacy controls (adds [Threat T14](#security-threat-table), extends [Threat T3](#security-threat-table)):**
+
+- **Credential zeroing order:** In `cmd/cardiscope/main.go`, construct `forward.New(...)` and zero all downstream secret fields on `cfg` **before** passing `cfg` to `history.NewManager` and `session.NewStore` so no other subsystem retains copies of downstream credentials.
+- **No `*url.Error` or response-body leakage:** Never log or return raw `http.Client.Do` errors (`*url.Error` embeds the full URL and query string) or downstream response bodies. Startup logs emit only `SanitisedForwardURL()` (`scheme://host/path`, stripping any `?query`). Structured `slog` records use fixed low-cardinality keys only: `"protocol"`, `"outcome"`, `"status"`, `"duration_ms"`, `"input_series"`, `"dropped_series"`, `"mutated_series"`, `"session_id"`.
+- **TLS and redirect hardening:** TLS 1.2+ with verified roots by default (no insecure-skip-verify flag); `CheckRedirect` refuses all `3xx` redirects. Add `internal/forward/` to `LOOP.md` `guarded-paths`.
+
+#### Self-Observability, API, and UI Status Exposure
+
+- **Narrow observer (`internal/selfobs`):** Add `ForwardObserver` (and `NopForwardObserver`, implemented by `*selfobs.Metrics`) with `ObserveForwardRequest(protocol, outcome string, dur time.Duration)`, `ObserveForwardSeries(unchanged, mutated, dropped int)`, and `ObserveForwardBytes(protocol string, compressedBytes int)`, plus `MetricsOptions.ForwardInflight func() int` backed by `atomic.Int64` on `RemoteWriteForwarder`.
+- **Low-cardinality `/metrics` families** (strict allowlist normalisation; `//nolint:misspell` on `"canceled"` matching existing `selfobs` query outcome contract):
+  - `cardiscope_forward_requests_total{protocol,outcome}` (`protocol` in `{"prw2","prw1"}`; `outcome` in the 9 unified classes above)
+  - `cardiscope_forward_duration_seconds` (histogram, buckets `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20]`)
+  - `cardiscope_forward_series_total{outcome}` (pre-seeded disjoint partition `{"forwarded_unchanged","forwarded_mutated","dropped"}`)
+  - `cardiscope_forward_bytes_total{protocol}` (pre-seeded `{"prw2","prw1"}`)
+  - `cardiscope_forward_inflight` (gauge; `0` when disabled)
+- **API status (`internal/api`):**
+  - Add `EnforceForwarding bool` (`json:"enforce_forwarding"`) to `SessionSummary` and `EnforceForwarding *bool` (`json:"enforce_forwarding,omitempty"`) to `PatchSessionRequest`.
+  - Surface existing `Catalogue.SummarySnapshot.DownstreamRejectedBatches` as `IngestSummary.DownstreamRejectedBatches` (`json:"downstream_rejected_batches"`).
+  - Add `Forwarding ForwardingStatus` (`json:"forwarding"`) on `SummaryResponse` (zero URLs, hostnames, or credentials; `api.NewHandler` defaults empty `Mode` to `"preview"`):
+    ```go
+    type ForwardingStatus struct {
+        Configured bool   `json:"configured"` // true when -forward-url is set on the instance
+        Active     bool   `json:"active"`     // true when Configured && session enforce_forwarding
+        Mode       string `json:"mode"`       // "preview" | "enforce"
+        Protocol   string `json:"protocol"`   // "" when !Configured; "auto" | "prw1"
+    }
+    ```
+- **Embedded Web UI (`internal/web`):**
+  - Sidebar footer shows a compact status line when `summary.forwarding.configured == true`: `■ PREVIEW` (`status-ok`) when inactive, or `◆ ENFORCE` (`status-warn`, WCAG 2.1 AA in both themes) with protocol when active, plus an explicit **Enable / Disable forwarding** toggle visible only to `admin` and `loopback` scopes (sending `PATCH /api/v1/sessions/{id}` with `X-Cardiscope-CSRF: 1`; read-only for `session` scope; zero URL/credential fields).
+  - Global workspace banner renders a `● FAIL` notice when `summary.ingest.downstream_rejected_batches > 0` (`"N batches rejected by downstream target in this session"`, rendered via `textContent`).
+
+#### Alternatives Considered
+
+1. **Synchronous inline forwarding vs bounded async in-memory queue:** Synchronous inline forwarding is chosen because `cardiscope` has no WAL; an async queue returning `204` before downstream receipt silently drops metrics on crash, restart, or overflow, breaks Stage 5 `ForwardResult` retry-safety and PRW 2.0 `Written` headers, and competes for heap inside `GOMEMLIMIT=400MiB`.
+2. **Streaming `protowire` encoder vs `prometheus/prometheus/prompb` marshalling:** `protowire` adds zero new Go modules (reusing `protowire`, `snappy`, and `model/histogram` already in `go.mod`), enforces `MaxForwardDecodedBytes` during encoding, and is verified round-trip against upstream `writev2.Request` and `prompb.WriteRequest` in `tools/relabeldiff`.
+3. **Admin-controlled per-session `enforce_forwarding` opt-in vs global auto-enforce on `-forward-url`:** Per-session opt-in (default `false`) prevents newly created or exploratory CUJ 2 sessions from leaking unfiltered telemetry to a downstream target before rules are reviewed.
+4. **Always decode and re-encode vs raw Snappy pass-through when rules are empty:** Decoding is already required for Stage 5 `Catalogue` and `history.SessionStore` visibility; reusing the retained `Batch` payload for re-encoding keeps a single validated code path and enforces PRW 2.0/1.0 wire cleanliness even with zero rules.
+
+#### Risks & Limits
+
+- **Ephemeral cutover proxy (no cross-restart state):** Sessions, rules, and `enforce_forwarding` toggles live only in memory and do not survive restarts (no startup rule files or armed/unarmed `503` boot gate). After a restart, sessions reset to `enforce_forwarding: false`; teams should promote exported Alloy `prometheus.relabel` blocks to durable collector config once cutover validation finishes.
+- **Protocol downgrade and metadata truncation:** `-forward-protocol=prw1` omits PRW 2.0 `start_timestamp` fields because PRW 1.0 has no wire field for them; Stage 2 UTF-8 truncation (`Help` `1024 B`, `Unit` `128 B`) applies to forwarded metadata as well.
+- **Process proxy environment variables:** `http.ProxyFromEnvironment` honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the process environment; operators must ensure container/host proxy variables are trusted when `-forward-url` is enabled.
+- **Downstream latency adds to ingest latency:** Under synchronous forwarding, upstream `POST /api/v1/write` latency includes downstream round-trip time (capped at `ForwardTimeout = 10s`); sustained downstream stalls shed excess writes with `503` (`Retry-After: 1`) once `ForwardInflightPool (32/16)` fills.
+
 ---
 
 ## Risks & Limits
@@ -1754,6 +1938,7 @@ See [Security Threat Table (`T11`-`T13`)](#security-threat-table) for native TLS
 | T11 | TLS protocol downgrade, weak ciphers, or slow-handshake connection exhaustion ([#22](https://github.com/rknightion/cardiscope/issues/22)) | `MinVersion: tls.VersionTLS12` rejects TLS 1.0/1.1; explicit 6-suite TLS 1.2 ECDHE AEAD `CipherSuites` excludes CBC-SHA1 (TLS 1.3 AEAD suites always enabled); `http.Server.ReadHeaderTimeout = 10s` bounds stalled handshakes. |
 | T12 | Private-key disclosure in logs/errors, FIFO hang or oversized PEM OOM, or broken/expired certificate rotation causing outage ([#22](https://github.com/rknightion/cardiscope/issues/22)) | Portable `os.Stat` regular-file pre-check before `os.Open` + `f.Stat` check + `1 MiB` (`MaxTLSPEMBytes`) `LimitReader`; static sanitised startup errors and fixed reload `reason` logs emit no PEM, private-key, or SAN data; non-Windows warns on world-accessible key modes (`mode&0o007 != 0`); failed or `expired_leaf` reloads retain the active `*tls.Certificate` atomically and increment `cardiscope_tls_cert_reloads_total{result="error"}`. |
 | T13 | Login cookie downgrade, cross-scheme browser CSRF on native TLS, or HSTS cross-port lockout ([#22](https://github.com/rknightion/cardiscope/issues/22)) | `Config.EffectiveCookieSecure()` enforces `; Secure` on `cardiscope_sid` login and logout cookies whenever native TLS is active (still ignoring `X-Forwarded-Proto`); `isSameOriginHeader` requires `"https"` `Origin` on `/prom/api/v1/*` when `r.TLS != nil` (while `session.CSRF` custom headers block cross-scheme requests on management routes); omitting automatic HSTS avoids host-wide cross-port browser lockout; TLS never bypasses non-loopback auth guards or `HostGuard`. |
+| T14 | Outbound forwarding SSRF, redirect credential leak, `replace` label-expansion OOM, or unfiltered telemetry leak across sessions ([#14](https://github.com/rknightion/cardiscope/issues/14)) | Startup-only operator `-forward-url` (no API/UI target controls, no user-controlled SSRF); `CheckRedirect` returns `http.ErrUseLastResponse`; TLS 1.2+ verified by default (optional single-read `-forward-ca-file`, no insecure-skip-verify flag); non-loopback `http://` fails closed without `-forward-allow-insecure-http`; file/env-only credentials zeroed on `cfg` before `history`/`session` init; never log raw `*url.Error` or downstream bodies; admin-only per-session `enforce_forwarding` (default `false`); Stage 3 `MaxLabelsPerSeries`/`MaxLabelValueBytes`/`MaxBatchBytes` expansion guard + `eval.Verdicts = nil` release before network I/O; `ForwardInflightPool (32/16)`, `ForwardEncodeSem (4)`, Snappy tight-copy guard, and `ForwardWirePool (16 MiB/8 MiB)`. |
 
 ### Scalability, Accuracy, and Operational Limits
 
@@ -1912,7 +2097,7 @@ See [Research and Prototype Measurements](#research-and-prototype-measurements-m
 
 Post-v1 backlog items (distinct from the pre-v1.0.0 `M12` frontend redesign, which now covers [#17](https://github.com/rknightion/cardiscope/issues/17) self-hosted fonts and visual design pass):
 
-1. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding ([#14](https://github.com/rknightion/cardiscope/issues/14)):** Implement `ModeEnforce` in `internal/rules` and a downstream PRW 2.0 and 1.0 `RemoteWriteForwarder` behind `internal/pipeline.Forwarder` (reusing retained float, native histogram, and exemplar slices for lossless re-encoding) so `cardiscope` can act as an inline filter proxy during onboarding cutovers.
+1. **v2 In-Flight Rule Enforcement and Remote-Write Forwarding ([#14](https://github.com/rknightion/cardiscope/issues/14)):** Designed in [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-write-forwarding-internalforward-internalrules-14) and [Post-v1 Plan: #14](#post-v1-plan-14-in-flight-rule-enforcement-and-remote-write-forwarding). Implement `ModeEnforce` in `internal/rules` and a synchronous PRW 2.0 and 1.0 `RemoteWriteForwarder` in `internal/forward` behind `internal/pipeline.Forwarder` (reusing retained float, native histogram, and exemplar slices) so `cardiscope` can act as an opt-in inline filter proxy during onboarding cutovers.
 2. **Active `/metrics` URL Scraper (SSRF-Hardened):** Pull-mode scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
 3. **Logarithmic 2D Native Histogram Canvas Heatmaps:** Add full time-by-bucket logarithmic 2D heatmaps for native histograms beyond the v1 scalar trend + per-series bucket bar/table view. (Self-hosted Hanken Grotesk and JetBrains Mono `.woff2` fonts and `font-src 'self'` CSP, tracked in [#17](https://github.com/rknightion/cardiscope/issues/17), are now delivered in `M12`.)
 4. **Offline Catalogue Snapshots:** Weighted, cardinality-preserving catalogue export/import for offline rule experimentation beyond exposition paste and Markdown summaries.
@@ -2338,3 +2523,96 @@ Run before opening and merging the implementation PR (stdin from `/dev/null` for
 2. `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` and `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`.
 3. `python3 .github/privacy/sweep --staged` before committing (confirming zero committed PEM keys or real identifiers).
 4. Security review verdict on the pull request (required by `LOOP.md` `guarded-paths` for `internal/session/auth.go`).
+
+### Post-v1 Plan: #14 (In-Flight Rule Enforcement and Remote-Write Forwarding)
+
+Implements [Section 12](#12-in-flight-rule-enforcement-modeenforce-and-remote-write-forwarding-internalforward-internalrules-14) on top of the completed v1.0.0 (`M1`-`M12`) codebase in three incremental, buildable, independently testable phases. Because this work touches `guarded-paths` (`internal/ingest/`, `internal/session/`) and adds outbound forwarding (`internal/forward/`), every implementation PR requires a hosted review verdict.
+
+#### Phase 1 (`#14-A`) - Config, Pipeline Seam, `ModeEnforce` Evaluator, and Session Opt-In
+
+1. **Config (`internal/config/config.go`):**
+   - Add exported forwarding constants: `ForwardTimeout = 10 * time.Second`, `MaxInflightForwards = 32`, `MaxInflightForwardsPerSession = 16`, `MaxConcurrentForwardEncodes = 4`, `ForwardWirePoolGlobalBytes = 16 << 20`, `ForwardWirePoolSessionBytes = 8 << 20`, `MaxForwardDecodedBytes = MaxDecodedBytes`, `MaxForwardBodyBytes = MaxRequestBytes`, `ForwardSnappySlackBytes = 64 << 10`, `MaxForwardCAFileBytes = 1 << 20`, `MaxForwardResponseDrainBytes = 4 << 10`, `DefaultForwardProtocol = "auto"`, `MaxForwardRetryAfter = 60 * time.Second`.
+   - Extract shared `readSecretFile(path, flagName string, maxBytes int64)` for `-admin-token-file` and the two forwarding secret files. Add the 7 CLI flags, 2 env-only secret fields, `ForwardProtocolSet`, `ResolvedForwardCAPEM`, `ForwardEnabled() bool`, and `SanitisedForwardURL() string`. Enforce URL, `userinfo`, `#fragment`, `IsLoopbackHost`, single-read CA PEM, Basic Auth `:`/CR/LF, mutual-exclusion, and orphan-flag validation.
+2. **Pipeline contracts (`internal/pipeline/pipeline.go`):**
+   - Lift PRW media-type and `Written`-header constants (`ContentTypePRW2`, `ContentTypePRW1`, `HeaderSamplesWritten`, `HeaderHistogramsWritten`, `HeaderExemplarsWritten`) into `internal/pipeline` (keeping aliases in `internal/ingest`).
+   - Extend `ForwardResult` with `StatusCode int`, `RetryAfter time.Duration`, `Outcome string`, `WrittenSamples uint64`, `WrittenHistograms uint64`, `WrittenExemplars uint64`, and `HasWrittenCounts bool`.
+   - Add `ProcessResult{EvalStats, Forward, Record}` and `(*Pipeline).ProcessSession(ctx, batch, enforce, eval, recorder)` (delegating `Process` and `ProcessWithRecorder` to it; skipping Stage 5 cleanly when `ctx.Err() != nil`; mapping `ErrEnforceLimitExceeded` to non-retryable `413`).
+3. **In-flight evaluator and session opt-in (`internal/rules/enforce.go`, `internal/session/store.go`):**
+   - Implement `RuleSource`, `ErrEnforceLimitExceeded`, and `Evaluator` pooling unexported `*evalWorkspace` (zero label copy on unmutated series; `clear(ws.work[:cap(ws.work)])` before `Put`; `MaxLabelsPerSeries`/`MaxLabelNameBytes`/`MaxLabelValueBytes`/`MaxBatchBytes` expansion guards).
+   - Add `EnforceForwarding() bool`, `SetEnforceForwarding(bool)`, and `Evaluator() pipeline.Evaluator` on `session.Session` (default `false`), and wire `SessionTarget{SessionID, Recorder, Enforce, Evaluator}` in `(*Store).ResolveIngest`.
+4. **Phase 1 checkpoint:** `CGO_ENABLED=1 go test -race ./internal/config ./internal/pipeline ./internal/rules ./internal/session`.
+
+#### Phase 2 (`#14-B`) - PRW 2.0/1.0 Encoders, `RemoteWriteForwarder`, Self-Observability, and Differential Parity
+
+1. **Self-observability (`internal/selfobs/probes.go`, `internal/selfobs/metrics.go`):**
+   - Add `ForwardObserver`, `NopForwardObserver`, `MetricsOptions.ForwardInflight`, and the 5 `cardiscope_forward_*` metric families (pre-seeding `cardiscope_forward_series_total` and `cardiscope_forward_bytes_total`; `//nolint:misspell` on `"canceled"`).
+2. **Encoders and forwarder (`internal/forward/`):**
+   - `encode_prw2.go`: two-pass PRW 2.0 `protowire` encoder (`symbols[0] == ""`, packed `labels_refs`, `math.Float64bits(v) != 0` on all `double` fields, always-emitted `count_int` tag `1` or `count_float` tag `2`, `MaxForwardDecodedBytes` cap).
+   - `encode_prw1.go`: PRW 1.0 `protowire` encoder (`Exemplar` tag `3`, `Histogram` tag `4`, `MetricMetadata` field `3` tags `1/2/4/5`, PRW 2.0 -> PRW 1.0 metadata deduplication).
+   - `forwarder.go`: `Options`, `RemoteWriteForwarder` (`atomic.Int64` `inflight`, `Close()`), hardened `*http.Transport`, `CheckRedirect` refusal, `ForwardInflightPool (32/16)`, `ForwardEncodeSem (4)`, Snappy tight-copy guard (`> 64 KiB` slack), `eval.Verdicts = nil` release before `http.Client.Do`, `ForwardWirePool (16 MiB/8 MiB)`, `4 KiB` response drain, all-or-nothing 3-header PRW 2.0 `Written` parsing, integer `Retry-After` clamping, and never logging raw `*url.Error`.
+3. **Differential round-trip parity (`tools/relabeldiff/forward_diff_test.go`):**
+   - Decode encoded PRW 2.0 and PRW 1.0 bytes with upstream `writev2.Request.Unmarshal` and `prompb.WriteRequest.Unmarshal`, plus verify `ModeEnforce` output against upstream `model/relabel`.
+4. **Phase 2 checkpoint:** `CGO_ENABLED=1 go test -race ./internal/forward ./internal/selfobs`, `just tools-check </dev/null`, and `go test -bench=BenchmarkForwardEncode -benchmem ./internal/forward`.
+
+#### Phase 3 (`#14-C`) - Ingest/Main Wiring, Session Toggle API/UI, E2E, and Docs
+
+1. **Ingest handler (`internal/ingest/handler.go`):**
+   - Add `Enforce bool` and `Evaluator pipeline.Evaluator` to `SessionTarget` (fixing `StaticSessionResolver.ResolveIngest` to return an explicit struct literal).
+   - Switch to `h.pipeline.ProcessSession(...)`, clamp `fwdCtx` to remaining write headroom, map status/body/`Retry-After`/PRW 2.0 `Written` headers (`HasWrittenCounts`), handle parent cancellation (`503` if draining, else `499`), and guard `ObserveIngestCounts` on `fwd.Accepted || !fwd.Retryable`.
+2. **API, Web UI, main wiring, and docs (`internal/api`, `internal/web`, `cmd/cardiscope`, `LOOP.md`, `README.md`, `SECURITY.md`):**
+   - `internal/api`: add `ForwardingStatus`, `SummaryResponse.Forwarding` (defaulting empty `Mode` to `"preview"`), `SessionSummary.EnforceForwarding`, `PatchSessionRequest.EnforceForwarding` (Admin/loopback only, `403` for `Session Access`, `422` when unconfigured), and `IngestSummary.DownstreamRejectedBatches`.
+   - `internal/web`: sidebar forwarding status + admin/loopback toggle and session-cumulative downstream rejection banner rendered via `textContent`.
+   - `cmd/cardiscope/main.go`: construct `forward.New(...)` and zero all downstream secret fields on `cfg` **before** `history.NewManager` and `session.NewStore`; wire `ingest.Handler` `RetainSamples: histMgr.Enabled() || cfg.ForwardEnabled()` while keeping `api.Handler` `RetainSamples: histMgr.Enabled()`; wire separate `ingestPipeline` and `previewPipeline`, `ForwardInflight`, `defer fwd.Close()`, and sanitised startup log.
+   - `LOOP.md`: add `internal/forward/` to `guarded-paths`. Update `README.md` and `SECURITY.md`.
+3. **Live E2E (`test/e2e/alloy_e2e_test.go`):** Add `TestAlloyForwardEnforceE2E`.
+4. **Phase 3 exit gate:** Full `just check </dev/null`, `just tools-check </dev/null`, `just bench-load </dev/null`, live E2E, and cross-compile checks.
+
+#### Target Files to Create / Modify (`#14`)
+
+| File Path | Phase | Action | Scope |
+| :--- | :---: | :---: | :--- |
+| `internal/config/config.go` | `#14-A` | Modify | Forwarding constants, 7 flags + 2 env secrets, shared `readSecretFile`, `ForwardProtocolSet`, single-read CA PEM, `SanitisedForwardURL()`, validation. |
+| `internal/config/config_test.go` | `#14-A` | Modify | Forwarding flag/env/validation unit tests. |
+| `internal/pipeline/pipeline.go` | `#14-A` | Modify | Lifted PRW constants, `ForwardResult` fields, `ProcessResult`, `Pipeline.ProcessSession`. |
+| `internal/pipeline/pipeline_test.go` | `#14-A` | Modify | `ProcessSession`, cancellation, and `ErrEnforceLimitExceeded` unit tests. |
+| `internal/rules/enforce.go` | `#14-A` | Create | `RuleSource`, `ErrEnforceLimitExceeded`, pooled `*evalWorkspace` `Evaluator`. |
+| `internal/rules/rules_test.go` | `#14-A` | Modify | `ModeEnforce` relabel, expansion-bound, and concurrency tests. |
+| `internal/session/store.go` | `#14-A` | Modify | `Session.EnforceForwarding` / `SetEnforceForwarding` / `Evaluator()` and `ResolveIngest` wiring. |
+| `internal/session/session_test.go` | `#14-A` | Modify | Session opt-in default and atomic rule-snapshot tests. |
+| `internal/selfobs/probes.go` | `#14-B` | Modify | `ForwardObserver` and `NopForwardObserver`. |
+| `internal/selfobs/metrics.go` | `#14-B` | Modify | `MetricsOptions.ForwardInflight` and 5 `cardiscope_forward_*` families. |
+| `internal/selfobs/selfobs_test.go` | `#14-B` | Modify | Forwarding metric families and allowlist tests. |
+| `internal/forward/encode_prw2.go` | `#14-B` | Create | Two-pass PRW 2.0 `protowire` encoder. |
+| `internal/forward/encode_prw1.go` | `#14-B` | Create | PRW 1.0 `protowire` encoder and PRW 2.0 downgrade metadata flattening. |
+| `internal/forward/forwarder.go` | `#14-B` | Create | Synchronous `RemoteWriteForwarder`, hardened transport, pools, tight copy, status/header mapping. |
+| `internal/forward/forwarder_test.go` | `#14-B` | Create | Unit, failure/status, pool/slice-pinning, privacy, `-race` tests, and `BenchmarkForwardEncode`. |
+| `tools/relabeldiff/forward_diff_test.go` | `#14-B` | Create | Differential PRW 2.0/1.0 round-trip and `ModeEnforce` parity tests. |
+| `internal/ingest/handler.go` | `#14-C` | Modify | `SessionTarget` fields, `StaticSessionResolver` literal fix, `ProcessSession` wiring, status/`Written`/cancel/`ObserveIngestCounts` handling. |
+| `internal/ingest/ingest_test.go` | `#14-C` | Modify | Ingest forwarding status-table, `Written`, cancellation, and retry-safety tests. |
+| `internal/api/api.go` | `#14-C` | Modify | `ForwardingStatus`, `SessionSummary`/`PatchSessionRequest` `enforce_forwarding` (Admin/loopback), `DownstreamRejectedBatches`. |
+| `internal/api/api_test.go` | `#14-C` | Modify | Toggle auth (`403`/`422`), status privacy, and exposition non-forwarding tests. |
+| `internal/web/index.html.tmpl` | `#14-C` | Modify | Sidebar forwarding status/toggle and downstream rejection banner. |
+| `internal/web/assets/app.js` | `#14-C` | Modify | Forwarding status rendering, toggle PATCH handler, and rejection banner via `textContent`. |
+| `internal/web/assets/app.css` | `#14-C` | Modify | WCAG 2.1 AA styles for sidebar forwarding indicator and toggle. |
+| `internal/web/web_test.go` | `#14-C` | Modify | `node` `vm` tests for forwarding UI states and scope visibility. |
+| `cmd/cardiscope/main.go` | `#14-C` | Modify | Forwarder init + secret zeroing before `history`/`session`, `RetainSamples`, dual pipelines, `ForwardInflight`, shutdown cleanup. |
+| `cmd/cardiscope/main_test.go` | `#14-C` | Modify | Startup validation, diskless forwarding, secret-zeroing, and shutdown cancellation tests. |
+| `test/e2e/alloy_e2e_test.go` | `#14-C` | Modify | `TestAlloyForwardEnforceE2E` live Alloy -> `cardiscope` -> mock downstream test. |
+| `LOOP.md`, `README.md`, `SECURITY.md` | `#14-C` | Modify | Add `internal/forward/` to `guarded-paths`; document forwarding flags and security model. |
+
+#### Planned Test Matrix and Verification Commands (`#14`)
+
+1. **Unit and `-race` suite (`just check </dev/null`):**
+   - `internal/config`: CLI/env precedence, `ForwardProtocolSet`, URL `userinfo`/`#fragment`, loopback vs non-loopback `http://`, invalid CA PEM, Basic Auth `:`/CR/LF/empty password, mutual exclusion, and orphan flags.
+   - `internal/rules` & `internal/session`: all 8 Rule IR kinds, `__name__` rewrites, empty-`__name__` drop, `replace` expansion hitting `MaxLabelValueBytes`/`MaxLabelsPerSeries`/`MaxBatchBytes` (`ErrEnforceLimitExceeded`), workspace string clearing, per-session `enforce_forwarding` default `false`, and concurrent `SetRules` under `-race`.
+   - `internal/forward` & `internal/ingest`: every row of the Section 12 status table (`200`/`202`/`204`, `429` + `Retry-After` clamping, `503`/`504`/`500`, `401`/`403` -> `502`, `3xx` redirect refusal -> `502`, `404`/`415`/unlisted `4xx` -> `502`, `400`/`422` non-retryable + all-or-nothing 3-header `Written`, `413` encoded-size cap, derived `fwdCtx` timeout -> `504`, parent cancel -> `499`/`503` never `500`, `all_dropped`/empty payload zero-HTTP skip, `ForwardInflightPool`/`ForwardEncodeSem`/`ForwardWirePool` saturation -> `503`, `ObserveIngestCounts` retry guard), tight Snappy slice-copy check, and privacy assertions confirming `*url.Error`, downstream bodies, label values, and credentials never leak to logs, responses, or `/metrics`.
+   - `internal/api` & `internal/web`: `Session Access` `403` on `enforce_forwarding`, `422` when `-forward-url` unset, `SummaryResponse.forwarding` URL/credential omission, exposition non-forwarding, and `node` `vm` UI tests.
+2. **Differential verification (`just tools-check </dev/null`):**
+   - `tools/relabeldiff/forward_diff_test.go` will verify bit-exact PRW 2.0 and PRW 1.0 round-trip parity via upstream `writev2.Request.Unmarshal` and `prompb.WriteRequest.Unmarshal` across float samples (`-0.0`, `NaN`, `StaleNaN`, `±Inf`, negative timestamps, `start_timestamp`), integer and float native histograms (`-4..8`, `-53`, zero-count `StaleNaN`, all 4 reset hints), UTF-8 exemplars, metadata, and `ModeEnforce` vs `model/relabel`.
+3. **Live Alloy E2E (`CARDISCOPE_REQUIRE_ALLOY=1 CGO_ENABLED=1 go test -tags=e2e -race -count=1 ./test/e2e/...`):**
+   - `TestAlloyForwardEnforceE2E` will verify live Alloy `v1.22.0` -> `cardiscope` -> mock PRW 2.0 and PRW 1.0 downstream targets across `enforce_forwarding: false` (zero egress), `enforce_forwarding: true` (drops, mutations, native histograms, exemplars, pre-rule UI visibility, diskless `-history-retention=0s`), and transient `503`/`429` WAL retry recovery without DPM double-counting.
+4. **Throughput, memory, cross-compile, and hygiene gates:**
+   - `just bench-load </dev/null` (regression check with forwarding disabled) and `go test -bench=BenchmarkForwardEncode -benchmem ./internal/forward`.
+   - `just check </dev/null` (includes `forbidden-words`, `fmt-check`, `lint`, `vet`, `-race`, `tidy-check`, `govulncheck`, and `CGO_ENABLED=0` static binary `<= 25 MiB`).
+   - `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` and `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...`.
+   - `python3 .github/privacy/sweep --staged` before committing.
