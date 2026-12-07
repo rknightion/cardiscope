@@ -2182,6 +2182,74 @@ func TestMainDisklessForwardingOptInSecretZeroingAndShutdown(t *testing.T) {
 	}
 }
 
+// TestRunServerShutdownClosesUnusedNewConnections covers a client that opens
+// a connection and sends nothing, as an HTTP client pool's spare dial or a
+// browser preconnect does. net/http's Shutdown treats such a StateNew
+// connection as busy until it is about five seconds old, which matched
+// config.ShutdownTimeout, so graceful shutdown failed with a deadline error.
+func TestRunServerShutdownClosesUnusedNewConnections(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runServer(ctx, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s"},
+			envMap(nil), &stdout, &stderr, func(addr string) { addrCh <- addr })
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case err := <-errCh:
+		t.Fatalf("runServer exited early: %v\nstderr:\n%s", err, stderr.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server startup")
+	}
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	// Make sure the server has accepted the connection before shutting down.
+	waitForConnAccepted(t, addr)
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("shutdown error = %v after %v", err, time.Since(start))
+		}
+	case <-time.After(config.ShutdownTimeout + 2*time.Second):
+		t.Fatal("timed out waiting for server shutdown")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("shutdown took %v with one unused connection open, want under 2s", elapsed)
+	}
+
+	// The server must have closed the unused connection.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("unused connection still open after shutdown")
+	}
+}
+
+// waitForConnAccepted completes one request on a separate connection, which
+// the server accepts after any connection dialled before it.
+func waitForConnAccepted(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+}
+
 func TestRunScrapeStartupRefusalsAndGracefulShutdown(t *testing.T) {
 	t.Run("startup refusals before binding sockets or creating scratch dirs", func(t *testing.T) {
 		cases := []struct {
