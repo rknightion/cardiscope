@@ -2396,7 +2396,6 @@ func scanSpoolFiltered(
 	scratch = nil
 	defView = spoolLabelView{}
 	localSlots = localIDSlots{}
-	accs = nil
 
 	nonEmptyCount := 0
 	for _, acc := range byCanonical {
