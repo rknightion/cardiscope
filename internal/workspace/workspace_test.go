@@ -930,6 +930,7 @@ func TestWorkspaceDefaultsAndIngestResolver(t *testing.T) {
 func TestWorkspaceSeriesCapIsMaxSeries(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.MaxSeriesGlobal = 150
+	cfg.MaxSeriesPerMetricPercent = 100 // one metric may fill the workspace
 	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
 	ws := New(Options{Config: cfg, Now: func() time.Time { return now }})
 	defer ws.Close()

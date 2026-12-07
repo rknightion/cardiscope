@@ -198,7 +198,14 @@ const (
 	MinMaxSeries          = 100
 	MaxMaxSeries          = 1_000_000
 	MinActiveWindow       = 1 * time.Minute
-	MaxActiveWindow       = 2 * time.Hour
+
+	// -max-series-per-metric-percent (#19): no metric holds more than this
+	// share of -max-series; MaxMaxSeriesPerMetricPercent turns the cap off.
+	DefaultMaxSeriesPerMetricPercent = 50
+	MinMaxSeriesPerMetricPercent     = 1
+	MaxMaxSeriesPerMetricPercent     = 100
+
+	MaxActiveWindow = 2 * time.Hour
 
 	DefaultHistoryRetention          = time.Hour
 	MinHistoryRetention              = 5 * time.Minute
@@ -256,10 +263,13 @@ type Config struct {
 // Defaults returns a Config populated with built-in default values.
 func Defaults() Config {
 	return Config{
-		Listen:              DefaultListen,
-		LogLevel:            DefaultLogLevel,
-		MaxSeriesGlobal:     DefaultMaxSeries,
-		ActiveWindow:        DefaultActiveWindow,
+		Listen:          DefaultListen,
+		LogLevel:        DefaultLogLevel,
+		MaxSeriesGlobal: DefaultMaxSeries,
+		ActiveWindow:    DefaultActiveWindow,
+
+		MaxSeriesPerMetricPercent: DefaultMaxSeriesPerMetricPercent,
+
 		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
 		ForwardProtocol:     DefaultForwardProtocol,
@@ -277,6 +287,7 @@ func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag
 	fs.DurationVar(&cfg.ShutdownDrainDelay, "shutdown-drain-delay", 0, "Duration to return 503 during graceful shutdown (0s-60s)")
 	fs.StringVar(&cfg.LogLevel, "log-level", DefaultLogLevel, "Log level: debug, info, warn, or error")
 	fs.IntVar(&cfg.MaxSeriesGlobal, "max-series", DefaultMaxSeries, "Maximum active series in the workspace (100-1000000)")
+	fs.IntVar(&cfg.MaxSeriesPerMetricPercent, "max-series-per-metric-percent", DefaultMaxSeriesPerMetricPercent, "Maximum share of -max-series any one metric may hold, in percent (1-100; 100 turns the per-metric cap off)")
 	fs.DurationVar(&cfg.ActiveWindow, "active-window", DefaultActiveWindow, "Rolling active series window (1m-2h)")
 	fs.StringVar(&cfg.AuthTokenFile, "auth-token-file", "", "Path to file containing the shared auth token (>= 32 bytes)")
 	fs.StringVar(&cfg.AuthToken, "auth-token", "", "Shared auth token (>= 32 bytes; visible in ps, prefer -auth-token-file or CARDISCOPE_AUTH_TOKEN)")
@@ -389,6 +400,11 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 	}
 	if !setFlags["max-series"] {
 		if err := envInt(getenv, "CARDISCOPE_MAX_SERIES", &cfg.MaxSeriesGlobal); err != nil {
+			return err
+		}
+	}
+	if !setFlags["max-series-per-metric-percent"] {
+		if err := envInt(getenv, "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", &cfg.MaxSeriesPerMetricPercent); err != nil {
 			return err
 		}
 	}
@@ -634,6 +650,9 @@ func (c *Config) validateAndResolve() error {
 
 	if c.MaxSeriesGlobal < MinMaxSeries || c.MaxSeriesGlobal > MaxMaxSeries {
 		return fmt.Errorf("invalid -max-series %d: must be between %d and %d", c.MaxSeriesGlobal, MinMaxSeries, MaxMaxSeries)
+	}
+	if c.MaxSeriesPerMetricPercent < MinMaxSeriesPerMetricPercent || c.MaxSeriesPerMetricPercent > MaxMaxSeriesPerMetricPercent {
+		return fmt.Errorf("invalid -max-series-per-metric-percent %d: must be between %d and %d (%d turns the per-metric cap off)", c.MaxSeriesPerMetricPercent, MinMaxSeriesPerMetricPercent, MaxMaxSeriesPerMetricPercent, MaxMaxSeriesPerMetricPercent)
 	}
 	if c.ActiveWindow < MinActiveWindow || c.ActiveWindow > MaxActiveWindow {
 		return fmt.Errorf("invalid -active-window %v: must be between %v and %v", c.ActiveWindow, MinActiveWindow, MaxActiveWindow)

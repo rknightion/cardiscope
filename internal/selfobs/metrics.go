@@ -17,6 +17,17 @@ import (
 
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
+// catalogueOverflowReasons are the reason label values of
+// cardiscope_catalogue_overflow_records_total, sorted (#19).
+var catalogueOverflowReasons = []string{
+	"label_name_limit",
+	"label_pair_limit",
+	"metric_limit",
+	"metric_series_limit",
+	"series_limit",
+	"string_memory",
+}
+
 var (
 	durationBuckets             = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
 	durationBucketLabels        = []string{"0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5"}
@@ -135,6 +146,9 @@ type Metrics struct {
 	forwardInflightFn          func() int
 	scrapeTargetsActiveFn      func() int
 	scrapeInflightFn           func() int
+	overflowRecordsFn          func() map[string]uint64
+	overflowMetricsFn          func() int
+	overflowSketchesFn         func() int
 
 	mu                    sync.Mutex
 	ingestRequests        map[requestKey]uint64
@@ -170,6 +184,9 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		forwardInflightFn:          opts.ForwardInflight,
 		scrapeTargetsActiveFn:      opts.ScrapeTargetsActive,
 		scrapeInflightFn:           opts.ScrapeInflight,
+		overflowRecordsFn:          opts.CatalogueOverflowRecords,
+		overflowMetricsFn:          opts.CatalogueOverflowMetrics,
+		overflowSketchesFn:         opts.CatalogueOverflowSketches,
 		ingestRequests:             make(map[requestKey]uint64),
 		ingestSamples: map[string]uint64{
 			"exposition": 0,
@@ -485,6 +502,23 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.scrapeInflightFn != nil {
 		scrapeInflight = m.scrapeInflightFn()
 	}
+	// Only the fixed overflow reasons are rendered, in this sorted order, so
+	// no key the callback returns can reach the exposition.
+	overflowRecords := make([]labelSample, len(catalogueOverflowReasons))
+	var overflowRecordsSrc map[string]uint64
+	if m != nil && m.overflowRecordsFn != nil {
+		overflowRecordsSrc = m.overflowRecordsFn()
+	}
+	for i, reason := range catalogueOverflowReasons {
+		overflowRecords[i] = labelSample{label: reason, count: overflowRecordsSrc[reason]}
+	}
+	var overflowMetrics, overflowSketches int
+	if m != nil && m.overflowMetricsFn != nil {
+		overflowMetrics = m.overflowMetricsFn()
+	}
+	if m != nil && m.overflowSketchesFn != nil {
+		overflowSketches = m.overflowSketchesFn()
+	}
 
 	ingestH := newDurationHistogram(durationBuckets, durationBucketLabels)
 	predictH := newDurationHistogram(durationBuckets, durationBucketLabels)
@@ -612,6 +646,20 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_active_series Current number of active captured series in the workspace.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_active_series gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_active_series %d\n", activeSeries)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_catalogue_overflow_records_total Total number of series records refused by the catalogue by overflow reason.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_catalogue_overflow_records_total counter\n")
+	for _, r := range overflowRecords {
+		_, _ = fmt.Fprintf(w, "cardiscope_catalogue_overflow_records_total{reason=%q} %d\n", r.label, r.count)
+	}
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_catalogue_overflow_metrics Metrics with a refused series within the overflow window at the last catalogue sweep.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_catalogue_overflow_metrics gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_catalogue_overflow_metrics %d\n", overflowMetrics)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_catalogue_overflow_sketches Per-metric overflow sketch slots in use.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_catalogue_overflow_sketches gauge\n")
+	_, _ = fmt.Fprintf(w, "cardiscope_catalogue_overflow_sketches %d\n", overflowSketches)
 
 	writeHistogram(w, "cardiscope_predict_duration_seconds", "Rule prediction evaluation duration in seconds.", predictH)
 
