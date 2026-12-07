@@ -6756,7 +6756,7 @@ function runScenario(scrapeEnabled) {
 }
 
 func TestAppJSSingleWorkspaceUI(t *testing.T) {
-	// Static shell: no session picker, Sessions view or session dialogs; a Reset workspace dialog exists.
+	// Static shell: no session picker, Sessions view or session dialogues; a Reset workspace dialogue exists.
 	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:9099"}))
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()

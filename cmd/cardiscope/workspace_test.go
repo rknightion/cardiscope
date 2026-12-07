@@ -473,7 +473,7 @@ func TestWorkspaceCSRFAndPromGuards(t *testing.T) {
 		target := base + "/api/v1/prom/api/v1/query"
 		body := func() io.Reader { return strings.NewReader("query=ws_prom_auth_total") }
 
-		if r := wsDo(t, http.MethodPost, target, body(), formPost); r.status != http.StatusUnauthorized || !isPromError(r.body, "unauthorized") {
+		if r := wsDo(t, http.MethodPost, target, body(), formPost); r.status != http.StatusUnauthorized || !isPromError(r.body, "unauthorized") { //nolint:misspell // Prometheus HTTP API v1 wire contract
 			t.Errorf("unauthenticated prom POST status=%d body=%s, want 401 Prometheus envelope", r.status, r.body)
 		}
 		if r := wsDo(t, http.MethodPost, target, body(), chain(formPost, withBearer(wsTestToken))); r.status != http.StatusOK {
