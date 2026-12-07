@@ -65,6 +65,19 @@ const (
 	// LabelPairsPerSeries * -max-series.
 	LabelPairsPerSeries = 16
 
+	// Per-metric overflow sampling (#19). These bound memory and churn, not
+	// admission, so they are fixed: OverflowSketchSlots metrics at most hold a
+	// 16 KiB overflow sketch each; Sweep ranks metrics by the overflow records of
+	// their last OverflowRankSweeps sweeps, gives a slot to an untracked metric
+	// only when its rank is more than OverflowReplaceRatio times the lowest
+	// tracked rank, and moves at most OverflowMaxSwapsPerSweep slots per sweep.
+	// OverflowTopMetrics bounds the overflowing metrics a summary lists.
+	OverflowSketchSlots      = 64
+	OverflowRankSweeps       = 4
+	OverflowReplaceRatio     = 1.25
+	OverflowMaxSwapsPerSweep = 8
+	OverflowTopMetrics       = 5
+
 	// Rule and API caps.
 	MaxRules              = 200
 	MaxRegexLength        = 1024

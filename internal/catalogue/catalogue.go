@@ -41,6 +41,9 @@ const (
 	capReasonLabelNameLimit = "label_name_limit"
 	capReasonStringMemory   = "string_memory"
 	capReasonMetricLimit    = "metric_limit"
+	// capReasonMetricSeriesLimit refuses a series of a metric at its
+	// per-metric cap (#19). It is not a workspace limit.
+	capReasonMetricSeriesLimit = "metric_series_limit"
 )
 
 var canonicalMetadataSuffixes = [...]string{
@@ -108,6 +111,11 @@ type BudgetStats struct {
 type capCounter struct {
 	limit int64
 	used  atomic.Int64
+	// acquires counts successful tryAcquire calls when countAcquires is set
+	// (the series cap only). Tests read it to prove that a series refused by
+	// its metric cap never takes series quota, even briefly (#19).
+	countAcquires bool
+	acquires      atomic.Uint64
 }
 
 func (c *capCounter) tryAcquire(n int64) bool {
@@ -197,6 +205,10 @@ type Options struct {
 	// nil. With Budget set it must be 0 or equal Budget's MaxSeriesGlobal.
 	MaxSeries int
 	Budget    *GlobalBudget
+	// MaxSeriesPerMetricPercent caps the captured series of any one metric at
+	// max(1, floor(series cap * percent / 100)) (#19). 0 or 100 turns the
+	// per-metric cap off.
+	MaxSeriesPerMetricPercent int
 }
 
 // SummarySnapshot holds workspace-level ingest and cardinality summary fields.
@@ -211,6 +223,46 @@ type SummarySnapshot struct {
 	OutOfOrderSamples         uint64
 	DuplicateTimestampSamples uint64
 	DownstreamRejectedBatches uint64
+	Overflow                  OverflowSnapshot
+}
+
+// OverflowSnapshot reports which limits are refusing series and which
+// metrics overflowed (#19).
+type OverflowSnapshot struct {
+	// MetricsOverflowing counts metrics with a refused series within
+	// 3 * (ActiveWindow / 4).
+	MetricsOverflowing int
+	// MetricsEstimated counts the overflowing metrics that hold a sketch slot.
+	MetricsEstimated int
+	// CapOverflowing reports whether a workspace limit refused a series within
+	// 3 * (ActiveWindow / 4). CapReached, by contrast, stays true until reset.
+	CapOverflowing bool
+	// CapOverflowReason is the reason of the latest workspace-limit refusal,
+	// "" when none since the last reset.
+	CapOverflowReason string
+	// MaxSeriesPerMetric is the effective per-metric cap in series; it equals
+	// the series cap when the per-metric cap is off.
+	MaxSeriesPerMetric int64
+	// Top lists at most config.OverflowTopMetrics overflowing metrics: those
+	// with an estimate by estimate descending, then the rest by overflow rank.
+	// It is never nil.
+	Top []OverflowMetricSnapshot
+}
+
+// OverflowMetricSnapshot describes one overflowing metric.
+type OverflowMetricSnapshot struct {
+	MetricID       uint32
+	Name           string
+	CapturedSeries int64
+	// EstimatedSeries estimates the distinct series refused within the active
+	// window; nil when the metric holds no sketch slot, or holds one that has
+	// not yet received a refused series.
+	EstimatedSeries *int64
+	// EstimatePartial marks EstimatedSeries as a lower bound (or not yet
+	// available): the metric overflowed before its slot was assigned.
+	EstimatePartial bool
+	// Reason is the reason of the metric's latest refused series.
+	Reason string
 }
 
 // MetricSnapshot holds point-in-time summary fields for one metric.
@@ -226,6 +278,15 @@ type MetricSnapshot struct {
 	OutOfOrderSamples         uint64
 	DuplicateTimestampSamples uint64
 	OverflowSamples           uint64
+	// Overflowing reports a refused series within 3 * (ActiveWindow / 4).
+	Overflowing bool
+	// OverflowEstimatedSeries, OverflowEstimatePartial: as EstimatedSeries
+	// and EstimatePartial in OverflowMetricSnapshot.
+	OverflowEstimatedSeries *int64
+	OverflowEstimatePartial bool
+	// OverflowReason is the reason of the latest refused series, "" when the
+	// metric is not overflowing.
+	OverflowReason string
 }
 
 // ValueCount pairs an interned label value with its active series count.
@@ -479,6 +540,32 @@ type Catalogue struct {
 	labelListAt    time.Time
 	labelListValid bool
 	labelListCache []LabelSummary
+
+	// testHookAfterPreCheck, when set by a test, runs after an unseen series
+	// passes the refusal pre-checks and before the locked admission check.
+	testHookAfterPreCheck func()
+}
+
+// overflowSlot is one per-metric overflow sketch slot.
+type overflowSlot struct {
+	metricID     uint32 // 0 when free
+	hashed       bool   // the ring received a hash since assignment
+	ring         *hllRing
+	assignedAt   time.Time
+	partialUntil time.Time
+}
+
+// overflowSlotOwners returns the metric ID of each sketch slot in slot order,
+// 0 for a free slot.
+func (c *Catalogue) overflowSlotOwners() []uint32 {
+	return nil
+}
+
+// OverflowRecordsByReason returns, for every overflow reason, how many
+// series records were refused since the Catalogue was created. Reset does not
+// clear them.
+func (c *Catalogue) OverflowRecordsByReason() map[string]uint64 {
+	return nil
 }
 
 var _ pipeline.Recorder = (*Catalogue)(nil)
