@@ -75,7 +75,12 @@ func (r *hllRing) expireLocked(refEpoch int64) {
 func (r *hllRing) add(hash uint64, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.addLocked(hash, at)
+}
 
+// addLocked is add for a ring whose every access is serialised by an outer
+// lock (overflowTable.mu), so r.mu is not taken.
+func (r *hllRing) addLocked(hash uint64, at time.Time) {
 	if !r.hasAnchor {
 		r.hasAnchor = true
 		r.anchor = at
@@ -113,7 +118,11 @@ func (r *hllRing) add(hash uint64, at time.Time) {
 func (r *hllRing) rotate(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.rotateLocked(now)
+}
 
+// rotateLocked is rotate without r.mu; see addLocked.
+func (r *hllRing) rotateLocked(now time.Time) {
 	if !r.hasAnchor {
 		return
 	}
@@ -129,8 +138,13 @@ func (r *hllRing) rotate(now time.Time) {
 // small ranges.
 func (r *hllRing) estimate(now time.Time) int64 {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.estimateLocked(now)
+}
+
+// estimateLocked is estimate without r.mu; see addLocked.
+func (r *hllRing) estimateLocked(now time.Time) int64 {
 	if !r.hasAnchor {
-		r.mu.Unlock()
 		return 0
 	}
 	refEpoch := r.currentEpoch
@@ -153,7 +167,6 @@ func (r *hllRing) estimate(now time.Time) int64 {
 			}
 		}
 	}
-	r.mu.Unlock()
 
 	if !anyActive {
 		return 0
@@ -184,7 +197,11 @@ func (r *hllRing) estimate(now time.Time) int64 {
 func (r *hllRing) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.clearLocked()
+}
 
+// clearLocked is clear without r.mu; see addLocked.
+func (r *hllRing) clearLocked() {
 	r.hasAnchor = false
 	r.anchor = time.Time{}
 	r.currentEpoch = 0

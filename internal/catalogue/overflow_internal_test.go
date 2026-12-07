@@ -243,6 +243,11 @@ func TestSeriesRefusedByMetricCapHoldsNoQuota(t *testing.T) {
 	ovRecord(t, c, ovBase, fill)
 	acquiresBefore := c.budget.series.acquires.Load()
 	statsBefore := c.budget.Stats()
+	// Every refusal must come from the pre-check, which takes no metaMu
+	// write lock: none may reach the locked check behind the hook.
+	var pastPreCheck atomic.Int32
+	c.testHookAfterPreCheck = func() { pastPreCheck.Add(1) }
+	defer func() { c.testHookAfterPreCheck = nil }()
 
 	for start := 0; start < 10_000; start += 1_000 {
 		recs := make([]pipeline.SeriesRecord, 1_000)
@@ -258,6 +263,9 @@ func TestSeriesRefusedByMetricCapHoldsNoQuota(t *testing.T) {
 	if got := c.budget.series.acquires.Load() - acquiresBefore; got != 0 {
 		t.Fatalf("refused series acquired series quota %d times, want 0", got)
 	}
+	if got := pastPreCheck.Load(); got != 0 {
+		t.Fatalf("%d series of a metric at its cap passed the pre-check, want 0", got)
+	}
 	if got := c.budget.Stats(); got != statsBefore {
 		t.Fatalf("budget after refusals = %+v, want unchanged %+v", got, statsBefore)
 	}
@@ -269,6 +277,44 @@ func TestSeriesRefusedByMetricCapHoldsNoQuota(t *testing.T) {
 	}
 	if c.isCapReached() {
 		t.Fatal("cap_reached set by metric_series_limit refusals")
+	}
+}
+
+// TestPreCheckFollowsTheMetricBelowAndBackAtItsCap checks that the refusal
+// pre-check tracks a metric leaving and reaching its cap again: after a
+// StaleNaN frees one series, the next new series is admitted through the
+// locked check, and the one after that is refused by the pre-check.
+func TestPreCheckFollowsTheMetricBelowAndBackAtItsCap(t *testing.T) {
+	c := New(Options{MaxSeries: 100, MaxSeriesPerMetricPercent: 5}) // cap 5
+	defer c.Close()
+	fill := make([]pipeline.SeriesRecord, 5)
+	for i := range fill {
+		fill[i] = ovSeries("cycle_total", i)
+	}
+	ovRecord(t, c, ovBase, fill)
+
+	var pastPreCheck atomic.Int32
+	c.testHookAfterPreCheck = func() { pastPreCheck.Add(1) }
+	defer func() { c.testHookAfterPreCheck = nil }()
+
+	if ovRecord(t, c, ovBase, []pipeline.SeriesRecord{ovSeries("cycle_total", 100)})[0] || pastPreCheck.Load() != 0 {
+		t.Fatalf("at the cap: a new series was admitted or passed the pre-check (%d)", pastPreCheck.Load())
+	}
+	stale := ovSeries("cycle_total", 0)
+	stale.LastIsStale = true
+	ovRecord(t, c, ovBase, []pipeline.SeriesRecord{stale})
+	if got := ovActive(t, c, "cycle_total"); got != 4 {
+		t.Fatalf("after StaleNaN the metric holds %d series, want 4", got)
+	}
+	if !ovRecord(t, c, ovBase, []pipeline.SeriesRecord{ovSeries("cycle_total", 101)})[0] || pastPreCheck.Load() != 1 {
+		t.Fatalf("below the cap: the new series was refused or skipped the locked check (%d)", pastPreCheck.Load())
+	}
+	if ovRecord(t, c, ovBase, []pipeline.SeriesRecord{ovSeries("cycle_total", 102)})[0] || pastPreCheck.Load() != 1 {
+		t.Fatalf("back at the cap: a new series was admitted or passed the pre-check (%d)", pastPreCheck.Load())
+	}
+	c.Purge()
+	if !ovRecord(t, c, ovBase, []pipeline.SeriesRecord{ovSeries("cycle_total", 103)})[0] {
+		t.Fatal("after reset the metric's first series was refused")
 	}
 }
 
