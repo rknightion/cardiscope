@@ -3319,3 +3319,68 @@ func TestFourSessionsReachGlobalSeriesBudgetMinusSpareFloor(t *testing.T) {
 		t.Fatalf("SeriesUsed=%d, want 250000", got)
 	}
 }
+
+// wideSeries returns a series of metric name with __name__ plus extra labels,
+// so it carries 1+extra label pairs.
+func wideSeries(name string, id, extra int) pipeline.SeriesRecord {
+	labels := make([]pipeline.LabelPair, 0, extra)
+	labels = append(labels, pipeline.LabelPair{Name: "id", Value: fmt.Sprint(id)})
+	for j := 1; j < extra; j++ {
+		labels = append(labels, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", j), Value: "v"})
+	}
+	return makeSeries(name, 1000, labels...)
+}
+
+// TestSeriesAdmissionStopsAtExactlyMaxSeries checks the single series cap:
+// with -max-series N the catalogue admits exactly N series and routes the
+// rest to overflow with cap_reason series_limit (#117-B).
+func TestSeriesAdmissionStopsAtExactlyMaxSeries(t *testing.T) {
+	for _, maxSeries := range []int{100, 1_000} {
+		t.Run(fmt.Sprint(maxSeries), func(t *testing.T) {
+			cat := catalogue.New(catalogue.Options{MaxSeries: maxSeries})
+			defer cat.Close()
+
+			recs := make([]pipeline.SeriesRecord, 0, maxSeries+50)
+			for i := range maxSeries + 50 {
+				recs = append(recs, makeSeries("adm_total", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprint(i)}))
+			}
+			res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := cat.Summary(baseTime)
+			if sum.CapturedSeries != int64(maxSeries) || res.SeriesOverflowed != 50 {
+				t.Fatalf("captured=%d overflowed=%d, want %d and 50", sum.CapturedSeries, res.SeriesOverflowed, maxSeries)
+			}
+			if !sum.CapReached || sum.CapReason != "series_limit" {
+				t.Fatalf("cap = %v %q, want true series_limit", sum.CapReached, sum.CapReason)
+			}
+		})
+	}
+}
+
+// TestLabelPairCapFollowsMaxSeries checks max_label_pairs = 16 * max_series
+// (#117-B): series of 33 label pairs exhaust the pair budget at
+// floor(16 * N / 33) series, before the series cap N is reached.
+func TestLabelPairCapFollowsMaxSeries(t *testing.T) {
+	const pairsPerSeries = 33
+	for _, maxSeries := range []int{100, 1_000} {
+		t.Run(fmt.Sprint(maxSeries), func(t *testing.T) {
+			cat := catalogue.New(catalogue.Options{MaxSeries: maxSeries})
+			defer cat.Close()
+
+			recs := make([]pipeline.SeriesRecord, 0, maxSeries)
+			for i := range maxSeries {
+				recs = append(recs, wideSeries("pairs_total", i, pairsPerSeries-1))
+			}
+			if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(16 * maxSeries / pairsPerSeries)
+			sum := cat.Summary(baseTime)
+			if sum.CapturedSeries != want || !sum.CapReached || sum.CapReason != "label_pair_limit" {
+				t.Fatalf("captured=%d cap=%v %q, want %d true label_pair_limit", sum.CapturedSeries, sum.CapReached, sum.CapReason, want)
+			}
+		})
+	}
+}

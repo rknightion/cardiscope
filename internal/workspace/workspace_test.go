@@ -1604,3 +1604,31 @@ func TestWorkspaceEnforceForwardingDefaultAndAtomicRuleSnapshot(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// TestWorkspaceLabelPairCapFollowsMaxSeries checks that -max-series also sizes
+// the label-pair cap at 16 pairs per series (#117-B): 33-pair series stop at
+// floor(16 * 100 / 33) = 48 with cap_reason label_pair_limit.
+func TestWorkspaceLabelPairCapFollowsMaxSeries(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.MaxSeriesGlobal = 100
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	ws := New(Options{Config: cfg, Now: func() time.Time { return now }})
+	defer ws.Close()
+
+	series := make([]pipeline.SeriesRecord, 0, 100)
+	for i := range 100 {
+		labels := []pipeline.LabelPair{{Name: "__name__", Value: "pairs_total"}, {Name: "i", Value: fmt.Sprint(i)}}
+		for j := range 31 {
+			labels = append(labels, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", j), Value: "v"})
+		}
+		series = append(series, pipeline.SeriesRecord{Labels: labels, SampleCount: 1, HasNonStale: true})
+	}
+	batch := &pipeline.Batch{Protocol: pipeline.ProtocolPRW2, ReceivedAt: now, Series: series}
+	if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), batch, ws.Recorder()); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	snap := ws.Catalogue.Summary(now)
+	if snap.CapturedSeries != 48 || !snap.CapReached || snap.CapReason != "label_pair_limit" {
+		t.Fatalf("summary = captured %d cap_reached %v reason %q, want 48 true label_pair_limit", snap.CapturedSeries, snap.CapReached, snap.CapReason)
+	}
+}
