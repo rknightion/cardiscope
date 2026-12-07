@@ -199,7 +199,6 @@ func ReadAndParseExposition(
 	contentType string,
 	rawPool, decodePool *limit.BytePool,
 	waitTimeout time.Duration,
-	sessionID string,
 	maxBytes int64,
 	now time.Time,
 	opts DecodeOptions,
@@ -217,7 +216,7 @@ func ReadAndParseExposition(
 	)
 	defer func() {
 		if rawPool != nil && rawPoolHeld > 0 {
-			rawPool.Release(sessionID, rawPoolHeld)
+			rawPool.Release(poolKey, rawPoolHeld)
 		}
 	}()
 
@@ -247,7 +246,7 @@ func ReadAndParseExposition(
 			n, readErr := r.Read(readBuf)
 			if n > 0 {
 				if rawPool != nil {
-					if acqErr := rawPool.Acquire(ctx, sessionID, int64(n), waitTimeout); acqErr != nil {
+					if acqErr := rawPool.Acquire(ctx, poolKey, int64(n), waitTimeout); acqErr != nil {
 						return nil, 0, acqErr
 					}
 					rawPoolHeld += int64(n)
@@ -264,7 +263,7 @@ func ReadAndParseExposition(
 	}
 
 	if len(raw) > 0 && decodePool != nil {
-		if acqErr := decodePool.Acquire(ctx, sessionID, int64(len(raw)), waitTimeout); acqErr != nil {
+		if acqErr := decodePool.Acquire(ctx, poolKey, int64(len(raw)), waitTimeout); acqErr != nil {
 			return nil, 0, acqErr
 		}
 		poolBHeld = int64(len(raw))
@@ -273,7 +272,7 @@ func ReadAndParseExposition(
 	decodeOpts := opts
 	if decodePool != nil && decodeOpts.ReserveExtra == nil {
 		decodeOpts.ReserveExtra = func(delta int64) error {
-			if acqErr := decodePool.TryAcquire(sessionID, delta); acqErr != nil {
+			if acqErr := decodePool.TryAcquire(poolKey, delta); acqErr != nil {
 				return acqErr
 			}
 			poolBHeld += delta
@@ -284,7 +283,7 @@ func ReadAndParseExposition(
 	batch, estBatchBytes, parseErr := ParseExpositionWithOptions(raw, contentType, now, decodeOpts)
 	if parseErr != nil {
 		if decodePool != nil && poolBHeld > 0 {
-			decodePool.Release(sessionID, poolBHeld)
+			decodePool.Release(poolKey, poolBHeld)
 		}
 		return nil, 0, parseErr
 	}
@@ -292,7 +291,7 @@ func ReadAndParseExposition(
 	if decodePool != nil {
 		targetHeld := max(estBatchBytes, 0)
 		if targetHeld < poolBHeld {
-			decodePool.ReleasePartial(sessionID, poolBHeld-targetHeld)
+			decodePool.ReleasePartial(poolKey, poolBHeld-targetHeld)
 			poolBHeld = targetHeld
 		}
 	}

@@ -24,7 +24,7 @@ const (
 )
 
 // Compile-time guarantee that [stepBitsetWords]uint64 covers MaxRulesPerSession.
-var _ [stepBitsetBits - config.MaxRulesPerSession]struct{}
+var _ [stepBitsetBits - config.MaxRules]struct{}
 
 func setStepBit(bs *[stepBitsetWords]uint64, stepIdx int) {
 	if stepIdx < 0 || stepIdx >= stepBitsetBits {

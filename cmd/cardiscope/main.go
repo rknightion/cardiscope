@@ -28,9 +28,9 @@ import (
 	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/scrape"
 	"github.com/rknightion/cardiscope/internal/selfobs"
-	"github.com/rknightion/cardiscope/internal/session"
 	"github.com/rknightion/cardiscope/internal/version"
 	"github.com/rknightion/cardiscope/internal/web"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 func main() {
@@ -103,7 +103,7 @@ func runServerWithOptions(
 
 	readiness := selfobs.NewReadiness()
 	var (
-		store        *session.Store
+		ws           *workspace.Workspace
 		histMgr      *history.Manager
 		queryEngine  *query.Engine
 		certReloader *tlsReloader
@@ -112,16 +112,10 @@ func runServerWithOptions(
 	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
-			if store == nil {
+			if ws == nil {
 				return 0
 			}
-			return store.ActiveSeries()
-		},
-		ActiveSessions: func() int {
-			if store == nil {
-				return 0
-			}
-			return store.ActiveSessions()
+			return ws.ActiveSeries()
 		},
 		HistoryDiskUsedBytes: func() int64 {
 			if histMgr == nil {
@@ -200,7 +194,7 @@ func runServerWithOptions(
 	}
 
 	// Construct the downstream forwarder and zero all downstream secret fields
-	// on cfg BEFORE initialising history or session stores so no other
+	// on cfg BEFORE initialising history or the workspace so no other
 	// subsystem retains copies of downstream credentials.
 	if cfg.ForwardEnabled() {
 		fwd, err = forward.New(forward.Options{
@@ -224,8 +218,8 @@ func runServerWithOptions(
 
 	// Initialise history scratch storage BEFORE binding sockets so invalid,
 	// unwritable, locked, or foreign explicit -data-dir values fail closed
-	// before any port is opened. Register histMgr.Close() before store.Close()
-	// so LIFO closes sessions first and wipes scratch data on exit or bind failure.
+	// before any port is opened. Register histMgr.Close() before ws.Close()
+	// so LIFO closes the workspace first and wipes scratch data on exit or bind failure.
 	histMgr, err = history.NewManager(history.ManagerOptions{
 		Config:   cfg,
 		Observer: metrics,
@@ -250,11 +244,11 @@ func runServerWithOptions(
 	limiter := ingest.NewLimiter()
 	retainSamples := histMgr.Enabled()
 
-	var lifecycleHook session.LifecycleHook
+	var lifecycleHook workspace.LifecycleHook
 	if cfg.ScrapeEnabled {
 		// Active scraping always runs on previewPipeline (ModePredictOnly / NopForwarder)
-		// so scraped exposition batches never forward downstream even on sessions with
-		// enforce_forwarding enabled (docs/design.md Sections 12 & 13).
+		// so scraped exposition batches never forward downstream even when the
+		// workspace has enforce_forwarding enabled (docs/design.md Sections 12 & 13).
 		scrapeMgr = scrape.NewManager(scrape.ManagerOptions{
 			Policy:         scrapePolicy,
 			Limiter:        limiter,
@@ -270,26 +264,26 @@ func runServerWithOptions(
 	}
 
 	boundAddr := ln.Addr().String()
-	store = session.NewStore(session.StoreOptions{
+	ws = workspace.New(workspace.Options{
 		Config:        cfg,
 		History:       histMgr,
 		LifecycleHook: lifecycleHook,
 		Observer:      metrics,
 		Logger:        logger,
 	})
-	store.Start(ctx)
-	defer store.Close()
+	ws.Start(ctx)
+	defer ws.Close()
 
 	queryEngine = query.NewEngine(metrics)
 	defer func() { _ = queryEngine.Close() }()
 
 	// Registered last so LIFO shutdown runs scrapeMgr.Close() immediately after
-	// srv.Shutdown, before queryEngine.Close(), store.Close(), histMgr.Close(), and fwd.Close().
+	// srv.Shutdown, before queryEngine.Close(), ws.Close(), histMgr.Close(), and fwd.Close().
 	if scrapeMgr != nil {
 		defer scrapeMgr.Close()
 	}
 
-	handler := buildRouter(cfg, boundAddr, readiness, metrics, store, histMgr, queryEngine, fwd, previewPipeline, limiter, scrapeMgr, logger)
+	handler := buildRouter(cfg, boundAddr, readiness, metrics, ws, histMgr, queryEngine, fwd, previewPipeline, limiter, scrapeMgr, logger)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
@@ -420,7 +414,7 @@ func buildRouter(
 	boundAddr string,
 	readiness *selfobs.Readiness,
 	metrics *selfobs.Metrics,
-	store *session.Store,
+	ws *workspace.Workspace,
 	histMgr *history.Manager,
 	queryEngine *query.Engine,
 	fwd *forward.RemoteWriteForwarder,
@@ -432,7 +426,7 @@ func buildRouter(
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", selfobs.HandleHealthz(version.Version))
 	mux.HandleFunc("GET /readyz", selfobs.HandleReadyz(readiness))
-	mux.Handle("GET /metrics", store.MetricsGuard(metrics.HandleMetrics()))
+	mux.Handle("GET /metrics", ws.MetricsGuard(metrics.HandleMetrics()))
 
 	if previewPipeline == nil {
 		previewPipeline = &pipeline.Pipeline{
@@ -461,7 +455,7 @@ func buildRouter(
 		Readiness:     readiness,
 		Observer:      obs,
 		Pipeline:      ingestPipeline,
-		Resolver:      store,
+		Resolver:      ws,
 		Limiter:       limiter,
 		Logger:        logger,
 		RetainSamples: historyEnabled || cfg.ForwardEnabled(),
@@ -478,7 +472,7 @@ func buildRouter(
 	}
 
 	apiHandler := api.NewHandler(api.Options{
-		Store:         store,
+		Workspace:     ws,
 		History:       histMgr,
 		Query:         queryEngine,
 		Scraper:       scrapeMgr,
@@ -490,15 +484,15 @@ func buildRouter(
 		RetainSamples: historyEnabled,
 		Forwarding:    fwdStatus,
 	})
-	mux.Handle("/api/v1/", session.CSRF(apiHandler))
+	mux.Handle("/api/v1/", workspace.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{
 		ListenAddr:  boundAddr,
-		AuthChecker: store.IsUIAuthenticated,
+		AuthChecker: ws.IsUIAuthenticated,
 	}))
 
 	var h http.Handler = mux
 	if !cfg.AuthEnabled() {
-		h = session.HostGuard(cfg.AllowedHosts, h)
+		h = workspace.HostGuard(cfg.AllowedHosts, h)
 	}
 	return web.SecurityHeaders(h)
 }

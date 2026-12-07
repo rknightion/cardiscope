@@ -30,7 +30,6 @@ func acceptedFwd() pipeline.ForwardResult {
 func makeBatch(proto pipeline.Protocol, at time.Time, series []pipeline.SeriesRecord, meta ...pipeline.MetricMetadata) pipeline.EvaluatedBatch {
 	return pipeline.EvaluatedBatch{
 		Input: &pipeline.Batch{
-			SessionID:  "test-session",
 			Protocol:   proto,
 			ReceivedAt: at,
 			Series:     series,
@@ -1282,7 +1281,7 @@ func TestFloorFairnessAcrossMetricsLabelNamesAndStrings(t *testing.T) {
 	})
 
 	t.Run("default_32_session_reserved_floors", func(t *testing.T) {
-		budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+		budget := catalogue.NewGlobalBudget(multiSessionBudgetConfig())
 		cats := make([]*catalogue.Catalogue, 32)
 		for i := range cats {
 			cats[i] = catalogue.New(catalogue.Options{Budget: budget})
@@ -3258,12 +3257,28 @@ func TestRecordWithAdmissionsAndHasSeriesConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
+// multiSessionBudgetConfig pins the pre-#117 multi-session budget shape
+// (32 sessions, per-session caps below the global ones) so the floor and
+// burst-lending tests keep exercising that budget code after config moved to
+// one workspace with per-session caps equal to the global caps (#117-A). The
+// budget code itself loses sessions in #117-B.
+func multiSessionBudgetConfig() catalogue.BudgetConfig {
+	cfg := catalogue.DefaultBudgetConfig()
+	cfg.MaxSessions = 32
+	cfg.MaxSeriesPerSession = 100_000
+	cfg.MaxSeriesGlobal = 250_000
+	cfg.MaxMetricsPerSession = 10_000
+	cfg.MaxLabelNamesPerSession = 10_000
+	cfg.MaxSessionStringBytes = 32 << 20
+	return cfg
+}
+
 func TestFourSessionsReachGlobalSeriesBudgetMinusSpareFloor(t *testing.T) {
 	// Defaults: max_sessions=32, max_series_global=250,000, floor=3,906. Burst
 	// lending holds back open floors plus one spare floor for the next opener,
 	// so 4 sessions can reach 250,000 - 3,906 = 246,094 series, not the ~140k
 	// that reserving 32 floors up front allowed.
-	budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+	budget := catalogue.NewGlobalBudget(multiSessionBudgetConfig())
 	const floor, want = 3906, 250000 - 3906
 	cats := make([]*catalogue.Catalogue, 4)
 	for i := range cats {

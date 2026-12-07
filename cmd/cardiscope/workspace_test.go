@@ -509,7 +509,7 @@ func TestWorkspaceResetKeepsRulesAndSettings(t *testing.T) {
 	base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-data-dir", t.TempDir(), "-forward-url", downstream.URL + "/api/v1/write"}, nil)
 	writeSeries(t, base, "ws_reset_total", 0, 5, nil)
 
-	rulesBody := `{"schema_version":1,"rules":[{"kind":"drop_metric","metric":"ws_unused_total","enabled":true}]}`
+	rulesBody := `{"schema_version":1,"rules":[{"kind":"drop_metric","metric":"ws_unused_total","match_type":"exact","enabled":true}]}`
 	if r := wsDo(t, http.MethodPut, base+"/api/v1/rules", strings.NewReader(rulesBody), jsonCSRF); r.status != http.StatusOK {
 		t.Fatalf("PUT /rules status=%d body=%s", r.status, r.body)
 	}

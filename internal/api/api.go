@@ -29,7 +29,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/scrape"
 	"github.com/rknightion/cardiscope/internal/selfobs"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 const (
@@ -70,65 +70,42 @@ type LoginRequest struct {
 	Token string `json:"token"`
 }
 
-// AuthMeResponse reports the caller's active authentication scope and session.
+// AuthMeResponse reports whether auth is enabled and whether the caller may
+// use the active scraper.
 type AuthMeResponse struct {
-	AuthEnabled   bool   `json:"auth_enabled"`
-	Scope         string `json:"scope"`
-	SessionID     string `json:"session_id,omitempty"`
-	ScrapeEnabled bool   `json:"scrape_enabled"`
+	AuthEnabled   bool `json:"auth_enabled"`
+	ScrapeEnabled bool `json:"scrape_enabled"`
 }
 
-// SessionSummary describes a single in-memory session.
-type SessionSummary struct {
-	ID                string     `json:"id"`
+// WorkspaceSummary describes the one workspace's settings and lifecycle.
+type WorkspaceSummary struct {
 	IncludedDPM       float64    `json:"included_dpm"`
 	EnforceForwarding bool       `json:"enforce_forwarding"`
-	CreatedAt         time.Time  `json:"created_at"`
-	ExpiresAt         *time.Time `json:"expires_at"`
-	CapturedSeries    int64      `json:"captured_series"`
-	MetricCount       int        `json:"metric_count"`
+	StartedAt         time.Time  `json:"started_at"`
+	LastResetAt       *time.Time `json:"last_reset_at"`
 }
 
-// SessionsResponse wraps the list returned by GET /api/v1/sessions.
-type SessionsResponse struct {
-	Sessions []SessionSummary `json:"sessions"`
-}
-
-// CreateSessionRequest carries inputs for POST /api/v1/sessions.
-type CreateSessionRequest struct {
-	ID          string   `json:"id"`
-	TTLSeconds  *int     `json:"ttl_seconds,omitempty"`
-	IncludedDPM *float64 `json:"included_dpm,omitempty"`
-}
-
-// CreateSessionResponse returns the created session and its one-time tokens.
-type CreateSessionResponse struct {
-	Session      SessionSummary `json:"session"`
-	IngestToken  string         `json:"ingest_token"`
-	SessionToken string         `json:"session_token,omitempty"`
-}
-
-// PatchSessionRequest carries mutable session settings for PATCH /api/v1/sessions/{id}.
-type PatchSessionRequest struct {
+// PatchWorkspaceRequest carries mutable workspace settings for PATCH /api/v1/workspace.
+type PatchWorkspaceRequest struct {
 	IncludedDPM       *float64 `json:"included_dpm,omitempty"`
 	EnforceForwarding *bool    `json:"enforce_forwarding,omitempty"`
 }
 
-// PurgeResponse confirms catalogue purge on POST /api/v1/sessions/{id}/purge.
-type PurgeResponse struct {
-	Purged bool `json:"purged"`
+// ResetResponse confirms POST /api/v1/workspace/reset.
+type ResetResponse struct {
+	Reset bool `json:"reset"`
 }
 
-// ForwardingStatus reports content-free forwarding configuration and per-session
+// ForwardingStatus reports content-free forwarding configuration and workspace
 // enforcement status (never exposing target URLs, hostnames, or credentials).
 type ForwardingStatus struct {
 	Configured bool   `json:"configured"` // true when -forward-url is set on the instance
-	Active     bool   `json:"active"`     // true when Configured && session enforce_forwarding
+	Active     bool   `json:"active"`     // true when Configured && workspace enforce_forwarding
 	Mode       string `json:"mode"`       // "preview" | "enforce"
 	Protocol   string `json:"protocol"`   // "" when !Configured; "auto" | "prw1"
 }
 
-// IngestSummary holds session-level ingest and cardinality metrics.
+// IngestSummary holds workspace ingest and cardinality metrics.
 type IngestSummary struct {
 	ActiveWindowSeconds       int      `json:"active_window_seconds"`
 	CapReached                bool     `json:"cap_reached"`
@@ -142,9 +119,9 @@ type IngestSummary struct {
 	DownstreamRejectedBatches uint64   `json:"downstream_rejected_batches"`
 }
 
-// SummaryResponse is returned by GET /api/v1/sessions/{id}/summary.
+// SummaryResponse is returned by GET /api/v1/summary.
 type SummaryResponse struct {
-	Session    SessionSummary    `json:"session"`
+	Workspace  WorkspaceSummary  `json:"workspace"`
 	Ingest     IngestSummary     `json:"ingest"`
 	Prediction PredictionSummary `json:"prediction"`
 	History    history.Status    `json:"history"`
@@ -170,7 +147,7 @@ type MetricRow struct {
 	OverflowSamples           uint64                   `json:"overflow_samples"`
 }
 
-// MetricsResponse is returned by GET /api/v1/sessions/{id}/metrics.
+// MetricsResponse is returned by GET /api/v1/metrics.
 type MetricsResponse struct {
 	Total int         `json:"total"`
 	Page  int         `json:"page"`
@@ -192,13 +169,13 @@ type MetricLabelStat struct {
 	TopValues      []TopValue `json:"top_values"`
 }
 
-// MetricDetailResponse is returned by GET /api/v1/sessions/{id}/metrics/{metric_id}.
+// MetricDetailResponse is returned by GET /api/v1/metrics/{metric_id}.
 type MetricDetailResponse struct {
 	Metric MetricRow         `json:"metric"`
 	Labels []MetricLabelStat `json:"labels"`
 }
 
-// LabelRow summarises one cross-metric label in GET /api/v1/sessions/{id}/labels.
+// LabelRow summarises one cross-metric label in GET /api/v1/labels.
 type LabelRow struct {
 	LabelID        uint64 `json:"label_id"`
 	Name           string `json:"name"`
@@ -206,7 +183,7 @@ type LabelRow struct {
 	MetricCount    int    `json:"metric_count"`
 }
 
-// LabelsResponse is returned by GET /api/v1/sessions/{id}/labels.
+// LabelsResponse is returned by GET /api/v1/labels.
 type LabelsResponse struct {
 	Total int        `json:"total"`
 	Page  int        `json:"page"`
@@ -214,7 +191,7 @@ type LabelsResponse struct {
 	Items []LabelRow `json:"items"`
 }
 
-// LabelDetailResponse is returned by GET /api/v1/sessions/{id}/labels/{label_id}.
+// LabelDetailResponse is returned by GET /api/v1/labels/{label_id}.
 type LabelDetailResponse struct {
 	Label     LabelRow   `json:"label"`
 	TopValues []TopValue `json:"top_values"`
@@ -247,20 +224,20 @@ type PredictionSummary struct {
 	CollisionWarnings   []CollisionWarning `json:"collision_warnings"`
 }
 
-// RulesResponse is returned by GET /api/v1/sessions/{id}/rules.
+// RulesResponse is returned by GET /api/v1/rules.
 type RulesResponse struct {
 	RuleSet  rules.RuleSet `json:"ruleset"`
 	Revision uint64        `json:"revision"`
 }
 
-// RulesPutResponse is returned by PUT /api/v1/sessions/{id}/rules.
+// RulesPutResponse is returned by PUT /api/v1/rules.
 type RulesPutResponse struct {
 	RuleSet    rules.RuleSet     `json:"ruleset"`
 	Revision   uint64            `json:"revision"`
 	Prediction PredictionSummary `json:"prediction"`
 }
 
-// RulesValidateResponse is returned by POST /api/v1/sessions/{id}/rules/validate.
+// RulesValidateResponse is returned by POST /api/v1/rules/validate.
 type RulesValidateResponse struct {
 	Valid       bool               `json:"valid"`
 	FieldErrors []FieldError       `json:"field_errors"`
@@ -272,40 +249,40 @@ type AlloyEmitResponse struct {
 	Content string `json:"content"`
 }
 
-// OTelEmitResponse is returned by GET /api/v1/sessions/{id}/emit/otel.
+// OTelEmitResponse is returned by GET /api/v1/emit/otel.
 type OTelEmitResponse struct {
 	Content        string                    `json:"content"`
 	ProcessorNames []string                  `json:"processor_names"`
 	Expressibility emit.ExpressibilityReport `json:"expressibility"`
 }
 
-// TerraformEmitResponse is returned by GET /api/v1/sessions/{id}/emit/terraform.
+// TerraformEmitResponse is returned by GET /api/v1/emit/terraform.
 type TerraformEmitResponse struct {
 	Content        string                    `json:"content"`
 	Expressibility emit.ExpressibilityReport `json:"expressibility"`
 }
 
-// ExpositionIngestResponse is returned by POST /api/v1/sessions/{id}/ingest/exposition.
+// ExpositionIngestResponse is returned by POST /api/v1/ingest/exposition.
 type ExpositionIngestResponse struct {
 	SeriesIngested                   int    `json:"series_ingested"`
 	MetricsUpdated                   int    `json:"metrics_updated"`
 	HistorySamplesDroppedOutOfWindow uint64 `json:"history_samples_dropped_out_of_window"`
 }
 
-// AdaptiveMetricsEmitResponse is returned by GET /api/v1/sessions/{id}/emit/adaptive-metrics.
+// AdaptiveMetricsEmitResponse is returned by GET /api/v1/emit/adaptive-metrics.
 type AdaptiveMetricsEmitResponse struct {
 	Rules          []emit.AggregationRule    `json:"rules"`
 	Expressibility emit.ExpressibilityReport `json:"expressibility"`
 }
 
-// SummaryEmitResponse is returned by GET /api/v1/sessions/{id}/emit/summary.
+// SummaryEmitResponse is returned by GET /api/v1/emit/summary.
 type SummaryEmitResponse struct {
 	Markdown string `json:"markdown"`
 }
 
 // Options configures the management JSON API Handler.
 type Options struct {
-	Store         *session.Store
+	Workspace     *workspace.Workspace
 	History       *history.Manager
 	Query         *query.Engine
 	Scraper       *scrape.Manager
@@ -321,7 +298,7 @@ type Options struct {
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
 type Handler struct {
-	store         *session.Store
+	ws            *workspace.Workspace
 	history       *history.Manager
 	query         *query.Engine
 	scraper       *scrape.Manager
@@ -394,7 +371,7 @@ func NewHandler(opts Options) *Handler {
 	}
 
 	h := &Handler{
-		store:         opts.Store,
+		ws:            opts.Workspace,
 		history:       opts.History,
 		query:         queryEng,
 		scraper:       opts.Scraper,
@@ -413,35 +390,34 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
 	h.mux.HandleFunc("/api/v1/auth/login", h.routeAuthLogin)
 	h.mux.HandleFunc("/api/v1/auth/logout", h.routeAuthLogout)
-	h.mux.HandleFunc("/api/v1/sessions", h.routeSessions)
-	h.mux.HandleFunc("/api/v1/sessions/{id}", h.routeSessionByID)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/ingest/exposition", h.routeIngestExposition)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape", h.routeScrapeOnce)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape/targets", h.routeScrapeTargets)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/scrape/targets/{target_id}", h.routeScrapeTargetByID)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/purge", h.routePurge)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/summary", h.routeSummary)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics", h.routeMetrics)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/metrics/{metric_id}", h.routeMetricDetail)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/labels", h.routeLabels)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/labels/{label_id}", h.routeLabelDetail)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/rules", h.routeRules)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/rules/validate", h.routeRulesValidate)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/alloy", h.routeEmitAlloy)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/otel", h.routeEmitOTel)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/terraform", h.routeEmitTerraform)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/emit/summary", h.routeEmitSummary)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/history/series", h.routeHistorySeries)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query", h.routePromQuery)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query_range", h.routePromQueryRange)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/series", h.routePromSeries)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/labels", h.routePromLabels)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/label/{name}/values", h.routePromLabelValues)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/query_exemplars", h.routePromQueryExemplars)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/api/v1/metadata", h.routePromMetadata)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom", h.routePromNotFound)
-	h.mux.HandleFunc("/api/v1/sessions/{id}/prom/", h.routePromNotFound)
+	h.mux.HandleFunc("/api/v1/workspace", h.routeWorkspace)
+	h.mux.HandleFunc("/api/v1/workspace/reset", h.routeReset)
+	h.mux.HandleFunc("/api/v1/ingest/exposition", h.routeIngestExposition)
+	h.mux.HandleFunc("/api/v1/scrape", h.routeScrapeOnce)
+	h.mux.HandleFunc("/api/v1/scrape/targets", h.routeScrapeTargets)
+	h.mux.HandleFunc("/api/v1/scrape/targets/{target_id}", h.routeScrapeTargetByID)
+	h.mux.HandleFunc("/api/v1/summary", h.routeSummary)
+	h.mux.HandleFunc("/api/v1/metrics", h.routeMetrics)
+	h.mux.HandleFunc("/api/v1/metrics/{metric_id}", h.routeMetricDetail)
+	h.mux.HandleFunc("/api/v1/labels", h.routeLabels)
+	h.mux.HandleFunc("/api/v1/labels/{label_id}", h.routeLabelDetail)
+	h.mux.HandleFunc("/api/v1/rules", h.routeRules)
+	h.mux.HandleFunc("/api/v1/rules/validate", h.routeRulesValidate)
+	h.mux.HandleFunc("/api/v1/emit/alloy", h.routeEmitAlloy)
+	h.mux.HandleFunc("/api/v1/emit/otel", h.routeEmitOTel)
+	h.mux.HandleFunc("/api/v1/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
+	h.mux.HandleFunc("/api/v1/emit/terraform", h.routeEmitTerraform)
+	h.mux.HandleFunc("/api/v1/emit/summary", h.routeEmitSummary)
+	h.mux.HandleFunc("/api/v1/history/series", h.routeHistorySeries)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/query", h.routePromQuery)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/query_range", h.routePromQueryRange)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/series", h.routePromSeries)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/labels", h.routePromLabels)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/label/{name}/values", h.routePromLabelValues)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/query_exemplars", h.routePromQueryExemplars)
+	h.mux.HandleFunc("/api/v1/prom/api/v1/metadata", h.routePromMetadata)
+	h.mux.HandleFunc("/api/v1/prom", h.routePromNotFound)
+	h.mux.HandleFunc("/api/v1/prom/", h.routePromNotFound)
 	h.mux.HandleFunc("/", h.routeNotFound)
 
 	return h
@@ -463,25 +439,20 @@ func (h *Handler) routeAuthMe(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	if h.store == nil || !h.store.AuthEnabled() {
+	if h.ws == nil || !h.ws.AuthEnabled() {
 		writeJSON(w, http.StatusOK, AuthMeResponse{
 			AuthEnabled:   false,
-			Scope:         string(session.ScopeLoopback),
-			SessionID:     config.DefaultSessionID,
-			ScrapeEnabled: h.scrapeEnabledForScope(session.ScopeLoopback),
+			ScrapeEnabled: h.scraper != nil,
 		})
 		return
 	}
-	p, ok := h.store.AuthenticateRequest(r)
-	if !ok || (p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession) {
+	if _, ok := h.ws.AuthenticateRequest(r); !ok {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 		return
 	}
 	writeJSON(w, http.StatusOK, AuthMeResponse{
 		AuthEnabled:   true,
-		Scope:         string(p.Scope),
-		SessionID:     p.SessionID,
-		ScrapeEnabled: h.scrapeEnabledForScope(p.Scope),
+		ScrapeEnabled: h.scraper != nil,
 	})
 }
 
@@ -489,11 +460,11 @@ func (h *Handler) routeAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if h.store == nil || !h.store.AuthEnabled() {
+	if h.ws == nil || !h.ws.AuthEnabled() {
 		writeError(w, http.StatusBadRequest, "invalid_request", "authentication is disabled")
 		return
 	}
-	if !h.store.AllowLogin() {
+	if !h.ws.AllowLogin() {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts")
 		return
@@ -508,12 +479,12 @@ func (h *Handler) routeAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, cookie, err := h.store.Login(req.Token)
+	_, cookie, err := h.ws.Login(req.Token)
 	if err != nil {
 		switch {
-		case errors.Is(err, session.ErrAuthDisabled):
+		case errors.Is(err, workspace.ErrAuthDisabled):
 			writeError(w, http.StatusBadRequest, "invalid_request", "authentication is disabled")
-		case errors.Is(err, session.ErrInvalidCredentials):
+		case errors.Is(err, workspace.ErrInvalidCredentials):
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid token")
 		default:
 			h.logger.Error("login failed")
@@ -525,9 +496,7 @@ func (h *Handler) routeAuthLogin(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, cookie)
 	writeJSON(w, http.StatusOK, AuthMeResponse{
 		AuthEnabled:   true,
-		Scope:         string(p.Scope),
-		SessionID:     p.SessionID,
-		ScrapeEnabled: h.scrapeEnabledForScope(p.Scope),
+		ScrapeEnabled: h.scraper != nil,
 	})
 }
 
@@ -535,121 +504,23 @@ func (h *Handler) routeAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if h.store != nil && h.store.AuthEnabled() {
-		p, ok := h.store.AuthenticateRequest(r)
-		if !ok {
+	if h.ws != nil && h.ws.AuthEnabled() {
+		if _, ok := h.ws.AuthenticateRequest(r); !ok {
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 			return
 		}
-		if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession {
-			writeError(w, http.StatusForbidden, "forbidden", "ingest tokens cannot access management routes")
-			return
-		}
 	}
-	if h.store != nil {
-		http.SetCookie(w, h.store.Logout(r))
+	if h.ws != nil {
+		http.SetCookie(w, h.ws.Logout(r))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) routeSessions(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		h.handleListSessions(w, r)
-	case http.MethodPost:
-		h.handleCreateSession(w, r)
-	default:
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
-	}
-}
-
-func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	if !h.requireAdmin(w, r) {
+func (h *Handler) routeWorkspace(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPatch) {
 		return
 	}
-	now := h.now()
-	list := h.store.List()
-	out := make([]SessionSummary, 0, len(list))
-	for _, sess := range list {
-		snap := sess.Catalogue.Summary(now)
-		out = append(out, buildSessionSummary(sess, snap.CapturedSeries, snap.MetricCount))
-	}
-	writeJSON(w, http.StatusOK, SessionsResponse{Sessions: out})
-}
-
-func (h *Handler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
-	if !h.requireAdmin(w, r) {
-		return
-	}
-	if !requireJSONContentType(w, r) {
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, config.MaxSessionBodyBytes)
-	var req CreateSessionRequest
-	if !decodeStrictJSON(w, r.Body, &req) {
-		return
-	}
-
-	params := session.CreateSessionParams{
-		ID:          req.ID,
-		IncludedDPM: req.IncludedDPM,
-	}
-	if req.TTLSeconds != nil {
-		sec := *req.TTLSeconds
-		var ttl time.Duration
-		minSec := int(config.MinSessionTTL / time.Second)
-		maxSec := int(config.MaxSessionTTL / time.Second)
-		switch {
-		case sec < minSec:
-			ttl = 0
-		case sec > maxSec:
-			ttl = config.MaxSessionTTL + time.Second
-		default:
-			ttl = time.Duration(sec) * time.Second
-		}
-		params.TTL = &ttl
-	}
-
-	created, err := h.store.Create(params)
-	if err != nil {
-		var valErr *session.ValidationError
-		switch {
-		case errors.As(err, &valErr):
-			writeValidationError(w, convertSessionFieldErrors(valErr.Errors))
-		case errors.Is(err, session.ErrSessionExists):
-			writeError(w, http.StatusConflict, "conflict", "session already exists")
-		case errors.Is(err, session.ErrSessionLimitExceeded):
-			writeError(w, http.StatusTooManyRequests, "limit_exceeded", "maximum number of active sessions reached")
-		default:
-			h.logger.Error("failed to create session")
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, CreateSessionResponse{
-		Session:      buildSessionSummary(created.Session, 0, 0),
-		IngestToken:  created.IngestToken,
-		SessionToken: created.SessionToken,
-	})
-}
-
-func (h *Handler) routeSessionByID(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodPatch:
-		h.handlePatchSession(w, r)
-	case http.MethodDelete:
-		h.handleDeleteSession(w, r)
-	default:
-		w.Header().Set("Allow", http.MethodPatch+", "+http.MethodDelete)
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
-	}
-}
-
-func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
-	sess, scope, ok := h.lookupSessionWithScope(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -657,107 +528,79 @@ func (h *Handler) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, config.MaxSessionBodyBytes)
-	var req PatchSessionRequest
+	r.Body = http.MaxBytesReader(w, r.Body, config.MaxWorkspaceBodyBytes)
+	var req PatchWorkspaceRequest
 	if !decodeStrictJSON(w, r.Body, &req) {
 		return
 	}
 
-	// Authorise and validate all fields before applying mutations so a failing
-	// PATCH never partially updates session settings.
-	if req.EnforceForwarding != nil {
-		if h.store.AuthEnabled() && scope != session.ScopeAdmin {
-			writeError(w, http.StatusForbidden, "forbidden", "admin privileges required to change enforce_forwarding")
-			return
-		}
-		if *req.EnforceForwarding && !h.forwarding.Configured {
-			writeValidationError(w, []FieldError{{
-				Field:   "enforce_forwarding",
-				Message: "forwarding is not configured on this instance",
-			}})
-			return
-		}
+	// Validate every field before applying any mutation so a failing PATCH
+	// never partially updates workspace settings.
+	if req.EnforceForwarding != nil && *req.EnforceForwarding && !h.forwarding.Configured {
+		writeValidationError(w, []FieldError{{
+			Field:   "enforce_forwarding",
+			Message: "forwarding is not configured on this instance",
+		}})
+		return
 	}
-
 	if req.IncludedDPM != nil {
-		if err := sess.SetIncludedDPM(*req.IncludedDPM); err != nil {
-			if errors.Is(err, session.ErrInvalidIncludedDPM) {
+		if err := ws.SetIncludedDPM(*req.IncludedDPM); err != nil {
+			if errors.Is(err, workspace.ErrInvalidIncludedDPM) {
 				writeValidationError(w, []FieldError{{
 					Field:   "included_dpm",
-					Message: session.ErrInvalidIncludedDPM.Error(),
+					Message: workspace.ErrInvalidIncludedDPM.Error(),
 				}})
 				return
 			}
-			h.logger.Error("failed to update session included_dpm", "session_id", sess.ID)
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session")
+			h.logger.Error("failed to update workspace included_dpm")
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update workspace")
 			return
 		}
 	}
 	if req.EnforceForwarding != nil {
-		sess.SetEnforceForwarding(*req.EnforceForwarding)
+		ws.SetEnforceForwarding(*req.EnforceForwarding)
 	}
 
-	snap := sess.Catalogue.Summary(h.now())
-	writeJSON(w, http.StatusOK, buildSessionSummary(sess, snap.CapturedSeries, snap.MetricCount))
+	writeJSON(w, http.StatusOK, buildWorkspaceSummary(ws))
 }
 
-func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
-	if !h.requireAdmin(w, r) {
-		return
-	}
-	id := r.PathValue("id")
-	if err := h.store.Delete(id); err != nil {
-		switch {
-		case errors.Is(err, session.ErrCannotDeleteDefault):
-			writeError(w, http.StatusConflict, "conflict", "cannot delete default session")
-		case errors.Is(err, session.ErrSessionNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "session not found")
-		default:
-			h.logger.Error("failed to delete session", "session_id", id)
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete session")
-		}
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Handler) routePurge(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) routeReset(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
-	sess.Purge()
-	writeJSON(w, http.StatusOK, PurgeResponse{Purged: true})
+	ws.Reset()
+	writeJSON(w, http.StatusOK, ResetResponse{Reset: true})
 }
 
 func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
 	now := h.now()
-	catSnap := sess.Catalogue.Summary(now)
-	pred := sess.Predict(now)
-	_, _, amProj := sess.AdaptiveMetrics(now)
+	catSnap := ws.Catalogue.Summary(now)
+	pred := ws.Predict(now)
+	_, _, amProj := ws.AdaptiveMetrics(now)
 
 	fwdStatus := ForwardingStatus{
 		Configured: h.forwarding.Configured,
 		Protocol:   h.forwarding.Protocol,
 		Mode:       "preview",
 	}
-	if fwdStatus.Configured && sess.EnforceForwarding() {
+	if fwdStatus.Configured && ws.EnforceForwarding() {
 		fwdStatus.Active = true
 		fwdStatus.Mode = "enforce"
 	}
 
 	writeJSON(w, http.StatusOK, SummaryResponse{
-		Session: buildSessionSummary(sess, catSnap.CapturedSeries, catSnap.MetricCount),
+		Workspace: buildWorkspaceSummary(ws),
 		Ingest: IngestSummary{
 			ActiveWindowSeconds:       int(catSnap.ActiveWindow / time.Second),
 			CapReached:                catSnap.CapReached,
@@ -771,7 +614,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			DownstreamRejectedBatches: catSnap.DownstreamRejectedBatches,
 		},
 		Prediction: toPredictionSummary(pred, &amProj),
-		History:    h.history.SessionStatus(sess.History, now),
+		History:    h.history.SessionStatus(ws.History, now),
 		Forwarding: fwdStatus,
 	})
 }
@@ -780,7 +623,7 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -822,8 +665,8 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 	now := h.now()
 	// Snapshot metrics before Predict so Predict's catalogue generation is at
 	// least as recent as the metrics snapshot.
-	snaps := sess.Catalogue.Metrics(now)
-	pred := sess.Predict(now)
+	snaps := ws.Catalogue.Metrics(now)
+	pred := ws.Predict(now)
 
 	var totalSeries int64
 	for i := range snaps {
@@ -864,7 +707,7 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -881,14 +724,14 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	detail, found := sess.Catalogue.MetricDetail(metricID, topK, now)
+	detail, found := ws.Catalogue.MetricDetail(metricID, topK, now)
 	if !found {
 		writeError(w, http.StatusNotFound, "not_found", "metric not found")
 		return
 	}
 
-	catSnap := sess.Catalogue.Summary(now)
-	pred := sess.Predict(now)
+	catSnap := ws.Catalogue.Summary(now)
+	pred := ws.Predict(now)
 	denom := max(catSnap.CapturedSeries, detail.Metric.ActiveSeries)
 
 	labels := make([]MetricLabelStat, 0, len(detail.Labels))
@@ -912,7 +755,7 @@ func (h *Handler) routeLabels(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -935,7 +778,7 @@ func (h *Handler) routeLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	all := sess.Catalogue.LabelList()
+	all := ws.Catalogue.LabelList()
 	filtered := make([]LabelRow, 0, len(all))
 	for _, ls := range all {
 		if querySubstr != "" && !strings.Contains(strings.ToLower(ls.Name), querySubstr) {
@@ -965,7 +808,7 @@ func (h *Handler) routeLabelDetail(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -981,7 +824,7 @@ func (h *Handler) routeLabelDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, found := sess.Catalogue.LabelDetail(labelID, topK)
+	detail, found := ws.Catalogue.LabelDetail(labelID, topK)
 	if !found {
 		writeError(w, http.StatusNotFound, "not_found", "label not found")
 		return
@@ -1017,7 +860,7 @@ func (h *Handler) routeRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1027,7 +870,7 @@ func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rs, rev := sess.Rules()
+	rs, rev := ws.Rules()
 	if rs.Rules == nil {
 		rs.Rules = []rules.Rule{}
 	}
@@ -1037,7 +880,7 @@ func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
 		rs.ExportedAt = &ts
 		data, err := json.MarshalIndent(rs, "", "  ")
 		if err != nil {
-			h.logger.Error("failed to marshal rules download", "session_id", sess.ID)
+			h.logger.Error("failed to marshal rules download")
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode rules")
 			return
 		}
@@ -1056,7 +899,7 @@ func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1077,19 +920,19 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	stored, rev, pred, err := sess.SetRules(rs, now)
+	stored, rev, pred, err := ws.SetRules(rs, now)
 	if err != nil {
 		var valErr *rules.ValidationError
 		if errors.As(err, &valErr) {
 			writeValidationError(w, convertFieldErrors(valErr.Errors))
 			return
 		}
-		h.logger.Error("failed to save session rules", "session_id", sess.ID)
+		h.logger.Error("failed to save session rules")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store ruleset")
 		return
 	}
 
-	_, _, amProj := sess.AdaptiveMetrics(now)
+	_, _, amProj := ws.AdaptiveMetrics(now)
 	writeJSON(w, http.StatusOK, RulesPutResponse{
 		RuleSet:    stored,
 		Revision:   rev,
@@ -1101,7 +944,7 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1122,7 +965,7 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	fieldErrs, pred := sess.ValidateRules(rs, now)
+	fieldErrs, pred := ws.ValidateRules(rs, now)
 	if len(fieldErrs) > 0 {
 		writeJSON(w, http.StatusOK, RulesValidateResponse{
 			Valid:       false,
@@ -1131,7 +974,7 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _, amProj := emit.EmitAdaptiveMetrics(rs, sess.Catalogue, sess.IncludedDPM(), now)
+	_, _, amProj := emit.EmitAdaptiveMetrics(rs, ws.Catalogue, ws.IncludedDPM(), now)
 	ps := toPredictionSummary(*pred, &amProj)
 	writeJSON(w, http.StatusOK, RulesValidateResponse{
 		Valid:       true,
@@ -1144,7 +987,7 @@ func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1169,14 +1012,14 @@ func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
 		opts.Matchers = q["matcher"]
 	}
 
-	rs, _ := sess.Rules()
+	rs, _ := ws.Rules()
 	content, err := emit.EmitAlloy(rs, opts)
 	if err != nil {
 		if errors.Is(err, emit.ErrInvalidOptions) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid alloy emit options")
 			return
 		}
-		h.logger.Error("failed to emit alloy configuration", "session_id", sess.ID)
+		h.logger.Error("failed to emit alloy configuration")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit alloy configuration")
 		return
 	}
@@ -1196,7 +1039,7 @@ func (h *Handler) routeEmitOTel(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1210,14 +1053,14 @@ func (h *Handler) routeEmitOTel(w http.ResponseWriter, r *http.Request) {
 	opts := emit.OTelOptions{
 		ProcessorName: q.Get("processor_name"),
 	}
-	rs, _ := sess.Rules()
+	rs, _ := ws.Rules()
 	res, err := emit.EmitOTel(rs, opts)
 	if err != nil {
 		if errors.Is(err, emit.ErrInvalidOptions) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid otel emit options")
 			return
 		}
-		h.logger.Error("failed to emit otel configuration", "session_id", sess.ID)
+		h.logger.Error("failed to emit otel configuration")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit otel configuration")
 		return
 	}
@@ -1247,7 +1090,7 @@ func (h *Handler) routeEmitTerraform(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1271,14 +1114,14 @@ func (h *Handler) routeEmitTerraform(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	amRules, report, _ := sess.AdaptiveMetrics(h.now())
+	amRules, report, _ := ws.AdaptiveMetrics(h.now())
 	content, err := emit.EmitTerraform(amRules, opts)
 	if err != nil {
 		if errors.Is(err, emit.ErrInvalidOptions) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid terraform emit options")
 			return
 		}
-		h.logger.Error("failed to emit terraform configuration", "session_id", sess.ID)
+		h.logger.Error("failed to emit terraform configuration")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit terraform configuration")
 		return
 	}
@@ -1317,9 +1160,9 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sess, authStatus := h.lookupSessionForExposition(w, r)
-	if authStatus != 0 {
-		observe(authStatus)
+	ws, ok := h.authenticate(w, r)
+	if !ok {
+		observe(http.StatusUnauthorized)
 		return
 	}
 
@@ -1353,12 +1196,12 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	var poolBHeld int64
 	defer func() {
 		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(sess.ID, poolBHeld)
+			h.limiter.PoolB.Release(ingestPoolKey, poolBHeld)
 		}
 	}()
 
 	now := h.now()
-	batch, status, errCode, errMsg := h.parseExpositionRequest(r, sess.ID, ct, now, &poolBHeld)
+	batch, status, errCode, errMsg := h.parseExpositionRequest(r, ct, now, &poolBHeld)
 	if status != 0 {
 		if status == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1")
@@ -1368,12 +1211,11 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	batch.SessionID = sess.ID
 	batch.ReceivedAt = now.UTC()
 
-	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, sess.Recorder())
+	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, ws.Recorder())
 	if procErr != nil {
-		h.logger.Error("exposition pipeline processing failed", "session_id", sess.ID)
+		h.logger.Error("exposition pipeline processing failed")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to record exposition batch")
 		observe(http.StatusInternalServerError)
 		return
@@ -1390,7 +1232,6 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) parseExpositionRequest(
 	r *http.Request,
-	sessionID string,
 	contentType string,
 	now time.Time,
 	poolBHeld *int64,
@@ -1402,7 +1243,6 @@ func (h *Handler) parseExpositionRequest(
 		h.limiter.PoolA,
 		h.limiter.PoolB,
 		h.limiter.WaitTimeout,
-		sessionID,
 		config.MaxRequestBytes,
 		now,
 		ingest.DecodeOptions{
@@ -1434,6 +1274,10 @@ func (h *Handler) parseExpositionRequest(
 	return batch, 0, "", ""
 }
 
+// ingestPoolKey is the one ingest byte-pool key the workspace charges; it
+// matches internal/ingest (limit.BytePool loses keys in #117-B).
+const ingestPoolKey = ""
+
 func countDistinctBatchMetrics(batch *pipeline.Batch) int {
 	if batch == nil {
 		return 0
@@ -1461,7 +1305,7 @@ func (h *Handler) routeEmitAdaptiveMetrics(w http.ResponseWriter, r *http.Reques
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1470,7 +1314,7 @@ func (h *Handler) routeEmitAdaptiveMetrics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	amRules, report, _ := sess.AdaptiveMetrics(h.now())
+	amRules, report, _ := ws.AdaptiveMetrics(h.now())
 	if amRules == nil {
 		amRules = []emit.AggregationRule{}
 	}
@@ -1481,7 +1325,7 @@ func (h *Handler) routeEmitAdaptiveMetrics(w http.ResponseWriter, r *http.Reques
 	if download {
 		data, err := json.MarshalIndent(amRules, "", "  ")
 		if err != nil {
-			h.logger.Error("failed to marshal adaptive metrics download", "session_id", sess.ID)
+			h.logger.Error("failed to marshal adaptive metrics download")
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode adaptive metrics rules")
 			return
 		}
@@ -1504,7 +1348,7 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	ws, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -1514,15 +1358,15 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	catSnap := sess.Catalogue.Summary(now)
-	snaps := sess.Catalogue.Metrics(now)
-	pred := sess.Predict(now)
-	amRules, report, amProj := sess.AdaptiveMetrics(now)
-	rs, _ := sess.Rules()
+	catSnap := ws.Catalogue.Summary(now)
+	snaps := ws.Catalogue.Metrics(now)
+	pred := ws.Predict(now)
+	amRules, report, amProj := ws.AdaptiveMetrics(now)
+	rs, _ := ws.Rules()
 
 	alloy, err := emit.EmitAlloy(rs, emit.AlloyOptions{})
 	if err != nil {
-		h.logger.Error("failed to emit alloy for summary", "session_id", sess.ID)
+		h.logger.Error("failed to emit alloy for summary")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to render summary")
 		return
 	}
@@ -1554,10 +1398,9 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	md := emit.EmitSummary(emit.SummaryInput{
-		SessionID:               sess.ID,
 		GeneratedAt:             now.UTC(),
 		ActiveWindow:            catSnap.ActiveWindow,
-		IncludedDPM:             sess.IncludedDPM(),
+		IncludedDPM:             ws.IncludedDPM(),
 		CapturedSeries:          catSnap.CapturedSeries,
 		OverflowEstimatedSeries: catSnap.OverflowEstimatedSeries,
 		CapReached:              catSnap.CapReached,
@@ -1587,133 +1430,25 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, SummaryEmitResponse{Markdown: md})
 }
 
-func (h *Handler) scrapeEnabledForScope(scope session.AuthScope) bool {
-	return h.scraper != nil && (scope == session.ScopeAdmin || scope == session.ScopeLoopback)
+// authenticate returns the workspace when r is authenticated (or auth is
+// disabled) and writes 401 otherwise. Every authenticated caller can do
+// everything the API offers.
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (*workspace.Workspace, bool) {
+	ws, _, ok := h.authenticatePrincipal(w, r)
+	return ws, ok
 }
 
-func (h *Handler) requireAdminPrincipal(w http.ResponseWriter, r *http.Request) (session.Principal, bool) {
-	if h.store == nil {
-		writeError(w, http.StatusNotFound, "not_found", "session store unavailable")
-		return session.Principal{}, false
+func (h *Handler) authenticatePrincipal(w http.ResponseWriter, r *http.Request) (*workspace.Workspace, workspace.Principal, bool) {
+	if h.ws == nil {
+		writeError(w, http.StatusNotFound, "not_found", "workspace unavailable")
+		return nil, workspace.Principal{}, false
 	}
-	if !h.store.AuthEnabled() {
-		return session.Principal{
-			Scope:     session.ScopeLoopback,
-			SessionID: config.DefaultSessionID,
-		}, true
-	}
-	p, ok := h.store.AuthenticateRequest(r)
+	p, ok := h.ws.AuthenticateRequest(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-		return session.Principal{}, false
+		return nil, workspace.Principal{}, false
 	}
-	if p.Scope != session.ScopeAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "admin privileges required")
-		return session.Principal{}, false
-	}
-	return p, true
-}
-
-func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	_, ok := h.requireAdminPrincipal(w, r)
-	return ok
-}
-
-func (h *Handler) decideSessionForPrincipal(id string, p session.Principal, allowIngest bool) (sess *session.Session, status int, code, msg string) {
-	if !allowIngest && p.Scope == session.ScopeIngest {
-		return nil, http.StatusForbidden, "forbidden", "ingest tokens are write-only"
-	}
-	if (p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest) && p.SessionID != id {
-		return nil, http.StatusForbidden, "forbidden", "session access denied"
-	}
-	if p.Scope != session.ScopeAdmin && p.Scope != session.ScopeSession && p.Scope != session.ScopeIngest {
-		return nil, http.StatusUnauthorized, "unauthenticated", "authentication required"
-	}
-	sess, ok := h.store.Get(id)
-	if p.Scope == session.ScopeSession || p.Scope == session.ScopeIngest {
-		// Bind session-scoped and ingest credentials to the exact session
-		// incarnation UID so a deleted-and-recreated slug cannot inherit
-		// access from an earlier incarnation.
-		if !ok || p.SessionUID == "" || sess.UID != p.SessionUID {
-			return nil, http.StatusUnauthorized, "unauthenticated", "authentication required"
-		}
-		return sess, 0, "", ""
-	}
-	if !ok {
-		return nil, http.StatusNotFound, "not_found", "session not found"
-	}
-	return sess, 0, "", ""
-}
-
-func (h *Handler) resolveSessionForPrincipal(w http.ResponseWriter, id string, p session.Principal, allowIngest bool) (*session.Session, int) {
-	sess, status, code, msg := h.decideSessionForPrincipal(id, p, allowIngest)
-	if status != 0 {
-		writeError(w, status, code, msg)
-		return nil, status
-	}
-	return sess, 0
-}
-
-func (h *Handler) lookupSession(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
-	sess, _, ok := h.lookupSessionWithScope(w, r)
-	return sess, ok
-}
-
-func (h *Handler) lookupSessionWithScope(w http.ResponseWriter, r *http.Request) (*session.Session, session.AuthScope, bool) {
-	if h.store == nil {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, "", false
-	}
-	id := r.PathValue("id")
-	if h.store.AuthEnabled() {
-		p, ok := h.store.AuthenticateRequest(r)
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-			return nil, "", false
-		}
-		sess, status := h.resolveSessionForPrincipal(w, id, p, false)
-		return sess, p.Scope, status == 0
-	}
-	sess, ok := h.store.Get(id)
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, "", false
-	}
-	return sess, session.ScopeLoopback, true
-}
-
-func (h *Handler) lookupSessionForExposition(w http.ResponseWriter, r *http.Request) (*session.Session, int) {
-	if h.store == nil {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, http.StatusNotFound
-	}
-	id := r.PathValue("id")
-	var sess *session.Session
-	if h.store.AuthEnabled() {
-		p, ok := h.store.AuthenticateRequest(r)
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
-			return nil, http.StatusUnauthorized
-		}
-		var status int
-		sess, status = h.resolveSessionForPrincipal(w, id, p, true)
-		if status != 0 {
-			return nil, status
-		}
-	} else {
-		var ok bool
-		sess, ok = h.store.Get(id)
-		if !ok {
-			writeError(w, http.StatusNotFound, "not_found", "session not found")
-			return nil, http.StatusNotFound
-		}
-	}
-	if !sess.AllowIngest() {
-		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
-		return nil, http.StatusTooManyRequests
-	}
-	return sess, 0
+	return h.ws, p, true
 }
 
 func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
@@ -1833,15 +1568,12 @@ func isValidMetricTypeFilter(t string) bool {
 	}
 }
 
-func buildSessionSummary(sess *session.Session, capturedSeries int64, metricCount int) SessionSummary {
-	return SessionSummary{
-		ID:                sess.ID,
-		IncludedDPM:       sess.IncludedDPM(),
-		EnforceForwarding: sess.EnforceForwarding(),
-		CreatedAt:         sess.CreatedAt,
-		ExpiresAt:         sess.ExpiresAt,
-		CapturedSeries:    capturedSeries,
-		MetricCount:       metricCount,
+func buildWorkspaceSummary(ws *workspace.Workspace) WorkspaceSummary {
+	return WorkspaceSummary{
+		IncludedDPM:       ws.IncludedDPM(),
+		EnforceForwarding: ws.EnforceForwarding(),
+		StartedAt:         ws.StartedAt,
+		LastResetAt:       ws.LastResetAt(),
 	}
 }
 
@@ -1976,17 +1708,6 @@ func convertFieldErrors(in []rules.FieldError) []FieldError {
 	for _, fe := range in {
 		out = append(out, FieldError{
 			RuleID:  fe.RuleID,
-			Field:   fe.Field,
-			Message: fe.Message,
-		})
-	}
-	return out
-}
-
-func convertSessionFieldErrors(in []session.FieldError) []FieldError {
-	out := make([]FieldError, 0, len(in))
-	for _, fe := range in {
-		out = append(out, FieldError{
 			Field:   fe.Field,
 			Message: fe.Message,
 		})

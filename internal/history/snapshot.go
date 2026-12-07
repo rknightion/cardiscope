@@ -922,12 +922,12 @@ type scanSpoolPlan struct {
 }
 
 // scanCursorBudgetBytes caps the decoded sub-index bytes one ScanSeries metric
-// merge keeps pinned across all of its segment cursors: one sixth (4 MiB) of
-// the 24 MiB per-session query pool, whatever the segment count. Each cursor
+// merge keeps pinned across all of its segment cursors: a fixed 4 MiB, whatever
+// the segment count and whatever the query pool size. Each cursor
 // gets an equal share; a sub-index larger than its share is held as a compact
 // window of consecutive series that is refilled from disk as the merge moves
 // on, instead of pinning the whole sub-index for every one of 96 segments.
-const scanCursorBudgetBytes = config.QueryMemPoolSessionBytes / 6
+const scanCursorBudgetBytes = 4 << 20
 
 type snapshotSubBlockCursor struct {
 	snap       *ReadSnapshot

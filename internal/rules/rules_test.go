@@ -223,7 +223,7 @@ func TestValidateInvariants(t *testing.T) {
 			t.Fatalf("expected schema_version error, got %+v", errs)
 		}
 
-		tooMany := make([]rules.Rule, config.MaxRulesPerSession+1)
+		tooMany := make([]rules.Rule, config.MaxRules+1)
 		for i := range tooMany {
 			tooMany[i] = rules.Rule{
 				ID:        fmt.Sprintf("r-%d", i),
@@ -2504,7 +2504,7 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 	t.Run("high rule indices across all 4 bitset words up to max_rules_per_session", func(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: rules.SchemaVersion,
-			Rules:         make([]rules.Rule, config.MaxRulesPerSession),
+			Rules:         make([]rules.Rule, config.MaxRules),
 		}
 		for i := range rs.Rules {
 			rs.Rules[i] = rules.Rule{
@@ -2832,7 +2832,6 @@ func TestModeEnforceEvaluatorAllKindsAndBounds(t *testing.T) {
 	eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
 
 	batch := &pipeline.Batch{
-		SessionID: "default",
 		Protocol:  pipeline.ProtocolPRW2,
 		Series: []pipeline.SeriesRecord{
 			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "drop_me"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "drop_me"}}},
@@ -2910,7 +2909,6 @@ func TestModeEnforceExpansionLimits(t *testing.T) {
 		}
 		eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
 		batch := &pipeline.Batch{
-			SessionID: "default",
 			Protocol:  pipeline.ProtocolPRW2,
 			Series: []pipeline.SeriesRecord{{
 				Labels: []pipeline.LabelPair{
@@ -2946,7 +2944,6 @@ func TestModeEnforceExpansionLimits(t *testing.T) {
 			lbls = append(lbls, pipeline.LabelPair{Name: fmt.Sprintf("k%03d", i), Value: "v"})
 		}
 		batch := &pipeline.Batch{
-			SessionID: "default",
 			Protocol:  pipeline.ProtocolPRW2,
 			Series:    []pipeline.SeriesRecord{{Labels: lbls}},
 		}
@@ -3001,7 +2998,6 @@ func TestModeEnforceVerdictMemoryBudgetConcurrentStress(t *testing.T) {
 			}
 		}
 		return &pipeline.Batch{
-			SessionID: sessionID,
 			Protocol:  pipeline.ProtocolPRW2,
 			Series:    series,
 		}

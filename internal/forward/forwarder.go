@@ -330,7 +330,6 @@ func (f *RemoteWriteForwarder) Forward(
 		outboundProto = pipeline.ProtocolPRW1
 	}
 	protoLabel := outboundProto.String()
-	sessionID := batch.SessionID
 
 	inv := scanForwardInventory(eval, outboundProto)
 	hasPRW1Meta := outboundProto == pipeline.ProtocolPRW1 && batch.Protocol == pipeline.ProtocolPRW1 && len(batch.Metadata) > 0
@@ -351,18 +350,18 @@ func (f *RemoteWriteForwarder) Forward(
 		}, nil
 	}
 
-	// Admission 1: Per-session & global in-flight forwarding concurrency fairness.
-	if err := f.inflightPool.Acquire(ctx, sessionID, 1, f.waitTimeout); err != nil {
-		return f.handleAdmissionErr(ctx, err, protoLabel, sessionID, start, inv), nil
+	// Admission 1: in-flight forwarding concurrency.
+	if err := f.inflightPool.Acquire(ctx, poolKey, 1, f.waitTimeout); err != nil {
+		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
-	defer f.inflightPool.Release(sessionID, 1)
+	defer f.inflightPool.Release(poolKey, 1)
 	f.inflight.Add(1)
 	defer f.inflight.Add(-1)
 
 	// Admission 2: Bounded encode concurrency + upfront post-rule encode/Snappy
 	// byte budget (held only across encode, Snappy, tight copy, and verdict release).
 	if err := f.encodeSem.Acquire(ctx, f.waitTimeout); err != nil {
-		return f.handleAdmissionErr(ctx, err, protoLabel, sessionID, start, inv), nil
+		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
 	encodeSemHeld := true
 	releaseEncodeSem := func() {
@@ -378,14 +377,14 @@ func (f *RemoteWriteForwarder) Forward(
 		upper = 0
 	}
 	encodePermit := upper + int64(snappy.MaxEncodedLen(int(upper)))
-	if err := f.encodePool.Acquire(ctx, sessionID, encodePermit, f.waitTimeout); err != nil {
-		return f.handleAdmissionErr(ctx, err, protoLabel, sessionID, start, inv), nil
+	if err := f.encodePool.Acquire(ctx, poolKey, encodePermit, f.waitTimeout); err != nil {
+		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
 	encodePoolHeld := true
 	releaseEncodePool := func() {
 		if encodePoolHeld {
 			encodePoolHeld = false
-			f.encodePool.Release(sessionID, encodePermit)
+			f.encodePool.Release(poolKey, encodePermit)
 		}
 	}
 	defer releaseEncodePool()
@@ -412,7 +411,6 @@ func (f *RemoteWriteForwarder) Forward(
 			"input_series", len(batch.Series),
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:         false,
@@ -441,7 +439,6 @@ func (f *RemoteWriteForwarder) Forward(
 			"input_series", len(batch.Series),
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:         false,
@@ -465,12 +462,12 @@ func (f *RemoteWriteForwarder) Forward(
 
 	// Admission 3: Wire body pool held across http.Client.Do.
 	wireBytes := int64(len(compressed))
-	if err := f.wirePool.Acquire(ctx, sessionID, wireBytes, f.waitTimeout); err != nil {
+	if err := f.wirePool.Acquire(ctx, poolKey, wireBytes, f.waitTimeout); err != nil {
 		releaseEncodePool()
 		releaseEncodeSem()
-		return f.handleAdmissionErr(ctx, err, protoLabel, sessionID, start, inv), nil
+		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
-	defer f.wirePool.Release(sessionID, wireBytes)
+	defer f.wirePool.Release(poolKey, wireBytes)
 
 	// Release encode pool and encode semaphore BEFORE network I/O.
 	releaseEncodePool()
@@ -497,7 +494,6 @@ func (f *RemoteWriteForwarder) Forward(
 			"input_series", len(batch.Series),
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -543,7 +539,6 @@ func (f *RemoteWriteForwarder) Forward(
 				"input_series", len(batch.Series),
 				"dropped_series", inv.droppedSeries,
 				"mutated_series", inv.mutatedSeries,
-				"session_id", sessionID,
 			)
 			return pipeline.ForwardResult{
 				Accepted:   false,
@@ -561,7 +556,6 @@ func (f *RemoteWriteForwarder) Forward(
 			"input_series", len(batch.Series),
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -576,14 +570,17 @@ func (f *RemoteWriteForwarder) Forward(
 	_, _ = io.CopyN(io.Discard, resp.Body, config.MaxForwardResponseDrainBytes)
 	_ = resp.Body.Close()
 
-	return f.mapDownstreamResponse(resp, outboundProto, protoLabel, sessionID, dur, len(batch.Series), inv), nil
+	return f.mapDownstreamResponse(resp, outboundProto, protoLabel, dur, len(batch.Series), inv), nil
 }
+
+// poolKey is the one byte-pool key the workspace charges. limit.BytePool
+// keeps a per-key sub-cap until #117-B; it equals the global cap meanwhile.
+const poolKey = ""
 
 func (f *RemoteWriteForwarder) handleAdmissionErr(
 	ctx context.Context,
 	_ error,
 	protoLabel string,
-	sessionID string,
 	start time.Time,
 	inv forwardInventory,
 ) pipeline.ForwardResult {
@@ -605,7 +602,6 @@ func (f *RemoteWriteForwarder) handleAdmissionErr(
 		"input_series", inv.survivingSeries+inv.droppedSeries,
 		"dropped_series", inv.droppedSeries,
 		"mutated_series", inv.mutatedSeries,
-		"session_id", sessionID,
 	)
 	return pipeline.ForwardResult{
 		Accepted:   false,
@@ -620,7 +616,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 	resp *http.Response,
 	outboundProto pipeline.Protocol,
 	protoLabel string,
-	sessionID string,
 	dur time.Duration,
 	inputSeries int,
 	inv forwardInventory,
@@ -665,7 +660,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:         false,
@@ -687,7 +681,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -707,7 +700,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -726,7 +718,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -755,7 +746,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:          false,
@@ -778,7 +768,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:         false,
@@ -798,7 +787,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,
@@ -820,7 +808,6 @@ func (f *RemoteWriteForwarder) mapDownstreamResponse(
 			"input_series", inputSeries,
 			"dropped_series", inv.droppedSeries,
 			"mutated_series", inv.mutatedSeries,
-			"session_id", sessionID,
 		)
 		return pipeline.ForwardResult{
 			Accepted:   false,

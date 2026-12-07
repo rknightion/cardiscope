@@ -31,67 +31,61 @@ const (
 	HeaderExemplarsWritten  = pipeline.HeaderExemplarsWritten
 )
 
-// Sentinel errors returned by SessionResolver implementations.
+// Sentinel errors returned by Resolver implementations.
 var (
 	// ErrUnauthorized signals missing or invalid ingest credentials (HTTP 401).
 	ErrUnauthorized = errors.New("ingest: unauthenticated")
-	// ErrRateLimited signals a write-auth failure or per-session rate limit
-	// exceeded (HTTP 429 with Retry-After: 1).
+	// ErrRateLimited signals that the failed-auth limiter is exhausted
+	// (HTTP 429 with Retry-After: 1).
 	ErrRateLimited = errors.New("ingest: rate limited")
 )
 
-// SessionTarget is the authenticated session destination resolved for a single
+// Target is the authenticated workspace destination resolved for a single
 // remote-write request.
-type SessionTarget struct {
-	SessionID string
+type Target struct {
 	Recorder  pipeline.Recorder
 	Enforce   bool
 	Evaluator pipeline.Evaluator
 }
 
-// SessionResolver authenticates a remote-write HTTP request (Step 3), enforces
-// any per-session rate limit (Step 4), and returns the target session ID and
-// Stage 5 Recorder. Returning an error wrapping ErrUnauthorized produces 401;
-// returning an error wrapping ErrRateLimited produces 429 with Retry-After: 1.
-type SessionResolver interface {
-	ResolveIngest(r *http.Request) (SessionTarget, error)
+// Resolver authenticates a remote-write HTTP request (Step 3) and returns the
+// Stage 5 Recorder and enforcement settings. Returning an error wrapping
+// ErrUnauthorized produces 401; returning an error wrapping ErrRateLimited
+// produces 429 with Retry-After: 1.
+type Resolver interface {
+	ResolveIngest(r *http.Request) (Target, error)
 }
 
-// StaticSessionResolver routes every ingest request to a fixed session ID and
-// Recorder. Used in M1 before M5/M7 introduce the session store and Basic Auth.
-type StaticSessionResolver struct {
-	SessionID string
-	Recorder  pipeline.Recorder
+// StaticResolver routes every ingest request to a fixed Recorder without
+// authentication. Tests and the default Handler use it.
+type StaticResolver struct {
+	Recorder pipeline.Recorder
 }
 
-// NewStaticSessionResolver constructs a StaticSessionResolver for sessionID and recorder.
-func NewStaticSessionResolver(sessionID string, recorder pipeline.Recorder) StaticSessionResolver {
-	if sessionID == "" {
-		sessionID = config.DefaultSessionID
-	}
+// NewStaticResolver constructs a StaticResolver for recorder.
+func NewStaticResolver(recorder pipeline.Recorder) StaticResolver {
 	if recorder == nil {
 		recorder = pipeline.NopRecorder{}
 	}
-	return StaticSessionResolver{
-		SessionID: sessionID,
-		Recorder:  recorder,
-	}
+	return StaticResolver{Recorder: recorder}
 }
 
-// ResolveIngest returns the configured static SessionTarget.
-func (s StaticSessionResolver) ResolveIngest(_ *http.Request) (SessionTarget, error) {
-	return SessionTarget{
-		SessionID: s.SessionID,
-		Recorder:  s.Recorder,
-	}, nil
+// ResolveIngest returns the configured static Target.
+func (s StaticResolver) ResolveIngest(_ *http.Request) (Target, error) {
+	return Target{Recorder: s.Recorder}, nil
 }
+
+// poolKey is the one byte-pool key the workspace charges. limit.BytePool
+// still has a per-key sub-cap until #117-B; with a single key and the sub-cap
+// equal to the global cap, it never binds below the global cap.
+const poolKey = ""
 
 // Options configures a remote-write Handler.
 type Options struct {
 	Readiness     *selfobs.Readiness
 	Observer      selfobs.Observer
 	Pipeline      *pipeline.Pipeline
-	Resolver      SessionResolver
+	Resolver      Resolver
 	Limiter       *Limiter
 	Logger        *slog.Logger
 	Now           func() time.Time
@@ -103,7 +97,7 @@ type Handler struct {
 	readiness     *selfobs.Readiness
 	observer      selfobs.Observer
 	pipeline      *pipeline.Pipeline
-	resolver      SessionResolver
+	resolver      Resolver
 	limiter       *Limiter
 	logger        *slog.Logger
 	now           func() time.Time
@@ -127,7 +121,7 @@ func NewHandler(opts Options) *Handler {
 	}
 	resolver := opts.Resolver
 	if resolver == nil {
-		resolver = NewStaticSessionResolver(config.DefaultSessionID, pipe.Recorder)
+		resolver = NewStaticResolver(pipe.Recorder)
 	}
 	limiter := opts.Limiter
 	if limiter == nil {
@@ -183,7 +177,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 3 & Step 4a: Authentication, session resolution, and per-session rate limit.
+	// Step 3: Authentication.
 	target, err := h.resolver.ResolveIngest(r)
 	if err != nil {
 		switch {
@@ -196,7 +190,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writePlain(w, http.StatusUnauthorized, "unauthenticated\n")
 			observe(http.StatusUnauthorized)
 		default:
-			h.logger.Error("ingest session resolution failed")
+			h.logger.Error("ingest auth resolution failed")
 			writePlain(w, http.StatusInternalServerError, "internal server error\n")
 			observe(http.StatusInternalServerError)
 		}
@@ -246,11 +240,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var poolBHeld int64
 	defer func() {
 		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(target.SessionID, poolBHeld)
+			h.limiter.PoolB.Release(poolKey, poolBHeld)
 		}
 	}()
 
-	decodeRes, errStatus, errMsg := h.admitAndDecode(r, target.SessionID, isPRW2, prw2Mode, &poolBHeld)
+	decodeRes, errStatus, errMsg := h.admitAndDecode(r, isPRW2, prw2Mode, &poolBHeld)
 	if errStatus != 0 {
 		if errStatus == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "1")
@@ -260,7 +254,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 9 & 10: Pipeline processing and response.
-	decodeRes.Batch.SessionID = target.SessionID
 	decodeRes.Batch.Protocol = proto
 	decodeRes.Batch.ReceivedAt = h.now().UTC()
 
@@ -275,7 +268,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			procCtx = pipeline.WithForwardTimeout(procCtx, budget)
 		}
-		procRes, err = h.pipeline.ProcessSession(procCtx, decodeRes.Batch, target.Enforce, target.Evaluator, target.Recorder)
+		procRes, err = h.pipeline.ProcessBatch(procCtx, decodeRes.Batch, target.Enforce, target.Evaluator, target.Recorder)
 		if err != nil {
 			h.logger.Error("ingest pipeline processing failed", "protocol", protoLabel)
 			writePlain(w, http.StatusInternalServerError, "internal server error\n")
@@ -354,12 +347,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) admitAndDecode(
 	r *http.Request,
-	sessionID string,
 	isPRW2 bool,
 	prw2Mode PRW2Mode,
 	poolBHeld *int64,
 ) (DecodeResult, int, string) {
-	decoded, status, msg := h.readAndDecompress(r, sessionID, poolBHeld)
+	decoded, status, msg := h.readAndDecompress(r, poolBHeld)
 	if status != 0 {
 		return DecodeResult{}, status, msg
 	}
@@ -368,7 +360,7 @@ func (h *Handler) admitAndDecode(
 		RetainSamples: h.retainSamples,
 		MaxBatchBytes: config.MaxBatchBytes,
 		ReserveExtra: func(delta int64) error {
-			if err := h.limiter.PoolB.TryAcquire(sessionID, delta); err != nil {
+			if err := h.limiter.PoolB.TryAcquire(poolKey, delta); err != nil {
 				return err
 			}
 			*poolBHeld += delta
@@ -400,13 +392,13 @@ func (h *Handler) admitAndDecode(
 	// to the estimated Go-heap footprint retained on Batch while Stage 3-5 run.
 	targetHeld := max(res.EstBatchBytes, 0)
 	if targetHeld < *poolBHeld {
-		h.limiter.PoolB.ReleasePartial(sessionID, *poolBHeld-targetHeld)
+		h.limiter.PoolB.ReleasePartial(poolKey, *poolBHeld-targetHeld)
 		*poolBHeld = targetHeld
 	}
 	return res, 0, ""
 }
 
-func (h *Handler) readAndDecompress(r *http.Request, sessionID string, poolBHeld *int64) ([]byte, int, string) {
+func (h *Handler) readAndDecompress(r *http.Request, poolBHeld *int64) ([]byte, int, string) {
 	if r.ContentLength > config.MaxRequestBytes {
 		return nil, http.StatusRequestEntityTooLarge, "request body too large\n"
 	}
@@ -414,11 +406,11 @@ func (h *Handler) readAndDecompress(r *http.Request, sessionID string, poolBHeld
 	var poolAHeld int64
 	defer func() {
 		if poolAHeld > 0 {
-			h.limiter.PoolA.Release(sessionID, poolAHeld)
+			h.limiter.PoolA.Release(poolKey, poolAHeld)
 		}
 	}()
 
-	compressed, readStatus, readMsg := h.readCompressedBody(r, sessionID, &poolAHeld)
+	compressed, readStatus, readMsg := h.readCompressedBody(r, &poolAHeld)
 	if readStatus != 0 {
 		return nil, readStatus, readMsg
 	}
@@ -432,7 +424,7 @@ func (h *Handler) readAndDecompress(r *http.Request, sessionID string, poolBHeld
 	}
 
 	if decodedLen > 0 {
-		if acqErr := h.limiter.PoolB.Acquire(r.Context(), sessionID, int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
+		if acqErr := h.limiter.PoolB.Acquire(r.Context(), poolKey, int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
 			return nil, http.StatusTooManyRequests, "too many requests\n"
 		}
 		*poolBHeld = int64(decodedLen)
@@ -446,7 +438,7 @@ func (h *Handler) readAndDecompress(r *http.Request, sessionID string, poolBHeld
 	return decoded, 0, ""
 }
 
-func (h *Handler) readCompressedBody(r *http.Request, sessionID string, poolAHeld *int64) ([]byte, int, string) {
+func (h *Handler) readCompressedBody(r *http.Request, poolAHeld *int64) ([]byte, int, string) {
 	if r.Body == nil {
 		return nil, 0, ""
 	}
@@ -480,7 +472,7 @@ func (h *Handler) readCompressedBody(r *http.Request, sessionID string, poolAHel
 		}
 		n, err := r.Body.Read(readBuf)
 		if n > 0 {
-			if acqErr := h.limiter.PoolA.Acquire(r.Context(), sessionID, int64(n), h.limiter.WaitTimeout); acqErr != nil {
+			if acqErr := h.limiter.PoolA.Acquire(r.Context(), poolKey, int64(n), h.limiter.WaitTimeout); acqErr != nil {
 				return nil, http.StatusTooManyRequests, "too many requests\n"
 			}
 			*poolAHeld += int64(n)

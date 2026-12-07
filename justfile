@@ -80,7 +80,7 @@ tools-check:
 [group('check')]
 [no-exit-message]
 bench-load:
-    go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/session
+    go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace
 
 # Run the three ingest fuzz targets sequentially (15s each)
 [group('check')]
@@ -212,7 +212,7 @@ run addr="127.0.0.1:8080": build
 image tag="cardiscope:dev":
     docker build --build-arg 'VERSION={{ version }}' --build-arg 'COMMIT={{ commit }}' --build-arg 'BUILD_DATE={{ build_date }}' -t '{{ tag }}' .
 
-# Run the 250k-series 4-session container soak (override DURATION/SCALE/DISK_CAP_BYTES/SYNTHKIT_*)
+# Run the 250k-series single-workspace container soak (override DURATION/SCALE/DISK_CAP_BYTES/SYNTHKIT_*)
 [group('soak')]
 soak duration=env('DURATION', '2h') scale=env('SCALE', '1.0') disk_cap=env('DISK_CAP_BYTES', '536870912') image=env('SOAK_IMAGE', 'cardiscope:soak'): build
     just image '{{ image }}'
@@ -228,12 +228,6 @@ soak-smoke image=env('SOAK_IMAGE', 'cardiscope:soak'):
 soak-fanin duration=env('DURATION', '10m') series=env('SERIES', '100000') blocks=env('BLOCKS', '96') image=env('SOAK_IMAGE', 'cardiscope:soak'):
     just image '{{ image }}'
     go run ./cmd/soak fanin -image '{{ image }}' -duration '{{ duration }}' -series '{{ series }}' -blocks '{{ blocks }}'
-
-# Supplemental #2: 32-session overhead soak verifying bounded HeapInuse
-[group('soak')]
-soak-sessions duration=env('DURATION', '10m') sessions=env('SESSIONS', '32') series_per_session=env('SERIES_PER_SESSION', '2000') image=env('SOAK_IMAGE', 'cardiscope:soak'):
-    just image '{{ image }}'
-    go run ./cmd/soak sessions -image '{{ image }}' -duration '{{ duration }}' -sessions '{{ sessions }}' -series-per-session '{{ series_per_session }}'
 
 # Fault #1: --read-only rootfs unwritable default fallback
 [group('soak')]

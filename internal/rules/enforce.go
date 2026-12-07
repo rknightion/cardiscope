@@ -74,6 +74,11 @@ func NewEvaluatorWithPool(source RuleSource, verdictPool *limit.BytePool) *Evalu
 	}
 }
 
+// verdictPoolKey is the one ForwardVerdictPool key the workspace charges.
+// limit.BytePool keeps a per-key sub-cap until #117-B; it equals the global
+// cap meanwhile.
+const verdictPoolKey = ""
+
 type verdictBudget struct {
 	pool          *limit.BytePool
 	sessionID     string
@@ -179,7 +184,7 @@ func (e *Evaluator) Evaluate(
 
 	budget := verdictBudget{
 		pool:          pool,
-		sessionID:     batch.SessionID,
+		sessionID:     verdictPoolKey,
 		maxBatchBytes: maxBatch,
 	}
 	committed := false
@@ -269,7 +274,7 @@ func (e *Evaluator) Evaluate(
 		Stats:    stats,
 	}
 	if pool != nil && held > 0 {
-		sessionID := batch.SessionID
+		sessionID := verdictPoolKey
 		res.SetVerdictReleaser(func() {
 			pool.Release(sessionID, held)
 		})

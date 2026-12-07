@@ -21,11 +21,9 @@ import (
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
 
-// TargetSink identifies the target session and Stage 5 Recorder for a scrape.
+// TargetSink carries the workspace's Stage 5 Recorder for a scrape.
 type TargetSink struct {
-	SessionID  string
-	SessionUID string
-	Recorder   pipeline.Recorder
+	Recorder pipeline.Recorder
 }
 
 // ScrapeResult summarises one completed scrape attempt.
@@ -66,9 +64,11 @@ type ManagerOptions struct {
 	RetainSamples  bool
 }
 
-type sessionState struct {
-	sessionCtx     context.Context
-	sessionCancel  context.CancelFunc
+// targetState holds the one workspace's interval targets and the contexts
+// that reset (CancelInflight) and shutdown (Close) cancel.
+type targetState struct {
+	rootCtx        context.Context
+	rootCancel     context.CancelFunc
 	inflightCtx    context.Context
 	inflightCancel context.CancelFunc
 
@@ -103,9 +103,9 @@ func (e *targetEntry) snapshot() TargetStatus {
 	return cp
 }
 
-// Manager coordinates one-shot scrapes, per-session interval scrape targets,
-// disjoint ScrapePoolA admission, flat once/interval concurrency gates, and
-// session lifecycle cleanup.
+// Manager coordinates one-shot scrapes, the workspace's interval scrape
+// targets, disjoint ScrapePoolA admission, flat once/interval concurrency
+// gates, and reset and shutdown cleanup.
 type Manager struct {
 	policy         *Policy
 	limiter        *ingest.Limiter
@@ -123,11 +123,10 @@ type Manager struct {
 	intervalSem *limit.CountSemaphore
 	inflight    atomic.Int64
 
-	mu           sync.Mutex
-	closed       bool
-	sessions     map[string]*sessionState
-	totalTargets int
-	wg           sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+	state  *targetState
+	wg     sync.WaitGroup
 }
 
 // NewManager constructs a Manager owning its disjoint 8 MiB ScrapePoolA and
@@ -181,6 +180,8 @@ func NewManager(opts ManagerOptions) *Manager {
 		RetainSamples: opts.RetainSamples,
 	})
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	inflightCtx, inflightCancel := context.WithCancel(rootCtx)
 	return &Manager{
 		policy:         opts.Policy,
 		limiter:        limiter,
@@ -195,54 +196,40 @@ func NewManager(opts ManagerOptions) *Manager {
 		jitterFraction: defaultJitterFraction,
 		onceSem:        limit.NewCountSemaphore(config.ScrapeMaxConcurrentOnce),
 		intervalSem:    limit.NewCountSemaphore(config.ScrapeMaxConcurrentInterval),
-		sessions:       make(map[string]*sessionState),
+		state: &targetState{
+			rootCtx:        rootCtx,
+			rootCancel:     rootCancel,
+			inflightCtx:    inflightCtx,
+			inflightCancel: inflightCancel,
+			targets:        make(map[string]*targetEntry),
+			byCanon:        make(map[string]string),
+		},
 	}
 }
+
+// scrapePoolKey is the one byte-pool key the workspace charges; it matches
+// the key internal/ingest uses for the shared PoolB (#117-B removes keys).
+const scrapePoolKey = ""
 
 func defaultJitterFraction() float64 {
 	// #nosec G404 -- non-cryptographic jitter for scrape retry backoff.
 	return rand.Float64()*2.0 - 1.0
 }
 
-// OpenSession registers an active session slot keyed by sessionUID.
-func (m *Manager) OpenSession(sessionUID string) {
-	if m == nil || sessionUID == "" {
+// CancelInflight cancels every in-flight scrape without blocking or removing
+// configured interval targets (called by Workspace.Reset).
+func (m *Manager) CancelInflight() {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
-		return
-	}
-	if _, exists := m.sessions[sessionUID]; exists {
-		return
-	}
-	sCtx, sCancel := context.WithCancel(context.Background())
-	iCtx, iCancel := context.WithCancel(sCtx)
-	m.sessions[sessionUID] = &sessionState{
-		sessionCtx:     sCtx,
-		sessionCancel:  sCancel,
-		inflightCtx:    iCtx,
-		inflightCancel: iCancel,
-		targets:        make(map[string]*targetEntry),
-		byCanon:        make(map[string]string),
-	}
-}
-
-// CancelInflight cancels all currently in-flight scrapes for sessionUID without
-// blocking or removing configured interval targets (called by Session.Purge).
-func (m *Manager) CancelInflight(sessionUID string) {
-	if m == nil || sessionUID == "" {
-		return
-	}
-	m.mu.Lock()
-	st := m.sessions[sessionUID]
-	if st == nil {
 		m.mu.Unlock()
 		return
 	}
+	st := m.state
 	oldCancel := st.inflightCancel
-	newCtx, newCancel := context.WithCancel(st.sessionCtx)
+	newCtx, newCancel := context.WithCancel(st.rootCtx)
 	st.inflightCtx = newCtx
 	st.inflightCancel = newCancel
 	m.mu.Unlock()
@@ -250,42 +237,8 @@ func (m *Manager) CancelInflight(sessionUID string) {
 	oldCancel()
 }
 
-// CloseSession cancels all in-flight scrapes and stops/removes all interval
-// targets for sessionUID, awaiting their goroutines before returning.
-func (m *Manager) CloseSession(sessionUID string) {
-	if m == nil || sessionUID == "" {
-		return
-	}
-	m.mu.Lock()
-	st := m.sessions[sessionUID]
-	if st == nil {
-		m.mu.Unlock()
-		return
-	}
-	delete(m.sessions, sessionUID)
-	m.totalTargets -= len(st.targets)
-	if m.totalTargets < 0 {
-		m.totalTargets = 0
-	}
-	iCancel := st.inflightCancel
-	sCancel := st.sessionCancel
-	cancels := make([]context.CancelFunc, 0, len(st.targets))
-	for _, entry := range st.targets {
-		cancels = append(cancels, entry.cancel)
-	}
-	m.mu.Unlock()
-
-	iCancel()
-	for _, c := range cancels {
-		c()
-	}
-	sCancel()
-	st.targetsWG.Wait()
-	st.onceWG.Wait()
-}
-
-// Close cancels every active scrape and interval target across all sessions
-// and waits for all goroutines to exit. Close is idempotent.
+// Close cancels every active scrape and interval target and waits for all
+// goroutines to exit. Close is idempotent.
 func (m *Manager) Close() {
 	if m == nil {
 		return
@@ -296,29 +249,22 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
-	states := make([]*sessionState, 0, len(m.sessions))
-	var targetCancels []context.CancelFunc
-	for _, st := range m.sessions {
-		states = append(states, st)
-		for _, entry := range st.targets {
-			targetCancels = append(targetCancels, entry.cancel)
-		}
+	st := m.state
+	targetCancels := make([]context.CancelFunc, 0, len(st.targets))
+	for _, entry := range st.targets {
+		targetCancels = append(targetCancels, entry.cancel)
 	}
-	m.sessions = make(map[string]*sessionState)
-	m.totalTargets = 0
+	st.targets = make(map[string]*targetEntry)
+	st.byCanon = make(map[string]string)
 	m.mu.Unlock()
 
 	for _, c := range targetCancels {
 		c()
 	}
-	for _, st := range states {
-		st.inflightCancel()
-		st.sessionCancel()
-	}
-	for _, st := range states {
-		st.targetsWG.Wait()
-		st.onceWG.Wait()
-	}
+	st.inflightCancel()
+	st.rootCancel()
+	st.targetsWG.Wait()
+	st.onceWG.Wait()
 	m.wg.Wait()
 	m.client.CloseIdleConnections()
 }
@@ -330,7 +276,7 @@ func (m *Manager) ActiveTargets() int {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.totalTargets
+	return len(m.state.targets)
 }
 
 // Inflight returns the current number of admitted in-flight scrapes.
@@ -361,21 +307,17 @@ func (m *Manager) ScrapeOnce(ctx context.Context, sink TargetSink, rawURL string
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return ScrapeResult{}, ErrSessionClosed
+		return ScrapeResult{}, ErrClosed
 	}
-	st := m.sessions[sink.SessionUID]
-	if st == nil {
-		m.mu.Unlock()
-		return ScrapeResult{}, ErrSessionClosed
-	}
+	st := m.state
 	inflightCtx := st.inflightCtx
 	st.onceWG.Add(1)
 	m.mu.Unlock()
 	defer st.onceWG.Done()
 
-	// Derive attemptCtx directly from inflightCtx so CancelInflight / CloseSession
+	// Derive attemptCtx directly from inflightCtx so CancelInflight and Close
 	// propagate cancellation synchronously before returning (no AfterFunc goroutine
-	// race against Session.Purge). Preserve any caller deadline and bridge caller
+	// race against Workspace.Reset). Preserve any caller deadline and bridge caller
 	// cancellation onto attemptCancel.
 	var (
 		attemptCtx    context.Context
@@ -411,8 +353,8 @@ func (m *Manager) ScrapeOnce(ctx context.Context, sink TargetSink, rawURL string
 	return m.executeAttempt(attemptCtx, "once", sink, target)
 }
 
-// AddTarget validates rawURL and interval, enforces per-session (8) and global
-// (64) target caps and canonical URL uniqueness, and starts a non-overlapping
+// AddTarget validates rawURL and interval, enforces the 64-target cap and
+// canonical URL uniqueness, and starts a non-overlapping
 // single-goroutine interval scrape loop with an immediate first scrape.
 func (m *Manager) AddTarget(sink TargetSink, rawURL string, interval time.Duration) (TargetStatus, error) {
 	if m == nil {
@@ -440,23 +382,19 @@ func (m *Manager) AddTarget(sink TargetSink, rawURL string, interval time.Durati
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return TargetStatus{}, ErrSessionClosed
+		return TargetStatus{}, ErrClosed
 	}
-	st := m.sessions[sink.SessionUID]
-	if st == nil {
-		m.mu.Unlock()
-		return TargetStatus{}, ErrSessionClosed
-	}
+	st := m.state
 	if _, dup := st.byCanon[target.Canonical]; dup {
 		m.mu.Unlock()
 		return TargetStatus{}, ErrDuplicateTarget
 	}
-	if len(st.targets) >= config.ScrapeMaxTargetsPerSession || m.totalTargets >= config.ScrapeMaxTargetsGlobal {
+	if len(st.targets) >= config.ScrapeMaxTargets {
 		m.mu.Unlock()
 		return TargetStatus{}, ErrTargetLimitExceeded
 	}
 
-	tCtx, tCancel := context.WithCancel(st.sessionCtx)
+	tCtx, tCancel := context.WithCancel(st.rootCtx)
 	entry := &targetEntry{
 		target:   target,
 		interval: interval,
@@ -472,7 +410,6 @@ func (m *Manager) AddTarget(sink TargetSink, rawURL string, interval time.Durati
 	}
 	st.targets[id] = entry
 	st.byCanon[target.Canonical] = id
-	m.totalTargets++
 	st.targetsWG.Add(1)
 	m.wg.Add(1)
 	initial := entry.snapshot()
@@ -482,15 +419,15 @@ func (m *Manager) AddTarget(sink TargetSink, rawURL string, interval time.Durati
 	return initial, nil
 }
 
-// ListTargets returns all active interval targets for sessionUID sorted by
-// CreatedAt ascending (tie-breaking on ID ascending).
-func (m *Manager) ListTargets(sessionUID string) []TargetStatus {
-	if m == nil || sessionUID == "" {
+// ListTargets returns all active interval targets sorted by CreatedAt
+// ascending (tie-breaking on ID ascending).
+func (m *Manager) ListTargets() []TargetStatus {
+	if m == nil {
 		return []TargetStatus{}
 	}
 	m.mu.Lock()
-	st := m.sessions[sessionUID]
-	if st == nil || len(st.targets) == 0 {
+	st := m.state
+	if len(st.targets) == 0 {
 		m.mu.Unlock()
 		return []TargetStatus{}
 	}
@@ -513,18 +450,18 @@ func (m *Manager) ListTargets(sessionUID string) []TargetStatus {
 	return out
 }
 
-// DeleteTarget cancels any in-flight scrape for targetID in sessionUID, awaits
-// goroutine exit, and removes the target.
-func (m *Manager) DeleteTarget(ctx context.Context, sessionUID, targetID string) error {
+// DeleteTarget cancels any in-flight scrape for targetID, awaits goroutine
+// exit, and removes the target.
+func (m *Manager) DeleteTarget(ctx context.Context, targetID string) error {
 	if m == nil {
 		return ErrDisabled
 	}
 	m.mu.Lock()
-	st := m.sessions[sessionUID]
-	if st == nil {
+	if m.closed {
 		m.mu.Unlock()
-		return ErrSessionClosed
+		return ErrClosed
 	}
+	st := m.state
 	entry := st.targets[targetID]
 	if entry == nil {
 		m.mu.Unlock()
@@ -532,10 +469,6 @@ func (m *Manager) DeleteTarget(ctx context.Context, sessionUID, targetID string)
 	}
 	delete(st.targets, targetID)
 	delete(st.byCanon, entry.target.Canonical)
-	m.totalTargets--
-	if m.totalTargets < 0 {
-		m.totalTargets = 0
-	}
 	tCancel := entry.cancel
 	done := entry.done
 	m.mu.Unlock()
@@ -553,7 +486,7 @@ func (m *Manager) DeleteTarget(ctx context.Context, sessionUID, targetID string)
 	}
 }
 
-func (m *Manager) runTargetLoop(st *sessionState, entry *targetEntry, sink TargetSink, tCtx context.Context) {
+func (m *Manager) runTargetLoop(st *targetState, entry *targetEntry, sink TargetSink, tCtx context.Context) {
 	defer st.targetsWG.Done()
 	defer m.wg.Done()
 	defer close(entry.done)
@@ -568,8 +501,8 @@ func (m *Manager) runTargetLoop(st *sessionState, entry *targetEntry, sink Targe
 		inflightCtx := st.inflightCtx
 		m.mu.Unlock()
 
-		// Derive attemptCtx directly from inflightCtx so CancelInflight / CloseSession
-		// propagate purge cancellation synchronously before returning. Target deletion
+		// Derive attemptCtx directly from inflightCtx so CancelInflight and Close
+		// propagate reset cancellation synchronously before returning. Target deletion
 		// (tCtx) bridges onto attemptCancel and DeleteTarget awaits <-entry.done.
 		attemptCtx, attemptCancel := context.WithCancel(inflightCtx)
 		stopWatch := context.AfterFunc(tCtx, attemptCancel)
@@ -646,10 +579,10 @@ func (m *Manager) executeAttempt(ctx context.Context, mode string, sink TargetSi
 	m.inflight.Add(1)
 	defer m.inflight.Add(-1)
 
-	batch, poolBHeld, err := m.client.FetchAndParse(ctx, sink.SessionID, target)
+	batch, poolBHeld, err := m.client.FetchAndParse(ctx, target)
 	defer func() {
 		if poolBHeld > 0 {
-			m.limiter.PoolB.Release(sink.SessionID, poolBHeld)
+			m.limiter.PoolB.Release(scrapePoolKey, poolBHeld)
 		}
 	}()
 	if err != nil {

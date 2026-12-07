@@ -25,7 +25,7 @@ const (
 )
 
 // Sentinel errors returned by Stage 3 ModeEnforce evaluators and mapped cleanly
-// by Pipeline.ProcessSession.
+// by Pipeline.ProcessBatch.
 var (
 	// ErrEnforceLimitExceeded reports that Stage 3 in-flight rule enforcement
 	// exceeded per-series label count, label byte size, or per-batch verdict
@@ -189,7 +189,6 @@ type SeriesRecord struct {
 
 // Batch is immutable after Stage 2 (Decoder) produces it.
 type Batch struct {
-	SessionID  string
 	Protocol   Protocol
 	ReceivedAt time.Time // server wall-clock ingest timestamp
 	Series     []SeriesRecord
@@ -269,7 +268,7 @@ type ForwardResult struct {
 }
 
 // ProcessResult aggregates the Stage 3, Stage 4, and Stage 5 outputs of one
-// Pipeline.ProcessSession invocation.
+// Pipeline.ProcessBatch invocation.
 type ProcessResult struct {
 	EvalStats EvalStats
 	Forward   ForwardResult
@@ -372,18 +371,18 @@ func (p *Pipeline) ProcessWithRecorder(ctx context.Context, batch *Batch, record
 	return res.Record, nil
 }
 
-// ProcessSession executes Stages 3 through 5 for a single session batch.
+// ProcessBatch executes Stages 3 through 5 for a single workspace batch.
 // When enforce is false, it runs in ModePredictOnly with NopEvaluator and
 // NopForwarder (zero outbound I/O). When enforce is true, it runs in
 // ModeEnforce with eval (falling back to p.Evaluator) and p.Forwarder.
 //
-// ProcessSession transfers eval.Verdicts ownership to Stage 4 via &eval with
+// ProcessBatch transfers eval.Verdicts ownership to Stage 4 via &eval with
 // no separate alias so Stage 4 can release verdict memory before network I/O,
 // guarantees cleanup on every return path, maps ErrEnforceLimitExceeded to
 // non-retryable 413 (still recording pre-rule ingress in Stage 5), maps
 // ErrVerdictPoolExhausted to retryable 429, and skips Stage 5 cleanly when
 // the parent context is cancelled.
-func (p *Pipeline) ProcessSession(
+func (p *Pipeline) ProcessBatch(
 	ctx context.Context,
 	batch *Batch,
 	enforce bool,

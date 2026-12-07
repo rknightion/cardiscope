@@ -29,7 +29,6 @@ import (
 
 func makeTestPRW2Batch() *pipeline.Batch {
 	return &pipeline.Batch{
-		SessionID:  "team-alpha",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: time.Unix(1_700_000_000, 0).UTC(),
 		Series: []pipeline.SeriesRecord{
@@ -468,7 +467,6 @@ func TestForwardAllDroppedAndExpositionSkipHTTP(t *testing.T) {
 	// Exposition batch is never forwarded (defence in depth).
 	expo := pipeline.EvaluatedBatch{
 		Input: &pipeline.Batch{
-			SessionID: "default",
 			Protocol:  pipeline.ProtocolExposition,
 			Series:    batch.Series,
 		},
@@ -769,7 +767,6 @@ func TestForwardPoolSaturationAndEncodedCaps(t *testing.T) {
 		}
 		ev := pipeline.EvaluatedBatch{
 			Input: &pipeline.Batch{
-				SessionID:    "default",
 				Protocol:     pipeline.ProtocolPRW1,
 				Series:       series,
 				FloatSamples: samples,
@@ -808,7 +805,6 @@ func makeBenchmarkBatch(proto pipeline.Protocol, seriesCount int) *pipeline.Batc
 		}
 	}
 	return &pipeline.Batch{
-		SessionID:    "bench",
 		Protocol:     proto,
 		Series:       series,
 		FloatSamples: samples,

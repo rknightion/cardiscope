@@ -22,13 +22,15 @@ import (
 // Fixed internal safety caps compiled into v1 rather than exposed as CLI flags.
 const (
 	// Ingest byte and wire caps.
-	MaxRequestBytes               = 8 << 20  // 8 MiB compressed HTTP request body cap
-	MaxDecodedBytes               = 32 << 20 // 32 MiB Snappy-decompressed payload cap
-	MaxInflightWrites             = 64       // global concurrent remote-write request cap
-	CompressedPoolGlobal          = 16 << 20 // 16 MiB Pool A global byte budget
-	CompressedPoolPerSession      = 8 << 20  // 8 MiB Pool A per-session byte budget
-	DecodedPoolGlobal             = 48 << 20 // 48 MiB Pool B global byte budget
-	DecodedPoolPerSession         = 32 << 20 // 32 MiB Pool B per-session byte budget
+	MaxRequestBytes      = 8 << 20  // 8 MiB compressed HTTP request body cap
+	MaxDecodedBytes      = 32 << 20 // 32 MiB Snappy-decompressed payload cap
+	MaxInflightWrites    = 64       // global concurrent remote-write request cap
+	CompressedPoolGlobal = 16 << 20 // 16 MiB Pool A byte budget
+	DecodedPoolGlobal    = 48 << 20 // 48 MiB Pool B byte budget
+	// Interim (#117-A): the per-session sub-caps equal the global caps so the
+	// one workspace is never capped below them. #117-B deletes them.
+	CompressedPoolPerSession      = CompressedPoolGlobal
+	DecodedPoolPerSession         = DecodedPoolGlobal
 	MaxTimeSeriesPerRequest       = 20_000
 	MaxLabelPairsPerRequest       = 320_000
 	MaxLabelsPerSeries            = 128
@@ -57,37 +59,34 @@ const (
 	IngestReadChunkBytes = 64 << 10
 	SemaphoreWaitTimeout = 100 * time.Millisecond
 	ShutdownTimeout      = 5 * time.Second
-	DefaultSessionID     = "default"
 
 	// Catalogue memory caps.
-	MaxMetricsPerSession    = 10_000
 	MaxMetricsGlobal        = 25_000
-	MaxLabelNamesPerSession = 10_000
 	MaxLabelNamesGlobal     = 25_000
 	MaxFamilyMetadataGlobal = 25_000
 	MaxLabelPairsGlobal     = 4_000_000
-	MaxSessionStringBytes   = 32 << 20 // 32 MiB
 	MaxStringBytesGlobal    = 96 << 20 // 96 MiB
+	// Interim (#117-A): per-session catalogue caps equal the global caps.
+	MaxMetricsPerSession    = MaxMetricsGlobal
+	MaxLabelNamesPerSession = MaxLabelNamesGlobal
+	MaxSessionStringBytes   = MaxStringBytesGlobal
 
 	// Rule and API caps.
-	MaxRulesPerSession    = 200
+	MaxRules              = 200
 	MaxRegexLength        = 1024
 	MaxRuleFieldBytes     = 4 << 10 // 4 KiB
 	MaxRuleSourceLabels   = 16
 	MaxKeepMetricsEntries = 500
 	MaxLoginBodyBytes     = 4 << 10  // 4 KiB
-	MaxSessionBodyBytes   = 64 << 10 // 64 KiB
+	MaxWorkspaceBodyBytes = 64 << 10 // 64 KiB
 	MaxRulesBodyBytes     = 1 << 20  // 1 MiB
 	DefaultIncludedDPM    = 1.0
 
 	// Auth and rate-limit caps.
-	MinAdminTokenBytes     = 32
-	maxAdminTokenFileBytes = 64 << 10 // 64 KiB cap on -admin-token-file reads
+	MinAuthTokenBytes      = 32
+	maxAuthTokenFileBytes  = 64 << 10 // 64 KiB cap on -auth-token-file reads
 	MaxAuthCookies         = 1024
-	ReservedAdminCookies   = 64
-	AdminCookieTTL         = 8 * time.Hour
-	SessionRateLimit       = 100
-	SessionRateBurst       = 200
+	AuthCookieTTL          = 8 * time.Hour
 	LoginRateLimit         = 20
 	LoginRateBurst         = 40
 	WriteAuthFailRateLimit = 20
@@ -116,8 +115,8 @@ const (
 	MaxQueryBodyBytes                    = 64 << 10 // 64 KiB
 	MaxQueryGetBytes                     = 16 << 10 // 16 KiB
 	MaxConcurrentQueries                 = 4
-	QueryMemPoolGlobalBytes        int64 = 32 << 20 // 32 MiB
-	QueryMemPoolSessionBytes       int64 = 24 << 20 // 24 MiB
+	QueryMemPoolGlobalBytes        int64 = 32 << 20                // 32 MiB
+	QueryMemPoolSessionBytes             = QueryMemPoolGlobalBytes // interim (#117-A): equals the global cap
 	QueryMaxOpenFDs                      = 8
 	QueryTimeout                         = 15 * time.Second
 	QueryLookbackDelta                   = 5 * time.Minute
@@ -136,13 +135,13 @@ const (
 	// Forwarding runtime mechanics and safety caps (#14, #98).
 	ForwardTimeout                       = 10 * time.Second
 	MaxInflightForwards                  = 32
-	MaxInflightForwardsPerSession        = 16
+	MaxInflightForwardsPerSession        = MaxInflightForwards // interim (#117-A): equals the global cap
 	MaxConcurrentForwardEncodes          = 4
-	ForwardVerdictPoolGlobalBytes  int64 = 48 << 20 // 48 MiB global Stage 3 verdict budget
-	ForwardVerdictPoolSessionBytes int64 = 32 << 20 // 32 MiB per-session Stage 3 verdict budget
-	ForwardEncodePoolBytes         int64 = 72 << 20 // 72 MiB post-rule protobuf + Snappy budget
-	ForwardWirePoolGlobalBytes     int64 = 16 << 20 // 16 MiB compressed wire body global budget
-	ForwardWirePoolSessionBytes    int64 = 8 << 20  // 8 MiB compressed wire body per-session budget
+	ForwardVerdictPoolGlobalBytes  int64 = 48 << 20                      // 48 MiB global Stage 3 verdict budget
+	ForwardVerdictPoolSessionBytes       = ForwardVerdictPoolGlobalBytes // interim (#117-A): equals the global cap
+	ForwardEncodePoolBytes         int64 = 72 << 20                      // 72 MiB post-rule protobuf + Snappy budget
+	ForwardWirePoolGlobalBytes     int64 = 16 << 20                      // 16 MiB compressed wire body global budget
+	ForwardWirePoolSessionBytes          = ForwardWirePoolGlobalBytes    // interim (#117-A): equals the global cap
 	MaxForwardDecodedBytes               = MaxDecodedBytes
 	MaxForwardBodyBytes                  = MaxRequestBytes
 	ForwardSnappySlackBytes              = 64 << 10 // 64 KiB slack threshold for Snappy tight copy
@@ -160,13 +159,12 @@ const (
 	ScrapeMaxResponseHeaderBytes       = 64 << 10        // 64 KiB
 	ScrapeMaxCompressedBytes           = MaxRequestBytes // 8 MiB
 	ScrapeMaxDecompressedBytes         = MaxRequestBytes // 8 MiB
-	ScrapePoolABytes             int64 = 8 << 20         // 8 MiB global / 8 MiB per-session disjoint ScrapePoolA
+	ScrapePoolABytes             int64 = 8 << 20         // 8 MiB ScrapePoolA, disjoint from ingest Pool A
 	ScrapeMinInterval                  = 5 * time.Second
 	ScrapeMaxInterval                  = 1 * time.Hour
 	ScrapeDefaultInterval              = 15 * time.Second
 	ScrapeMaxBackoff                   = 5 * time.Minute
-	ScrapeMaxTargetsPerSession         = 8
-	ScrapeMaxTargetsGlobal             = 64
+	ScrapeMaxTargets                   = 64
 	ScrapeMaxConcurrentOnce            = 4
 	ScrapeMaxConcurrentInterval        = 4
 	ScrapeMaxURLBytes                  = 2048
@@ -177,25 +175,24 @@ const (
 
 // Validation bounds for configurable settings.
 const (
-	DefaultListen              = "127.0.0.1:8080"
-	DefaultLogLevel            = "info"
-	DefaultMaxSeriesPerSession = 100_000
-	DefaultMaxSeriesGlobal     = 250_000
-	DefaultActiveWindow        = 20 * time.Minute
-	DefaultMaxSessions         = 32
-	DefaultSessionTTL          = 4 * time.Hour
+	DefaultListen       = "127.0.0.1:8080"
+	DefaultLogLevel     = "info"
+	DefaultMaxSeries    = 250_000
+	DefaultActiveWindow = 20 * time.Minute
+
+	// Interim (#117-A): the catalogue and history still size per-session
+	// pools from these, so one workspace gets the whole -max-series budget.
+	// #117-B and #117-C delete them.
+	DefaultMaxSeriesPerSession = DefaultMaxSeries
+	DefaultMaxSeriesGlobal     = DefaultMaxSeries
+	DefaultMaxSessions         = 1
 
 	MinShutdownDrainDelay = 0 * time.Second
 	MaxShutdownDrainDelay = 60 * time.Second
-	MinSeriesPerSession   = 100
-	MaxSeriesPerSession   = 500_000
-	MaxSeriesGlobalCap    = 1_000_000
+	MinMaxSeries          = 100
+	MaxMaxSeries          = 1_000_000
 	MinActiveWindow       = 1 * time.Minute
 	MaxActiveWindow       = 2 * time.Hour
-	MinSessions           = 1
-	MaxSessionsCap        = 128
-	MinSessionTTL         = 15 * time.Minute
-	MaxSessionTTL         = 24 * time.Hour
 
 	DefaultHistoryRetention          = time.Hour
 	MinHistoryRetention              = 5 * time.Minute
@@ -207,20 +204,26 @@ const (
 
 // Config holds the parsed and validated runtime configuration for cardiscope.
 type Config struct {
-	ShowVersion                  bool
-	Listen                       string
-	AllowUnauthenticated         bool
-	AllowedHosts                 []string
-	ShutdownDrainDelay           time.Duration
-	LogLevel                     string
-	MaxSeriesPerSession          int
-	MaxSeriesGlobal              int
-	ActiveWindow                 time.Duration
-	MaxSessions                  int
-	DefaultSessionTTL            time.Duration
-	AdminTokenFile               string
-	AdminToken                   string
-	ResolvedAdminToken           string
+	ShowVersion          bool
+	Listen               string
+	AllowUnauthenticated bool
+	AllowedHosts         []string
+	ShutdownDrainDelay   time.Duration
+	LogLevel             string
+	// MaxSeriesGlobal is -max-series. MaxSeriesPerSession and MaxSessions
+	// are internal interim fields (#117-A) that Parse sets to
+	// MaxSeriesGlobal and 1 so the catalogue and history give the one
+	// workspace the whole budget.
+	MaxSeriesGlobal     int
+	MaxSeriesPerSession int
+	MaxSessions         int
+	ActiveWindow        time.Duration
+	// The four mutually exclusive shared-token sources.
+	AuthToken                    string // -auth-token
+	AuthTokenFile                string // -auth-token-file
+	AuthTokenEnv                 string // CARDISCOPE_AUTH_TOKEN
+	AuthTokenFileEnv             string // CARDISCOPE_AUTH_TOKEN_FILE
+	ResolvedAuthToken            string
 	CookieSecure                 bool
 	TLSCertFile                  string
 	TLSKeyFile                   string
@@ -251,11 +254,10 @@ func Defaults() Config {
 	return Config{
 		Listen:              DefaultListen,
 		LogLevel:            DefaultLogLevel,
-		MaxSeriesPerSession: DefaultMaxSeriesPerSession,
-		MaxSeriesGlobal:     DefaultMaxSeriesGlobal,
+		MaxSeriesGlobal:     DefaultMaxSeries,
+		MaxSeriesPerSession: DefaultMaxSeries,
+		MaxSessions:         1,
 		ActiveWindow:        DefaultActiveWindow,
-		MaxSessions:         DefaultMaxSessions,
-		DefaultSessionTTL:   DefaultSessionTTL,
 		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
 		ForwardProtocol:     DefaultForwardProtocol,
@@ -272,12 +274,10 @@ func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag
 	fs.StringVar(allowedHostsRaw, "allowed-hosts", "", "Comma-separated extra allowed Host values (or *) when auth is disabled")
 	fs.DurationVar(&cfg.ShutdownDrainDelay, "shutdown-drain-delay", 0, "Duration to return 503 during graceful shutdown (0s-60s)")
 	fs.StringVar(&cfg.LogLevel, "log-level", DefaultLogLevel, "Log level: debug, info, warn, or error")
-	fs.IntVar(&cfg.MaxSeriesPerSession, "max-series-per-session", DefaultMaxSeriesPerSession, "Maximum active series per session (100-500000)")
-	fs.IntVar(&cfg.MaxSeriesGlobal, "max-series-global", DefaultMaxSeriesGlobal, "Maximum active series across all sessions (max-series-per-session..1000000)")
+	fs.IntVar(&cfg.MaxSeriesGlobal, "max-series", DefaultMaxSeries, "Maximum active series in the workspace (100-1000000)")
 	fs.DurationVar(&cfg.ActiveWindow, "active-window", DefaultActiveWindow, "Rolling active series window (1m-2h)")
-	fs.IntVar(&cfg.MaxSessions, "max-sessions", DefaultMaxSessions, "Maximum concurrent sessions (1-128)")
-	fs.DurationVar(&cfg.DefaultSessionTTL, "default-session-ttl", DefaultSessionTTL, "Default TTL for created sessions (15m-24h)")
-	fs.StringVar(&cfg.AdminTokenFile, "admin-token-file", "", "Path to file containing the admin token (>= 32 bytes)")
+	fs.StringVar(&cfg.AuthTokenFile, "auth-token-file", "", "Path to file containing the shared auth token (>= 32 bytes)")
+	fs.StringVar(&cfg.AuthToken, "auth-token", "", "Shared auth token (>= 32 bytes; visible in ps, prefer -auth-token-file or CARDISCOPE_AUTH_TOKEN)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
 	fs.StringVar(&cfg.TLSCertFile, "tls-cert", "", "Path to PEM-encoded TLS server certificate (must be paired with -tls-key)")
 	fs.StringVar(&cfg.TLSKeyFile, "tls-key", "", "Path to unencrypted PEM-encoded TLS private key (must be paired with -tls-cert)")
@@ -334,8 +334,16 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	if setFlags["forward-protocol"] {
 		cfg.ForwardProtocolSet = true
 	}
+	for _, name := range []string{"auth-token", "auth-token-file"} {
+		if setFlags[name] && fs.Lookup(name).Value.String() == "" {
+			return Config{}, fmt.Errorf("invalid -%s: must not be empty", name)
+		}
+	}
 
 	if getenv != nil {
+		if err := refuseRemovedEnv(getenv); err != nil {
+			return Config{}, err
+		}
 		if err := applyEnv(&cfg, &allowedHostsRaw, &scrapeAllowHostsRaw, setFlags, getenv); err != nil {
 			return Config{}, err
 		}
@@ -377,13 +385,8 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 			cfg.LogLevel = v
 		}
 	}
-	if !setFlags["max-series-per-session"] {
-		if err := envInt(getenv, "CARDISCOPE_MAX_SERIES_PER_SESSION", &cfg.MaxSeriesPerSession); err != nil {
-			return err
-		}
-	}
-	if !setFlags["max-series-global"] {
-		if err := envInt(getenv, "CARDISCOPE_MAX_SERIES_GLOBAL", &cfg.MaxSeriesGlobal); err != nil {
+	if !setFlags["max-series"] {
+		if err := envInt(getenv, "CARDISCOPE_MAX_SERIES", &cfg.MaxSeriesGlobal); err != nil {
 			return err
 		}
 	}
@@ -392,24 +395,10 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 			return err
 		}
 	}
-	if !setFlags["max-sessions"] {
-		if err := envInt(getenv, "CARDISCOPE_MAX_SESSIONS", &cfg.MaxSessions); err != nil {
-			return err
-		}
-	}
-	if !setFlags["default-session-ttl"] {
-		if err := envDuration(getenv, "CARDISCOPE_DEFAULT_SESSION_TTL", &cfg.DefaultSessionTTL); err != nil {
-			return err
-		}
-	}
-	if !setFlags["admin-token-file"] {
-		if v := getenv("CARDISCOPE_ADMIN_TOKEN_FILE"); v != "" {
-			cfg.AdminTokenFile = v
-		}
-	}
-	if v := getenv("CARDISCOPE_ADMIN_TOKEN"); v != "" {
-		cfg.AdminToken = v
-	}
+	// The token sources are mutually exclusive, so the environment never
+	// yields to a flag here: ResolveAuthToken refuses any two that are set.
+	cfg.AuthTokenFileEnv = getenv("CARDISCOPE_AUTH_TOKEN_FILE")
+	cfg.AuthTokenEnv = getenv("CARDISCOPE_AUTH_TOKEN")
 	if !setFlags["cookie-secure"] {
 		if err := envBool(getenv, "CARDISCOPE_COOKIE_SECURE", &cfg.CookieSecure); err != nil {
 			return err
@@ -504,6 +493,33 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 	return nil
 }
 
+// removedEnv lists the CARDISCOPE_* variables removed by #117 with the
+// replacement an operator should use instead ("" when there is none).
+var removedEnv = []struct{ name, replacement string }{
+	{"CARDISCOPE_ADMIN_TOKEN", "CARDISCOPE_AUTH_TOKEN"},
+	{"CARDISCOPE_ADMIN_TOKEN_FILE", "CARDISCOPE_AUTH_TOKEN_FILE"},
+	{"CARDISCOPE_MAX_SERIES_GLOBAL", "CARDISCOPE_MAX_SERIES"},
+	{"CARDISCOPE_MAX_SERIES_PER_SESSION", "CARDISCOPE_MAX_SERIES"},
+	{"CARDISCOPE_MAX_SESSIONS", ""},
+	{"CARDISCOPE_DEFAULT_SESSION_TTL", ""},
+}
+
+// refuseRemovedEnv fails startup when a removed session-era variable is set,
+// so an operator who set CARDISCOPE_ADMIN_TOKEN on loopback is told rather
+// than silently running without auth. It never echoes the variable's value.
+func refuseRemovedEnv(getenv func(string) string) error {
+	for _, e := range removedEnv {
+		if getenv(e.name) == "" {
+			continue
+		}
+		if e.replacement != "" {
+			return fmt.Errorf("%s was removed with sessions (#117); use %s instead", e.name, e.replacement)
+		}
+		return fmt.Errorf("%s was removed with sessions (#117); unset it", e.name)
+	}
+	return nil
+}
+
 func envBool(getenv func(string) string, key string, dst *bool) error {
 	raw := strings.TrimSpace(getenv(key))
 	if raw == "" {
@@ -590,14 +606,14 @@ func (c *Config) validateAndResolve() error {
 		return fmt.Errorf("invalid -listen port %q: must be 0-65535", portStr)
 	}
 
-	resolved, err := c.ResolveAdminToken()
+	resolved, err := c.ResolveAuthToken()
 	if err != nil {
 		return err
 	}
-	c.ResolvedAdminToken = resolved
+	c.ResolvedAuthToken = resolved
 
 	if !IsLoopbackHost(host) && !c.AllowUnauthenticated && !c.AuthEnabled() {
-		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, configure -admin-token-file / -e CARDISCOPE_ADMIN_TOKEN=..., or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
+		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, configure -auth-token-file, -auth-token, or -e CARDISCOPE_AUTH_TOKEN=..., or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
 	}
 
 	if (c.TLSCertFile != "") != (c.TLSKeyFile != "") {
@@ -614,20 +630,14 @@ func (c *Config) validateAndResolve() error {
 		return fmt.Errorf("invalid -log-level %q: must be one of debug, info, warn, error", c.LogLevel)
 	}
 
-	if c.MaxSeriesPerSession < MinSeriesPerSession || c.MaxSeriesPerSession > MaxSeriesPerSession {
-		return fmt.Errorf("invalid -max-series-per-session %d: must be between %d and %d", c.MaxSeriesPerSession, MinSeriesPerSession, MaxSeriesPerSession)
+	if c.MaxSeriesGlobal < MinMaxSeries || c.MaxSeriesGlobal > MaxMaxSeries {
+		return fmt.Errorf("invalid -max-series %d: must be between %d and %d", c.MaxSeriesGlobal, MinMaxSeries, MaxMaxSeries)
 	}
-	if c.MaxSeriesGlobal < c.MaxSeriesPerSession || c.MaxSeriesGlobal > MaxSeriesGlobalCap {
-		return fmt.Errorf("invalid -max-series-global %d: must be between %d and %d", c.MaxSeriesGlobal, c.MaxSeriesPerSession, MaxSeriesGlobalCap)
-	}
+	// Interim (#117-A): one workspace holds the whole series budget.
+	c.MaxSeriesPerSession = c.MaxSeriesGlobal
+	c.MaxSessions = 1
 	if c.ActiveWindow < MinActiveWindow || c.ActiveWindow > MaxActiveWindow {
 		return fmt.Errorf("invalid -active-window %v: must be between %v and %v", c.ActiveWindow, MinActiveWindow, MaxActiveWindow)
-	}
-	if c.MaxSessions < MinSessions || c.MaxSessions > MaxSessionsCap {
-		return fmt.Errorf("invalid -max-sessions %d: must be between %d and %d", c.MaxSessions, MinSessions, MaxSessionsCap)
-	}
-	if c.DefaultSessionTTL < MinSessionTTL || c.DefaultSessionTTL > MaxSessionTTL {
-		return fmt.Errorf("invalid -default-session-ttl %v: must be between %v and %v", c.DefaultSessionTTL, MinSessionTTL, MaxSessionTTL)
 	}
 	if c.HistoryRetention != 0 && (c.HistoryRetention < MinHistoryRetention || c.HistoryRetention > MaxHistoryRetention) {
 		return fmt.Errorf("invalid -history-retention %v: must be 0 or between %v and %v", c.HistoryRetention, MinHistoryRetention, MaxHistoryRetention)
@@ -643,7 +653,7 @@ func (c *Config) validateAndResolve() error {
 			return fmt.Errorf("invalid -scrape-allow-hosts: at most %d entries permitted", ScrapeMaxAllowHosts)
 		}
 		if !IsLoopbackHost(host) && !c.AuthEnabled() {
-			return errors.New("configuration conflict: -scrape-enabled cannot be combined with -allow-unauthenticated on a non-loopback -listen address; configure -admin-token-file or CARDISCOPE_ADMIN_TOKEN")
+			return errors.New("configuration conflict: -scrape-enabled cannot be combined with -allow-unauthenticated on a non-loopback -listen address; configure -auth-token-file or CARDISCOPE_AUTH_TOKEN")
 		}
 		if !c.AuthEnabled() {
 			for _, raw := range c.AllowedHosts {
@@ -807,7 +817,7 @@ func (c *Config) validateAndResolveForward() error {
 		switch {
 		case c.ForwardBearerTokenFile != "":
 			var readErr error
-			tok, readErr = readSecretFile(c.ForwardBearerTokenFile, "-forward-bearer-token-file", maxAdminTokenFileBytes)
+			tok, readErr = readSecretFile(c.ForwardBearerTokenFile, "-forward-bearer-token-file", maxAuthTokenFileBytes)
 			if readErr != nil {
 				return readErr
 			}
@@ -839,7 +849,7 @@ func (c *Config) validateAndResolveForward() error {
 		switch {
 		case c.ForwardBasicAuthPasswordFile != "":
 			var readErr error
-			pass, readErr = readSecretFile(c.ForwardBasicAuthPasswordFile, "-forward-basic-auth-password-file", maxAdminTokenFileBytes)
+			pass, readErr = readSecretFile(c.ForwardBasicAuthPasswordFile, "-forward-basic-auth-password-file", maxAuthTokenFileBytes)
 			if readErr != nil {
 				return readErr
 			}
@@ -869,65 +879,89 @@ func isLoopbackAllowedHostEntry(entry string) bool {
 	return IsLoopbackHost(entry)
 }
 
-// ResolveAdminToken validates mutual-exclusion constraints and returns the
-// configured admin token trimmed of trailing \r\n characters. It returns an
-// empty string and nil error when authentication is disabled. Error messages
-// never echo token contents.
-func (c Config) ResolveAdminToken() (string, error) {
-	if c.AdminTokenFile != "" && c.AdminToken != "" {
-		return "", errors.New("configuration conflict: cannot set both -admin-token-file (CARDISCOPE_ADMIN_TOKEN_FILE) and CARDISCOPE_ADMIN_TOKEN")
-	}
-	if c.AllowUnauthenticated && (c.AdminTokenFile != "" || c.AdminToken != "" || c.ResolvedAdminToken != "") {
-		return "", errors.New("configuration conflict: cannot combine -allow-unauthenticated with -admin-token-file or CARDISCOPE_ADMIN_TOKEN")
-	}
+// tokenSource is one configured shared-token source.
+type tokenSource struct {
+	label  string // the flag or environment variable name
+	value  string // the token, or the path for a file source
+	isFile bool
+}
 
-	if c.AdminTokenFile != "" {
-		trimmed, err := readSecretFile(c.AdminTokenFile, "-admin-token-file", maxAdminTokenFileBytes)
+func (c Config) tokenSources() []tokenSource {
+	all := []tokenSource{
+		{label: "-auth-token", value: c.AuthToken},
+		{label: "-auth-token-file", value: c.AuthTokenFile, isFile: true},
+		{label: "CARDISCOPE_AUTH_TOKEN_FILE", value: c.AuthTokenFileEnv, isFile: true},
+		{label: "CARDISCOPE_AUTH_TOKEN", value: c.AuthTokenEnv},
+	}
+	set := all[:0]
+	for _, s := range all {
+		if s.value != "" {
+			set = append(set, s)
+		}
+	}
+	return set
+}
+
+// ResolveAuthToken returns the shared token from the one configured source.
+// It returns "" and nil when no source is set. Setting more than one source,
+// or a source together with -allow-unauthenticated, is a configuration
+// conflict that names the sources found; there is no precedence order. A
+// file token is trimmed of trailing \r\n; a flag or environment token is
+// used as given. Error messages never echo token contents.
+func (c Config) ResolveAuthToken() (string, error) {
+	sources := c.tokenSources()
+	if len(sources) > 1 {
+		labels := make([]string, len(sources))
+		for i, s := range sources {
+			labels[i] = s.label
+		}
+		return "", fmt.Errorf("configuration conflict: set only one auth token source, found %s", strings.Join(labels, ", "))
+	}
+	if len(sources) == 0 {
+		if c.ResolvedAuthToken != "" {
+			if c.AllowUnauthenticated {
+				return "", errors.New("configuration conflict: cannot combine -allow-unauthenticated with an auth token")
+			}
+			if len(c.ResolvedAuthToken) < MinAuthTokenBytes {
+				return "", fmt.Errorf("invalid auth token: must be at least %d bytes", MinAuthTokenBytes)
+			}
+			return c.ResolvedAuthToken, nil
+		}
+		return "", nil
+	}
+	src := sources[0]
+	if c.AllowUnauthenticated {
+		return "", fmt.Errorf("configuration conflict: cannot combine -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED) with %s", src.label)
+	}
+	tok := src.value
+	if src.isFile {
+		var err error
+		tok, err = readSecretFile(src.value, src.label, maxAuthTokenFileBytes)
 		if err != nil {
 			return "", err
 		}
-		if len(trimmed) < MinAdminTokenBytes {
-			return "", fmt.Errorf("invalid -admin-token-file: admin token must be at least %d bytes", MinAdminTokenBytes)
-		}
-		return trimmed, nil
 	}
-
-	if c.AdminToken != "" {
-		trimmed := strings.TrimRight(c.AdminToken, "\r\n")
-		if len(trimmed) < MinAdminTokenBytes {
-			return "", fmt.Errorf("invalid CARDISCOPE_ADMIN_TOKEN: admin token must be at least %d bytes", MinAdminTokenBytes)
-		}
-		return trimmed, nil
+	if strings.ContainsAny(tok, "\r\n") {
+		return "", fmt.Errorf("invalid %s: auth token must not contain CR or LF characters", src.label)
 	}
-
-	if c.ResolvedAdminToken != "" {
-		trimmed := strings.TrimRight(c.ResolvedAdminToken, "\r\n")
-		if len(trimmed) < MinAdminTokenBytes {
-			return "", fmt.Errorf("invalid admin token: must be at least %d bytes", MinAdminTokenBytes)
-		}
-		return trimmed, nil
+	if len(tok) < MinAuthTokenBytes {
+		return "", fmt.Errorf("invalid %s: auth token must be at least %d bytes", src.label, MinAuthTokenBytes)
 	}
-
-	return "", nil
+	return tok, nil
 }
 
-// EffectiveAdminToken returns the resolved admin token trimmed of trailing
-// \r\n characters, falling back to AdminToken when Config was constructed
-// directly without Parse.
-func (c Config) EffectiveAdminToken() string {
-	if c.ResolvedAdminToken != "" {
-		return c.ResolvedAdminToken
+// EffectiveAuthToken returns the resolved shared token, resolving the
+// configured source when Config was constructed directly without Parse. It
+// returns "" when no valid token is configured.
+func (c Config) EffectiveAuthToken() string {
+	if c.ResolvedAuthToken != "" {
+		return c.ResolvedAuthToken
 	}
-	if c.AdminToken != "" {
-		return strings.TrimRight(c.AdminToken, "\r\n")
+	tok, err := c.ResolveAuthToken()
+	if err != nil {
+		return ""
 	}
-	if c.AdminTokenFile != "" {
-		tok, err := c.ResolveAdminToken()
-		if err == nil {
-			return tok
-		}
-	}
-	return ""
+	return tok
 }
 
 // SlogLevel maps the validated LogLevel string to its slog.Level equivalent.
@@ -944,9 +978,9 @@ func (c Config) SlogLevel() slog.Level {
 	}
 }
 
-// AuthEnabled reports whether token authentication is active.
+// AuthEnabled reports whether shared-token authentication is active.
 func (c Config) AuthEnabled() bool {
-	return c.ResolvedAdminToken != "" || c.AdminToken != "" || c.AdminTokenFile != ""
+	return c.ResolvedAuthToken != "" || len(c.tokenSources()) > 0
 }
 
 // TLSEnabled reports whether native TLS termination is configured.

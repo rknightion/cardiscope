@@ -32,8 +32,8 @@ EXPOSE 8080
 # the container memory budget under sustained remote-write bursts.
 #
 # Binding 0.0.0.0:8080 fails closed unless authentication is configured via
-# CARDISCOPE_ADMIN_TOKEN (>= 32 bytes, e.g. -e CARDISCOPE_ADMIN_TOKEN=...) or
-# -admin-token-file (pair with -cookie-secure behind an external TLS proxy), or
+# CARDISCOPE_AUTH_TOKEN (>= 32 bytes, e.g. -e CARDISCOPE_AUTH_TOKEN=...) or
+# -auth-token-file (pair with -cookie-secure behind an external TLS proxy), or
 # -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true) is explicitly
 # enabled for trusted local or private-network testing.
 #

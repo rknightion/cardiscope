@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package session
+package workspace
 
 import (
 	"net/http"
@@ -25,7 +25,7 @@ const (
 //   - Mutating methods (POST, PUT, PATCH, DELETE) must present either a
 //     non-empty Authorization: Bearer token or the exact header
 //     X-Cardiscope-CSRF: 1; otherwise 403 forbidden is returned. Structurally
-//     matched /api/v1/sessions/{id}/prom/... routes are exempt from this
+//     matched /api/v1/prom[/...] routes are exempt from this
 //     mutating-method check (while keeping Basic Auth rejection intact) so the
 //     cohesive /prom/ auth/CSRF/origin guard in internal/api can enforce
 //     Prometheus-compatible JSON envelopes and same-origin checks across both
@@ -65,9 +65,9 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
-// isPromRoutePath matches structurally valid /api/v1/sessions/{id}/prom[/*]
-// request paths without allowing percent-encoded slashes, backslashes, or dot
-// traversal segments to bypass CSRF on non-/prom/ routes.
+// isPromRoutePath matches structurally valid /api/v1/prom[/*] request paths
+// without allowing percent-encoded slashes, backslashes, or dot traversal
+// segments to bypass CSRF on non-/prom/ routes.
 func isPromRoutePath(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
@@ -87,10 +87,10 @@ func isPromRoutePath(r *http.Request) bool {
 		return false
 	}
 	csegs := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
-	if len(csegs) < 5 {
+	if len(csegs) < 3 {
 		return false
 	}
-	return csegs[0] == "api" && csegs[1] == "v1" && csegs[2] == "sessions" && csegs[3] != "" && csegs[4] == "prom"
+	return csegs[0] == "api" && csegs[1] == "v1" && csegs[2] == "prom"
 }
 
 func isStrictPromEscapedPath(escaped string) bool {
@@ -98,17 +98,13 @@ func isStrictPromEscapedPath(escaped string) bool {
 		return false
 	}
 	segs := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
-	if len(segs) < 5 {
+	if len(segs) < 3 {
 		return false
 	}
-	if segs[0] != "api" || segs[1] != "v1" || segs[2] != "sessions" || segs[4] != "prom" {
+	if segs[0] != "api" || segs[1] != "v1" || segs[2] != "prom" {
 		return false
 	}
-	sessSeg := segs[3]
-	if sessSeg == "" || sessSeg == "." || sessSeg == ".." || strings.ContainsAny(sessSeg, "%\\") {
-		return false
-	}
-	for i := 5; i < len(segs); i++ {
+	for i := 3; i < len(segs); i++ {
 		seg := segs[i]
 		if seg == "" {
 			if i != len(segs)-1 {

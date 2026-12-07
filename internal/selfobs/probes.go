@@ -140,7 +140,7 @@ func (NopForwardObserver) ObserveForwardBytes(string, int) {}
 
 // ScrapeObserver records low-cardinality self-observability counters and
 // histograms for active /metrics URL scraping. Implementations must never
-// record target URLs, hostnames, IPs, or session IDs.
+// record target URLs, hostnames, or IPs.
 type ScrapeObserver interface {
 	ObserveScrape(mode, outcome string, dur time.Duration)
 }

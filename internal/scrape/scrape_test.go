@@ -35,7 +35,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 type fakeResolver struct {
@@ -383,8 +383,7 @@ func TestAllowlistAndURLParserBypasses(t *testing.T) {
 	}
 	mgr := NewManager(ManagerOptions{Policy: pol, Resolver: res})
 	defer mgr.Close()
-	mgr.OpenSession("uid-1")
-	_, err = mgr.ScrapeOnce(context.Background(), TargetSink{SessionID: "s1", SessionUID: "uid-1", Recorder: pipeline.NopRecorder{}}, "http://exfil.evil.example.com/metrics")
+	_, err = mgr.ScrapeOnce(context.Background(), TargetSink{Recorder: pipeline.NopRecorder{}}, "http://exfil.evil.example.com/metrics")
 	if !errors.Is(err, ErrTargetBlocked) {
 		t.Fatalf("ScrapeOnce(un-allowlisted) err = %v, want ErrTargetBlocked", err)
 	}
@@ -449,9 +448,9 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp4", srv.Listener.Addr().String())
 		}
 
-		batch, poolB, err := c.FetchAndParse(context.Background(), "s1", target)
+		batch, poolB, err := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			c.limiter.PoolB.Release("s1", poolB)
+			c.limiter.PoolB.Release(scrapePoolKey, poolB)
 		}
 		if err != nil {
 			t.Fatalf("FetchAndParse error = %v", err)
@@ -514,7 +513,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 					dialCalls.Add(1)
 					return c.rawDialer.DialContext(ctx, network, addr)
 				}
-				_, _, err := c.FetchAndParse(context.Background(), "s1", target)
+				_, _, err := c.FetchAndParse(context.Background(), target)
 				if !errors.Is(err, ErrTargetBlocked) {
 					t.Fatalf("FetchAndParse err = %v, want ErrTargetBlocked", err)
 				}
@@ -576,9 +575,9 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp4", srv.Listener.Addr().String())
 		}
 
-		batch, poolB, err := c.FetchAndParse(context.Background(), "s1", target)
+		batch, poolB, err := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			c.limiter.PoolB.Release("s1", poolB)
+			c.limiter.PoolB.Release(scrapePoolKey, poolB)
 		}
 		if err != nil {
 			t.Fatalf("failover FetchAndParse err = %v", err)
@@ -647,7 +646,7 @@ func TestRedirectBlockingAll3xxCodes(t *testing.T) {
 				Limiter:     ingest.NewLimiter(),
 				ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes),
 			})
-			_, _, err = c.FetchAndParse(context.Background(), "default", target)
+			_, _, err = c.FetchAndParse(context.Background(), target)
 			if !errors.Is(err, ErrRedirectBlocked) {
 				t.Fatalf("FetchAndParse on %d err = %v, want ErrRedirectBlocked", status, err)
 			}
@@ -759,9 +758,9 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ValidateURL error = %v", err)
 			}
-			_, poolB, err := c.FetchAndParse(context.Background(), "s1", target)
+			_, poolB, err := c.FetchAndParse(context.Background(), target)
 			if poolB > 0 {
-				limiter.PoolB.Release("s1", poolB)
+				limiter.PoolB.Release(scrapePoolKey, poolB)
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("FetchAndParse(%s) err = %v, want %v", tc.path, err, tc.wantErr)
@@ -778,7 +777,7 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateURL error = %v", err)
 	}
-	batch, poolB, err := c.FetchAndParse(context.Background(), "s1", targetOK)
+	batch, poolB, err := c.FetchAndParse(context.Background(), targetOK)
 	if err != nil {
 		t.Fatalf("valid gzip scrape error = %v", err)
 	}
@@ -786,14 +785,14 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 		t.Errorf("ScrapePoolA used after parse = %d, want 0", scrapePoolA.GlobalUsed())
 	}
 	if poolB > 0 {
-		limiter.PoolB.Release("s1", poolB)
+		limiter.PoolB.Release(scrapePoolKey, poolB)
 	}
 	if len(batch.Series) != 1 {
 		t.Fatalf("series = %d, want 1", len(batch.Series))
 	}
 }
 
-func TestSameSessionAndCrossSessionScrapePoolANonStarvation(t *testing.T) {
+func TestScrapePoolADisjointFromWritePools(t *testing.T) {
 	saturated := make(chan struct{})
 	release := make(chan struct{})
 
@@ -840,9 +839,9 @@ func TestSameSessionAndCrossSessionScrapePoolANonStarvation(t *testing.T) {
 
 	scrapeDone := make(chan error, 1)
 	go func() {
-		_, poolB, fetchErr := c.FetchAndParse(context.Background(), "s1", target)
+		_, poolB, fetchErr := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			limiter.PoolB.Release("s1", poolB)
+			limiter.PoolB.Release(scrapePoolKey, poolB)
 		}
 		scrapeDone <- fetchErr
 	}()
@@ -854,24 +853,26 @@ func TestSameSessionAndCrossSessionScrapePoolANonStarvation(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if scrapePoolA.SessionUsed("s1") >= 7<<20 {
+		if scrapePoolA.SessionUsed(scrapePoolKey) >= 7<<20 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if scrapePoolA.SessionUsed("s1") < 7<<20 {
-		t.Fatalf("ScrapePoolA s1 used = %d, want >= 7 MiB saturation", scrapePoolA.SessionUsed("s1"))
+	if scrapePoolA.SessionUsed(scrapePoolKey) < 7<<20 {
+		t.Fatalf("ScrapePoolA used = %d, want >= 7 MiB saturation", scrapePoolA.SessionUsed(scrapePoolKey))
 	}
 	if limiter.PoolA.GlobalUsed() != 0 {
 		t.Fatalf("limiter.PoolA used = %d during scrape, want 0 (must be disjoint)", limiter.PoolA.GlobalUsed())
 	}
 
 	bigBody := buildPaddedPRW1Snappy(2 << 20)
-	for _, sessID := range []string{"s1", "s2"} {
+	// Two writes in a row while the scrape holds ScrapePoolA: neither may be
+	// starved, because ingest pools are disjoint from the scrape pool.
+	for i := range 2 {
 		writeHandler := ingest.NewHandler(ingest.Options{
 			Limiter:  limiter,
 			Pipeline: &pipeline.Pipeline{},
-			Resolver: ingest.NewStaticSessionResolver(sessID, pipeline.NopRecorder{}),
+			Resolver: ingest.NewStaticResolver(pipeline.NopRecorder{}),
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(bigBody))
 		req.Header.Set("Content-Type", ingest.ContentTypePRW1)
@@ -879,7 +880,7 @@ func TestSameSessionAndCrossSessionScrapePoolANonStarvation(t *testing.T) {
 		rec := httptest.NewRecorder()
 		writeHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNoContent {
-			t.Fatalf("POST /api/v1/write session=%s status = %d, want 204", sessID, rec.Code)
+			t.Fatalf("POST /api/v1/write #%d status = %d, want 204", i+1, rec.Code)
 		}
 	}
 }
@@ -947,9 +948,9 @@ func TestSlowDripTarpitTimeoutsAndProxyEnvIgnore(t *testing.T) {
 
 	// Proxy ignore check.
 	tOK, _ := pol.ValidateURL(srv.URL + "/ok")
-	_, poolB, err := c.FetchAndParse(context.Background(), "s1", tOK)
+	_, poolB, err := c.FetchAndParse(context.Background(), tOK)
 	if poolB > 0 {
-		limiter.PoolB.Release("s1", poolB)
+		limiter.PoolB.Release(scrapePoolKey, poolB)
 	}
 	if err != nil {
 		t.Fatalf("/ok scrape error = %v", err)
@@ -960,13 +961,13 @@ func TestSlowDripTarpitTimeoutsAndProxyEnvIgnore(t *testing.T) {
 
 	// Slow header timeout.
 	tHdr, _ := pol.ValidateURL(srv.URL + "/slow-header")
-	if _, _, err := c.FetchAndParse(context.Background(), "s1", tHdr); !errors.Is(err, ErrTimeout) {
+	if _, _, err := c.FetchAndParse(context.Background(), tHdr); !errors.Is(err, ErrTimeout) {
 		t.Fatalf("/slow-header err = %v, want ErrTimeout", err)
 	}
 
 	// Slow drip timeout.
 	tDrip, _ := pol.ValidateURL(srv.URL + "/slow-drip")
-	if _, _, err := c.FetchAndParse(context.Background(), "s1", tDrip); !errors.Is(err, ErrTimeout) {
+	if _, _, err := c.FetchAndParse(context.Background(), tDrip); !errors.Is(err, ErrTimeout) {
 		t.Fatalf("/slow-drip err = %v, want ErrTimeout", err)
 	}
 	if scrapePoolA.GlobalUsed() != 0 || limiter.PoolB.GlobalUsed() != 0 {
@@ -1064,14 +1065,7 @@ func TestManagerLifecyclePurgePreservationCapsAndCleanup(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	sink := TargetSink{SessionID: "s1", SessionUID: "uid-s1", Recorder: pipeline.NopRecorder{}}
-
-	// Unregistered session returns ErrSessionClosed.
-	if _, err := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/metrics"); !errors.Is(err, ErrSessionClosed) {
-		t.Fatalf("ScrapeOnce before OpenSession err = %v, want ErrSessionClosed", err)
-	}
-
-	mgr.OpenSession(sink.SessionUID)
+	sink := TargetSink{Recorder: pipeline.NopRecorder{}}
 
 	// One-shot scrape succeeds.
 	res, err := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/metrics")
@@ -1099,18 +1093,18 @@ func TestManagerLifecyclePurgePreservationCapsAndCleanup(t *testing.T) {
 	// Wait for immediate first scrape to complete.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		list := mgr.ListTargets(sink.SessionUID)
+		list := mgr.ListTargets()
 		if len(list) == 1 && list[0].ScrapesTotal >= 1 && list[0].LastStatus == "ok" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	list := mgr.ListTargets(sink.SessionUID)
+	list := mgr.ListTargets()
 	if len(list) != 1 || list[0].LastStatus != "ok" || list[0].LastSeriesIngested != 1 {
 		t.Fatalf("target status after first scrape = %+v", list)
 	}
 
-	// Purge (CancelInflight) aborts an in-flight scrape while preserving interval targets!
+	// Reset (CancelInflight) aborts an in-flight scrape while preserving interval targets!
 	gateMu.Lock()
 	blockSlow = true
 	gateMu.Unlock()
@@ -1124,7 +1118,7 @@ func TestManagerLifecyclePurgePreservationCapsAndCleanup(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for slow ScrapeOnce to start")
 	}
-	mgr.CancelInflight(sink.SessionUID)
+	mgr.CancelInflight()
 	select {
 	case err := <-onceErrCh:
 		if !errors.Is(err, ErrCanceled) {
@@ -1134,38 +1128,39 @@ func TestManagerLifecyclePurgePreservationCapsAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for cancelled ScrapeOnce to return")
 	}
 	// Interval target is preserved across CancelInflight.
-	if got := len(mgr.ListTargets(sink.SessionUID)); got != 1 {
+	if got := len(mgr.ListTargets()); got != 1 {
 		t.Fatalf("targets after CancelInflight = %d, want 1 preserved", got)
 	}
 
-	// Fill remaining per-session cap (8 total), verify 9th fails with ErrTargetLimitExceeded.
-	for i := 2; i <= config.ScrapeMaxTargetsPerSession; i++ {
+	// Fill the remaining target cap, then verify one more fails with ErrTargetLimitExceeded.
+	for i := 2; i <= config.ScrapeMaxTargets; i++ {
 		if _, err := mgr.AddTarget(sink, fmt.Sprintf("%s/cap-%d", srv.URL, i), 10*time.Minute); err != nil {
 			t.Fatalf("AddTarget #%d error = %v", i, err)
 		}
 	}
 	if _, err := mgr.AddTarget(sink, srv.URL+"/cap-overflow", 10*time.Minute); !errors.Is(err, ErrTargetLimitExceeded) {
-		t.Fatalf("AddTarget(9th) err = %v, want ErrTargetLimitExceeded", err)
+		t.Fatalf("AddTarget(over cap) err = %v, want ErrTargetLimitExceeded", err)
 	}
 
 	// DeleteTarget removes target and stops its goroutine.
-	if err := mgr.DeleteTarget(context.Background(), sink.SessionUID, st.ID); err != nil {
+	if err := mgr.DeleteTarget(context.Background(), st.ID); err != nil {
 		t.Fatalf("DeleteTarget error = %v", err)
 	}
-	if err := mgr.DeleteTarget(context.Background(), sink.SessionUID, st.ID); !errors.Is(err, ErrTargetNotFound) {
+	if err := mgr.DeleteTarget(context.Background(), st.ID); !errors.Is(err, ErrTargetNotFound) {
 		t.Fatalf("second DeleteTarget err = %v, want ErrTargetNotFound", err)
 	}
 
-	// CloseSession stops all remaining targets for s1 and cleans up cleanly.
-	mgr.CloseSession(sink.SessionUID)
+	// Close stops all remaining targets and cleans up cleanly; it is idempotent.
+	mgr.Close()
 	if mgr.ActiveTargets() != 0 || mgr.Inflight() != 0 {
-		t.Fatalf("after CloseSession: ActiveTargets=%d Inflight=%d, want 0/0", mgr.ActiveTargets(), mgr.Inflight())
+		t.Fatalf("after Close: ActiveTargets=%d Inflight=%d, want 0/0", mgr.ActiveTargets(), mgr.Inflight())
 	}
-	if got := len(mgr.ListTargets(sink.SessionUID)); got != 0 {
-		t.Fatalf("ListTargets after CloseSession = %d, want 0", got)
+	if got := len(mgr.ListTargets()); got != 0 {
+		t.Fatalf("ListTargets after Close = %d, want 0", got)
 	}
-
-	// Idempotent Close.
+	if _, err := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/metrics"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ScrapeOnce after Close err = %v, want ErrClosed", err)
+	}
 	mgr.Close()
 	mgr.Close()
 
@@ -1221,18 +1216,13 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	store := session.NewStore(session.StoreOptions{
+	sess := workspace.New(workspace.Options{
 		Config:        config.Defaults(),
 		LifecycleHook: mgr,
 	})
-	defer store.Close()
+	defer sess.Close()
 
-	sess, ok := store.Get(config.DefaultSessionID)
-	if !ok {
-		t.Fatal("default session missing")
-	}
-
-	// 1. One-shot ScrapeOnce: CancelInflight / Session.Purge must synchronously
+	// 1. One-shot ScrapeOnce: CancelInflight / Workspace.Reset must synchronously
 	// cancel attemptCtx before returning so pre-purge batches cannot repopulate
 	// Catalogue after Purge().
 	t.Run("one-shot ScrapeOnce synchronous purge cancellation", func(t *testing.T) {
@@ -1242,11 +1232,7 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 				entered: make(chan context.Context, 1),
 				proceed: make(chan struct{}),
 			}
-			sink := TargetSink{
-				SessionID:  sess.ID,
-				SessionUID: sess.UID,
-				Recorder:   gate,
-			}
+			sink := TargetSink{Recorder: gate}
 
 			errCh := make(chan error, 1)
 			go func() {
@@ -1261,14 +1247,14 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 				t.Fatalf("iter %d: timed out waiting for ScrapeOnce to reach recorder", iter)
 			}
 
-			// Call Session.Purge() (which calls mgr.CancelInflight then clears Catalogue)
+			// Call Workspace.Reset() (which calls mgr.CancelInflight then clears Catalogue)
 			// and immediately check attemptCtx.Err() with zero sleep or yield.
-			sess.Purge()
+			sess.Reset()
 			syncErr := attemptCtx.Err()
 			close(gate.proceed)
 
 			if !errors.Is(syncErr, context.Canceled) {
-				t.Fatalf("iter %d: attemptCtx.Err() immediately after Session.Purge() = %v, want context.Canceled (asynchronous cancellation race)", iter, syncErr)
+				t.Fatalf("iter %d: attemptCtx.Err() immediately after Workspace.Reset() = %v, want context.Canceled (asynchronous cancellation race)", iter, syncErr)
 			}
 			select {
 			case scErr := <-errCh:
@@ -1284,7 +1270,7 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 		}
 	})
 
-	// 2. Interval loop: CancelInflight / Session.Purge must synchronously cancel
+	// 2. Interval loop: CancelInflight / Workspace.Reset must synchronously cancel
 	// the in-flight interval attemptCtx before returning while preserving the target.
 	t.Run("interval loop synchronous purge cancellation", func(t *testing.T) {
 		for iter := range 20 {
@@ -1293,11 +1279,7 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 				entered: make(chan context.Context, 1),
 				proceed: make(chan struct{}),
 			}
-			sink := TargetSink{
-				SessionID:  sess.ID,
-				SessionUID: sess.UID,
-				Recorder:   gate,
-			}
+			sink := TargetSink{Recorder: gate}
 			url := fmt.Sprintf("%s/interval-%d", srv.URL, iter)
 			st, addErr := mgr.AddTarget(sink, url, 1*time.Hour)
 			if addErr != nil {
@@ -1311,20 +1293,20 @@ func TestPurgeCancellationPropagatesSynchronously(t *testing.T) {
 				t.Fatalf("iter %d: timed out waiting for interval target to reach recorder", iter)
 			}
 
-			sess.Purge()
+			sess.Reset()
 			syncErr := attemptCtx.Err()
 			close(gate.proceed)
 
 			if !errors.Is(syncErr, context.Canceled) {
-				_ = mgr.DeleteTarget(context.Background(), sess.UID, st.ID)
-				t.Fatalf("iter %d: interval attemptCtx.Err() immediately after Session.Purge() = %v, want context.Canceled", iter, syncErr)
+				_ = mgr.DeleteTarget(context.Background(), st.ID)
+				t.Fatalf("iter %d: interval attemptCtx.Err() immediately after Workspace.Reset() = %v, want context.Canceled", iter, syncErr)
 			}
 
 			// Target stays registered across Purge, and deleting it waits cleanly for exit.
-			if got := len(mgr.ListTargets(sess.UID)); got != 1 {
+			if got := len(mgr.ListTargets()); got != 1 {
 				t.Fatalf("iter %d: targets after Purge = %d, want 1 preserved", iter, got)
 			}
-			if delErr := mgr.DeleteTarget(context.Background(), sess.UID, st.ID); delErr != nil {
+			if delErr := mgr.DeleteTarget(context.Background(), st.ID); delErr != nil {
 				t.Fatalf("iter %d: DeleteTarget error = %v", iter, delErr)
 			}
 			if snap := sess.Catalogue.Summary(time.Now()); snap.CapturedSeries != 0 {

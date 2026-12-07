@@ -55,7 +55,6 @@ func makeTestFloatBatch(
 	},
 ) *pipeline.Batch {
 	b := &pipeline.Batch{
-		SessionID:    sessionID,
 		Protocol:     pipeline.ProtocolPRW2,
 		ReceivedAt:   receivedAt,
 		FloatSamples: samples,
@@ -725,7 +724,6 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	// 4. Native histograms: exponential schema -4..8, custom -53, StaleNaN Sum, float histogram, zero-ts substitution.
 	histLabels := []pipeline.LabelPair{{Name: "__name__", Value: "native_hist"}}
 	histBatch := &pipeline.Batch{
-		SessionID:  "sess-edge",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{{
@@ -757,7 +755,6 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	lwwTS1 := nowMs - 5_000
 	lwwTS2 := nowMs - 4_000
 	lwwB1 := &pipeline.Batch{
-		SessionID:  "sess-edge",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{{
@@ -789,7 +786,6 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	})
 	sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: lwwB2}, pipeline.ForwardResult{Accepted: true}, []bool{true})
 	lwwB3 := &pipeline.Batch{
-		SessionID:  "sess-edge",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{{
@@ -959,7 +955,6 @@ func TestSessionStoreSeriesCapAndSealBackpressure(t *testing.T) {
 
 	// Flood 25 distinct [sample, StaleNaN] series -> first 20 admitted, last 5 dropped (10 samples) with series_cap.
 	batch := &pipeline.Batch{
-		SessionID:  "sess-caps",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 	}
@@ -1522,7 +1517,6 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 				cur := time.Unix(0, clockNs.Load()).UTC()
 				curMs := cur.UnixMilli()
 				b := &pipeline.Batch{
-					SessionID:  s.uid,
 					Protocol:   pipeline.ProtocolPRW2,
 					ReceivedAt: cur,
 				}
@@ -2008,7 +2002,6 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 	}
 
 	batch := &pipeline.Batch{
-		SessionID:  "sess-hist-pool",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{{
