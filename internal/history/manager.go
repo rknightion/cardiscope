@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,7 +29,7 @@ const (
 	lockFilename        = ".cardiscope.lock"
 	sentinelFilename    = ".cardiscope-scratch"
 	sentinelTmpFilename = ".cardiscope-scratch.tmp"
-	sessionsDirname     = "sessions"
+	workspaceDirname    = "workspace"
 	sentinelMagic       = "cardiscope-scratch-v1"
 	runDirPrefix        = "run-"
 
@@ -40,16 +39,14 @@ const (
 
 	defaultMaintenanceInterval = 30 * time.Second
 	closeDrainGraceTimeout     = 500 * time.Millisecond
-	maxSessionUIDLen           = 128
 )
 
 var (
-	errUnsafeScratchDir   = errors.New("unsafe history scratch directory")
-	errLockContended      = errors.New("history scratch directory is locked by another process")
-	errInvalidSessionUID  = errors.New("history: invalid session uid")
-	errSessionAlreadyOpen = errors.New("history: session already open")
-	errSessionDraining    = errors.New("history: session still draining")
-	errManagerClosed      = errors.New("history: manager closed")
+	errUnsafeScratchDir = errors.New("unsafe history scratch directory")
+	errLockContended    = errors.New("history scratch directory is locked by another process")
+	errStoreAlreadyOpen = errors.New("history: store already open")
+	errStoreDraining    = errors.New("history: store still draining")
+	errManagerClosed    = errors.New("history: manager closed")
 
 	// Injectable hooks for deterministic unit tests of free-space clamping,
 	// Linux tmpfs handling, lock contention races, and atomic sentinel updates.
@@ -84,8 +81,8 @@ type ManagerStats struct {
 	ActiveBufferBytes int64
 }
 
-// Status reports per-session history retention, disk usage, and health fields
-// matching SummaryResponse.history in the HTTP API.
+// Status reports the workspace's history retention, disk usage, and health
+// fields matching SummaryResponse.history in the HTTP API.
 type Status struct {
 	Enabled                    bool   `json:"enabled"`
 	StorageMode                string `json:"storage_mode"`
@@ -127,12 +124,25 @@ type Manager struct {
 
 	activeBufferBytes atomic.Int64
 
-	sessionsMu     sync.RWMutex
-	sessionsClosed bool
-	sessions       map[string]*SessionStore
-	opening        map[string]struct{}
-	draining       map[*SessionStore]struct{}
-	rrCursor       int
+	// storeMu guards the workspace Store's open, close, and drain state.
+	storeMu     sync.Mutex
+	storeClosed bool
+	store       *Store
+	opening     bool
+	draining    *Store
+
+	// sealSlots holds one token per history_max_concurrent_seals slot. Every
+	// seal or coalesce takes one; a seal of more than
+	// sealSharedSlotMaxPartitions partitions takes them all, so it runs alone.
+	// sealSlotsAllMu serialises all-slot acquisitions so two of them never
+	// each hold part of the pool.
+	sealSlots      chan struct{}
+	sealSlotsAllMu sync.Mutex
+	// sealPartitionThreshold overrides defaultSealPartitionThreshold and
+	// sealHook observes (slots held, slots free) as each seal starts; both are
+	// set only by tests, before the first Record.
+	sealPartitionThreshold int
+	sealHook               func(slotsHeld, slotsFree int)
 
 	workerCtx           context.Context
 	workerCancel        context.CancelFunc
@@ -314,7 +324,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		}
 		return nil, fmt.Errorf("write history sentinel: %w", err)
 	}
-	if err := root.Mkdir(sessionsDirname, 0o700); err != nil {
+	if err := root.Mkdir(workspaceDirname, 0o700); err != nil {
 		_ = unlockFile(lockFile)
 		_ = lockFile.Close()
 		_ = root.Remove(sentinelFilename)
@@ -324,7 +334,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 		if isUnwritableErr(err) || classifyDiskError(err) != "" {
 			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
 		}
-		return nil, fmt.Errorf("create history sessions directory: %w", err)
+		return nil, fmt.Errorf("create history workspace directory: %w", err)
 	}
 
 	return &Manager{
@@ -437,12 +447,12 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 			return abortLocked(fmt.Errorf("refusing to use non-empty -data-dir without a valid %s sentinel (use an empty directory or pass -history-retention=0s): %w", sentinelFilename, errUnsafeScratchDir))
 		}
 	} else {
-		// Reclaim prior crashed sessions/ and any leftover sentinel temp file
-		// before measuring available disk space so a previously full explicit
+		// Reclaim every prior non-marker entry (a crashed run's workspace/,
+		// a sessions/ tree left by a pre-#117 build, temp files) before
+		// measuring available disk space so a previously full explicit
 		// scratch directory can recover cleanly on restart.
-		_ = root.Remove(sentinelTmpFilename)
-		if err := root.RemoveAll(sessionsDirname); err != nil {
-			return abortLocked(fmt.Errorf("wipe prior history sessions directory: %w", err))
+		if err := wipeNonMarkerEntries(root); err != nil {
+			return abortLocked(fmt.Errorf("wipe prior history scratch data: %w", err))
 		}
 	}
 
@@ -459,15 +469,15 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 		return abortLocked(fmt.Errorf("write history sentinel in -data-dir: %w", err))
 	}
 	if !validSentinel {
-		if err := root.RemoveAll(sessionsDirname); err != nil {
-			return abortLocked(fmt.Errorf("wipe prior history sessions directory: %w", err))
+		if err := root.RemoveAll(workspaceDirname); err != nil {
+			return abortLocked(fmt.Errorf("wipe prior history workspace directory: %w", err))
 		}
 	}
-	if err := root.Mkdir(sessionsDirname, 0o700); err != nil {
-		return abortLocked(fmt.Errorf("create history sessions directory: %w", err))
+	if err := root.Mkdir(workspaceDirname, 0o700); err != nil {
+		return abortLocked(fmt.Errorf("create history workspace directory: %w", err))
 	}
-	if err := root.Chmod(sessionsDirname, 0o700); err != nil {
-		return abortLocked(fmt.Errorf("enforce permissions on history sessions directory: %w", err))
+	if err := root.Chmod(workspaceDirname, 0o700); err != nil {
+		return abortLocked(fmt.Errorf("enforce permissions on history workspace directory: %w", err))
 	}
 
 	return &Manager{
@@ -487,13 +497,14 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 func (m *Manager) initRuntime(cfg config.Config, nowFn func() time.Time) {
 	m.cfg = cfg
 	m.nowFn = nowFn
-	m.seriesBudget = newSpoolSeriesBudget(cfg.MaxSeriesGlobal, cfg.MaxSeriesPerSession, cfg.MaxSessions)
+	m.seriesBudget = newSpoolSeriesBudget(m.maxSeries())
 	m.zstdPool = newZstdCodecPool()
 	m.evictor = &diskEvictor{}
 	m.degrade = &diskDegradation{}
-	m.sessions = make(map[string]*SessionStore)
-	m.opening = make(map[string]struct{})
-	m.draining = make(map[*SessionStore]struct{})
+	m.sealSlots = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	for range config.HistoryMaxConcurrentSeals {
+		m.sealSlots <- struct{}{}
+	}
 	m.maintenanceInterval = defaultMaintenanceInterval
 	m.startWorkers()
 }
@@ -503,6 +514,46 @@ func (m *Manager) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now()
+}
+
+// maxSeries returns -max-series, the workspace series cap that sizes the spool
+// series budget, the spool size triggers, and the segment series cap.
+func (m *Manager) maxSeries() int {
+	if m.cfg.MaxSeriesGlobal > 0 {
+		return m.cfg.MaxSeriesGlobal
+	}
+	return config.DefaultMaxSeries
+}
+
+// maxSegmentSeries returns max_segment_series = 2 * max_series.
+func (m *Manager) maxSegmentSeries() int {
+	return 2 * m.maxSeries()
+}
+
+// effectiveSpoolMaxBytes returns the compressed spool rotation cap for the
+// clamped disk cap and -max-series.
+func (m *Manager) effectiveSpoolMaxBytes() int64 {
+	return computeEffectiveSpoolMaxBytes(m.budget.Cap(), m.maxSeries())
+}
+
+// wipeNonMarkerEntries removes every entry of root other than the lockfile and
+// the sentinel. It stops at the first failure, leaving both markers so a later
+// startup can retry.
+func wipeNonMarkerEntries(root *os.Root) error {
+	entries, err := readRootDirEntries(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == lockFilename || name == sentinelFilename {
+			continue
+		}
+		if err := root.RemoveAll(name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func computeEffectiveDiskCap(cfg config.Config, fsInfo fsStats, isExplicit bool, logger *slog.Logger) (effectiveCap int64, degrade bool, err error) {
@@ -695,7 +746,7 @@ func isSafeEmptyExplicitDir(root *os.Root) (bool, error) {
 		if name == lockFilename {
 			continue
 		}
-		if name == sessionsDirname {
+		if name == workspaceDirname {
 			empty, err := isRootSubdirEmpty(root, name)
 			if err != nil || !empty {
 				return false, err
@@ -781,7 +832,7 @@ func sweepOneSibling(parentRoot *os.Root, parentDir, name string, logger *slog.L
 		return
 	}
 
-	// Phase 1: Remove all non-marker entries (sessions/, temp files, etc.)
+	// Phase 1: Remove all non-marker entries (workspace/, temp files, etc.)
 	// first. If any removal fails, leave BOTH .cardiscope-scratch and
 	// .cardiscope.lock intact so a future startup sweep can retry cleanup.
 	children, err := readRootDirEntries(sibRoot)
@@ -833,8 +884,8 @@ func sweepOneSibling(parentRoot *os.Root, parentDir, name string, logger *slog.L
 
 // newScratchFileRef constructs a ref-counted scratch file handle rooted inside
 // Manager's verified os.Root and accounted against Manager's atomic diskBudget.
-func (m *Manager) newScratchFileRef(relPath, sessionUID string, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
-	return newFileRef(m.root, relPath, sessionUID, m.budget, liveRefs, onZeroLive)
+func (m *Manager) newScratchFileRef(relPath string, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
+	return newFileRef(m.root, relPath, m.budget, liveRefs, onZeroLive)
 }
 
 // Enabled reports whether scratch-disk history storage is active.
@@ -874,184 +925,132 @@ func (m *Manager) Stats() ManagerStats {
 	}
 }
 
-// validateSessionUID enforces that uid is a safe, non-empty single path
-// segment suitable for creating sessions/<uid> on Linux, macOS, and Windows.
-func validateSessionUID(uid string) error {
-	if uid == "" || len(uid) > maxSessionUIDLen {
-		return errInvalidSessionUID
-	}
-	if uid == "." || uid == ".." || uid[0] == '.' || uid[len(uid)-1] == '.' || strings.Contains(uid, "..") {
-		return errInvalidSessionUID
-	}
-	for i := range len(uid) {
-		c := uid[i]
-		ok := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.'
-		if !ok {
-			return errInvalidSessionUID
-		}
-	}
-	base := uid
-	if dot := strings.IndexByte(base, '.'); dot >= 0 {
-		base = base[:dot]
-	}
-	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		return errInvalidSessionUID
-	}
-	return nil
-}
-
-// OpenSession creates an isolated scratch directory and SessionStore for uid.
-// It returns (nil, nil) when history is disabled. Concurrent or duplicate opens
-// for the same uid fail cleanly, and invalid or path-traversing uids are
-// rejected before touching the filesystem.
-func (m *Manager) OpenSession(uid string) (*SessionStore, error) {
+// Open creates the workspace Store under <scratch-root>/workspace/. It returns
+// (nil, nil) when history is disabled. A second Open while the store is open,
+// or while a closed store still drains pinned snapshots, fails cleanly.
+func (m *Manager) Open() (*Store, error) {
 	if m == nil || !m.enabled {
 		return nil, nil
 	}
-	if err := validateSessionUID(uid); err != nil {
-		return nil, err
-	}
 
-	m.sessionsMu.Lock()
-	if m.sessionsClosed {
-		m.sessionsMu.Unlock()
+	m.storeMu.Lock()
+	if m.storeClosed {
+		m.storeMu.Unlock()
 		return nil, errManagerClosed
 	}
-	for ds := range m.draining {
-		if ds == nil || !ds.isDraining() {
-			delete(m.draining, ds)
-			continue
-		}
-		if ds.uid == uid {
-			m.sessionsMu.Unlock()
-			return nil, errSessionDraining
-		}
+	if m.draining != nil && !m.draining.isDraining() {
+		m.draining = nil
 	}
-	if _, exists := m.sessions[uid]; exists {
-		m.sessionsMu.Unlock()
-		return nil, errSessionAlreadyOpen
+	if m.draining != nil {
+		m.storeMu.Unlock()
+		return nil, errStoreDraining
 	}
-	if _, opening := m.opening[uid]; opening {
-		m.sessionsMu.Unlock()
-		return nil, errSessionAlreadyOpen
+	if m.store != nil || m.opening {
+		m.storeMu.Unlock()
+		return nil, errStoreAlreadyOpen
 	}
-	m.opening[uid] = struct{}{}
+	m.opening = true
 	root := m.root
-	m.sessionsMu.Unlock()
+	m.storeMu.Unlock()
 
 	releaseOpening := func() {
-		m.sessionsMu.Lock()
-		delete(m.opening, uid)
-		m.sessionsMu.Unlock()
+		m.storeMu.Lock()
+		m.opening = false
+		m.storeMu.Unlock()
 	}
 
-	dirRelPath := path.Join(sessionsDirname, uid)
+	dirRelPath := workspaceDirname
 	if err := root.Mkdir(dirRelPath, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			fi, lstatErr := root.Lstat(dirRelPath)
 			if lstatErr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 				releaseOpening()
-				return nil, fmt.Errorf("verify history session directory: %w", errUnsafeScratchDir)
+				return nil, fmt.Errorf("verify history workspace directory: %w", errUnsafeScratchDir)
 			}
 		} else {
 			releaseOpening()
-			return nil, fmt.Errorf("create history session directory: %w", err)
+			return nil, fmt.Errorf("create history workspace directory: %w", err)
 		}
 	}
 
-	quota := m.seriesBudget.openSession()
-	sessCtx, sessCancel := context.WithCancel(m.workerCtx)
-	sess := &SessionStore{
-		mgr:             m,
-		root:            root,
-		uid:             uid,
-		dirRelPath:      dirRelPath,
-		hasher:          newSeriesHasher(),
-		staggerInterval: staggeredInitialSpoolInterval(uid, config.HistorySpoolInterval),
-		firstSpool:      true,
-		seriesQuota:     quota,
-		sessionCtx:      sessCtx,
-		sessionCancel:   sessCancel,
-		zeroLiveCh:      make(chan struct{}),
-		sealWaitCh:      make(chan struct{}),
+	storeCtx, storeCancel := context.WithCancel(m.workerCtx)
+	st := &Store{
+		mgr:         m,
+		root:        root,
+		dirRelPath:  dirRelPath,
+		hasher:      newSeriesHasher(),
+		storeCtx:    storeCtx,
+		storeCancel: storeCancel,
+		zeroLiveCh:  make(chan struct{}),
+		sealWaitCh:  make(chan struct{}),
 	}
-	sess.onZeroLive = func() {
-		if sess.closedAtomic.Load() && sess.liveRefs.Load() == 0 {
-			sess.dirRemoveOnce.Do(func() {
+	st.onZeroLive = func() {
+		if st.closedAtomic.Load() && st.liveRefs.Load() == 0 {
+			st.dirRemoveOnce.Do(func() {
 				_ = root.Remove(dirRelPath)
-				sess.dirRemoved.Store(true)
-				sess.signalZeroLive()
+				st.dirRemoved.Store(true)
+				st.signalZeroLive()
 			})
 		}
 	}
 
-	m.sessionsMu.Lock()
-	delete(m.opening, uid)
-	if m.sessionsClosed {
-		m.sessionsMu.Unlock()
-		sessCancel()
-		m.seriesBudget.closeSession(quota)
+	m.storeMu.Lock()
+	m.opening = false
+	if m.storeClosed {
+		m.storeMu.Unlock()
+		storeCancel()
 		_ = root.Remove(dirRelPath)
 		return nil, errManagerClosed
 	}
-	m.sessions[uid] = sess
-	m.sessionsMu.Unlock()
+	m.store = st
+	m.storeMu.Unlock()
 
-	return sess, nil
+	return st, nil
 }
 
-func (m *Manager) unregisterSession(s *SessionStore) {
+func (m *Manager) unregisterStore(s *Store) {
 	if m == nil || s == nil {
 		return
 	}
-	m.sessionsMu.Lock()
-	for ds := range m.draining {
-		if ds == nil || !ds.isDraining() {
-			delete(m.draining, ds)
-		}
+	m.storeMu.Lock()
+	if m.draining != nil && !m.draining.isDraining() {
+		m.draining = nil
 	}
-	if cur, ok := m.sessions[s.uid]; ok && cur == s {
-		delete(m.sessions, s.uid)
+	if m.store == s {
+		m.store = nil
 	}
 	if s.isDraining() {
-		m.draining[s] = struct{}{}
+		m.draining = s
 	}
-	m.sessionsMu.Unlock()
+	m.storeMu.Unlock()
 }
 
-func (m *Manager) pruneDrainingSessions() {
+func (m *Manager) pruneDraining() {
 	if m == nil {
 		return
 	}
-	m.sessionsMu.Lock()
-	for ds := range m.draining {
-		if ds == nil || !ds.isDraining() {
-			delete(m.draining, ds)
-		}
+	m.storeMu.Lock()
+	if m.draining != nil && !m.draining.isDraining() {
+		m.draining = nil
 	}
-	m.sessionsMu.Unlock()
+	m.storeMu.Unlock()
 }
 
-func (m *Manager) activeSessionCount() int {
+// openStore returns the open workspace Store, or nil.
+func (m *Manager) openStore() *Store {
 	if m == nil {
-		return 0
+		return nil
 	}
-	m.sessionsMu.RLock()
-	n := len(m.sessions)
-	m.sessionsMu.RUnlock()
-	return n
+	m.storeMu.Lock()
+	s := m.store
+	m.storeMu.Unlock()
+	return s
 }
 
-// SessionStatus returns the per-session history retention, disk usage, and
-// health snapshot matching SummaryResponse.history in the HTTP API. It handles
-// nil Manager or nil SessionStore cleanly.
-func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
+// Status returns the workspace's history retention, disk usage, and health
+// snapshot matching SummaryResponse.history in the HTTP API. It handles a nil
+// Manager and a Manager with no open Store cleanly.
+func (m *Manager) Status(now time.Time) Status {
 	if m == nil {
 		return Status{
 			Enabled:     false,
@@ -1071,6 +1070,7 @@ func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
 			DegradedDiskError:          m.degradedError,
 		}
 	}
+	s := m.openStore()
 	if s == nil {
 		degradedErr := m.DegradedError()
 		if degradedErr == "" {
@@ -1112,7 +1112,7 @@ func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
 		ConfiguredRetentionSeconds: cfgRetSec,
 		EffectiveRetentionStartMs:  rs.effectiveRetentionStartMs,
 		EffectiveRetentionSeconds:  rs.effectiveRetentionSeconds,
-		DiskUsedBytes:              m.budget.SessionTotal(s.uid),
+		DiskUsedBytes:              m.budget.GlobalTotal(),
 		DiskCapBytes:               m.budget.Cap(),
 		DiskCapEvictionsTotal:      evictionsTotal,
 		TruncatedByDiskCap:         rs.truncatedByDiskCap,
@@ -1121,10 +1121,10 @@ func (m *Manager) SessionStatus(s *SessionStore, now time.Time) Status {
 	}
 }
 
-// Close stops background workers, closes all open sessions, awaits detached
+// Close stops background workers, closes the open Store, awaits detached
 // file references, safely wipes ephemeral scratch contents, and releases the
 // directory lockfile. In default temp mode it removes the run-<uuid> directory;
-// in explicit -data-dir mode it wipes sessions/ and leaves -data-dir intact.
+// in explicit -data-dir mode it wipes workspace/ and leaves -data-dir intact.
 // Close is idempotent.
 func (m *Manager) Close() error {
 	if m == nil {
@@ -1139,27 +1139,24 @@ func (m *Manager) Close() error {
 	m.closed = true
 	m.closeMu.Unlock()
 
-	// Prevent new OpenSession calls before stopping workers and closing sessions.
-	m.sessionsMu.Lock()
-	m.sessionsClosed = true
-	m.sessionsMu.Unlock()
+	// Prevent new Open calls before stopping workers and closing the store.
+	m.storeMu.Lock()
+	m.storeClosed = true
+	m.storeMu.Unlock()
 
 	if m.workerCancel != nil {
 		m.workerCancel()
 	}
 	m.workerWg.Wait()
 
-	// Snapshot and close all remaining open sessions outside m.sessionsMu.
-	m.sessionsMu.Lock()
-	openSessions := make([]*SessionStore, 0, len(m.sessions))
-	for _, sess := range m.sessions {
-		openSessions = append(openSessions, sess)
-	}
-	clear(m.sessions)
-	m.sessionsMu.Unlock()
+	// Close the open store outside m.storeMu.
+	m.storeMu.Lock()
+	open := m.store
+	m.store = nil
+	m.storeMu.Unlock()
 
-	for _, sess := range openSessions {
-		sess.Close()
+	if open != nil {
+		open.Close()
 	}
 
 	if m.evictor != nil {
@@ -1168,39 +1165,27 @@ func (m *Manager) Close() error {
 
 	// Wait cleanly (with a bounded grace timeout so a caller that forgot to
 	// release a ReadSnapshot cannot hang shutdown forever) for detached refs.
-	// Include both m.draining and openSessions so a concurrent SessionStore.Close()
-	// paused between s.metaMu.Unlock() and unregisterSession() is never skipped.
-	drainingSet := make(map[*SessionStore]struct{}, len(openSessions))
-	m.sessionsMu.Lock()
-	for sess := range m.draining {
-		if sess != nil && sess.isDraining() {
-			drainingSet[sess] = struct{}{}
-		}
-	}
-	clear(m.draining)
-	m.sessionsMu.Unlock()
-
-	for _, sess := range openSessions {
-		if sess != nil && sess.isDraining() {
-			drainingSet[sess] = struct{}{}
+	// Check both m.draining and the store just closed so a concurrent
+	// Store.Close() paused between s.metaMu.Unlock() and unregisterStore() is
+	// never skipped.
+	m.storeMu.Lock()
+	drain := m.draining
+	m.draining = nil
+	m.storeMu.Unlock()
+	if drain == nil || !drain.isDraining() {
+		drain = nil
+		if open != nil && open.isDraining() {
+			drain = open
 		}
 	}
 
-	if len(drainingSet) > 0 {
+	if drain != nil {
 		timer := time.NewTimer(closeDrainGraceTimeout)
-		for sess := range drainingSet {
-			if !sess.isDraining() {
-				continue
-			}
-			select {
-			case <-sess.zeroLiveCh:
-			case <-timer.C:
-				if m.logger != nil {
-					m.logger.Warn("history manager closing with pinned session snapshot references still active")
-				}
-			}
-			if sess.isDraining() {
-				break
+		select {
+		case <-drain.zeroLiveCh:
+		case <-timer.C:
+			if m.logger != nil {
+				m.logger.Warn("history manager closing with pinned snapshot references still active")
 			}
 		}
 		timer.Stop()
@@ -1218,29 +1203,18 @@ func (m *Manager) Close() error {
 	}
 
 	// In default temp mode, preserve recovery markers (.cardiscope-scratch and
-	// .cardiscope.lock) if wiping sessions/ or non-marker scratch files fails
+	// .cardiscope.lock) if wiping workspace/ or non-marker scratch files fails
 	// so a future startup sweep can retry cleanup.
 	dataClean := true
 	if m.root != nil {
-		if err := m.root.RemoveAll(sessionsDirname); err != nil {
+		if err := m.root.RemoveAll(workspaceDirname); err != nil {
 			dataClean = false
 			recordErr(err)
 		}
 		if !m.explicitDataDir && dataClean {
-			if entries, err := readRootDirEntries(m.root); err != nil {
+			if err := wipeNonMarkerEntries(m.root); err != nil {
 				dataClean = false
 				recordErr(err)
-			} else {
-				for _, entry := range entries {
-					name := entry.Name()
-					if name == lockFilename || name == sentinelFilename {
-						continue
-					}
-					if rmErr := m.root.RemoveAll(name); rmErr != nil {
-						dataClean = false
-						recordErr(rmErr)
-					}
-				}
 			}
 		}
 		if !m.explicitDataDir && dataClean {

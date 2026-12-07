@@ -1185,7 +1185,7 @@ func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
 		}
 	}
 
-	// 5. Graceful shutdown wipes <dataDir>/sessions/ completely.
+	// 5. Graceful shutdown wipes <dataDir>/workspace/ completely.
 	cancel()
 	select {
 	case err := <-errCh:
@@ -1196,7 +1196,7 @@ func TestRunHistoryEnabledIngestMetricsAndShutdownWipe(t *testing.T) {
 		t.Fatal("timed out waiting for server shutdown")
 	}
 
-	sessionsPath := filepath.Join(dataDir, "sessions")
+	sessionsPath := filepath.Join(dataDir, "workspace")
 	if entries, readErr := os.ReadDir(sessionsPath); readErr == nil && len(entries) > 0 {
 		t.Errorf("expected %s to be wiped on graceful shutdown, found %d entries", sessionsPath, len(entries))
 	} else if readErr != nil && !os.IsNotExist(readErr) {
@@ -1393,16 +1393,14 @@ func TestRunHistoryDegradedStartupAndRuntime(t *testing.T) {
 			t.Fatal("timed out waiting for server to bind")
 		}
 
-		// Locate the default session's scratch subdirectory and make it read-only
-		// before the first spool file is created so Record hits a runtime disk error.
-		sessionsDir := filepath.Join(dataDir, "sessions")
-		entries, err := os.ReadDir(sessionsDir)
-		if err != nil || len(entries) != 1 {
-			t.Fatalf("expected 1 session dir under %s, got %d (err=%v)", sessionsDir, len(entries), err)
+		// Make the workspace scratch directory read-only before the first spool
+		// file is created so Record hits a runtime disk error.
+		sessSubdir := filepath.Join(dataDir, "workspace")
+		if entries, err := os.ReadDir(sessSubdir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected an empty workspace dir at %s, got %d entries (err=%v)", sessSubdir, len(entries), err)
 		}
-		sessSubdir := filepath.Join(sessionsDir, entries[0].Name())
 		if err := os.Chmod(sessSubdir, 0o500); err != nil {
-			t.Fatalf("chmod session subdir 0500: %v", err)
+			t.Fatalf("chmod workspace dir 0500: %v", err)
 		}
 		restorePerms := func() { _ = os.Chmod(sessSubdir, 0o700) }
 		t.Cleanup(restorePerms)

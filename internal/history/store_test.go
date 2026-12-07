@@ -215,11 +215,11 @@ func TestSessionStoreDisabledManager(t *testing.T) {
 	if mgr.Enabled() {
 		t.Fatalf("Enabled() = true, want false")
 	}
-	sess, err := mgr.OpenSession("any-uid")
+	sess, err := mgr.Open()
 	if err != nil || sess != nil {
-		t.Fatalf("OpenSession on disabled manager = (%v, %v), want (nil, nil)", sess, err)
+		t.Fatalf("Open on disabled manager = (%v, %v), want (nil, nil)", sess, err)
 	}
-	st := mgr.SessionStatus(nil, now)
+	st := mgr.Status(now)
 	if st.Enabled || st.StorageMode != "disabled" || st.ConfiguredRetentionSeconds != 0 || st.DiskCapBytes != 0 || st.DegradedDiskError != "" {
 		t.Fatalf("SessionStatus(disabled) = %+v, unexpected fields", st)
 	}
@@ -227,8 +227,8 @@ func TestSessionStoreDisabledManager(t *testing.T) {
 		t.Fatalf("Stats(disabled) = %+v, want zero", stats)
 	}
 
-	// Nil SessionStore methods must all be safe no-ops.
-	var nilSess *SessionStore
+	// Nil Store methods must all be safe no-ops.
+	var nilSess *Store
 	if got := nilSess.Record(context.Background(), pipeline.EvaluatedBatch{}, pipeline.ForwardResult{Accepted: true}, nil); got != 0 {
 		t.Fatalf("nilSess.Record = %d, want 0", got)
 	}
@@ -268,31 +268,34 @@ func TestManagerSessionStatusNilStoreOnEnabledManager(t *testing.T) {
 		t.Fatalf("manager state = (enabled=%v, degraded=%q), want (true, \"\")", mgr.Enabled(), mgr.DegradedError())
 	}
 
-	// Simulate an individual OpenSession failure (e.g. obstacle file at session
-	// path) while manager-wide runtime degradation remains unset.
-	blockedUID := "blocked-session"
-	if err := os.WriteFile(filepath.Join(dataDir, sessionsDirname, blockedUID), []byte("not-a-dir"), 0o600); err != nil {
+	// Simulate an Open failure (an obstacle file at the workspace path) while
+	// manager-wide runtime degradation remains unset.
+	wsPath := filepath.Join(dataDir, workspaceDirname)
+	if err := os.Remove(wsPath); err != nil {
+		t.Fatalf("remove workspace dir: %v", err)
+	}
+	if err := os.WriteFile(wsPath, []byte("not-a-dir"), 0o600); err != nil {
 		t.Fatalf("create blocking file: %v", err)
 	}
-	sess, err := mgr.OpenSession(blockedUID)
+	sess, err := mgr.Open()
 	if err == nil || sess != nil {
-		t.Fatalf("OpenSession(%q) = (%v, %v), want (nil, error)", blockedUID, sess, err)
+		t.Fatalf("Open() = (%v, %v), want (nil, error)", sess, err)
 	}
 
-	st := mgr.SessionStatus(sess, now)
+	st := mgr.Status(now)
 	if st.Enabled || st.StorageMode != "disabled" || st.ConfiguredRetentionSeconds != 3600 || st.DiskCapBytes != 0 || st.DegradedDiskError != degradedReasonDirUnwritable {
-		t.Fatalf("SessionStatus(nil) with unset manager degrade = %+v, want disabled with DegradedDiskError=%q", st, degradedReasonDirUnwritable)
+		t.Fatalf("Status with no store and unset manager degrade = %+v, want disabled with DegradedDiskError=%q", st, degradedReasonDirUnwritable)
 	}
 
 	// When manager-wide runtime degradation is already set, preserve its reason.
 	mgr.degrade.markDegraded(degradedReasonDiskFull, "seal", now, mgr.obs, mgr.logger)
-	stDegraded := mgr.SessionStatus(nil, now)
+	stDegraded := mgr.Status(now)
 	if stDegraded.Enabled || stDegraded.StorageMode != "disabled" || stDegraded.DegradedDiskError != degradedReasonDiskFull {
-		t.Fatalf("SessionStatus(nil) with manager disk_full = %+v, want DegradedDiskError=%q", stDegraded, degradedReasonDiskFull)
+		t.Fatalf("Status with no store and manager disk_full = %+v, want DegradedDiskError=%q", stDegraded, degradedReasonDiskFull)
 	}
 }
 
-func TestManagerOpenSessionUIDValidationAndDuplicates(t *testing.T) {
+func TestManagerOpenDuplicatesAndReopen(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
@@ -308,42 +311,18 @@ func TestManagerOpenSessionUIDValidationAndDuplicates(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	badUIDs := []string{
-		"",
-		".",
-		"..",
-		"../escape",
-		"a/b",
-		"a\\b",
-		".hidden",
-		"trailing.",
-		"a..b",
-		"has space",
-		"null\x00byte",
-		"CON",
-		"nul.txt",
-		"COM1",
-		strings.Repeat("a", maxSessionUIDLen+1),
-	}
-	for _, uid := range badUIDs {
-		if _, err := mgr.OpenSession(uid); err == nil {
-			t.Errorf("OpenSession(%q) succeeded, want error", uid)
-		}
-	}
-
-	// Concurrent OpenSession for the same UID must allow exactly one winner.
-	const uid = "550e8400-e29b-41d4-a716-446655440000"
+	// Concurrent Open calls must allow exactly one winner.
 	var (
 		wg       sync.WaitGroup
 		success  atomic.Int32
 		winnerMu sync.Mutex
-		winner   *SessionStore
+		winner   *Store
 	)
 	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s, openErr := mgr.OpenSession(uid)
+			s, openErr := mgr.Open()
 			if openErr == nil {
 				success.Add(1)
 				winnerMu.Lock()
@@ -354,18 +333,18 @@ func TestManagerOpenSessionUIDValidationAndDuplicates(t *testing.T) {
 	}
 	wg.Wait()
 	if got := success.Load(); got != 1 {
-		t.Fatalf("concurrent OpenSession(%s) winners = %d, want 1", uid, got)
+		t.Fatalf("concurrent Open winners = %d, want 1", got)
 	}
 
 	// Duplicate open while active fails cleanly.
-	if _, err := mgr.OpenSession(uid); !errors.Is(err, errSessionAlreadyOpen) {
-		t.Fatalf("duplicate OpenSession err = %v, want %v", err, errSessionAlreadyOpen)
+	if _, err := mgr.Open(); !errors.Is(err, errStoreAlreadyOpen) {
+		t.Fatalf("duplicate Open err = %v, want %v", err, errStoreAlreadyOpen)
 	}
 
 	winner.Close()
 
 	// Reopening after Close succeeds.
-	reopened, err := mgr.OpenSession(uid)
+	reopened, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("reopen after Close: %v", err)
 	}
@@ -399,7 +378,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 		}
 	}()
 
-	sess, err := mgr.OpenSession("sess-four-states")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -604,7 +583,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 	if err := sess.ForceSeal(context.Background()); err != nil {
 		t.Fatalf("ForceSeal #2: %v", err)
 	}
-	if st := mgr.SessionStatus(sess, time.Unix(0, curNow.Load())); st.SegmentCount != 2 {
+	if st := mgr.Status(time.Unix(0, curNow.Load())); st.SegmentCount != 2 {
 		t.Fatalf("SegmentCount after 2 seals = %d, want 2", st.SegmentCount)
 	}
 
@@ -663,7 +642,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-edge")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -932,9 +911,7 @@ func TestSessionStoreSeriesCapAndSealBackpressure(t *testing.T) {
 	cfg.DataDir = t.TempDir()
 	cfg.HistoryRetention = time.Hour
 	cfg.HistoryMaxDiskBytes = 64 << 20 // <= 128 MiB => maxPending == 1
-	cfg.MaxSeriesPerSession = 10       // spool perSessionCap = 20
-	cfg.MaxSeriesGlobal = 20           // spool globalCap = 40
-	cfg.MaxSessions = 1
+	cfg.MaxSeriesGlobal = 10           // max_spool_series = 2 * 10 = 20
 
 	mgr, err := NewManager(ManagerOptions{
 		Config:   cfg,
@@ -946,7 +923,7 @@ func TestSessionStoreSeriesCapAndSealBackpressure(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-caps")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1040,7 +1017,7 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-order")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1191,7 +1168,7 @@ func TestReadSnapshotCorruptCSGSkippedCleanly(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-corrupt")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1294,7 +1271,7 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-purge-close")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1311,7 +1288,7 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	sess.metaMu.Unlock()
 	mgr.degrade.markDegraded(degradedReasonDiskFull, "seal", now, mgr.obs, mgr.logger)
 
-	if st := mgr.SessionStatus(sess, now); !st.TruncatedByDiskCap || st.DegradedDiskError != degradedReasonDiskFull {
+	if st := mgr.Status(now); !st.TruncatedByDiskCap || st.DegradedDiskError != degradedReasonDiskFull {
 		t.Fatalf("pre-purge status = %+v, want truncated + disk_full", st)
 	}
 
@@ -1328,16 +1305,16 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	// Wait for any cancelled mid-seal worker to finish aborting and releasing its spool ref.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if sess.liveRefs.Load() == 0 && mgr.budget.SessionTotal(sess.uid) == 0 {
+		if sess.liveRefs.Load() == 0 && mgr.budget.GlobalTotal() == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if refs, used := sess.liveRefs.Load(), mgr.budget.SessionTotal(sess.uid); refs != 0 || used != 0 {
+	if refs, used := sess.liveRefs.Load(), mgr.budget.GlobalTotal(); refs != 0 || used != 0 {
 		t.Fatalf("timed out waiting for purged session refs to drain: liveRefs=%d budget=%d", refs, used)
 	}
 
-	st := mgr.SessionStatus(sess, now)
+	st := mgr.Status(now)
 	if st.TruncatedByDiskCap || st.EffectiveRetentionStartMs != nil || st.SegmentCount != 0 || st.DiskUsedBytes != 0 {
 		t.Fatalf("post-purge status = %+v, want clean reset", st)
 	}
@@ -1362,8 +1339,8 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	}
 	sess.Close()
 
-	// Directory sessions/<uid> must STILL exist while snap holds liveRefs > 0.
-	sessDir := path.Join(sessionsDirname, "sess-purge-close")
+	// The workspace directory must STILL exist while snap holds liveRefs > 0.
+	sessDir := workspaceDirname
 	if _, err := mgr.root.Stat(sessDir); err != nil {
 		t.Fatalf("session dir removed prematurely while ReadSnapshot still pinned: %v", err)
 	}
@@ -1371,13 +1348,13 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 		t.Fatalf("expected liveRefs > 0 while snapshot pinned")
 	}
 
-	// Pinned snapshot must still be readable cleanly after SessionStore.Close().
+	// Pinned snapshot must still be readable cleanly after Store.Close().
 	names, err := snap.MetricNames(context.Background(), nil, nil)
 	if err != nil || !slices.Equal(names, []string{"after_purge"}) {
 		t.Fatalf("pinned snapshot MetricNames after Close = (%v, %v), want [after_purge]", names, err)
 	}
 
-	// Releasing snapshot must drop liveRefs to 0 and immediately remove sessions/<uid>.
+	// Releasing snapshot must drop liveRefs to 0 and immediately remove the empty workspace directory.
 	snap.Release()
 
 	if got := sess.liveRefs.Load(); got != 0 {
@@ -1419,7 +1396,7 @@ func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-forceseal-release")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1449,7 +1426,7 @@ func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
 	if got := sess.liveRefs.Load(); got != 0 {
 		t.Fatalf("liveRefs after Snapshot.Release = %d, want 0", got)
 	}
-	sessDir := path.Join(sessionsDirname, "sess-forceseal-release")
+	sessDir := path.Join(workspaceDirname, "sess-forceseal-release")
 	if _, err := mgr.root.Stat(sessDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("session dir still exists after Snapshot.Release: err=%v", err)
 	}
@@ -1477,15 +1454,13 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	const numSessions = 4
-	sessions := make([]*SessionStore, numSessions)
-	for i := range numSessions {
-		uid := fmt.Sprintf("stress-sess-%d", i)
-		s, err := mgr.OpenSession(uid)
-		if err != nil {
-			t.Fatalf("OpenSession(%s): %v", uid, err)
-		}
-		sessions[i] = s
+	// Four writers and four readers share the one store; writer 3 purges it
+	// (a workspace reset) mid-run, so reset fencing runs under concurrent
+	// writes, seals, and queries.
+	const numWriters = 4
+	store, err := mgr.Open()
+	if err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1506,10 +1481,10 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 		}
 	}
 
-	// Writers + periodic ForceSeal across all 4 sessions.
-	for sIdx, sess := range sessions {
+	// Writers + periodic ForceSeal.
+	for idx := range numWriters {
 		wg.Add(1)
-		go func(idx int, s *SessionStore) {
+		go func(idx int, s *Store) {
 			defer wg.Done()
 			for round := range 8 {
 				cur := time.Unix(0, clockNs.Load()).UTC()
@@ -1530,7 +1505,7 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 							Labels: []pipeline.LabelPair{
 								{Name: "__name__", Value: fmt.Sprintf("stress_m_%d", m)},
 								{Name: "inst", Value: fmt.Sprintf("i-%d", k)},
-								{Name: "sess", Value: s.uid},
+								{Name: "writer", Value: fmt.Sprintf("w-%d", idx)},
 							},
 							SampleCount: 2,
 							SamplesOff:  fOff,
@@ -1553,24 +1528,24 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 				s.Record(ctx, pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, admitted)
 
 				if round%2 == 1 {
-					if err := s.ForceSeal(ctx); err != nil && !errors.Is(err, errSessionClosed) {
-						reportErr(fmt.Errorf("ForceSeal(%s): %w", s.uid, err))
+					if err := s.ForceSeal(ctx); err != nil && !errors.Is(err, errStoreClosed) {
+						reportErr(fmt.Errorf("ForceSeal: %w", err))
 						return
 					}
 				}
-				if idx == numSessions-1 && round == 4 {
+				if idx == numWriters-1 && round == 4 {
 					s.Purge()
 				}
 			}
-		}(sIdx, sess)
+		}(idx, store)
 	}
 
-	// Concurrent query readers across all sessions.
+	// Concurrent query readers.
 	var readerWG sync.WaitGroup
 	queryPool := limit.NewBytePool(8 << 20)
-	for _, sess := range sessions {
+	for range numWriters {
 		readerWG.Add(1)
-		go func(s *SessionStore) {
+		go func(s *Store) {
 			defer readerWG.Done()
 			for {
 				select {
@@ -1581,15 +1556,15 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 				curMs := time.Unix(0, clockNs.Load()).UnixMilli()
 				snap, err := s.Snapshot(curMs-60*60_000, curMs+60*60_000)
 				if err != nil {
-					if errors.Is(err, errSessionClosed) {
+					if errors.Is(err, errStoreClosed) {
 						return
 					}
-					reportErr(fmt.Errorf("Snapshot(%s): %w", s.uid, err))
+					reportErr(fmt.Errorf("Snapshot: %w", err))
 					return
 				}
 				if _, err := snap.MetricNames(ctx, nil, queryPool); err != nil {
 					snap.Release()
-					reportErr(fmt.Errorf("MetricNames(%s): %w", s.uid, err))
+					reportErr(fmt.Errorf("MetricNames: %w", err))
 					return
 				}
 				var sampleRef *ChunkRef
@@ -1602,14 +1577,14 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 				})
 				if err != nil {
 					snap.Release()
-					reportErr(fmt.Errorf("ScanSeries(%s): %w", s.uid, err))
+					reportErr(fmt.Errorf("ScanSeries: %w", err))
 					return
 				}
 				if sampleRef != nil {
 					chunks, err := snap.ReadChunks(ctx, *sampleRef, queryPool)
 					if err != nil {
 						snap.Release()
-						reportErr(fmt.Errorf("ReadChunks(%s): %w", s.uid, err))
+						reportErr(fmt.Errorf("ReadChunks: %w", err))
 						return
 					}
 					for _, c := range chunks {
@@ -1617,15 +1592,15 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 					}
 					if _, err := snap.ReadLatestPayload(ctx, *sampleRef, curMs-60*60_000, curMs+60*60_000); err != nil {
 						snap.Release()
-						reportErr(fmt.Errorf("ReadLatestPayload(%s): %w", s.uid, err))
+						reportErr(fmt.Errorf("ReadLatestPayload: %w", err))
 						return
 					}
 				}
-				_ = mgr.SessionStatus(s, time.Unix(0, clockNs.Load()))
+				_ = mgr.Status(time.Unix(0, clockNs.Load()))
 				_ = mgr.Stats()
 				snap.Release()
 			}
-		}(sess)
+		}(store)
 	}
 
 	// Background maintenance + coalescing trigger.
@@ -1662,17 +1637,13 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 		t.Fatalf("queryPool leaked %d bytes", got)
 	}
 
-	for _, s := range sessions {
-		s.Close()
-	}
+	store.Close()
 
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("Manager.Close: %v", err)
 	}
-	for _, s := range sessions {
-		if refs := s.liveRefs.Load(); refs != 0 {
-			t.Fatalf("session %s leaked liveRefs = %d after Manager.Close", s.uid, refs)
-		}
+	if refs := store.liveRefs.Load(); refs != 0 {
+		t.Fatalf("store leaked liveRefs = %d after Manager.Close", refs)
 	}
 	if got := mgr.budget.GlobalTotal(); got != 0 {
 		t.Fatalf("diskBudget leaked %d bytes after Manager.Close", got)
@@ -1703,7 +1674,7 @@ func TestManagerMaintenanceRetentionEvictionAndFDBounds(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sessA, err := mgr.OpenSession("sess-fd-a")
+	sessA, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession A: %v", err)
 	}
@@ -1760,7 +1731,7 @@ func TestManagerMaintenanceRetentionEvictionAndFDBounds(t *testing.T) {
 	// Trigger disk-cap eviction to a small target and verify TruncatedByDiskCap + OOO watermark floor.
 	mgr.runEviction(1)
 	curNow := time.Unix(0, clockNs.Load()).UTC()
-	st := mgr.SessionStatus(sessA, curNow)
+	st := mgr.Status(curNow)
 	if !st.TruncatedByDiskCap || st.DiskCapEvictionsTotal == 0 {
 		t.Fatalf("expected disk-cap eviction status, got %+v", st)
 	}
@@ -1777,7 +1748,7 @@ func TestManagerMaintenanceRetentionEvictionAndFDBounds(t *testing.T) {
 	clockNs.Store(curNow.Add(20 * time.Minute).UnixNano())
 	mgr.runMaintenancePass()
 
-	stAfterReap := mgr.SessionStatus(sessA, time.Unix(0, clockNs.Load()).UTC())
+	stAfterReap := mgr.Status(time.Unix(0, clockNs.Load()).UTC())
 	if stAfterReap.SegmentCount != 0 || stAfterReap.EffectiveRetentionStartMs != nil || stAfterReap.EffectiveRetentionSeconds != 0 || stAfterReap.TruncatedByDiskCap {
 		t.Fatalf("status after retention reap = %+v, want 0 segments and nil effective retention", stAfterReap)
 	}
@@ -1802,7 +1773,7 @@ func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-nospin")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -1814,8 +1785,8 @@ func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
 	b := makeTestFloatBatch("sess-nospin", now, []pipeline.LabelPair{{Name: "__name__", Value: "m"}}, []pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: 1}})
 	sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
 
-	over := mgr.budget.Reserve("sess-nospin", mgr.budget.Cap()+4096)
-	defer mgr.budget.ReleaseReserved("sess-nospin", over)
+	over := mgr.budget.Reserve(mgr.budget.Cap() + 4096)
+	defer mgr.budget.ReleaseReserved(over)
 
 	before := mgr.evictionPasses.Load()
 	mgr.triggerEviction()
@@ -1829,8 +1800,9 @@ func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
 		t.Fatalf("worker spun when over cap with zero evictable segments: evictionPasses delta = %d, want <= 4", delta)
 	}
 
-	// Verify draining session map is pruned once pinned snapshots release.
-	sess2, err := mgr.OpenSession("sess-drain-prune")
+	// Verify the draining store is pruned once pinned snapshots release.
+	sess.Close()
+	sess2, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession sess2: %v", err)
 	}
@@ -1842,22 +1814,22 @@ func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
 	}
 	sess2.Close()
 
-	mgr.sessionsMu.RLock()
-	drainingBefore := len(mgr.draining)
-	mgr.sessionsMu.RUnlock()
-	if drainingBefore != 1 {
+	mgr.storeMu.Lock()
+	drainingBefore := mgr.draining
+	mgr.storeMu.Unlock()
+	if drainingBefore != sess2 {
 		snap.Release()
-		t.Fatalf("len(mgr.draining) while pinned = %d, want 1", drainingBefore)
+		t.Fatalf("mgr.draining while pinned = %p, want the closed store %p", drainingBefore, sess2)
 	}
 
 	snap.Release()
 	mgr.runMaintenancePass()
 
-	mgr.sessionsMu.RLock()
-	drainingAfter := len(mgr.draining)
-	mgr.sessionsMu.RUnlock()
-	if drainingAfter != 0 {
-		t.Fatalf("len(mgr.draining) after release + maintenance = %d, want 0", drainingAfter)
+	mgr.storeMu.Lock()
+	drainingAfter := mgr.draining
+	mgr.storeMu.Unlock()
+	if drainingAfter != nil {
+		t.Fatalf("mgr.draining after release + maintenance = %p, want nil", drainingAfter)
 	}
 }
 
@@ -1879,13 +1851,13 @@ func TestConcurrentSessionCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T)
 			t.Fatalf("iter %d: NewManager: %v", iter, err)
 		}
 
-		sess, err := mgr.OpenSession(fmt.Sprintf("sess-conc-close-%d", iter))
+		sess, err := mgr.Open()
 		if err != nil {
 			_ = mgr.Close()
-			t.Fatalf("iter %d: OpenSession: %v", iter, err)
+			t.Fatalf("iter %d: Open: %v", iter, err)
 		}
 
-		b := makeTestFloatBatch(sess.uid, now, []pipeline.LabelPair{{Name: "__name__", Value: "m_close"}}, []pipeline.FloatSample{{TimestampMs: nowMs, Value: 7}})
+		b := makeTestFloatBatch("", now, []pipeline.LabelPair{{Name: "__name__", Value: "m_close"}}, []pipeline.FloatSample{{TimestampMs: nowMs, Value: 7}})
 		sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
 		if err := sess.ForceSeal(context.Background()); err != nil {
 			_ = mgr.Close()
@@ -1921,7 +1893,7 @@ func TestConcurrentSessionCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T)
 			snap.Release()
 		}()
 
-		// Goroutine 2: concurrent SessionStore.Close().
+		// Goroutine 2: concurrent Store.Close().
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1976,7 +1948,7 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	sess, err := mgr.OpenSession("sess-hist-pool")
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
@@ -2089,7 +2061,7 @@ func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testin
 	defer func() { _ = mgr.Close() }()
 
 	const uid = "sess-reopen-drain"
-	s1, err := mgr.OpenSession(uid)
+	s1, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession #1: %v", err)
 	}
@@ -2108,7 +2080,7 @@ func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testin
 
 	// While snap1 is pinned, reopening the same UID must fail cleanly without
 	// touching the draining directory or clobbering seg-1024.csg.
-	if sBad, err := mgr.OpenSession(uid); err == nil {
+	if sBad, err := mgr.Open(); err == nil {
 		sBad.Close()
 		snap1.Release()
 		t.Fatalf("OpenSession(%s) succeeded while previous session still draining pinned snapshot, want error", uid)
@@ -2125,7 +2097,7 @@ func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testin
 	snap1.Release()
 
 	// Reopening the same UID now succeeds and operates completely cleanly.
-	s2, err := mgr.OpenSession(uid)
+	s2, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession #2 after Release: %v", err)
 	}
@@ -2171,25 +2143,21 @@ func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	// Create 2 sessions (matching HistoryMaxConcurrentSeals = 2), each with
-	// 2 sealed L0 segments in the same epoch so both workers claim runs
-	// concurrently and any pre-attempt self-notify leaves queued wakeups behind.
-	sessions := make([]*SessionStore, config.HistoryMaxConcurrentSeals)
-	for sIdx := range sessions {
-		sess, err := mgr.OpenSession(fmt.Sprintf("sess-coalesce-nospin-%d", sIdx))
-		if err != nil {
-			t.Fatalf("OpenSession %d: %v", sIdx, err)
-		}
-		defer sess.Close()
-		sessions[sIdx] = sess
-
+	// Seal 2 L0 segments in the same epoch, then wake both workers so any
+	// pre-attempt self-notify leaves queued wakeups behind.
+	sess, err := mgr.Open()
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+	{
 		for i := range 2 {
 			cur := epochStart.Add(time.Duration(i+1) * 15 * time.Second)
 			clockNs.Store(cur.UnixNano())
-			b := makeTestFloatBatch(sess.uid, cur, []pipeline.LabelPair{{Name: "__name__", Value: "c_metric"}}, []pipeline.FloatSample{{TimestampMs: cur.UnixMilli(), Value: float64(i + 1)}})
+			b := makeTestFloatBatch("", cur, []pipeline.LabelPair{{Name: "__name__", Value: "c_metric"}}, []pipeline.FloatSample{{TimestampMs: cur.UnixMilli(), Value: float64(i + 1)}})
 			sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, []bool{true})
 			if err := sess.ForceSeal(context.Background()); err != nil {
-				t.Fatalf("ForceSeal %d/%d: %v", sIdx, i, err)
+				t.Fatalf("ForceSeal %d: %v", i, err)
 			}
 		}
 	}
@@ -2208,7 +2176,7 @@ func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
 	mgr.notifyWorkers()
 	mgr.notifyWorkers()
 
-	// Wait 80ms; without the fix, self-notifying before coalesceSessionRun causes
+	// Wait 80ms; without the fix, self-notifying before coalesceRun causes
 	// an unbounded tight retry loop across the 2 workers.
 	time.Sleep(80 * time.Millisecond)
 
@@ -2221,7 +2189,7 @@ func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
 	}
 
 	// Verify all original L0 segments remain intact and un-coalescing.
-	for _, sess := range sessions {
+	{
 		sess.metaMu.RLock()
 		segCount := len(sess.sealedSegments)
 		anyCoalescing := false
@@ -2232,7 +2200,7 @@ func TestWorkerDoesNotSpinOnUnclassifiedCoalesceFailure(t *testing.T) {
 		}
 		sess.metaMu.RUnlock()
 		if segCount != 2 || anyCoalescing {
-			t.Fatalf("L0 segments after failed coalesce (%s): count=%d anyCoalescing=%v, want 2, false", sess.uid, segCount, anyCoalescing)
+			t.Fatalf("L0 segments after failed coalesce: count=%d anyCoalescing=%v, want 2, false", segCount, anyCoalescing)
 		}
 	}
 }
@@ -2262,9 +2230,9 @@ func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
 			}
 			defer func() { _ = mgr.Close() }()
 
-			var sess *SessionStore
+			var sess *Store
 			if op == "purge" {
-				sess, err = mgr.OpenSession("sess-race-purge")
+				sess, err = mgr.Open()
 				if err != nil {
 					t.Fatalf("OpenSession: %v", err)
 				}
@@ -2275,9 +2243,9 @@ func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
 			claimedCount := 0
 			for round := range rounds {
 				if op == "close" {
-					sess, err = mgr.OpenSession(fmt.Sprintf("sess-race-close-%d", round))
+					sess, err = mgr.Open()
 					if err != nil {
-						t.Fatalf("OpenSession round %d: %v", round, err)
+						t.Fatalf("Open round %d: %v", round, err)
 					}
 				}
 
@@ -2287,7 +2255,7 @@ func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
 					cur := epochStart.Add(time.Duration(i+1) * 15 * time.Second)
 					clockNs.Store(cur.UnixNano())
 					b := makeTestFloatBatch(
-						sess.uid,
+						"",
 						cur,
 						[]pipeline.LabelPair{{Name: "__name__", Value: "race_metric"}},
 						[]pipeline.FloatSample{{TimestampMs: cur.UnixMilli(), Value: float64(round*10 + i + 1)}},
@@ -2299,7 +2267,7 @@ func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
 				}
 
 				// Advance past epoch close and try to claim the coalesce job
-				// directly so we can barrier-race coalesceSessionRun against
+				// directly so we can barrier-race coalesceRun against
 				// Purge/Close. If a background worker already claimed the run
 				// after ForceSeal woke it, Purge/Close races directly against
 				// that live worker goroutine too.
@@ -2313,7 +2281,7 @@ func TestCoalesceConcurrentPurgeAndCloseRace(t *testing.T) {
 					go func() {
 						defer wg.Done()
 						<-start
-						mgr.coalesceSessionRun(job)
+						mgr.coalesceRun(job)
 					}()
 					go func() {
 						defer wg.Done()

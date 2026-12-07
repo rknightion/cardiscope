@@ -420,7 +420,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 }
 
 // runFaultCrash executes Fault-Injection #4 from Testing Strategy #7:
-// (a) SIGKILL active container, restart against same -data-dir, verify prior sessions/ wiped.
+// (a) SIGKILL active container, restart against same -data-dir, verify prior workspace/ wiped.
 // (b) Default temp dir: SIGKILL active container, start new container, verify dead run-* swept.
 // (c) Foreign file in -data-dir without .cardiscope-scratch: fail-closed exit, file intact.
 func runFaultCrash(ctx context.Context, image string) error {
@@ -474,7 +474,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 	_, _ = rcA1.waitExit(ctx)
 	rcA1.remove()
 
-	entriesBeforeA := countDirEntriesElevated(ctx, filepath.Join(explicitDir, "sessions"))
+	entriesBeforeA := countDirEntriesElevated(ctx, filepath.Join(explicitDir, "workspace"))
 
 	rcA2, err := startContainer(ctx, containerOpts{
 		Image:      image,
@@ -494,7 +494,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 	rCtx2, rCancel2 := context.WithTimeout(ctx, 20*time.Second)
 	errA2 := cA2.waitReady(rCtx2)
 	rCancel2()
-	entriesAfterA := countDirEntriesElevated(ctx, filepath.Join(explicitDir, "sessions"))
+	entriesAfterA := countDirEntriesElevated(ctx, filepath.Join(explicitDir, "workspace"))
 	rcA2.remove()
 
 	// --- Part B: Default temp dir SIGKILL + dead run-* sibling sweep ---
@@ -586,7 +586,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 
 	checks := []criterionResult{
 		{
-			Name:   "Explicit -data-dir SIGKILL restart wipes prior sessions/ data",
+			Name:   "Explicit -data-dir SIGKILL restart wipes prior workspace/ data",
 			Passed: errA2 == nil && entriesBeforeA > 0 && entriesAfterA == 0,
 			Detail: fmt.Sprintf("before_restart=%d after_restart=%d ready_err=%v", entriesBeforeA, entriesAfterA, errA2),
 		},
@@ -608,7 +608,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 // runFaultShutdown executes Fault-Injection #5 from Testing Strategy #7:
 // Concurrent 15s range queries during POST /api/v1/workspace/reset and graceful SIGTERM:
 // verifies queries cancel within the 5s shutdown timeout and
-// /var/lib/cardiscope/sessions/ is wiped on exit.
+// /var/lib/cardiscope/workspace/ is wiped on exit.
 func runFaultShutdown(ctx context.Context, image string) error {
 	if err := ensureDockerImage(ctx, image); err != nil {
 		return err
@@ -720,9 +720,9 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	resetErr := client.resetWorkspace(ctx)
 	resetRes := resetBatch.waitDone(time.Time{})
 
-	// Re-populate data so sessions/ is non-empty and ActiveSpool has real work before graceful SIGTERM.
+	// Re-populate data so workspace/ is non-empty and ActiveSpool has real work before graceful SIGTERM.
 	popErrs2 := populate()
-	entriesBeforeTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "sessions"))
+	entriesBeforeTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "workspace"))
 
 	// Phase 2: Launch 4 concurrent 15s range queries, wait until requests are written
 	// on the wire and in flight, then send graceful SIGTERM immediately.
@@ -734,7 +734,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	shutdownDur := time.Since(termStart)
 	termRes := termBatch.waitDone(termStart)
 
-	entriesAfterTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "sessions"))
+	entriesAfterTerm := countDirEntriesElevated(ctx, filepath.Join(dataDir, "workspace"))
 
 	const maxShutdownBudget = 5500 * time.Millisecond // 5s ShutdownTimeout + small docker wait overhead
 	checks := []criterionResult{
@@ -763,7 +763,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 				formatStatusCounts(termRes.statusCounts)),
 		},
 		{
-			Name:   "/var/lib/cardiscope/sessions/ wiped empty on clean exit",
+			Name:   "/var/lib/cardiscope/workspace/ wiped empty on clean exit",
 			Passed: entriesBeforeTerm > 0 && entriesAfterTerm == 0,
 			Detail: fmt.Sprintf("before_sigterm=%d after_sigterm=%d", entriesBeforeTerm, entriesAfterTerm),
 		},

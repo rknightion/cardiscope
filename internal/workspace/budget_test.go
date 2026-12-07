@@ -330,8 +330,6 @@ func TestCombinedBudget100k(t *testing.T) {
 	cfg.HistoryRetention = time.Hour
 	cfg.HistoryMaxDiskBytes = config.DefaultHistoryMaxDiskBytes
 	cfg.ActiveWindow = 20 * time.Minute
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = combinedBudgetSeriesCount
 	cfg.MaxSeriesGlobal = combinedBudgetSeriesCount
 
 	histObs := &combinedHistoryDropObserver{}
@@ -395,7 +393,7 @@ func TestCombinedBudget100k(t *testing.T) {
 		t.Fatalf("unexpected cap reached: reason=%q", summary.CapReason)
 	}
 
-	histStatus := mgr.SessionStatus(sess.History, now)
+	histStatus := mgr.Status(now)
 	if !histStatus.Enabled {
 		t.Fatalf("histStatus.Enabled = false, want true (%+v)", histStatus)
 	}
@@ -490,8 +488,6 @@ func BenchmarkIngestPRW2WithHistory(b *testing.B) {
 	cfg.HistoryRetention = time.Hour
 	cfg.HistoryMaxDiskBytes = config.DefaultHistoryMaxDiskBytes
 	cfg.ActiveWindow = 20 * time.Minute
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = combinedBudgetSeriesCount
 	cfg.MaxSeriesGlobal = combinedBudgetSeriesCount
 
 	mgr, err := history.NewManager(history.ManagerOptions{

@@ -45,11 +45,6 @@ const (
 	// MinIncludedDPM and MaxIncludedDPM bound Workspace.IncludedDPM.
 	MinIncludedDPM = 0.01
 	MaxIncludedDPM = 1000.0
-
-	// historyUID names the workspace's scratch history directory. history.Manager
-	// still keys stores by a UUID-shaped ID until #117-C moves the layout to
-	// <scratch-root>/workspace/; the value is fixed so no per-start ID exists.
-	historyUID = "00000000-0000-4000-8000-000000000001"
 )
 
 // ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
@@ -84,7 +79,7 @@ type Options struct {
 type Workspace struct {
 	StartedAt time.Time
 	Catalogue *catalogue.Catalogue
-	History   *history.SessionStore
+	History   *history.Store
 
 	cfg           config.Config
 	cookieSecure  bool
@@ -129,8 +124,8 @@ type Workspace struct {
 }
 
 // New constructs the Workspace from opts. The catalogue caps come from
-// -max-series (#117-B). Interim (#117-A): the history per-session fields are
-// set from -max-series too until #117-C removes them.
+// -max-series (#117-B); history sizes its spool and segment series caps
+// from the same value.
 func New(opts Options) *Workspace {
 	cfg := opts.Config
 	if cfg.ActiveWindow <= 0 {
@@ -139,8 +134,6 @@ func New(opts Options) *Workspace {
 	if cfg.MaxSeriesGlobal <= 0 {
 		cfg.MaxSeriesGlobal = config.DefaultMaxSeries
 	}
-	cfg.MaxSeriesPerSession = cfg.MaxSeriesGlobal
-	cfg.MaxSessions = 1
 
 	obs := opts.Observer
 	if obs == nil {
@@ -224,11 +217,11 @@ func New(opts Options) *Workspace {
 // openHistory opens the workspace's scratch history store, degrading to
 // memory-only (and counting an init disk error) when the directory cannot be
 // opened.
-func openHistory(m *history.Manager, obs selfobs.Observer, logger *slog.Logger) *history.SessionStore {
+func openHistory(m *history.Manager, obs selfobs.Observer, logger *slog.Logger) *history.Store {
 	if m == nil || !m.Enabled() {
 		return nil
 	}
-	hs, err := m.OpenSession(historyUID)
+	hs, err := m.Open()
 	if err != nil {
 		if hObs, ok := obs.(selfobs.HistoryObserver); ok {
 			hObs.ObserveDiskError("init")

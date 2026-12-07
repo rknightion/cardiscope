@@ -331,9 +331,9 @@ func (s *ReadSnapshot) isReleased() bool {
 	return r
 }
 
-// EffectiveRetentionStartMs returns the session's effective retention start
+// EffectiveRetentionStartMs returns the store's effective retention start
 // timestamp in Unix milliseconds at the moment the snapshot was taken, or nil
-// when history is disabled or the session has zero retained samples.
+// when history is disabled or the store has zero retained samples.
 func (s *ReadSnapshot) EffectiveRetentionStartMs() *int64 {
 	if s == nil || s.effRetentionMs == nil {
 		return nil

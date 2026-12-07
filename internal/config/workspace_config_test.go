@@ -178,23 +178,21 @@ func TestWorkspaceRemovedFlagsFailAsUnknown(t *testing.T) {
 	}
 }
 
-func TestWorkspaceMaxSeriesFlagAndInterimCaps(t *testing.T) {
+func TestWorkspaceMaxSeriesFlag(t *testing.T) {
 	cfg, err := Parse(nil, envMap(nil))
 	if err != nil {
 		t.Fatalf("Parse(defaults) error = %v", err)
 	}
-	if cfg.MaxSeriesGlobal != 250_000 || cfg.MaxSeriesPerSession != 250_000 || cfg.MaxSessions != 1 {
-		t.Errorf("defaults MaxSeriesGlobal=%d MaxSeriesPerSession=%d MaxSessions=%d, want 250000/250000/1",
-			cfg.MaxSeriesGlobal, cfg.MaxSeriesPerSession, cfg.MaxSessions)
+	if cfg.MaxSeriesGlobal != 250_000 {
+		t.Errorf("defaults MaxSeriesGlobal=%d, want 250000", cfg.MaxSeriesGlobal)
 	}
 
 	cfg, err = Parse([]string{"-max-series", "1000000"}, envMap(nil))
 	if err != nil {
 		t.Fatalf("Parse(-max-series 1000000) error = %v", err)
 	}
-	if cfg.MaxSeriesGlobal != 1_000_000 || cfg.MaxSeriesPerSession != 1_000_000 || cfg.MaxSessions != 1 {
-		t.Errorf("-max-series 1000000 gave MaxSeriesGlobal=%d MaxSeriesPerSession=%d MaxSessions=%d",
-			cfg.MaxSeriesGlobal, cfg.MaxSeriesPerSession, cfg.MaxSessions)
+	if cfg.MaxSeriesGlobal != 1_000_000 {
+		t.Errorf("-max-series 1000000 gave MaxSeriesGlobal=%d", cfg.MaxSeriesGlobal)
 	}
 
 	cfg, err = Parse(nil, envMap(map[string]string{"CARDISCOPE_MAX_SERIES": "500"}))

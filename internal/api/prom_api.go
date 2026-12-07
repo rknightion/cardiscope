@@ -136,7 +136,7 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 		CollapsedSeriesCount:    res.CollapsedSeriesCount,
 		CapReached:              catSnap.CapReached,
 		OverflowEstimatedSeries: catSnap.OverflowEstimatedSeries,
-		History:                 h.history.SessionStatus(sess.History, now),
+		History:                 h.history.Status(now),
 		Items:                   items,
 	})
 }
@@ -839,7 +839,7 @@ func (h *Handler) parsePromOptionalBounds(w http.ResponseWriter, sess *workspace
 	if !hasStart {
 		startVal = endVal.Add(-time.Hour)
 		if h.history != nil && sess.History != nil {
-			if st := h.history.SessionStatus(sess.History, now); st.EffectiveRetentionStartMs != nil {
+			if st := h.history.Status(now); st.EffectiveRetentionStartMs != nil {
 				effStart := time.UnixMilli(*st.EffectiveRetentionStartMs).UTC()
 				if effStart.After(startVal) && !effStart.After(endVal) {
 					startVal = effStart

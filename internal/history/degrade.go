@@ -47,7 +47,7 @@ func reasonStringFor(code int32) string {
 
 // diskDegradation manages runtime ENOSPC/EDQUOT/ERROR_DISK_FULL/EIO scratch
 // disk degradation state, 30s backoff, rate-limited content-free warnings, and
-// single-flight recovery probing across all sessions.
+// single-flight recovery probing for the store.
 //
 // Hot-path checks (reasonString and isDegraded) use lock-free atomics only.
 // State transitions (markDegraded, resetBackoff, and tryProbeRecovery commits)
@@ -135,7 +135,7 @@ func (d *diskDegradation) markDegraded(
 	}
 }
 
-// resetBackoff clears the backoff timer (called by Session.Purge) so the next
+// resetBackoff clears the backoff timer (called by Store.Purge) so the next
 // recovery probe can run immediately without waiting for the 30s window.
 func (d *diskDegradation) resetBackoff() {
 	if d == nil {
@@ -152,8 +152,8 @@ func (d *diskDegradation) resetBackoff() {
 // Only one goroutine wins the probing CAS; concurrent callers return
 // (false, false) immediately. When both checkFreeSpace (verifying
 // freeBytes >= 2*effectiveSpoolMaxBytes) and probeOp succeed and no concurrent
-// markDegraded occurred while probing, degraded state is cleared across all
-// sessions and (true, true) is returned. Otherwise degradedUntil advances by
+// markDegraded occurred while probing, degraded state is cleared and
+// (true, true) is returned. Otherwise degradedUntil advances by
 // 30s (unless a newer markDegraded already updated it) and (true, false) is
 // returned.
 func (d *diskDegradation) tryProbeRecovery(

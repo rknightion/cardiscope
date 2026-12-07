@@ -151,7 +151,7 @@ func TestUnwritableDirsAndParentPermissionsUnix(t *testing.T) {
 		}
 		defer func() { _ = m.Close() }()
 
-		if fi, err := os.Lstat(filepath.Join(mountDir, sessionsDirname)); err != nil || fi.Mode().Perm() != 0o700 {
+		if fi, err := os.Lstat(filepath.Join(mountDir, workspaceDirname)); err != nil || fi.Mode().Perm() != 0o700 {
 			t.Fatalf("sessions/ mode = %v (err=%v), want 0700", fi.Mode().Perm(), err)
 		}
 		if fi, err := os.Lstat(filepath.Join(mountDir, lockFilename)); err != nil || fi.Mode().Perm() != 0o600 {
@@ -228,7 +228,7 @@ func TestDeadSiblingPreservesMarkersOnIncompleteCleanupUnix(t *testing.T) {
 		}
 
 		deadDir := filepath.Join(parentDir, "run-dead-stuck")
-		lockedSubdir := filepath.Join(deadDir, sessionsDirname, "locked")
+		lockedSubdir := filepath.Join(deadDir, workspaceDirname, "locked")
 		if err := os.MkdirAll(lockedSubdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -298,7 +298,7 @@ func TestDeadSiblingPreservesMarkersOnIncompleteCleanupUnix(t *testing.T) {
 			t.Fatalf("m1 NewManager: %v", err)
 		}
 		runDir := m1.rootDir
-		lockedSubdir := filepath.Join(runDir, sessionsDirname, "locked")
+		lockedSubdir := filepath.Join(runDir, workspaceDirname, "locked")
 		if err := os.MkdirAll(lockedSubdir, 0o700); err != nil {
 			t.Fatal(err)
 		}

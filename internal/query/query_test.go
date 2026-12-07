@@ -51,7 +51,7 @@ func (s *spyQueryObserver) last() obsRecord {
 	return s.records[len(s.records)-1]
 }
 
-func newTestHistoryStore(t *testing.T, now time.Time) (*history.Manager, *history.SessionStore) {
+func newTestHistoryStore(t *testing.T, now time.Time) (*history.Manager, *history.Store) {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
@@ -64,10 +64,10 @@ func newTestHistoryStore(t *testing.T, now time.Time) (*history.Manager, *histor
 	if err != nil {
 		t.Fatalf("history.NewManager: %v", err)
 	}
-	store, err := mgr.OpenSession("sess-1")
+	store, err := mgr.Open()
 	if err != nil {
 		_ = mgr.Close()
-		t.Fatalf("mgr.OpenSession: %v", err)
+		t.Fatalf("mgr.Open: %v", err)
 	}
 	t.Cleanup(func() {
 		store.Close()
@@ -77,7 +77,7 @@ func newTestHistoryStore(t *testing.T, now time.Time) (*history.Manager, *histor
 }
 
 func recordFloatSeries(
-	store *history.SessionStore,
+	store *history.Store,
 	now time.Time,
 	lbls []pipeline.LabelPair,
 	samples []pipeline.FloatSample,
@@ -121,7 +121,7 @@ func recordFloatSeries(
 }
 
 func recordHistSeries(
-	store *history.SessionStore,
+	store *history.Store,
 	now time.Time,
 	lbls []pipeline.LabelPair,
 	hists []pipeline.HistogramSample,
