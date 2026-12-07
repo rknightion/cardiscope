@@ -19,7 +19,7 @@ const (
 	mib = 1024 * 1024
 
 	maxBinaryBytes    int64 = 25 * mib  // 25 MiB
-	maxCgroupMemBytes int64 = 512 * mib // 512 MiB
+	maxCgroupMemBytes int64 = 512 * mib // 512 MiB, applied to cgroup memory.stat anon + kernel
 	maxHeapInuseBytes int64 = 320 * mib // 320 MiB
 	maxOpenFDs              = 256
 	maxPredictP95           = 250 * time.Millisecond
@@ -96,13 +96,42 @@ func (st *sessionTracker) observe(s summaryResp) {
 	}
 }
 
+// memTracker records the container memory measures across samples. The pass/fail
+// measure is cgroup memory.stat anon + kernel; memory.current (and memory.peak)
+// include page cache, so they are tracked for information only.
+type memTracker struct {
+	MaxAnonKernelBytes int64
+	KernelSource       string
+	MaxCurrentBytes    int64
+	CurrentSource      string
+}
+
+func (t *memTracker) observe(ms memSample) {
+	if cur := max(ms.CurrentBytes, ms.PeakBytes); cur > t.MaxCurrentBytes {
+		t.MaxCurrentBytes = cur
+		t.CurrentSource = ms.Source
+	}
+	if ms.HasAnonKernel && ms.AnonKernelBytes > t.MaxAnonKernelBytes {
+		t.MaxAnonKernelBytes = ms.AnonKernelBytes
+		t.KernelSource = ms.KernelSource
+	}
+}
+
+func (t memTracker) criterion() criterionResult {
+	return criterionResult{
+		Name:   "Container cgroup memory.stat anon + kernel <= 512 MiB",
+		Passed: t.MaxAnonKernelBytes > 0 && t.MaxAnonKernelBytes <= maxCgroupMemBytes,
+		Detail: fmt.Sprintf("max_anon_kernel=%.2f MiB (kernel=%s) memory.current_max=%.2f MiB (informational, %s)",
+			float64(t.MaxAnonKernelBytes)/mib, t.KernelSource, float64(t.MaxCurrentBytes)/mib, t.CurrentSource),
+	}
+}
+
 type soakMeasurements struct {
 	BinaryBytes              int64
 	BinaryChecked            bool
 	OOMKilled                bool
 	ContainerCrashed         bool
-	MaxCgroupMemBytes        int64
-	CgroupMemSource          string
+	Mem                      memTracker
 	MaxHeapInuseBytes        int64
 	Ingest5xxTotal           uint64
 	Ingest2xxTotal           uint64
@@ -157,9 +186,7 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	add("Zero OOMKills", !m.OOMKilled && !m.ContainerCrashed,
 		fmt.Sprintf("oom_killed=%v crashed=%v", m.OOMKilled, m.ContainerCrashed))
 
-	add("Container cgroup memory.current <= 512 MiB",
-		m.MaxCgroupMemBytes > 0 && m.MaxCgroupMemBytes <= maxCgroupMemBytes,
-		fmt.Sprintf("max=%.2f MiB (source=%s)", float64(m.MaxCgroupMemBytes)/mib, m.CgroupMemSource))
+	checks = append(checks, m.Mem.criterion())
 
 	add("go_memstats_heap_inuse_bytes < 320 MiB",
 		m.MaxHeapInuseBytes > 0 && m.MaxHeapInuseBytes < maxHeapInuseBytes,
@@ -296,7 +323,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	dataDir := filepath.Join(scratchDir, "data")
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
@@ -511,11 +538,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 
 		if ms, merr := rc.sampleMemory(ctx, st.PID); merr == nil {
 			mu.Lock()
-			peak := max(ms.CurrentBytes, ms.PeakBytes)
-			if peak > meas.MaxCgroupMemBytes {
-				meas.MaxCgroupMemBytes = peak
-				meas.CgroupMemSource = ms.Source
-			}
+			meas.Mem.observe(ms)
 			mu.Unlock()
 		}
 
@@ -567,10 +590,10 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		elapsed := time.Since(soakStart)
 		if int(elapsed.Seconds())%30 < 5 {
 			mu.Lock()
-			fmt.Printf("[%s] series=%d mem=%.1fMiB heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (110k=%d/trunc=%v 70k=%d/trunc=%v 55k=%d/trunc=%v 15k=%d/trunc=%v)\n",
+			fmt.Printf("[%s] series=%d anon+kernel=%.1fMiB heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (110k=%d/trunc=%v 70k=%d/trunc=%v 55k=%d/trunc=%v 15k=%d/trunc=%v)\n",
 				elapsed.Round(time.Second),
 				meas.MaxGlobalSeries,
-				float64(meas.MaxCgroupMemBytes)/mib,
+				float64(meas.Mem.MaxAnonKernelBytes)/mib,
 				float64(meas.MaxHeapInuseBytes)/mib,
 				meas.MaxOpenFDs,
 				float64(meas.MaxGlobalDiskUsedBytes)/mib,
@@ -588,6 +611,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 
 		select {
 		case <-ctx.Done():
+			proxy.beginShutdown()
 			loadCancel()
 			return ctx.Err()
 		case <-pollTicker.C:
@@ -595,6 +619,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	}
 
 	// Stop query phase and load generators cleanly before final inspection.
+	proxy.beginShutdown()
 	queryCancel()
 	queryWG.Wait()
 	loadCancel()
@@ -650,9 +675,9 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 
 	fmt.Printf("\n=== Workload Coverage Summary ===\n")
 	proxyStatuses, non2xxSamples := proxy.snapshotStatus()
-	fmt.Printf("  synthkit proxy writes: 2xx=%d 4xx=%d 5xx=%d errs=%d statuses=%s\n",
+	fmt.Printf("  synthkit proxy writes: 2xx=%d 4xx=%d 5xx=%d errs=%d shutdown_cancels=%d statuses=%s\n",
 		meas.Proxy2xxTotal, meas.Proxy4xxTotal, meas.Proxy5xxTotal, meas.ProxyErrorsTotal,
-		formatStatusCounts(proxyStatuses))
+		proxy.promShutdownCancels.Load(), formatStatusCounts(proxyStatuses))
 	for i, sample := range non2xxSamples {
 		fmt.Printf("    proxy non-2xx sample #%d: %s\n", i+1, sample)
 	}
