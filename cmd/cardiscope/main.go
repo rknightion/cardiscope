@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -293,7 +294,9 @@ func runServerWithOptions(
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 
+	newConns := &newConnTracker{}
 	srv := &http.Server{
+		ConnState:         newConns.track,
 		Handler:           handler,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
@@ -302,6 +305,8 @@ func runServerWithOptions(
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	// Shutdown closes the listeners, then runs this hook.
+	srv.RegisterOnShutdown(newConns.closeAll)
 	scheme := "http"
 	if certReloader != nil {
 		scheme = "https"
@@ -373,6 +378,40 @@ func runServerWithOptions(
 			return nil
 		}
 		return serveErr
+	}
+}
+
+// newConnTracker records connections that have not yet delivered a request
+// (http.StateNew). net/http's Shutdown treats such a connection as busy until
+// it is about five seconds old, which an unused spare dial or a browser
+// preconnect never outgrows within config.ShutdownTimeout, so shutdown fails
+// with a deadline error. Once Shutdown has started, the server drops any
+// request it reads on a StateNew connection without answering it, so closing
+// these connections at shutdown loses nothing a client would have received.
+type newConnTracker struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func (t *newConnTracker) track(c net.Conn, state http.ConnState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if state == http.StateNew {
+		if t.conns == nil {
+			t.conns = make(map[net.Conn]struct{})
+		}
+		t.conns[c] = struct{}{}
+		return
+	}
+	delete(t.conns, c)
+}
+
+func (t *newConnTracker) closeAll() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for c := range t.conns {
+		_ = c.Close()
+		delete(t.conns, c)
 	}
 }
 
