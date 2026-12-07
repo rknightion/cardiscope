@@ -913,12 +913,13 @@ The budget combines measured baseline `Catalogue` figures (`TestBudget100k`: `25
 
 ### 7. Versioned JSON API (`/api/v1/`) (`internal/api`)
 
-All `/api/v1/` responses use `application/json; charset=utf-8` except `204 No Content`, `POST /api/v1/write` (`text/plain; charset=utf-8` on errors), and `?download=true` downloads (each download response uses a fixed static filename):
+All `/api/v1/` responses use `application/json; charset=utf-8` except `204 No Content`, `POST /api/v1/write` (`text/plain; charset=utf-8` on errors), `?download=true` downloads, and the snapshot export (each download response uses a fixed static filename):
 
 - `GET /api/v1/rules?download=true`: `application/json; charset=utf-8`, `Content-Disposition: attachment; filename="cardiscope-rules.v1.json"`, returns **unwrapped** `RuleSet` JSON (round-tripping directly into `PUT /api/v1/rules`).
 - `GET /api/v1/emit/alloy?download=true`: `text/plain; charset=utf-8`, `Content-Disposition: attachment; filename="relabel.alloy"`, returns raw Alloy configuration text.
 - `GET /api/v1/emit/adaptive-metrics?download=true`: `application/json; charset=utf-8`, `Content-Disposition: attachment; filename="adaptive-metrics-rules.json"`, returns **unwrapped** `[]emit.AggregationRule` JSON ready for Grafana Cloud.
 - `GET /api/v1/emit/summary?download=true`: `text/markdown; charset=utf-8`, `Content-Disposition: attachment; filename="cardiscope-summary.md"`, returns raw Markdown text.
+- `GET /api/v1/workspace/snapshot`: `application/gzip`, `Content-Disposition: attachment; filename="cardiscope-snapshot.v1.ndjson.gz"`, streams the catalogue snapshot ([Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot)).
 
 #### Request Body and Query Parameter Limits on Management and Query Endpoints
 
@@ -929,6 +930,7 @@ Every JSON-body and query `POST` endpoint wraps `r.Body` in `http.MaxBytesReader
 - `POST /api/v1/history/series`, `POST /api/v1/prom/api/v1/*`: `64 KiB`
 - `GET /api/v1/prom/api/v1/*`: `query` / total `match[]` query-parameter bytes capped at `16 KiB` (`400` `bad_data` on overflow)
 - `PUT /api/v1/rules`, `POST /api/v1/rules/validate`: `1 MiB`
+- `POST /api/v1/workspace/import`: `256 MiB` compressed and `2 GiB` decompressed, each answering `413` `payload_too_large` (a declared `Content-Length` over the compressed cap is refused before the body is read); the export's sizing pass answers `413` past the same `2 GiB` before any byte is sent ([Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot))
 
 #### Standard Error Envelope and Error Code Taxonomy
 
@@ -938,7 +940,7 @@ Every non-`2xx` `/api/v1/` JSON response (except `/api/v1/write` and the Prometh
 {"error": {"code": "<error_code>", "message": "<concise content-free message>"}}
 ```
 
-Fixed `error.code` values: `invalid_request` (`400`), `unauthenticated` (`401`), `forbidden` (`403`), `not_found` (`404`), `method_not_allowed` (`405`), `conflict` (`409`), `payload_too_large` (`413`), `unsupported_media_type` (`415`), `validation_failed` (`422`), `query_limit_exceeded` (`422` - on `POST /history/series` when `QueryMemPool` is exhausted), `rate_limited` (`429` - login or failed-auth limiter), `limit_exceeded` (`429` - `max_concurrent_queries` saturation with `Retry-After: 1`, or a fixed cap such as the scrape target cap), `query_canceled` (`499` on client disconnect, `503` on server-initiated workspace reset or shutdown), `draining` (`503`), `history_disabled` (`503` - `POST /history/series` when history is disabled), `query_timeout` (`504` - `POST /history/series` exceeding `query_timeout`), `internal_error` (`500`). On catalogue endpoints (`GET /metrics`, `/labels`) and `POST /history/series`, invalid pagination or filter parameters (`page < 1`, unknown `sort`, `limit < 1` or `> 200`, `top_k < 1` or `> 100`) return `400` (`invalid_request`).
+Fixed `error.code` values: `invalid_request` (`400`), `unauthenticated` (`401`), `forbidden` (`403`), `not_found` (`404`), `method_not_allowed` (`405`), `conflict` (`409`), `payload_too_large` (`413`), `unsupported_media_type` (`415`), `validation_failed` (`422`), `query_limit_exceeded` (`422` - on `POST /history/series` when `QueryMemPool` is exhausted), `rate_limited` (`429` - login or failed-auth limiter), `limit_exceeded` (`429` - `max_concurrent_queries` saturation with `Retry-After: 1`, a fixed cap such as the scrape target cap, or the one snapshot export or import a process runs at a time, with `Retry-After: 1`), `query_canceled` (`499` on client disconnect, `503` on server-initiated workspace reset or shutdown), `snapshot_canceled` (`499` - a snapshot export or import whose client disconnected or stalled), `draining` (`503`), `history_disabled` (`503` - `POST /history/series` when history is disabled), `query_timeout` (`504` - `POST /history/series` exceeding `query_timeout`), `internal_error` (`500`). On catalogue endpoints (`GET /metrics`, `/labels`) and `POST /history/series`, invalid pagination or filter parameters (`page < 1`, unknown `sort`, `limit < 1` or `> 200`, `top_k < 1` or `> 100`) return `400` (`invalid_request`).
 
 **Prometheus HTTP API v1 Envelope Carve-Out (`/api/v1/prom/api/v1/*`):** Routes under `/prom/` (including unmatched `/prom/` subpaths and auth/CSRF/origin rejections on `/prom/` routes) return the Prometheus HTTP API v1 JSON envelope so external tools (Grafana Prometheus datasource, `promtool`, `curl`) interoperate directly:
 
@@ -972,12 +974,14 @@ Metric and label detail routes use opaque never-reused `uint64` JSON IDs (`metri
 | Method and Path | Credential (Auth Mode) | Status and Contract |
 | :--- | :--- | :--- |
 | `POST /api/v1/write` | Token as Bearer or Basic password | PRW 2.0/1.0 ingest; returns `204` (`Written` headers on PRW 2.0), `400`, `401`, `403`, `405`, `413`, `415`, `429`, `503`. |
-| `POST /api/v1/ingest/exposition` | Token (Bearer or cookie) | Accepts `text/plain` or `application/openmetrics-text` (`<= 8 MiB`). Returns `200` `ExpositionIngestResponse` (`history_samples_dropped_out_of_window` is `0` when history is disabled). |
+| `POST /api/v1/ingest/exposition` | Token (Bearer or cookie) | Accepts `text/plain` or `application/openmetrics-text` (`<= 8 MiB`). Returns `200` `ExpositionIngestResponse` (`history_samples_dropped_out_of_window` is `0` when history is disabled), or `409` `conflict` while the workspace is importing or holds an imported snapshot. |
 | `GET /api/v1/auth/me` | Public (`401` `unauthenticated` if no valid cookie/token in auth mode) | Returns `200` `AuthMeResponse` (or `401` `ErrorResponse` in auth mode). |
 | `POST /api/v1/auth/login` | Public (CSRF header) | Body `{"token": "..."}` (`<= 4 KiB`). Returns `200` `AuthMeResponse` + `Set-Cookie` (`400` `invalid_request` when auth is disabled, `401` on invalid token, `429` on pre-auth limit). |
 | `POST /api/v1/auth/logout` | Any authenticated (CSRF) | Revokes and clears login cookie. Returns `204`. |
-| `PATCH /api/v1/workspace` | Token (Bearer or cookie) | Body `PatchWorkspaceRequest` (pointer fields `included_dpm`, `enforce_forwarding`). Returns `200` `WorkspaceSummary` (`422` `ValidationErrorResponse`; `422` when `enforce_forwarding` is set without `-forward-url`). |
-| `POST /api/v1/workspace/reset` | Token (Bearer or cookie) | Clears catalogue, value table, HLL overflow, scratch history spools/segments, downstream rejection counters, and `diskEvictedUntilMs`; cancels in-flight queries and one-shot scrapes. Keeps rules, `included_dpm`, interval scrape targets, and login cookies; sets `enforce_forwarding` to `false`. Returns `200` `{"reset": true}`. |
+| `PATCH /api/v1/workspace` | Token (Bearer or cookie) | Body `PatchWorkspaceRequest` (pointer fields `included_dpm`, `enforce_forwarding`). Returns `200` `WorkspaceSummary` (`422` `ValidationErrorResponse`; `422` when `enforce_forwarding` is set without `-forward-url`; `409` `conflict`, changing nothing, when `enforce_forwarding: true` is sent while the workspace is importing or holds an imported snapshot). |
+| `POST /api/v1/workspace/reset` | Token (Bearer or cookie) | Clears catalogue, value table, HLL overflow, scratch history spools/segments, downstream rejection counters, and `diskEvictedUntilMs`; cancels in-flight queries and one-shot scrapes. Keeps rules, `included_dpm`, interval scrape targets, and login cookies; sets `enforce_forwarding` to `false`. Returns `200` `{"reset": true}`, and returns a workspace holding an imported snapshot to live; `409` `conflict` while a snapshot import runs. |
+| `GET /api/v1/workspace/snapshot` | Token (Bearer or cookie) | Streams `200` `application/gzip` (`cardiscope-snapshot.v1.ndjson.gz`, [Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot)), moving the write deadline `30s` ahead after each flushed `1 MiB` (ceiling `10m`). `403` `forbidden` from the same-origin guard when the login cookie or no auth is the credential; `409` `conflict` while an import runs; `413` `payload_too_large` when the sizing pass exceeds `2 GiB`; `429` `limit_exceeded` while another snapshot operation runs. A transfer that fails after the first byte aborts the connection. Works on an imported snapshot and keeps its `captured_at`. |
+| `POST /api/v1/workspace/import` | Token (Bearer or cookie), CSRF header | Body: the snapshot file, `Content-Type: application/gzip` (`415` `unsupported_media_type` otherwise). Query: `rules=keep\|replace` (required) and optional `included_dpm` (`0.01..1000.0`; default the file's); `400` `invalid_request` otherwise. Moves the read deadline `30s` ahead after each `1 MiB` read (ceiling `10m`). Returns `200` `ImportResponse`; `409` `conflict` while interval scrape targets exist; `413` `payload_too_large` for either size cap; `422` `ValidationErrorResponse` for a malformed file or one over a catalogue cap; `429` `limit_exceeded` while another snapshot operation runs. Every error message says whether the workspace was left unchanged or reset and empty. |
 | `GET /api/v1/summary` | Token (Bearer or cookie) | Returns `200` `SummaryResponse` (including `history: HistoryStatus`). |
 | `GET /api/v1/metrics` | Token (Bearer or cookie) | Query: `?q=<substr>&type=<canonical_metric_type>&outcome=all\|kept\|collapsed\|dropped&overflow=all\|only&sort=series_desc\|series_asc\|name_asc\|dpm_desc\|overflow_desc&page=1&limit=50` (`outcome` and `overflow` default to `all` when omitted; any other value of either returns `400` `invalid_request`; `overflow` and `overflow_desc` are defined in [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue)). Returns `200` `{"total": int, "page": int, "limit": int, "items": [MetricRow]}`. |
 | `GET /api/v1/metrics/{metric_id}` | Token (Bearer or cookie) | Query: `?top_k=20` (`1..100`). Returns `200` `MetricDetailResponse`. |
@@ -1029,10 +1033,27 @@ type AuthMeResponse struct {
 }
 
 type WorkspaceSummary struct {
-    IncludedDPM       float64    `json:"included_dpm"`
-    EnforceForwarding bool       `json:"enforce_forwarding"`
-    StartedAt         time.Time  `json:"started_at"`     // process start
-    LastResetAt       *time.Time `json:"last_reset_at"`  // null until the first reset
+    IncludedDPM       float64       `json:"included_dpm"`
+    EnforceForwarding bool          `json:"enforce_forwarding"`
+    StartedAt         time.Time     `json:"started_at"`          // process start
+    LastResetAt       *time.Time    `json:"last_reset_at"`       // null until the first reset
+    Importing         bool          `json:"importing,omitempty"` // #18: a snapshot import is loading
+    Snapshot          *SnapshotInfo `json:"snapshot,omitempty"`  // #18: present while read-only
+}
+
+// #18, Section 15. Omitted while the workspace is live.
+type SnapshotInfo struct {
+    CapturedAt    time.Time `json:"captured_at"`
+    ExportedAt    time.Time `json:"exported_at"`
+    ImportedAt    time.Time `json:"imported_at"`
+    SourceVersion string    `json:"source_version"` // <= 64 bytes of printable ASCII
+    FormatVersion int       `json:"format_version"`
+}
+
+type ImportResponse struct {
+    Workspace WorkspaceSummary `json:"workspace"`
+    Series    int64            `json:"series"`
+    Metrics   int              `json:"metrics"`
 }
 
 type PatchWorkspaceRequest struct {
@@ -2176,9 +2197,9 @@ Pre-flight `net.LookupIP` before `http.Client.Do` is vulnerable to TTL=0 DNS reb
 
 | Method and Path | Credential (Auth Mode) | Status and Contract |
 | :--- | :--- | :--- |
-| `POST /api/v1/scrape` | Token (or loopback) | Body `ScrapeOnceRequest` (`<= 16 KiB`, `application/json`, CSRF). Synchronous SSRF-checked scrape + pipeline ingest. Returns `200` `ScrapeOnceResponse` or error code above. |
+| `POST /api/v1/scrape` | Token (or loopback) | Body `ScrapeOnceRequest` (`<= 16 KiB`, `application/json`, CSRF). Synchronous SSRF-checked scrape + pipeline ingest. Returns `200` `ScrapeOnceResponse` or error code above; `409` `conflict` while the workspace is importing or holds an imported snapshot ([Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot)). |
 | `GET /api/v1/scrape/targets` | Token (or loopback) | Lists active interval targets sorted by `created_at` asc (tie-break `id`). Returns `200` `ScrapeTargetsResponse`. |
-| `POST /api/v1/scrape/targets` | Token (or loopback) | Body `CreateScrapeTargetRequest` (`<= 16 KiB`, `application/json`, CSRF). Validates URL, allowlist, interval (`5..3600s`, default `15`), and the `64`-target cap; starts background goroutine with immediate first scrape. Returns `201` `ScrapeTargetResponse`. |
+| `POST /api/v1/scrape/targets` | Token (or loopback) | Body `CreateScrapeTargetRequest` (`<= 16 KiB`, `application/json`, CSRF). Validates URL, allowlist, interval (`5..3600s`, default `15`), and the `64`-target cap; starts background goroutine with immediate first scrape. Returns `201` `ScrapeTargetResponse`; `409` `conflict` while the workspace is importing or holds an imported snapshot (the target is added through `Workspace.WhileLive`). |
 | `DELETE /api/v1/scrape/targets/{target_id}` | Token (or loopback) | Cancels any in-flight scrape for `{target_id}`, awaits goroutine exit, and removes the target. Returns `204 No Content`. |
 
 ```go

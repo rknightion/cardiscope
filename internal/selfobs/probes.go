@@ -153,6 +153,22 @@ var _ ScrapeObserver = NopScrapeObserver{}
 // ObserveScrape is a no-op.
 func (NopScrapeObserver) ObserveScrape(string, string, time.Duration) {}
 
+// SnapshotObserver records catalogue snapshot export and import outcomes
+// (#18). op is "export" or "import"; outcome is one of "ok", "too_large",
+// "invalid", "conflict", "limit", "canceled", or "error". Implementations
+// must never record file content, label values, or query strings.
+type SnapshotObserver interface {
+	ObserveSnapshotOperation(op, outcome string)
+}
+
+// NopSnapshotObserver discards all snapshot self-observability observations.
+type NopSnapshotObserver struct{}
+
+var _ SnapshotObserver = NopSnapshotObserver{}
+
+// ObserveSnapshotOperation is a no-op.
+func (NopSnapshotObserver) ObserveSnapshotOperation(string, string) {}
+
 // HandleHealthz returns an HTTP handler serving unconditional liveness status
 // and the stamped build version. If ver is empty, version.Version is used.
 func HandleHealthz(ver string) http.HandlerFunc {
