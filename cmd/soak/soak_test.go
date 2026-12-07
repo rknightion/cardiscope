@@ -112,10 +112,35 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 	}
 }
 
+// TestMainSoakShapesSumTo1M proves the main soak drives the 1,000,000-series
+// default (#117) as four senders of 440k/280k/220k/60k, and that the 10%
+// smoke scale drives 100,000.
+func TestMainSoakShapesSumTo1M(t *testing.T) {
+	t.Parallel()
+
+	shapes, total := mainSoakShapes(1.0)
+	if total != 1_000_000 || len(shapes) != 4 {
+		t.Fatalf("full scale: %d shapes totalling %d, want 4 totalling 1000000", len(shapes), total)
+	}
+	for i, want := range []int{440_000, 280_000, 220_000, 60_000} {
+		if shapes[i].target != want {
+			t.Errorf("shape %d target = %d, want %d", i, shapes[i].target, want)
+		}
+	}
+	if got := mainSoakMaxSeries(total); got != 1_000_000 {
+		t.Errorf("max series at full scale = %d, want 1000000", got)
+	}
+	if _, smoke := mainSoakShapes(0.10); smoke != 100_000 {
+		t.Errorf("smoke scale total = %d, want 100000", smoke)
+	}
+}
+
 func TestSizeSynthkitBlueprintCalibration(t *testing.T) {
 	t.Parallel()
 
-	targets := []int{88_000, 56_000, 44_000, 12_000}
+	// The 1M soak's four shapes (440k/280k/220k/60k, ~80% from synthkit) and
+	// the 10% smoke scale.
+	targets := []int{352_000, 224_000, 176_000, 48_000, 35_200, 22_400, 17_600, 4_800}
 	for _, target := range targets {
 		sz := sizeSynthkitBlueprint(target)
 		diff := sz.EstimatedCount - target
@@ -182,24 +207,24 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		return soakMeasurements{
 			BinaryChecked:            true,
 			BinaryBytes:              18 * mib,
-			Mem:                      memTracker{MaxAnonKernelBytes: 420 * mib, KernelSource: "kernel", MaxCurrentBytes: 600 * mib, CurrentSource: "cgroupv2"},
-			MaxHeapInuseBytes:        210 * mib,
+			Mem:                      memTracker{MaxAnonKernelBytes: 1700 * mib, KernelSource: "kernel", MaxCurrentBytes: 2100 * mib, CurrentSource: "cgroupv2"},
+			MaxHeapInuseBytes:        1100 * mib,
 			Ingest2xxTotal:           500,
 			Proxy2xxTotal:            400,
 			Loader2xxTotal:           200,
 			PredictCountClient:       20,
-			PredictP95Client:         95 * time.Millisecond,
+			PredictP95Client:         400 * time.Millisecond,
 			PredictCountMetrics:      20,
-			PredictP95Metrics:        100 * time.Millisecond,
+			PredictP95Metrics:        450 * time.Millisecond,
 			QueryCountMetrics:        100,
 			QueryP95Metrics:          180 * time.Millisecond,
 			QueryStatusCounts:        map[int]uint64{200: 100},
 			MaxOpenFDs:               64,
 			FDSource:                 "procfs",
-			MaxGlobalSeries:          250_000,
+			MaxGlobalSeries:          1_000_000,
 			RequireEvictions:         true,
-			Workspace:                &workspaceTracker{MaxCapturedSeries: 250_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
-			RequireActiveSeriesFloor: 237_500,
+			Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
+			RequireActiveSeriesFloor: 950_000,
 		}
 	}
 
@@ -213,9 +238,9 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	}{
 		{"binary over 25 MiB", func(m *soakMeasurements) { m.BinaryBytes = 25*mib + 1 }},
 		{"oom killed", func(m *soakMeasurements) { m.OOMKilled = true }},
-		{"anon+kernel over 512 MiB", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 512*mib + 1 }},
+		{"anon+kernel over 2 GiB", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 2048*mib + 1 }},
 		{"anon+kernel not measured", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 0 }},
-		{"heap inuse at 320 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 320 * mib }},
+		{"heap inuse at 1280 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 1280 * mib }},
 		{"server 5xx", func(m *soakMeasurements) { m.Ingest5xxTotal = 1 }},
 		{"proxy 4xx rejection", func(m *soakMeasurements) { m.Proxy4xxTotal = 1 }},
 		{"proxy 5xx", func(m *soakMeasurements) { m.Proxy5xxTotal = 1 }},
@@ -223,7 +248,8 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"edge loader 0 accepted writes", func(m *soakMeasurements) { m.Loader2xxTotal = 0 }},
 		{"edge loader 4xx rejection", func(m *soakMeasurements) { m.Loader4xxTotal = 1 }},
 		{"edge loader transport error", func(m *soakMeasurements) { m.LoaderErrsTotal = 1 }},
-		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client = 250 * time.Millisecond }},
+		{"predict p95 >= 500ms", func(m *soakMeasurements) { m.PredictP95Client = 500 * time.Millisecond }},
+		{"predict metrics p95 >= 500ms", func(m *soakMeasurements) { m.PredictP95Metrics = 500 * time.Millisecond }},
 		{"query p95 >= 500ms", func(m *soakMeasurements) { m.QueryP95Metrics = 500 * time.Millisecond }},
 		{"query client error (422)", func(m *soakMeasurements) { m.QueryClientErrors = 1 }},
 		{"open FDs > 256", func(m *soakMeasurements) { m.MaxOpenFDs = 257 }},
@@ -232,7 +258,7 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"non-monotonic watermark", func(m *soakMeasurements) { m.Workspace.RetentionStartNonMonotonic = true }},
 		{"leaked canary in stderr", func(m *soakMeasurements) { m.LeakedInStderr = []string{leakCanaryLabelValue} }},
 		{"leaked canary in metrics", func(m *soakMeasurements) { m.LeakedInMetrics = []string{leakCanaryLabelValue} }},
-		{"active series below 95% floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 237_499 }},
+		{"active series below 95% floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 949_999 }},
 	}
 
 	for _, tc := range cases {
@@ -659,22 +685,22 @@ func TestMemTrackerCriterionUsesAnonKernelNotMemoryCurrent(t *testing.T) {
 
 	var tr memTracker
 	// memory.current at the limit (page cache) must not fail the run.
-	tr.observe(memSample{CurrentBytes: 512*mib + 300_000, PeakBytes: 513 * mib, AnonKernelBytes: 380 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
-	tr.observe(memSample{CurrentBytes: 400 * mib, AnonKernelBytes: 390 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
+	tr.observe(memSample{CurrentBytes: 2048*mib + 300_000, PeakBytes: 2049 * mib, AnonKernelBytes: 1500 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
+	tr.observe(memSample{CurrentBytes: 1600 * mib, AnonKernelBytes: 1560 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
 	c := tr.criterion()
 	if !c.Passed {
-		t.Fatalf("anon+kernel 390 MiB with memory.current 513 MiB must pass: %s", c.Detail)
+		t.Fatalf("anon+kernel 1560 MiB with memory.current 2049 MiB must pass: %s", c.Detail)
 	}
-	if tr.MaxAnonKernelBytes != 390*mib || tr.MaxCurrentBytes != 513*mib {
+	if tr.MaxAnonKernelBytes != 1560*mib || tr.MaxCurrentBytes != 2049*mib {
 		t.Fatalf("tracker maxima = %d/%d", tr.MaxAnonKernelBytes, tr.MaxCurrentBytes)
 	}
-	if !strings.Contains(c.Detail, "memory.current_max=513.00 MiB") {
+	if !strings.Contains(c.Detail, "memory.current_max=2049.00 MiB") {
 		t.Fatalf("detail must report memory.current informationally: %s", c.Detail)
 	}
 
-	tr.observe(memSample{CurrentBytes: 100 * mib, AnonKernelBytes: 512*mib + 1, HasAnonKernel: true, KernelSource: "sum", Source: "cgroupv2"})
+	tr.observe(memSample{CurrentBytes: 100 * mib, AnonKernelBytes: 2048*mib + 1, HasAnonKernel: true, KernelSource: "sum", Source: "cgroupv2"})
 	if tr.criterion().Passed {
-		t.Fatal("anon+kernel over 512 MiB must fail")
+		t.Fatal("anon+kernel over 2 GiB must fail")
 	}
 
 	// A sample without memory.stat (docker stats fallback) can never pass.

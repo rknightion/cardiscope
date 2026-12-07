@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -2537,5 +2538,102 @@ func TestRunScrapeNeverForwardsEvenWhenEnforceForwardingEnabled(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for shutdown")
+	}
+}
+
+// TestMemoryLimitWarningThreshold pins the GOMEMLIMIT startup warning to
+// 1600 MiB per 1,000,000 series (#117): 1600 MiB at the 1M default and
+// 400 MiB at 250,000; an unset limit never warns.
+func TestMemoryLimitWarningThreshold(t *testing.T) {
+	const mib = int64(1) << 20
+	cases := []struct {
+		name          string
+		limit         int64
+		maxSeries     int
+		wantSuggested int64
+		wantWarn      bool
+	}{
+		{"1M default at 1600MiB", 1600 * mib, 1_000_000, 1600 * mib, false},
+		{"1M default at 400MiB", 400 * mib, 1_000_000, 1600 * mib, true},
+		{"1M default one byte short", 1600*mib - 1, 1_000_000, 1600 * mib, true},
+		{"250k at 400MiB", 400 * mib, 250_000, 400 * mib, false},
+		{"250k at 300MiB", 300 * mib, 250_000, 400 * mib, true},
+		{"unset", math.MaxInt64, 1_000_000, 1600 * mib, false},
+	}
+	for _, tc := range cases {
+		suggested, warn := memoryLimitWarning(tc.limit, tc.maxSeries)
+		if suggested != tc.wantSuggested || warn != tc.wantWarn {
+			t.Errorf("%s: memoryLimitWarning(%d, %d) = (%d, %v), want (%d, %v)",
+				tc.name, tc.limit, tc.maxSeries, suggested, warn, tc.wantSuggested, tc.wantWarn)
+		}
+	}
+}
+
+// TestStartupWarnsWhenGOMEMLIMITBelowSeriesCap proves startup logs one WARN
+// naming both values when the runtime memory limit is below the size the
+// -max-series cap needs, and none when the cap fits the limit.
+func TestStartupWarnsWhenGOMEMLIMITBelowSeriesCap(t *testing.T) {
+	const limit = int64(400) << 20
+	prev := debug.SetMemoryLimit(limit)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	start := func(args []string) string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		var stdout, stderr bytes.Buffer
+		ready := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runServer(ctx, args, envMap(nil), &stdout, &stderr, func(string) { close(ready) })
+		}()
+		select {
+		case <-ready:
+		case err := <-errCh:
+			cancel()
+			t.Fatalf("server exited early: %v", err)
+		case <-time.After(10 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for server to bind")
+		}
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for server shutdown")
+		}
+		return stderr.String()
+	}
+
+	logs := start([]string{"-listen", "127.0.0.1:0", "-history-retention", "0s"})
+	var warns []map[string]any
+	for line := range strings.Lines(logs) {
+		if !strings.Contains(line, "GOMEMLIMIT") {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %v", err)
+		}
+		warns = append(warns, rec)
+	}
+	if len(warns) != 1 {
+		t.Fatalf("GOMEMLIMIT warnings = %d, want 1; logs:\n%s", len(warns), logs)
+	}
+	w := warns[0]
+	if w["level"] != "WARN" {
+		t.Errorf("level = %v, want WARN", w["level"])
+	}
+	if got, _ := w["gomemlimit_bytes"].(float64); int64(got) != limit {
+		t.Errorf("gomemlimit_bytes = %v, want %d", w["gomemlimit_bytes"], limit)
+	}
+	if got, _ := w["suggested_bytes"].(float64); int64(got) != int64(1600)<<20 {
+		t.Errorf("suggested_bytes = %v, want %d", w["suggested_bytes"], int64(1600)<<20)
+	}
+	if got, _ := w["max_series"].(float64); int(got) != 1_000_000 {
+		t.Errorf("max_series = %v, want 1000000", w["max_series"])
+	}
+
+	if logs := start([]string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-max-series", "250000"}); strings.Contains(logs, "GOMEMLIMIT") {
+		t.Errorf("-max-series 250000 under GOMEMLIMIT=400MiB warned; logs:\n%s", logs)
 	}
 }

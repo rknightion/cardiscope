@@ -582,12 +582,13 @@ func TestWorkspaceEnforceForwardingNeedsForwardURL(t *testing.T) {
 }
 
 // TestWorkspaceAdmitsDefaultSeriesCap proves one workspace admits the full
-// 250,000-series default; the old per-session default stopped at 100,000.
+// 1,000,000-series default (#117); the old per-session default stopped at
+// 100,000 and the interim workspace default at 250,000.
 func TestWorkspaceAdmitsDefaultSeriesCap(t *testing.T) {
 	if testing.Short() {
-		t.Skip("ingests 250,000 series")
+		t.Skip("ingests 1,000,000 series")
 	}
-	const want = 250_000
+	const want = 1_000_000
 	base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s"}, nil)
 	writeSeries(t, base, "ws_cap_total", 0, want, nil)
 	s := getSummary(t, base, nil)

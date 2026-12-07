@@ -183,16 +183,16 @@ func TestWorkspaceMaxSeriesFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse(defaults) error = %v", err)
 	}
-	if cfg.MaxSeriesGlobal != 250_000 {
-		t.Errorf("defaults MaxSeriesGlobal=%d, want 250000", cfg.MaxSeriesGlobal)
+	if cfg.MaxSeriesGlobal != 1_000_000 {
+		t.Errorf("defaults MaxSeriesGlobal=%d, want 1000000", cfg.MaxSeriesGlobal)
 	}
 
-	cfg, err = Parse([]string{"-max-series", "1000000"}, envMap(nil))
+	cfg, err = Parse([]string{"-max-series", "250000"}, envMap(nil))
 	if err != nil {
-		t.Fatalf("Parse(-max-series 1000000) error = %v", err)
+		t.Fatalf("Parse(-max-series 250000) error = %v", err)
 	}
-	if cfg.MaxSeriesGlobal != 1_000_000 {
-		t.Errorf("-max-series 1000000 gave MaxSeriesGlobal=%d", cfg.MaxSeriesGlobal)
+	if cfg.MaxSeriesGlobal != 250_000 {
+		t.Errorf("-max-series 250000 gave MaxSeriesGlobal=%d", cfg.MaxSeriesGlobal)
 	}
 
 	cfg, err = Parse(nil, envMap(map[string]string{"CARDISCOPE_MAX_SERIES": "500"}))
@@ -204,5 +204,17 @@ func TestWorkspaceMaxSeriesFlag(t *testing.T) {
 		if _, err := Parse([]string{"-max-series", bad}, envMap(nil)); err == nil || !strings.Contains(err.Error(), "-max-series") {
 			t.Errorf("Parse(-max-series %s) error = %v, want a range error", bad, err)
 		}
+	}
+}
+
+// TestWorkspaceCatalogueCapsAt1M pins the catalogue caps sized for the 1M
+// default (#117): label pairs follow -max-series at 16 per series, and the
+// string table is a fixed 128 MiB (raised from 96 MiB).
+func TestWorkspaceCatalogueCapsAt1M(t *testing.T) {
+	if MaxStringBytesGlobal != 128<<20 {
+		t.Errorf("MaxStringBytesGlobal = %d, want %d (128 MiB)", MaxStringBytesGlobal, 128<<20)
+	}
+	if got := LabelPairsPerSeries * DefaultMaxSeries; got != 16_000_000 {
+		t.Errorf("label-pair cap at the default -max-series = %d, want 16000000", got)
 	}
 }

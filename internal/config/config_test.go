@@ -47,8 +47,8 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.LogLevel != "info" || cfg.SlogLevel() != slog.LevelInfo {
 		t.Errorf("LogLevel = %q (%v), want info", cfg.LogLevel, cfg.SlogLevel())
 	}
-	if cfg.MaxSeriesGlobal != 250_000 {
-		t.Errorf("MaxSeriesGlobal = %d, want 250000", cfg.MaxSeriesGlobal)
+	if cfg.MaxSeriesGlobal != 1_000_000 {
+		t.Errorf("MaxSeriesGlobal = %d, want 1000000", cfg.MaxSeriesGlobal)
 	}
 	if cfg.ActiveWindow != 20*time.Minute {
 		t.Errorf("ActiveWindow = %v, want 20m", cfg.ActiveWindow)
