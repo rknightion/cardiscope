@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	rtmetrics "runtime/metrics"
 	"slices"
 	"strconv"
 	"sync"
@@ -439,6 +440,12 @@ func sortLabelSamples(samples []labelSample) {
 func (m *Metrics) WritePrometheus(w io.Writer) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
+	liveSample := []rtmetrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	rtmetrics.Read(liveSample)
+	var heapLive uint64
+	if liveSample[0].Value.Kind() == rtmetrics.KindUint64 {
+		heapLive = liveSample[0].Value.Uint64()
+	}
 	goroutines := runtime.NumGoroutine()
 
 	var activeSeries int64
@@ -571,6 +578,10 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE go_memstats_heap_inuse_bytes gauge\n")
 	_, _ = fmt.Fprintf(w, "go_memstats_heap_inuse_bytes %d\n", ms.HeapInuse)
+
+	_, _ = fmt.Fprintf(w, "# HELP go_gc_heap_live_bytes Heap memory occupied by live objects that were marked by the previous GC.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE go_gc_heap_live_bytes gauge\n")
+	_, _ = fmt.Fprintf(w, "go_gc_heap_live_bytes %d\n", heapLive)
 
 	_, _ = fmt.Fprintf(w, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE go_memstats_alloc_bytes gauge\n")

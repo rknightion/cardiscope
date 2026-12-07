@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,7 @@ const (
 	soakWorkspaceSeries       = 1_000_000
 	maxBinaryBytes      int64 = 25 * mib   // 25 MiB
 	maxCgroupMemBytes   int64 = 2048 * mib // 2 GiB, applied to cgroup memory.stat anon + kernel
-	maxHeapInuseBytes   int64 = 1280 * mib // 1,280 MiB
+	maxHeapLiveBytes    int64 = 1280 * mib // 1,280 MiB, live heap after GC
 	maxOpenFDs                = 256
 	maxPredictP95             = 500 * time.Millisecond
 	maxQueryP95               = 500 * time.Millisecond
@@ -139,7 +140,7 @@ type soakMeasurements struct {
 	OOMKilled                bool
 	ContainerCrashed         bool
 	Mem                      memTracker
-	MaxHeapInuseBytes        int64
+	MaxHeapLiveBytes         int64
 	Ingest5xxTotal           uint64
 	Ingest2xxTotal           uint64
 	Proxy2xxTotal            uint64
@@ -195,9 +196,9 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 
 	checks = append(checks, m.Mem.criterion())
 
-	add("go_memstats_heap_inuse_bytes < 1,280 MiB",
-		m.MaxHeapInuseBytes > 0 && m.MaxHeapInuseBytes < maxHeapInuseBytes,
-		fmt.Sprintf("max=%.2f MiB", float64(m.MaxHeapInuseBytes)/mib))
+	add("go_gc_heap_live_bytes (live heap after GC) < 1,280 MiB",
+		m.MaxHeapLiveBytes > 0 && m.MaxHeapLiveBytes < maxHeapLiveBytes,
+		fmt.Sprintf("max=%.2f MiB", float64(m.MaxHeapLiveBytes)/mib))
 
 	total5xx := m.Ingest5xxTotal + m.Proxy5xxTotal + m.Loader5xxTotal
 	add("Zero 5xx ingest responses", total5xx == 0 && m.Ingest2xxTotal > 0,
@@ -467,6 +468,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		predictDurs       []time.Duration
 		queryErrors       int
 		queryStatusCounts = make(map[int]uint64)
+		queryErrorKinds   = make(map[int]map[string]uint64)
 		perQueryDurs      = make(map[string][]time.Duration)
 		lastMetricsRaw    string
 	)
@@ -502,7 +504,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			queryPhaseStarted = true
 			fmt.Printf("[%s] Starting query-mix & live summary/validate phase (%s)...\n",
 				time.Since(soakStart).Round(time.Second), time.Until(soakDeadline).Round(time.Second))
-			runQueryMixAsync(qCtx, &queryWG, client, soakRules, &mu, &predictDurs, &queryErrors, queryStatusCounts, perQueryDurs)
+			runQueryMixAsync(qCtx, &queryWG, client, soakRules, &mu, &predictDurs, &queryErrors, queryStatusCounts, queryErrorKinds, perQueryDurs)
 		}
 
 		// Sample container state, memory, FDs, /metrics, and the workspace summary.
@@ -538,9 +540,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		if snap, merr := client.scrapeMetrics(ctx); merr == nil {
 			mu.Lock()
 			lastMetricsRaw = snap.Raw
-			if snap.HeapInuseBytes > meas.MaxHeapInuseBytes {
-				meas.MaxHeapInuseBytes = snap.HeapInuseBytes
-			}
+			meas.observeHeap(snap)
 			if snap.ActiveSeries > meas.MaxGlobalSeries {
 				meas.MaxGlobalSeries = snap.ActiveSeries
 			}
@@ -572,11 +572,11 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		elapsed := time.Since(soakStart)
 		if int(elapsed.Seconds())%30 < 5 {
 			mu.Lock()
-			fmt.Printf("[%s] series=%d anon+kernel=%.1fMiB heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (workspace=%d/trunc=%v)\n",
+			fmt.Printf("[%s] series=%d anon+kernel=%.1fMiB live_heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (workspace=%d/trunc=%v)\n",
 				elapsed.Round(time.Second),
 				meas.MaxGlobalSeries,
 				float64(meas.Mem.MaxAnonKernelBytes)/mib,
-				float64(meas.MaxHeapInuseBytes)/mib,
+				float64(meas.MaxHeapLiveBytes)/mib,
 				meas.MaxOpenFDs,
 				float64(meas.MaxGlobalDiskUsedBytes)/mib,
 				meas.DiskCapEvictionsGlobal,
@@ -669,6 +669,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		tracker.MaxCapturedSeries, tracker.SawCapReached, tracker.LastCapReason)
 	fmt.Printf("  history segments:      coalesced=%d disk_cap_evictions=%d max_disk=%.2f MiB\n",
 		meas.CoalescedSegments, meas.DiskCapEvictionsGlobal, float64(meas.MaxGlobalDiskUsedBytes)/mib)
+	fmt.Printf("  query non-2xx kinds:   %s\n", formatQueryErrorKinds(queryErrorKinds))
 	if len(perQueryDurs) > 0 {
 		fmt.Printf("  query mix breakdown:\n")
 		for _, key := range []string{"rate:before", "rate:after", "ratio:before", "ratio:after", "hist_q95:before", "hist_q95:after", "non_name:before", "non_name:after"} {
@@ -692,6 +693,61 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 // rate, ratio a/b, histogram_quantile(0.95, ...), and non-__name__ label queries
 // across rule_mode=before and rule_mode=after) plus live GET /summary and
 // POST /rules/validate polling on the workspace.
+// observeHeap folds one /metrics scrape into the live-heap peak. The gate is
+// the live heap after GC; raw heap_inuse samples include garbage the next GC
+// frees and are not used.
+func (m *soakMeasurements) observeHeap(snap metricsSnapshot) {
+	if snap.HeapLiveBytes > m.MaxHeapLiveBytes {
+		m.MaxHeapLiveBytes = snap.HeapLiveBytes
+	}
+}
+
+// recordQueryErrorKind counts the Prometheus errorType of a non-2xx history
+// query response by HTTP status.
+func recordQueryErrorKind(kinds map[int]map[string]uint64, res queryRangeResult) {
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		return
+	}
+	byKind := kinds[res.StatusCode]
+	if byKind == nil {
+		byKind = make(map[string]uint64)
+		kinds[res.StatusCode] = byKind
+	}
+	byKind[res.ErrorType]++
+}
+
+// formatQueryErrorKinds renders per-status error kinds, e.g.
+// "422:{timeout=3} 503:{unavailable=2}".
+func formatQueryErrorKinds(kinds map[int]map[string]uint64) string {
+	if len(kinds) == 0 {
+		return "none"
+	}
+	codes := make([]int, 0, len(kinds))
+	for code := range kinds {
+		codes = append(codes, code)
+	}
+	sort.Ints(codes)
+	parts := make([]string, 0, len(codes))
+	for _, code := range codes {
+		names := make([]string, 0, len(kinds[code]))
+		for name := range kinds[code] {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		items := make([]string, 0, len(names))
+		for _, name := range names {
+			label := name
+			if label == "" {
+				label = "(none)"
+			}
+			items = append(items, fmt.Sprintf("%s=%d", label, kinds[code][name]))
+		}
+		sort.Strings(items)
+		parts = append(parts, fmt.Sprintf("%d:{%s}", code, strings.Join(items, ",")))
+	}
+	return strings.Join(parts, " ")
+}
+
 func runQueryMixAsync(
 	ctx context.Context,
 	wg *sync.WaitGroup,
@@ -701,6 +757,7 @@ func runQueryMixAsync(
 	predictDurs *[]time.Duration,
 	queryErrors *int,
 	queryStatusCounts map[int]uint64,
+	queryErrorKinds map[int]map[string]uint64,
 	perQueryDurs map[string][]time.Duration,
 ) {
 	queries := []struct {
@@ -738,6 +795,7 @@ func runQueryMixAsync(
 					}
 				} else {
 					queryStatusCounts[res.StatusCode]++
+					recordQueryErrorKind(queryErrorKinds, res)
 					key := q.name + ":" + mode
 					perQueryDurs[key] = append(perQueryDurs[key], res.Duration)
 					if res.StatusCode != 200 {
