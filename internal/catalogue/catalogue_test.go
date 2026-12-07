@@ -3257,3 +3257,50 @@ func TestRecordWithAdmissionsAndHasSeriesConcurrentRace(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestFourSessionsReachGlobalSeriesBudgetMinusSpareFloor(t *testing.T) {
+	// Defaults: max_sessions=32, max_series_global=250,000, floor=3,906. Burst
+	// lending holds back open floors plus one spare floor for the next opener,
+	// so 4 sessions can reach 250,000 - 3,906 = 246,094 series, not the ~140k
+	// that reserving 32 floors up front allowed.
+	budget := catalogue.NewGlobalBudget(catalogue.DefaultBudgetConfig())
+	const floor, want = 3906, 250000 - 3906
+	cats := make([]*catalogue.Catalogue, 4)
+	for i := range cats {
+		cats[i] = catalogue.New(catalogue.Options{Budget: budget})
+		defer cats[i].Close()
+	}
+	// Round-robin so every session fills its own floor before the shared burst runs out.
+	const chunk = 500
+	for round := 0; round < 100000/chunk; round++ {
+		for i, c := range cats {
+			recs := make([]pipeline.SeriesRecord, chunk)
+			for j := range recs {
+				recs[j] = makeSeries(fmt.Sprintf("m%d", i), 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%d", round*chunk+j)})
+			}
+			if _, err := c.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := budget.Stats().SeriesUsed; got != want {
+		t.Fatalf("4 sessions SeriesUsed=%d, want %d", got, want)
+	}
+
+	// A 5th session still receives its full floor immediately, by the spare headroom.
+	fifth := catalogue.New(catalogue.Options{Budget: budget})
+	defer fifth.Close()
+	recs := make([]pipeline.SeriesRecord, floor+10)
+	for j := range recs {
+		recs[j] = makeSeries("m5", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%d", j)})
+	}
+	if _, err := fifth.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fifth.Summary(baseTime).CapturedSeries; got != floor {
+		t.Fatalf("5th session captured=%d, want its floor %d", got, floor)
+	}
+	if got := budget.Stats().SeriesUsed; got != 250000 {
+		t.Fatalf("SeriesUsed=%d, want 250000", got)
+	}
+}
