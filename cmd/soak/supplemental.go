@@ -49,7 +49,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
 		return err
 	}
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		CPUs:       "2",
 		Env: []string{
 			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
+			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Volumes: []string{dataDir + ":/var/lib/cardiscope"},
 		Args: []string{
@@ -71,10 +71,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			"-data-dir", "/var/lib/cardiscope",
 			"-history-retention", "24h",
 			"-history-max-disk-bytes", fmt.Sprintf("%d", cfg.DiskCapBytes),
-			"-max-sessions", "1",
-			"-max-series-per-session", fmt.Sprintf("%d", max(100_000, cfg.Series)),
-			"-max-series-global", fmt.Sprintf("%d", max(250_000, cfg.Series)),
-			"-default-session-ttl", "24h",
+			"-max-series", fmt.Sprintf("%d", max(250_000, cfg.Series)),
 		},
 	})
 	if err != nil {
@@ -82,15 +79,10 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, readyCancel := context.WithTimeout(ctx, 30*time.Second)
 	err = client.waitReady(readyCtx)
 	readyCancel()
-	if err != nil {
-		return err
-	}
-
-	created, err := client.createSession(ctx, "fanin", 86400)
 	if err != nil {
 		return err
 	}
@@ -120,13 +112,13 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		if tsMs > lastTS {
 			lastTS = tsMs
 		}
-		pushFaninScrape(ctx, client, "fanin", created.IngestToken, seriesTemplates, block, tsMs, &write5xx)
+		pushFaninScrape(ctx, client, seriesTemplates, block, tsMs, &write5xx)
 
 		// Wait briefly for the newly rotated spool to seal without stalling long if
 		// multiple scrapes are needed to cross the 64 MiB uncompressed rotation threshold.
 		waitDeadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(waitDeadline) {
-			sum, _, serr := client.getSummary(ctx, "fanin")
+			sum, _, serr := client.getSummary(ctx)
 			if serr == nil && sum.History.SegmentCount >= cfg.TargetBlocks {
 				break
 			}
@@ -136,7 +128,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			time.Sleep(150 * time.Millisecond)
 		}
 
-		sum, _, serr := client.getSummary(ctx, "fanin")
+		sum, _, serr := client.getSummary(ctx)
 		if serr == nil {
 			if block%10 == 0 || sum.History.SegmentCount >= cfg.TargetBlocks {
 				fmt.Printf("  pre-populate scrape=%d segments=%d captured=%d disk=%.1f MiB\n",
@@ -148,7 +140,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		}
 	}
 
-	preSum, _, err := client.getSummary(ctx, "fanin")
+	preSum, _, err := client.getSummary(ctx)
 	if err != nil {
 		return err
 	}
@@ -194,7 +186,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 				qIdx := idx % len(faninQueries)
 				q := faninQueries[qIdx]
 				idx++
-				res, qerr := client.queryRange(qCtx, "fanin", q, queryStartTS, queryEndTS, "30s", "before", "15s")
+				res, qerr := client.queryRange(qCtx, q, queryStartTS, queryEndTS, "30s", "before", "15s")
 				mu.Lock()
 				if qerr != nil {
 					if qCtx.Err() == nil {
@@ -326,7 +318,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 
 func buildFaninSeriesTemplates(count int) []prw2Series {
 	// Size the shared descriptor label so 1 scrape writes ~70 MiB uncompressed
-	// (> 64 MiB rotation threshold for 1 session), staying <= 3 KiB per label value.
+	// (> 64 MiB rotation threshold for one workspace), staying <= 3 KiB per label value.
 	// At the full 100k series target, padLen is 512 B (realistic ~700 B/series total).
 	padLen := 512
 	if count > 0 && count < 100_000 {
@@ -352,7 +344,7 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 
 		// Scope soak_fanin_group="g0" to 40 series across the 2 m000 metrics so
 		// non-__name__ label queries exercise Tier-1 postings pruning across all
-		// 96 blocks while staying well within QueryMemPoolSessionBytes.
+		// 96 blocks while staying well within the query memory pool.
 		groupVal := "g" + strconv.Itoa(metricPair)
 		if metricPair == 0 && seriesInMetric >= 20 {
 			groupVal = "g0-rest"
@@ -380,7 +372,6 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 func pushFaninScrape(
 	ctx context.Context,
 	client *apiClient,
-	sessionID, ingestToken string,
 	templates []prw2Series,
 	block int,
 	tsMs int64,
@@ -394,7 +385,7 @@ func pushFaninScrape(
 		}
 		body := encodePRW2Snappy(batch)
 		for attempt := range 3 {
-			status, err := client.writePRW2(ctx, sessionID, ingestToken, body)
+			status, err := client.writePRW2(ctx, body)
 			if err == nil && status == 429 && attempt < 2 {
 				time.Sleep(500 * time.Millisecond)
 				continue
@@ -405,7 +396,7 @@ func pushFaninScrape(
 			break
 		}
 		batch = batch[:0]
-		// Pace strictly below cardiscope's 100 req/s per-session ingest rate limit.
+		// Pace the writes so the 2000-series batches do not queue up.
 		time.Sleep(15 * time.Millisecond)
 	}
 	for i := range templates {
@@ -421,249 +412,4 @@ func pushFaninScrape(
 		}
 	}
 	flush()
-}
-
-type sessionsSoakConfig struct {
-	Image            string
-	Duration         time.Duration
-	SessionCount     int
-	SeriesPerSession int
-	DiskCapBytes     int64
-}
-
-// runSupplementalSessions executes Supplemental Check #2 from Testing Strategy #7:
-// 32-session overhead run (32 active sessions with ActiveSpool + sealed segments)
-// verifying HeapInuse stays bounded in the same 512m / 2-CPU container.
-func runSupplementalSessions(ctx context.Context, cfg sessionsSoakConfig) error {
-	if err := ensureDockerImage(ctx, cfg.Image); err != nil {
-		return err
-	}
-	scratchDir, err := os.MkdirTemp("", "cardiscope-soak-sessions-*")
-	if err != nil {
-		return err
-	}
-	defer removeScratch(scratchDir)
-
-	dataDir := filepath.Join(scratchDir, "data")
-	if err := prepareNonRootDir(ctx, dataDir); err != nil {
-		return err
-	}
-	adminToken, err := randomHexToken(24)
-	if err != nil {
-		return err
-	}
-
-	cname := fmt.Sprintf("cardiscope-soak-sessions-%d", time.Now().Unix())
-	rc, err := startContainer(ctx, containerOpts{
-		Image:      cfg.Image,
-		Name:       cname,
-		Memory:     "512m",
-		MemorySwap: "512m",
-		CPUs:       "2",
-		Env: []string{
-			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
-		},
-		Volumes: []string{dataDir + ":/var/lib/cardiscope"},
-		Args: []string{
-			"-listen", "0.0.0.0:8080",
-			"-data-dir", "/var/lib/cardiscope",
-			"-history-retention", "24h",
-			"-history-max-disk-bytes", fmt.Sprintf("%d", cfg.DiskCapBytes),
-			"-max-sessions", fmt.Sprintf("%d", max(32, cfg.SessionCount)),
-			"-default-session-ttl", "24h",
-		},
-	})
-	if err != nil {
-		return err
-	}
-	defer rc.remove()
-
-	client := newAPIClient(rc.baseURL, adminToken)
-	readyCtx, readyCancel := context.WithTimeout(ctx, 30*time.Second)
-	err = client.waitReady(readyCtx)
-	readyCancel()
-	if err != nil {
-		return err
-	}
-
-	type sessInfo struct {
-		id    string
-		token string
-	}
-	sessions := make([]sessInfo, 0, cfg.SessionCount)
-	for i := range cfg.SessionCount {
-		id := fmt.Sprintf("s%02d", i+1)
-		created, cerr := client.createSession(ctx, id, 86400)
-		if cerr != nil {
-			return cerr
-		}
-		sessions = append(sessions, sessInfo{id: id, token: created.IngestToken})
-	}
-	fmt.Printf("Created %d active sessions in %s; driving ActiveSpool + sealed segments for %s...\n",
-		len(sessions), cname, cfg.Duration)
-
-	runCtx, cancel := context.WithTimeout(ctx, cfg.Duration)
-	defer cancel()
-
-	var (
-		wg               sync.WaitGroup
-		mu               sync.Mutex
-		write5xx         atomic.Uint64
-		memTrack         memTracker
-		maxHeapBytes     int64
-		maxFDs           int
-		fdSource         string
-		oomKilled        bool
-		containerCrashed bool
-	)
-
-	// Drive all 32 sessions concurrently so every session maintains an ActiveSpool
-	// and rotates sealed .csg segments (via 2m age rotation or spool_size).
-	for sIdx, s := range sessions {
-		wg.Add(1)
-		go func(idx int, info sessInfo) {
-			defer wg.Done()
-			templates := make([]prw2Series, cfg.SeriesPerSession)
-			for i := range cfg.SeriesPerSession {
-				templates[i] = prw2Series{
-					Type: metricTypeCounter,
-					Labels: []labelPair{
-						{Name: "__name__", Value: "soak_multisess_requests_total"},
-						{Name: "job", Value: "soak-32sess"},
-						{Name: "env", Value: "staging"},
-						{Name: "service", Value: "svc-" + strconv.Itoa(i%10)},
-						{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:8080", (i%200)+1)},
-						{Name: "cluster", Value: fmt.Sprintf("cluster-%02d", idx)},
-						{Name: "region", Value: "eu-west-1"},
-						{Name: "pod", Value: fmt.Sprintf("s%02d-pod-%05d", idx, i)},
-					},
-				}
-			}
-			tick := 0
-			ticker := time.NewTicker(10 * time.Second)
-			defer ticker.Stop()
-			for {
-				tsMs := time.Now().UnixMilli()
-				for start := 0; start < len(templates); start += 1000 {
-					end := min(len(templates), start+1000)
-					batch := make([]prw2Series, end-start)
-					for j := start; j < end; j++ {
-						item := templates[j]
-						item.Samples = []floatSample{{Value: float64(tick+1) * 3.0, TimestampMs: tsMs}}
-						batch[j-start] = item
-					}
-					body := encodePRW2Snappy(batch)
-					status, werr := client.writePRW2(runCtx, info.id, info.token, body)
-					if werr == nil && status >= 500 {
-						write5xx.Add(1)
-					}
-				}
-				tick++
-				select {
-				case <-runCtx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}(sIdx, s)
-	}
-
-	poll := time.NewTicker(5 * time.Second)
-	defer poll.Stop()
-	for runCtx.Err() == nil {
-		st, ierr := rc.inspect(ctx)
-		if ierr != nil || !st.Running || st.OOMKilled {
-			mu.Lock()
-			oomKilled = ierr == nil && st.OOMKilled
-			containerCrashed = ierr != nil || !st.Running
-			mu.Unlock()
-			cancel()
-			break
-		}
-		if ms, merr := rc.sampleMemory(ctx, st.PID); merr == nil {
-			mu.Lock()
-			memTrack.observe(ms)
-			mu.Unlock()
-		}
-		if fds, src, ferr := sampleOpenFDs(ctx, st.PID); ferr == nil {
-			mu.Lock()
-			if fds > maxFDs {
-				maxFDs = fds
-				fdSource = src
-			}
-			mu.Unlock()
-		}
-		if snap, merr := client.scrapeMetrics(ctx); merr == nil {
-			mu.Lock()
-			if snap.HeapInuseBytes > maxHeapBytes {
-				maxHeapBytes = snap.HeapInuseBytes
-			}
-			mu.Unlock()
-		}
-		select {
-		case <-runCtx.Done():
-		case <-poll.C:
-		}
-	}
-	wg.Wait()
-
-	// Verify all 32 sessions sealed at least one segment (when run >= 2m30s).
-	sessionsWithSealed := 0
-	for _, s := range sessions {
-		if sum, _, serr := client.getSummary(context.Background(), s.id); serr == nil && sum.History.SegmentCount > 0 {
-			sessionsWithSealed++
-		}
-	}
-	finalSnap, err := client.scrapeMetrics(context.Background())
-	if err != nil {
-		return err
-	}
-
-	requireSealedAll := cfg.Duration >= 3*time.Minute
-	sealedOK := sessionsWithSealed == cfg.SessionCount
-	if !requireSealedAll {
-		sealedOK = finalSnap.ActiveSessions == int64(cfg.SessionCount)
-	}
-
-	checks := []criterionResult{
-		{
-			Name:   fmt.Sprintf("All %d sessions active with sealed segments", cfg.SessionCount),
-			Passed: finalSnap.ActiveSessions == int64(cfg.SessionCount) && sealedOK,
-			Detail: fmt.Sprintf("active_sessions=%d sessions_with_sealed=%d/%d (require_all=%v)",
-				finalSnap.ActiveSessions, sessionsWithSealed, cfg.SessionCount, requireSealedAll),
-		},
-		{
-			Name:   "Zero OOMKills",
-			Passed: !oomKilled && !containerCrashed,
-			Detail: fmt.Sprintf("oom=%v crashed=%v", oomKilled, containerCrashed),
-		},
-		memTrack.criterion(),
-		{
-			Name:   "go_memstats_heap_inuse_bytes < 320 MiB",
-			Passed: maxHeapBytes > 0 && maxHeapBytes < maxHeapInuseBytes,
-			Detail: fmt.Sprintf("max=%.2f MiB", float64(maxHeapBytes)/mib),
-		},
-		{
-			Name:   "Zero 5xx ingest responses",
-			Passed: finalSnap.Ingest5xxTotal == 0 && write5xx.Load() == 0,
-			Detail: fmt.Sprintf("server_5xx=%d client_5xx=%d", finalSnap.Ingest5xxTotal, write5xx.Load()),
-		},
-		{
-			Name:   "Open FDs <= 256",
-			Passed: maxFDs > 0 && maxFDs <= maxOpenFDs,
-			Detail: fmt.Sprintf("max=%d (%s)", maxFDs, fdSource),
-		},
-	}
-	ok := true
-	for _, c := range checks {
-		if !c.Passed {
-			ok = false
-		}
-	}
-	printReport("Supplemental #2: 32-Session Overhead Soak", checks, ok)
-	if !ok {
-		return errors.New("supplemental 32-session soak failed")
-	}
-	return nil
 }

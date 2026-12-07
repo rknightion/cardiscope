@@ -24,10 +24,13 @@ prometheus.remote_write "cardiscope_v1" {
 		url              = "http://127.0.0.1:8080/api/v1/write"
 		protobuf_message = "prometheus.WriteRequest"
 
-		// Uncomment when multi-session auth is enabled on cardiscope:
+		// Uncomment when authentication is enabled on cardiscope (one shared token):
+		// bearer_token = sys.env("CARDISCOPE_AUTH_TOKEN")
+		//
+		// Or use basic_auth with any username and the token as the password:
 		// basic_auth {
-		// 	username = sys.env("CARDISCOPE_SESSION_ID")
-		// 	password = sys.env("CARDISCOPE_INGEST_TOKEN")
+		// 	username = "alloy"
+		// 	password = sys.env("CARDISCOPE_AUTH_TOKEN")
 		// }
 	}
 }

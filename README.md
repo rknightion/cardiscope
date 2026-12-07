@@ -46,7 +46,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
 ```
 
 `-allow-unauthenticated` is only for trusted local or private-network testing. See
-[Multi-team staging mode](#multi-team-staging-mode) before exposing `cardiscope` to a shared
+[Shared staging mode](#shared-staging-mode) before exposing `cardiscope` to a shared
 network.
 
 Rolling scratch-disk sample history is enabled by default (`-history-retention=1h`, up to `24h`).
@@ -61,7 +61,8 @@ startup `80%` free-space clamp inspects the node filesystem rather than the pod 
 ### From Grafana Alloy
 
 `cardiscope` accepts Prometheus Remote-Write 2.0 (`io.prometheus.write.v2.Request`) and 1.0
-(`prometheus.WriteRequest`) at `POST /api/v1/write`. Add a `prometheus.remote_write` block pointing
+(`prometheus.WriteRequest`) at `POST /api/v1/write`. When authentication is enabled, send the shared
+token as `bearer_token`, or as the `basic_auth` password with any username. Add a `prometheus.remote_write` block pointing
 at your running instance:
 
 ```alloy
@@ -91,7 +92,7 @@ Prometheus text (`0.0.4`) or OpenMetrics (`1.0`) exposition output from any `/me
 You can also push an exposition snapshot directly over HTTP:
 
 ```bash
-curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/ingest/exposition \
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/ingest/exposition \
   -H 'Content-Type: text/plain' \
   -H 'X-Cardiscope-CSRF: 1' \
   --data-binary @metrics.txt
@@ -103,7 +104,7 @@ Use `Content-Type: application/openmetrics-text` for OpenMetrics payloads.
 
 Active scraping is disabled by default (`-scrape-enabled=false`). Enable it with an explicit
 allowlist (`-scrape-allow-hosts`) when you want to preview a `/metrics` exporter directly through
-the **Scrape URL** modal or `/api/v1/sessions/{id}/scrape` endpoints without standing up Grafana
+the **Scrape URL** modal or `/api/v1/scrape` endpoints without standing up Grafana
 Alloy.
 
 - **Local workstation (loopback exporter on port 9100):** pin the exact loopback address and port so
@@ -113,80 +114,84 @@ Alloy.
   ./bin/cardiscope -scrape-enabled -scrape-allow-private -scrape-allow-hosts 127.0.0.1:9100
   ```
 
-- **Shared staging host (Admin auth required on non-loopback listeners):**
+- **Shared staging host (token auth required on non-loopback listeners):**
 
   ```bash
   ./bin/cardiscope \
     -listen 0.0.0.0:8080 \
-    -admin-token-file /run/secrets/cardiscope-admin-token \
+    -auth-token-file /run/secrets/cardiscope-auth-token \
     -cookie-secure \
     -scrape-enabled \
     -scrape-allow-private \
     -scrape-allow-hosts '*.staging.example.com:9100,198.51.100.0/24'
   ```
 
-Active scraping is restricted to Admin (or loopback) scope, never follows HTTP redirects, ignores
+Active scraping is restricted to authenticated callers (or loopback), never follows HTTP redirects, ignores
 `HTTP_PROXY`/`HTTPS_PROXY`, validates every resolved IP once at dial time (closing DNS rebinding),
 and unconditionally blocks cloud metadata, link-local, multicast, NAT64, Teredo, and 6to4 ranges.
-Interval targets (`5s` to `3600s`, up to `8` per session / `64` globally) live only in memory and
+Interval targets (`5s` to `3600s`, up to `64`) live only in memory and
 use a disjoint `8 MiB` read pool (`ScrapePoolA`) so slow scrapes never starve `POST /api/v1/write`.
 
 ## Exporting rules
 
-From the **Output** view or the `/api/v1/sessions/{id}/emit/*` endpoints (add `?download=true` for
-file downloads), `cardiscope` emits five formats from the same session ruleset:
+From the **Output** view or the `/api/v1/emit/*` endpoints (add `?download=true` for
+file downloads), `cardiscope` emits five formats from the same workspace ruleset:
 
-- **Alloy `prometheus.relabel`** (`GET /api/v1/sessions/{id}/emit/alloy`): copy-ready River blocks
+- **Alloy `prometheus.relabel`** (`GET /api/v1/emit/alloy`): copy-ready River blocks
   validated against `alloy fmt` and `alloy validate`, with optional Fleet Management pipeline
   headers.
-- **OpenTelemetry Collector** (`GET /api/v1/sessions/{id}/emit/otel`): `filter` and `transform`
+- **OpenTelemetry Collector** (`GET /api/v1/emit/otel`): `filter` and `transform`
   processor YAML (`error_mode: ignore`) using modern OTTL `metric_conditions` and
   `metric_statements`, with per-rule expressibility diagnostics and optional `processor_name`.
-- **Adaptive Metrics JSON** (`GET /api/v1/sessions/{id}/emit/adaptive-metrics`): Grafana Cloud
+- **Adaptive Metrics JSON** (`GET /api/v1/emit/adaptive-metrics`): Grafana Cloud
   Adaptive Metrics JSON rules with per-rule expressibility and aggregation selection.
-- **Terraform HCL** (`GET /api/v1/sessions/{id}/emit/terraform`): `terraform fmt`-canonical
+- **Terraform HCL** (`GET /api/v1/emit/terraform`): `terraform fmt`-canonical
   `grafana-adaptive-metrics_rule` resources for the `grafana/grafana-adaptive-metrics` provider,
   with optional `segment` and `include_provider=true`.
-- **Markdown summary** (`GET /api/v1/sessions/{id}/emit/summary`): change summary report combining
+- **Markdown summary** (`GET /api/v1/emit/summary`): change summary report combining
   projections, top metrics, active rules, Alloy config, and Adaptive Metrics JSON.
 
 ## Querying rolling history
 
 When `-history-retention` is non-zero (default `1h`, up to `24h`), `cardiscope` exposes a
-read-only Prometheus HTTP API v1 subset per session alongside paginated series inspection:
+read-only Prometheus HTTP API v1 subset alongside paginated series inspection:
 
-- **Prometheus HTTP API v1** (`/api/v1/sessions/{id}/prom/api/v1/*`): `query`, `query_range`,
+- **Prometheus HTTP API v1** (`/api/v1/prom/api/v1/*`): `query`, `query_range`,
   `series`, `labels`, `label/{name}/values`, `query_exemplars`, and `metadata`. Pass
-  `rule_mode=after` (default `before`) to evaluate queries through the session's current relabel
+  `rule_mode=after` (default `before`) to evaluate queries through the workspace's current relabel
   rules (`metadata` always serves live catalogue metadata).
 - **Grafana Prometheus data source:** set the data source URL to
-  `http://127.0.0.1:8080/api/v1/sessions/default/prom` locally, or
-  `https://cardiscope.example.com/api/v1/sessions/<id>/prom` with a custom HTTP header
-  `Authorization: Bearer <admin-or-session-token>` when authentication is enabled.
-- **Paginated series inspection** (`POST /api/v1/sessions/{id}/history/series`): returns
+  `http://127.0.0.1:8080/api/v1/prom` locally, or
+  `https://cardiscope.example.com/api/v1/prom` with a custom HTTP header
+  `Authorization: Bearer <token>` when authentication is enabled.
+- **Paginated series inspection** (`POST /api/v1/history/series`): returns
   canonically sorted series with latest float, native histogram, and exemplar payloads plus
   per-series rule outcomes (`X-Cardiscope-CSRF: 1` or `Authorization: Bearer` required).
 
 ```bash
-curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/prom/api/v1/query \
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/prom/api/v1/query \
   --data-urlencode 'query=up'
 
-curl -fsS -X POST http://127.0.0.1:8080/api/v1/sessions/default/history/series \
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/history/series \
   -H 'Content-Type: application/json' \
   -H 'X-Cardiscope-CSRF: 1' \
   -d '{"rule_mode":"before","limit":20}'
 ```
 
-## Multi-team staging mode
+## Shared staging mode
 
-By default `cardiscope` binds to `127.0.0.1:8080` in single-session loopback mode. Non-loopback
-listeners fail closed at startup until you configure an admin token via `-admin-token-file` or
-`CARDISCOPE_ADMIN_TOKEN` (minimum 32 bytes):
+By default `cardiscope` binds to `127.0.0.1:8080` in loopback mode with no authentication.
+Each `cardiscope` process holds one workspace that shows whatever data is sent to it; run a second
+instance when two groups must not see each other's data. Non-loopback listeners fail closed at
+startup until you configure one shared token through exactly one of `-auth-token-file`,
+`CARDISCOPE_AUTH_TOKEN_FILE`, `CARDISCOPE_AUTH_TOKEN`, or `-auth-token` (minimum 32 bytes; the
+`-auth-token` value is visible to other local users through `ps`, so prefer the file or
+environment forms):
 
 ```bash
 cardiscope \
   -listen 0.0.0.0:8443 \
-  -admin-token-file /run/secrets/cardiscope-admin-token \
+  -auth-token-file /run/secrets/cardiscope-auth-token \
   -tls-cert /etc/cardiscope/tls/tls.crt \
   -tls-key /etc/cardiscope/tls/tls.key
 ```
@@ -195,7 +200,7 @@ Native TLS enforces TLS 1.2 minimum with ECDHE AEAD cipher suites (plus TLS 1.3)
 HTTP/2 via ALPN, and sets the `Secure` attribute on `cardiscope_sid` login cookies automatically
 without needing `-cookie-secure`. Rotated certificate and private-key PEM files are polled every
 `60s` and swapped in place for new handshakes without restarting `cardiscope` (preserving
-ephemeral in-memory sessions and scratch history; if a reload fails or presents an expired leaf
+the ephemeral in-memory workspace and scratch history; if a reload fails or presents an expired leaf
 certificate, the active certificate remains served). Point Grafana Alloy at the HTTPS endpoint
 (for example `url = "https://cardiscope.example.com:8443/api/v1/write"`).
 
@@ -203,18 +208,20 @@ If you prefer to terminate TLS at an external reverse proxy (for example
 `https://cardiscope.example.com`), omit `-tls-cert` and `-tls-key` and pass `-cookie-secure` so the
 `cardiscope_sid` login cookie still carries the `Secure` attribute.
 
-When authentication is enabled, `cardiscope` enforces three capability scopes:
+When authentication is enabled, the one shared token carries every power, including reset, rule
+edits, `enforce_forwarding`, and scrape targets:
 
-- **Admin token** (`-admin-token-file` or `CARDISCOPE_ADMIN_TOKEN`): manages sessions (create,
-  list, delete), logs in to the full web workbench, and scrapes `GET /metrics` using
-  `Authorization: Bearer <token>` only (cookies and Basic Auth are rejected on `/metrics`).
-- **Session Access token** (shown once when a session is created): logs in to the UI or calls
-  `/api/v1/` endpoints scoped strictly to that single session's catalogue, rules, and exports.
-- **Session Ingest token** (shown once when a session is created, write-only): authenticates
-  Remote-Write streams on `POST /api/v1/write` via HTTP Basic Auth (`username` = session ID,
-  `password` = ingest token) and exposition uploads on
-  `POST /api/v1/sessions/{id}/ingest/exposition` via `Authorization: Bearer <token>`. It cannot
-  read session data or edit rules.
+- **Bearer** (`Authorization: Bearer <token>`): accepted on every authenticated route, including
+  `POST /api/v1/write`, the `/api/v1/` workbench and `/prom/` routes, and `GET /metrics`.
+- **Basic** (any username, the token as the password): accepted on `POST /api/v1/write` only, for
+  senders such as Grafana Alloy `basic_auth`.
+- **Login cookie** (`cardiscope_sid`, issued by `POST /api/v1/auth/login` or the UI login page):
+  accepted for the UI and the `/api/v1/` workbench, never on `POST /api/v1/write` or `GET /metrics`.
+
+`POST /api/v1/workspace/reset` clears the captured data and scratch history and keeps the rules,
+settings, and interval scrape targets. It sets `enforce_forwarding` back to `false`.
+Rotating the token needs a restart, which also discards the captured data and the in-memory rules,
+so export your rules first.
 
 ### Self-observability
 
@@ -224,7 +231,7 @@ When authentication is enabled, `cardiscope` enforces three capability scopes:
 - `GET /metrics`: Prometheus `0.0.4` self-observability (`cardiscope_*` counters, histograms, and
   gauges plus Go runtime metrics, including `cardiscope_tls_cert_expiry_timestamp_seconds` when
   native TLS is active and `cardiscope_tls_cert_reloads_total`, with no incoming metric names,
-  label values, or certificate SANs). Requires an Admin Bearer token when authentication is
+  label values, or certificate SANs). Requires the Bearer token when authentication is
   enabled.
 
 ## Configuration
@@ -236,18 +243,15 @@ for the full parser and validation rules.
 | CLI flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `-listen` | `CARDISCOPE_LISTEN` | `127.0.0.1:8080` | HTTP listen address (`host:port`) |
-| `-admin-token-file` | `CARDISCOPE_ADMIN_TOKEN_FILE` | empty | Path to admin token file (`>= 32` bytes; conflicts with `CARDISCOPE_ADMIN_TOKEN`) |
-| none | `CARDISCOPE_ADMIN_TOKEN` | empty | Admin token string (`>= 32` bytes; conflicts with `-admin-token-file`) |
+| `-auth-token-file` | `CARDISCOPE_AUTH_TOKEN_FILE` | empty | Path to the shared token file (`>= 32` bytes; set at most one of the four token sources) |
+| `-auth-token` | `CARDISCOPE_AUTH_TOKEN` | empty | Shared token string (`>= 32` bytes; the flag is visible in `ps`, prefer the file or environment form) |
 | `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set `Secure` attribute on login cookies (enabled automatically when `-tls-cert` and `-tls-key` are set) |
 | `-tls-cert` | `CARDISCOPE_TLS_CERT` | empty | Path to PEM-encoded TLS server certificate or leaf-first chain (must be paired with `-tls-key`; polled every `60s` for rotation) |
 | `-tls-key` | `CARDISCOPE_TLS_KEY` | empty | Path to unencrypted PEM-encoded TLS private key matching `-tls-cert` (must be paired with `-tls-cert`) |
-| `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with admin token) |
+| `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with every token source) |
 | `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when auth is disabled |
-| `-max-series-per-session` | `CARDISCOPE_MAX_SERIES_PER_SESSION` | `100000` | Maximum active series per session (`100` to `500000`) |
-| `-max-series-global` | `CARDISCOPE_MAX_SERIES_GLOBAL` | `250000` | Maximum active series across all sessions (`max-series-per-session` to `1000000`) |
+| `-max-series` | `CARDISCOPE_MAX_SERIES` | `250000` | Maximum active series in the workspace (`100` to `1000000`) |
 | `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `20m` | Rolling active series window (`1m` to `2h`) |
-| `-max-sessions` | `CARDISCOPE_MAX_SESSIONS` | `32` | Maximum concurrent sessions (`1` to `128`) |
-| `-default-session-ttl` | `CARDISCOPE_DEFAULT_SESSION_TTL` | `4h` | Default TTL for created sessions (`15m` to `24h`) |
 | `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Ephemeral scratch directory for rolling sample history (empty uses a per-run directory under the OS temp dir) |
 | `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history retention: `0s` (disabled, zero disk I/O) or `5m` to `24h` |
 | `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (`10 GiB`) | Global scratch disk budget in bytes (`64 MiB` to `100 GiB`), auto-clamped to `80%` free space (and `min(64 MiB, 50% free)` on Linux `tmpfs` when unset) |
@@ -269,20 +273,21 @@ for the full parser and validation rules.
 
 ### In-flight rule enforcement and forwarding
 
-When `-forward-url` is configured at startup, every session still defaults to preview-only mode
-(`enforce_forwarding: false`) so exploratory sessions never leak unfiltered metrics downstream. An
-admin (or local loopback user) can opt an individual session into live inline rule enforcement via
-`PATCH /api/v1/sessions/{id}` (`{"enforce_forwarding": true}`) or the sidebar toggle. Surviving
+When `-forward-url` is configured at startup, the workspace starts in preview-only mode
+(`enforce_forwarding: false`) so exploratory traffic never leaks unfiltered metrics downstream. Any
+authenticated caller (or local loopback user) can opt in to live inline rule enforcement via
+`PATCH /api/v1/workspace` (`{"enforce_forwarding": true}`) or the sidebar toggle; a workspace reset
+turns it off again. Surviving
 series are forwarded synchronously to the downstream target before acknowledging the upstream write,
 while `cardiscope` continues displaying pre-rule metrics in the workbench. Pasted and actively
 scraped exposition snapshots remain preview-only and are never forwarded.
 
 ## Security, data handling, and limits
 
-- **Ephemeral scratch-only storage:** active cardinality state lives only in memory and expires
-  with its session. Rolling sample history (`-history-retention`, default `1h`, up to `24h`, or
+- **Ephemeral scratch-only storage:** active cardinality state lives only in memory and is
+  discarded by a workspace reset or a restart. Rolling sample history (`-history-retention`, default `1h`, up to `24h`, or
   `0s` to disable scratch disk) uses local scratch files only - wiped on startup, graceful
-  shutdown, session purge, and session delete so history never survives a restart. Nothing is
+  shutdown, workspace reset so history never survives a restart. Nothing is
   persisted across restarts unless you explicitly export rules or summaries.
 - **Raw visibility vs content-free telemetry:** `cardiscope` displays incoming metric names,
   labels, and values as-is in the workbench and exports so you can author exact rules. Its own
