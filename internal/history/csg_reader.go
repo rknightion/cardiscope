@@ -1051,29 +1051,9 @@ func readChunkBytesWithReader(
 	mem *limit.BytePool,
 	sessionID string,
 ) ([]byte, func(), error) {
-	if !isSupportedCSGEncoding(desc.enc) {
-		return nil, nil, fmt.Errorf("%w: unsupported chunk encoding %d", errCorruptSegment, desc.enc)
-	}
-	if uint64(desc.len) < uint64(minChunkHeaderBytes(desc.enc)) { //nolint:gosec // minChunkHeaderBytes is a small positive constant
-		return nil, nil, fmt.Errorf("%w: chunk length %d below minimum header size", errCorruptSegment, desc.len)
-	}
-	if ref.chunksOff < csgHeaderSize || ref.chunksOff > env.postOff || ref.chunksLen > env.postOff-ref.chunksOff {
-		return nil, nil, fmt.Errorf("%w: sub-block chunks range out of bounds", errCorruptSegment)
-	}
-	if uint64(desc.off) > ref.chunksLen || uint64(desc.len) > ref.chunksLen-uint64(desc.off) {
-		return nil, nil, fmt.Errorf("%w: chunk range exceeds sub-block", errCorruptSegment)
-	}
-	absOff := ref.chunksOff + uint64(desc.off)
-	if env.fileSize < csgHeaderSize+csgFooterSize {
-		return nil, nil, fmt.Errorf("%w: invalid file size %d", errCorruptSegment, env.fileSize)
-	}
-	dataEnd := uint64(env.fileSize - csgFooterSize) //nolint:gosec // checked above
-	if absOff > dataEnd || uint64(desc.len) > dataEnd-absOff {
-		return nil, nil, fmt.Errorf("%w: chunk range exceeds file bounds", errCorruptSegment)
-	}
-	readOff, err := checkedInt64FromUint64(absOff)
+	readOff, _, err := validateChunkRange(env, ref, desc)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: chunk offset: %w", errCorruptSegment, err)
+		return nil, nil, err
 	}
 
 	nBytes := int64(desc.len)
@@ -1090,6 +1070,81 @@ func readChunkBytesWithReader(
 		return nil, nil, err
 	}
 	return buf, makeMemRelease(mem, sessionID, nBytes), nil
+}
+
+// validateChunkRange checks one chunk descriptor against its sub-block and the
+// file bounds, returning the chunk's absolute file offset and the absolute end
+// of the sub-block's chunk section (a safe read-ahead limit).
+func validateChunkRange(env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc) (readOff, chunksEnd int64, err error) {
+	if !isSupportedCSGEncoding(desc.enc) {
+		return 0, 0, fmt.Errorf("%w: unsupported chunk encoding %d", errCorruptSegment, desc.enc)
+	}
+	if uint64(desc.len) < uint64(minChunkHeaderBytes(desc.enc)) { //nolint:gosec // minChunkHeaderBytes is a small positive constant
+		return 0, 0, fmt.Errorf("%w: chunk length %d below minimum header size", errCorruptSegment, desc.len)
+	}
+	if ref.chunksOff < csgHeaderSize || ref.chunksOff > env.postOff || ref.chunksLen > env.postOff-ref.chunksOff {
+		return 0, 0, fmt.Errorf("%w: sub-block chunks range out of bounds", errCorruptSegment)
+	}
+	if uint64(desc.off) > ref.chunksLen || uint64(desc.len) > ref.chunksLen-uint64(desc.off) {
+		return 0, 0, fmt.Errorf("%w: chunk range exceeds sub-block", errCorruptSegment)
+	}
+	absOff := ref.chunksOff + uint64(desc.off)
+	if env.fileSize < csgHeaderSize+csgFooterSize {
+		return 0, 0, fmt.Errorf("%w: invalid file size %d", errCorruptSegment, env.fileSize)
+	}
+	dataEnd := uint64(env.fileSize - csgFooterSize) //nolint:gosec // checked above
+	if absOff > dataEnd || uint64(desc.len) > dataEnd-absOff {
+		return 0, 0, fmt.Errorf("%w: chunk range exceeds file bounds", errCorruptSegment)
+	}
+	readOff, err = checkedInt64FromUint64(absOff)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: chunk offset: %w", errCorruptSegment, err)
+	}
+	// chunksOff + chunksLen <= postOff < fileSize, so the end fits as well.
+	end := min(ref.chunksOff+ref.chunksLen, dataEnd)
+	chunksEnd, err = checkedInt64FromUint64(end)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: chunk section end: %w", errCorruptSegment, err)
+	}
+	return readOff, chunksEnd, nil
+}
+
+// Chunk read-ahead: series-major ReadChunks across many segments (one call per
+// series, each touching every segment) would otherwise cycle through more
+// segments than the 8-FD LRU holds, reopening a file and issuing one pread per
+// chunk for every series. Each segment instead keeps one accounted read-ahead
+// window over its current sub-block's chunk section; series are stored in the
+// same canonical order queries read them, so consecutive series hit the window.
+const (
+	// chunkReadaheadBudgetBytes caps all read-ahead windows of one snapshot.
+	chunkReadaheadBudgetBytes = 2 << 20
+	// chunkWindowMaxBytes caps one segment's window when few segments are pinned.
+	chunkWindowMaxBytes = 64 << 10
+	// chunkWindowMinBytes disables read-ahead when the per-segment share is too
+	// small to batch more than a handful of chunks.
+	chunkWindowMinBytes = 4 << 10
+)
+
+// chunkWindowBytesFor returns the per-segment read-ahead window size for a
+// snapshot pinning segments sealed segments, keeping segments x window within
+// chunkReadaheadBudgetBytes, or 0 to disable read-ahead.
+func chunkWindowBytesFor(segments int) int {
+	if segments <= 0 {
+		return 0
+	}
+	w := min(chunkReadaheadBudgetBytes/segments, chunkWindowMaxBytes)
+	if w < chunkWindowMinBytes {
+		return 0
+	}
+	return w
+}
+
+// chunkWindow is one segment's read-ahead buffer, charged to the query pool
+// that filled it until it is replaced, dropped, or the reader closes.
+type chunkWindow struct {
+	off     int64
+	buf     []byte
+	release func()
 }
 
 // csgSegmentSource locates an immutable .csg file confined to a verified os.Root.
@@ -1119,7 +1174,12 @@ type segmentReader struct {
 	entries   []openCSGEntry // LRU at index 0, MRU at back; len <= maxOpenFDs
 	openCount int
 	peakOpen  int
+	opens     int // total file opens over the reader's lifetime (LRU misses)
+	decodes   int // total Zstd index section decodes (TOC, postings, sub-index)
 	closed    bool
+
+	chunkWindowBytes int                     // per-segment read-ahead size; 0 disables
+	windows          map[uint64]*chunkWindow // keyed by csgSegmentSource.id
 }
 
 func newSegmentReader(maxOpenFDs int, zstdPool *zstdCodecPool, mem *limit.BytePool, sessionID string) *segmentReader {
@@ -1172,6 +1232,7 @@ func (sr *segmentReader) openHandleLocked(src csgSegmentSource) (*os.File, error
 	}
 	sr.entries = append(sr.entries, openCSGEntry{id: src.id, file: f})
 	sr.openCount++
+	sr.opens++
 	if sr.openCount > sr.peakOpen {
 		sr.peakOpen = sr.openCount
 	}
@@ -1213,6 +1274,7 @@ func (sr *segmentReader) readTOC(src csgSegmentSource) (*csgTOC, func(), error) 
 }
 
 func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePool, sessionID string) (*csgTOC, func(), error) {
+	sr.countDecode()
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, sr.zstdPool, mem, sessionID)
@@ -1223,6 +1285,7 @@ func (sr *segmentReader) readPostings(src csgSegmentSource, metricCount int) (*c
 }
 
 func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool, sessionID string) (*csgPostings, func(), error) {
+	sr.countDecode()
 	return readPostingsWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, metricCount, sr.zstdPool, mem, sessionID)
@@ -1233,6 +1296,7 @@ func (sr *segmentReader) readSubIndex(src csgSegmentSource, ref csgSubBlockRef) 
 }
 
 func (sr *segmentReader) readSubIndexWithMem(src csgSegmentSource, ref csgSubBlockRef, mem *limit.BytePool, sessionID string) (*csgSubIndex, func(), error) {
+	sr.countDecode()
 	return readSubIndexWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, ref, sr.zstdPool, mem, sessionID)
@@ -1242,16 +1306,117 @@ func (sr *segmentReader) readChunkBytes(src csgSegmentSource, ref csgSubBlockRef
 	return sr.readChunkBytesWithMem(src, ref, desc, sr.mem, sr.sessionID)
 }
 
+// readChunkBytesWithMem reads one raw chunk payload into a freshly allocated
+// buffer charged to mem. With a non-nil mem and read-ahead enabled, the bytes
+// come from the segment's read-ahead window (refilled as needed) rather than a
+// dedicated pread; without mem no unaccounted window is ever held.
 func (sr *segmentReader) readChunkBytesWithMem(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
-	return readChunkBytesWithReader(func(dst []byte, off int64) error {
-		return sr.readAt(src, dst, off)
-	}, src.env, ref, desc, mem, sessionID)
+	if mem == nil {
+		return readChunkBytesWithReader(func(dst []byte, off int64) error {
+			return sr.readAt(src, dst, off)
+		}, src.env, ref, desc, mem, sessionID)
+	}
+	readOff, chunksEnd, err := validateChunkRange(src.env, ref, desc)
+	if err != nil {
+		return nil, nil, err
+	}
+	nBytes := int64(desc.len)
+	if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+		// Read-ahead is opportunistic: give its bytes back before failing
+		// a read that the pool could otherwise satisfy.
+		if !sr.dropChunkWindows() {
+			return nil, nil, err
+		}
+		if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+			return nil, nil, err
+		}
+	}
+	buf := make([]byte, desc.len)
+	if err := sr.readChunkInto(src, buf, readOff, chunksEnd, mem, sessionID); err != nil {
+		mem.Release(sessionID, nBytes)
+		return nil, nil, err
+	}
+	return buf, makeMemRelease(mem, sessionID, nBytes), nil
+}
+
+// readChunkInto fills dst from the absolute offset readOff, serving it from
+// the segment's read-ahead window when that window covers it, otherwise
+// refilling the window with up to chunkWindowBytes of the sub-block's chunk
+// section (never past chunksEnd). When the window cannot be charged to mem,
+// it falls back to a direct pread.
+func (sr *segmentReader) readChunkInto(src csgSegmentSource, dst []byte, readOff, chunksEnd int64, mem *limit.BytePool, sessionID string) error {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+
+	n := int64(len(dst))
+	if w := sr.windows[src.id]; w != nil && readOff >= w.off && readOff+n <= w.off+int64(len(w.buf)) {
+		copy(dst, w.buf[readOff-w.off:])
+		return nil
+	}
+
+	f, err := sr.openHandleLocked(src)
+	if err != nil {
+		return err
+	}
+
+	winLen := min(int64(sr.chunkWindowBytes), chunksEnd-readOff)
+	if winLen <= n {
+		return readFullAt(f, dst, readOff)
+	}
+	if old := sr.windows[src.id]; old != nil {
+		delete(sr.windows, src.id)
+		old.release()
+	}
+	if err := mem.TryAcquire(sessionID, winLen); err != nil {
+		return readFullAt(f, dst, readOff)
+	}
+	win := make([]byte, winLen)
+	if err := readFullAt(f, win, readOff); err != nil {
+		mem.Release(sessionID, winLen)
+		return err
+	}
+	if sr.windows == nil {
+		sr.windows = make(map[uint64]*chunkWindow)
+	}
+	sr.windows[src.id] = &chunkWindow{off: readOff, buf: win, release: makeMemRelease(mem, sessionID, winLen)}
+	copy(dst, win)
+	return nil
+}
+
+// dropChunkWindows releases every read-ahead window, reporting whether any
+// pool bytes were returned.
+func (sr *segmentReader) dropChunkWindows() bool {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.dropChunkWindowsLocked()
+}
+
+func (sr *segmentReader) dropChunkWindowsLocked() bool {
+	dropped := len(sr.windows) > 0
+	for id, w := range sr.windows {
+		delete(sr.windows, id)
+		w.release()
+	}
+	return dropped
 }
 
 func (sr *segmentReader) openFDCount() int {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	return sr.openCount
+}
+
+func (sr *segmentReader) countDecode() {
+	sr.mu.Lock()
+	sr.decodes++
+	sr.mu.Unlock()
+}
+
+// ioStats returns the total file opens and Zstd index section decodes so far.
+func (sr *segmentReader) ioStats() (opens, decodes int) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.opens, sr.decodes
 }
 
 func (sr *segmentReader) peakOpenFDs() int {
@@ -1270,6 +1435,7 @@ func (sr *segmentReader) Close() error {
 		return nil
 	}
 	sr.closed = true
+	sr.dropChunkWindowsLocked()
 	var firstErr error
 	for _, e := range sr.entries {
 		if err := e.file.Close(); err != nil && firstErr == nil {
