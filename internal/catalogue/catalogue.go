@@ -25,6 +25,61 @@ import (
 // ErrClosed is returned by Record when called on a closed Catalogue.
 var ErrClosed = errors.New("catalogue: closed")
 
+// ErrFrozen is returned by Record, RecordWithAdmissions, and LoadMetric on a
+// frozen Catalogue (#18).
+var ErrFrozen = errors.New("catalogue: frozen")
+
+// ErrInvalidMetricRecord is returned by LoadMetric for an empty metric name,
+// help over config.MaxHelpBytes, or a unit over config.MaxUnitBytes.
+var ErrInvalidMetricRecord = errors.New("catalogue: invalid metric record")
+
+// CapError reports the cap that refused a LoadMetric call. Reason is a
+// cap_reason ("metric_limit" or "string_memory").
+type CapError struct {
+	Reason string
+}
+
+func (e *CapError) Error() string {
+	return "catalogue: " + e.Reason + " reached"
+}
+
+// MetricRecord is one metric's metadata as LoadMetric applies it (#18).
+type MetricRecord struct {
+	Name string
+	Type pipeline.MetricType
+	Help string
+	Unit string
+}
+
+// FrozenMetric is one metric's state as its source captured it (#18).
+type FrozenMetric struct {
+	Name string
+	// EstimatedDPM is the metric's DPM at capture; ignored unless
+	// FrozenState.DPMKnown.
+	EstimatedDPM              float64
+	HasNativeHistogram        bool
+	OutOfOrderSamples         uint64
+	DuplicateTimestampSamples uint64
+	OverflowSamples           uint64
+}
+
+// FrozenState is the workspace-level and per-metric state Freeze installs
+// (#18).
+type FrozenState struct {
+	ActiveWindow time.Duration
+	// DPMKnown is false for a source fed by one exposition scrape: every DPM
+	// is then reported as nil.
+	DPMKnown                  bool
+	CapReached                bool
+	CapReason                 string
+	OverflowEstimatedSeries   int64
+	OutOfOrderSamples         uint64
+	DuplicateTimestampSamples uint64
+	// Metrics lists every metric in source order (ascending source metric
+	// ID).
+	Metrics []FrozenMetric
+}
+
 const (
 	// MaxLabelDetailMetrics is the maximum number of affected metric names
 	// returned by LabelDetail.
@@ -586,6 +641,10 @@ type Catalogue struct {
 	totalDupSamples           atomic.Uint64
 	downstreamRejectedBatches atomic.Uint64
 
+	// frozen is set by Freeze and cleared by Purge (#18). It is written under
+	// purgeMu.Lock() and read under purgeMu.RLock(); nil while live.
+	frozen *frozenView
+
 	labelListMu    sync.Mutex
 	labelListGen   uint64
 	labelListAt    time.Time
@@ -595,6 +654,52 @@ type Catalogue struct {
 	// testHookAfterPreCheck, when set by a test, runs after an unseen series
 	// passes the refusal pre-checks and before the locked admission check.
 	testHookAfterPreCheck func()
+}
+
+// frozenView is the state a frozen Catalogue reports (#18). It never changes
+// after Freeze builds it.
+type frozenView struct {
+	state FrozenState
+	// order lists every metric in source order: those named in
+	// state.Metrics, then any others by metric ID. No metric is created or
+	// deleted while frozen, so the entries stay current.
+	order []*metricEntry
+	// byID maps a metric ID to its FrozenMetric; absent for a metric that
+	// state.Metrics does not name.
+	byID map[uint32]*FrozenMetric
+	// totalDPM is the frozen per-metric DPM added in source order.
+	totalDPM float64
+}
+
+// dpm returns the frozen DPM of metric id, nil when the DPM is unknown.
+func (v *frozenView) dpm(id uint32) *float64 {
+	if !v.state.DPMKnown {
+		return nil
+	}
+	var d float64
+	if fm := v.byID[id]; fm != nil {
+		d = fm.EstimatedDPM
+	}
+	return &d
+}
+
+// dpmTerm is one metric's DPM, kept with its ID so totals add in ID order.
+type dpmTerm struct {
+	id  uint32
+	dpm float64
+}
+
+// sumDPMTerms adds terms in ascending metric ID order. Floating-point
+// addition is not associative, so a fixed order makes the total the same on
+// every call and lets a snapshot that keeps the source's metric order
+// reproduce it bit for bit (#18).
+func sumDPMTerms(terms []dpmTerm) float64 {
+	slices.SortFunc(terms, func(a, b dpmTerm) int { return cmp.Compare(a.id, b.id) })
+	var total float64
+	for _, t := range terms {
+		total += t.dpm
+	}
+	return total
 }
 
 // overflowReasons lists every overflow reason; metricEntry.lastOverflowReason
@@ -886,6 +991,9 @@ func (c *Catalogue) record(
 	defer c.purgeMu.RUnlock()
 	if c.closed {
 		return pipeline.RecordResult{}, nil, ErrClosed
+	}
+	if c.frozen != nil {
+		return pipeline.RecordResult{}, nil, ErrFrozen
 	}
 
 	batch := eval.Input
@@ -2057,8 +2165,10 @@ func (c *Catalogue) dpmWindow(now time.Time) (elapsedMinutes float64, available 
 }
 
 // IngestDPM returns the captured series count and total estimated DPM across
-// all live metrics. estimatedDPM is nil when no ingest has occurred or when
-// only a single exposition scrape has arrived (firstIngestAt == lastIngestAt).
+// all live metrics, added in metric ID order. estimatedDPM is nil when no
+// ingest has occurred or when only a single exposition scrape has arrived
+// (firstIngestAt == lastIngestAt). A frozen Catalogue returns its frozen total
+// whatever now is.
 func (c *Catalogue) IngestDPM(now time.Time) (int64, *float64) {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
@@ -2067,21 +2177,29 @@ func (c *Catalogue) IngestDPM(now time.Time) (int64, *float64) {
 	}
 
 	captured := c.capturedSeries.Load()
+	if v := c.frozen; v != nil {
+		if !v.state.DPMKnown {
+			return captured, nil
+		}
+		total := v.totalDPM
+		return captured, &total
+	}
 	elapsedMin, ok := c.dpmWindow(now)
 	if !ok {
 		return captured, nil
 	}
 
-	var total float64
 	c.metaMu.RLock()
+	terms := make([]dpmTerm, 0, len(c.metricsByID))
 	for _, m := range c.metricsByID {
 		m.mu.Lock()
 		ringSum := m.dpm.sum(now)
 		m.mu.Unlock()
-		total += float64(ringSum) / elapsedMin
+		terms = append(terms, dpmTerm{id: m.id, dpm: float64(ringSum) / elapsedMin})
 	}
 	c.metaMu.RUnlock()
 
+	total := sumDPMTerms(terms)
 	return captured, &total
 }
 
@@ -2360,7 +2478,8 @@ type metricVisitItem struct {
 
 // VisitMetrics iterates every live metric in deterministic metric-ID order,
 // releasing all locks (including purgeMu and metaMu) before invoking fn.
-// Iteration stops early if fn returns false.
+// Iteration stops early if fn returns false. A frozen Catalogue visits in the
+// source order Freeze recorded, with the frozen DPM.
 func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool) {
 	if fn == nil {
 		return
@@ -2369,6 +2488,28 @@ func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name st
 	c.purgeMu.RLock()
 	if c.closed {
 		c.purgeMu.RUnlock()
+		return
+	}
+	if v := c.frozen; v != nil {
+		items := make([]metricVisitItem, 0, len(v.order))
+		for _, m := range v.order {
+			m.mu.Lock()
+			mtype := m.mtype
+			m.mu.Unlock()
+			items = append(items, metricVisitItem{
+				id:           m.id,
+				name:         m.name,
+				mtype:        mtype,
+				activeSeries: m.activeSeriesCount.Load(),
+				estimatedDPM: v.dpm(m.id),
+			})
+		}
+		c.purgeMu.RUnlock()
+		for _, it := range items {
+			if !fn(it.id, it.name, it.mtype, it.activeSeries, it.estimatedDPM) {
+				return
+			}
+		}
 		return
 	}
 
@@ -2407,11 +2548,15 @@ func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name st
 }
 
 // Summary returns a point-in-time workspace ingest and cardinality summary.
+// EstimatedDPM is added in metric ID order, as IngestDPM adds it.
 func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
 		return SummarySnapshot{ActiveWindow: c.activeWindow}
+	}
+	if v := c.frozen; v != nil {
+		return c.frozenSummary(v)
 	}
 
 	c.stateMu.Lock()
@@ -2425,11 +2570,14 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 
 	var (
 		metricCount int
-		totalDPM    float64
+		dpmTerms    []dpmTerm
 		overflowing []overflowEntry
 	)
 	c.metaMu.RLock()
 	metricCount = len(c.metricsByID)
+	if dpmOK {
+		dpmTerms = make([]dpmTerm, 0, metricCount)
+	}
 	for _, m := range c.metricsByID {
 		m.mu.Lock()
 		var ringSum uint64
@@ -2440,7 +2588,7 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 		reason := m.lastOverflowReason
 		m.mu.Unlock()
 		if dpmOK {
-			totalDPM += float64(ringSum) / elapsedMin
+			dpmTerms = append(dpmTerms, dpmTerm{id: m.id, dpm: float64(ringSum) / elapsedMin})
 		}
 		if c.isOverflowing(lastOverflow, now) {
 			overflowing = append(overflowing, overflowEntry{m: m, reason: reason})
@@ -2456,18 +2604,15 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 
 	var dpmPtr *float64
 	if dpmOK {
+		totalDPM := sumDPMTerms(dpmTerms)
 		dpmPtr = &totalDPM
 	}
 
-	maxPerMetric := c.metricCap
-	if maxPerMetric == 0 {
-		maxPerMetric = c.budget.series.limit
-	}
 	ov := OverflowSnapshot{
 		MetricsOverflowing: len(overflowing),
 		CapOverflowing:     c.isOverflowing(lastCapOverflowAt, now),
 		CapOverflowReason:  lastCapOverflowReason,
-		MaxSeriesPerMetric: maxPerMetric,
+		MaxSeriesPerMetric: c.maxSeriesPerMetric(),
 	}
 	for _, e := range overflowing {
 		if e.tracked {
@@ -2517,6 +2662,51 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 	}
 }
 
+// maxSeriesPerMetric is the effective per-metric cap: the series cap when
+// the per-metric cap is off.
+func (c *Catalogue) maxSeriesPerMetric() int64 {
+	if c.metricCap == 0 {
+		return c.budget.series.limit
+	}
+	return c.metricCap
+}
+
+// frozenSummary is Summary on a frozen Catalogue: the frozen active window,
+// cap state, overflow estimate, anomaly totals, and DPM, with the live series
+// and metric counts. The #19 overflow flags and sketches are live,
+// time-windowed state that a frozen catalogue does not have, so Overflow
+// reports none. The caller holds purgeMu for reading.
+func (c *Catalogue) frozenSummary(v *frozenView) SummarySnapshot {
+	activeWindow := v.state.ActiveWindow
+	if activeWindow <= 0 {
+		activeWindow = c.activeWindow
+	}
+	var dpmPtr *float64
+	if v.state.DPMKnown {
+		total := v.totalDPM
+		dpmPtr = &total
+	}
+	c.metaMu.RLock()
+	metricCount := len(c.metricsByID)
+	c.metaMu.RUnlock()
+	return SummarySnapshot{
+		ActiveWindow:              activeWindow,
+		CapReached:                v.state.CapReached,
+		CapReason:                 v.state.CapReason,
+		CapturedSeries:            c.capturedSeries.Load(),
+		OverflowEstimatedSeries:   v.state.OverflowEstimatedSeries,
+		MetricCount:               metricCount,
+		EstimatedDPM:              dpmPtr,
+		OutOfOrderSamples:         v.state.OutOfOrderSamples,
+		DuplicateTimestampSamples: v.state.DuplicateTimestampSamples,
+		DownstreamRejectedBatches: c.downstreamRejectedBatches.Load(),
+		Overflow: OverflowSnapshot{
+			MaxSeriesPerMetric: c.maxSeriesPerMetric(),
+			Top:                []OverflowMetricSnapshot{},
+		},
+	}
+}
+
 // overflowEntry is one overflowing metric while Summary builds its overflow
 // list.
 type overflowEntry struct {
@@ -2529,8 +2719,14 @@ type overflowEntry struct {
 	captured int64
 }
 
-// snapshotMetricEntry snapshots m. The caller holds metaMu for reading.
+// snapshotMetricEntry snapshots m. The caller holds purgeMu and metaMu for
+// reading. On a frozen Catalogue the DPM, native histogram flag, and anomaly
+// counters are the frozen ones and no live overflow is reported, so Metrics
+// and MetricDetail agree.
 func (c *Catalogue) snapshotMetricEntry(m *metricEntry, now time.Time, elapsedMin float64, dpmOK bool) MetricSnapshot {
+	if v := c.frozen; v != nil {
+		return c.frozenMetricSnapshot(v, m)
+	}
 	m.mu.Lock()
 	mtype := m.mtype
 	help := m.help
@@ -2577,13 +2773,48 @@ func (c *Catalogue) snapshotMetricEntry(m *metricEntry, now time.Time, elapsedMi
 	}
 }
 
+// frozenMetricSnapshot snapshots m on a frozen Catalogue. Type, help, unit,
+// and active series are m's own; the rest come from its FrozenMetric (zero
+// when Freeze was not given one). The caller holds purgeMu and metaMu for
+// reading.
+func (c *Catalogue) frozenMetricSnapshot(v *frozenView, m *metricEntry) MetricSnapshot {
+	m.mu.Lock()
+	snap := MetricSnapshot{
+		MetricID:     m.id,
+		Name:         m.name,
+		Type:         m.mtype,
+		Help:         m.help,
+		Unit:         m.unit,
+		ActiveSeries: m.activeSeriesCount.Load(),
+		EstimatedDPM: v.dpm(m.id),
+	}
+	m.mu.Unlock()
+	if fm := v.byID[m.id]; fm != nil {
+		snap.HasNativeHistogram = fm.HasNativeHistogram
+		snap.OutOfOrderSamples = fm.OutOfOrderSamples
+		snap.DuplicateTimestampSamples = fm.DuplicateTimestampSamples
+		snap.OverflowSamples = fm.OverflowSamples
+	}
+	return snap
+}
+
 // Metrics returns point-in-time snapshots of all live metrics sorted by
-// MetricID ascending.
+// MetricID ascending, or in the source order Freeze recorded on a frozen
+// Catalogue.
 func (c *Catalogue) Metrics(now time.Time) []MetricSnapshot {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
 		return nil
+	}
+	if v := c.frozen; v != nil {
+		c.metaMu.RLock()
+		out := make([]MetricSnapshot, 0, len(v.order))
+		for _, m := range v.order {
+			out = append(out, c.frozenMetricSnapshot(v, m))
+		}
+		c.metaMu.RUnlock()
+		return out
 	}
 
 	elapsedMin, dpmOK := c.dpmWindow(now)
@@ -2883,11 +3114,12 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 
 // Sweep evicts series whose lastSeenAt is older than activeWindow, rotates
 // expired HLL overflow buckets, evicts drained metrics and zero-refcount
-// labels, and reaps stale unmatched PRW 1.0 familyMetadata entries.
+// labels, and reaps stale unmatched PRW 1.0 familyMetadata entries. It does
+// nothing on a frozen Catalogue, so frozen series never age out.
 func (c *Catalogue) Sweep(now time.Time) {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
-	if c.closed {
+	if c.closed || c.frozen != nil {
 		return
 	}
 
@@ -3118,6 +3350,7 @@ func (c *Catalogue) clearContentsLocked() {
 	c.labelListGen = 0
 	c.labelListAt = time.Time{}
 
+	c.frozen = nil
 	c.budget.reset()
 }
 
@@ -3131,6 +3364,131 @@ func (c *Catalogue) Purge() {
 	}
 
 	c.clearContentsLocked()
+}
+
+// LoadMetric applies one snapshot metric record (#18). When the metric does
+// not exist it creates it with no series, charging max_metrics and its name,
+// help, and unit to the string cap; otherwise it replaces the metric's type,
+// help, and unit, charging or releasing the difference in help and unit
+// bytes. It never touches family metadata: a base family's metadata is not
+// copied onto suffixed metrics and no family entry is created, unlike the
+// ingest metadata path.
+//
+// It returns ErrInvalidMetricRecord for an empty name or over-long help or
+// unit, a *CapError naming metric_limit or string_memory when a cap refuses
+// the record (charging nothing and leaving cap_reached unchanged), ErrFrozen
+// on a frozen Catalogue, and ErrClosed on a closed one.
+//
+// A metric created with no series is drained by the next live Sweep, so the
+// importer stops sweeping until Freeze.
+func (c *Catalogue) LoadMetric(rec MetricRecord) error {
+	if rec.Name == "" || len(rec.Help) > config.MaxHelpBytes || len(rec.Unit) > config.MaxUnitBytes {
+		return ErrInvalidMetricRecord
+	}
+
+	c.purgeMu.RLock()
+	defer c.purgeMu.RUnlock()
+	if c.closed {
+		return ErrClosed
+	}
+	if c.frozen != nil {
+		return ErrFrozen
+	}
+
+	c.metaMu.Lock()
+	defer c.metaMu.Unlock()
+
+	m := c.metricsByName[rec.Name]
+	if m == nil {
+		if !c.budget.metrics.tryAcquire(1) {
+			return &CapError{Reason: capReasonMetricLimit}
+		}
+		if !c.budget.strings.tryAcquire(int64(len(rec.Name) + len(rec.Help) + len(rec.Unit))) {
+			c.budget.metrics.release(1)
+			return &CapError{Reason: capReasonStringMemory}
+		}
+		m = newMetricEntry(c.nextMetricID, rec.Name)
+		c.nextMetricID++
+		m.mtype, m.help, m.unit = rec.Type, rec.Help, rec.Unit
+		c.metricsByName[m.name] = m
+		c.metricsByID[m.id] = m
+		return nil
+	}
+
+	// A metric in the maps is never evicted: eviction removes it from the
+	// maps under metaMu.Lock(), which is held here.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delta := int64(len(rec.Help)+len(rec.Unit)) - int64(len(m.help)+len(m.unit))
+	switch {
+	case delta > 0:
+		if !c.budget.strings.tryAcquire(delta) {
+			return &CapError{Reason: capReasonStringMemory}
+		}
+	case delta < 0:
+		c.budget.strings.release(-delta)
+	}
+	m.mtype, m.help, m.unit = rec.Type, rec.Help, rec.Unit
+	return nil
+}
+
+// Freeze makes the Catalogue read-only with st as its reported state (#18).
+// Until Purge, a frozen Catalogue:
+//
+//   - returns ErrFrozen from Record, RecordWithAdmissions, and LoadMetric;
+//   - does nothing in Sweep, so series never age out and metrics never drain;
+//   - reports st's DPM (total and per metric), active window, cap state,
+//     overflow estimate, and anomaly counters from IngestDPM, VisitMetrics,
+//     Metrics, MetricDetail, and Summary whatever now is passed;
+//   - visits metrics in VisitMetrics and Metrics in st.Metrics order, then any
+//     metric st does not name by metric ID;
+//   - reports no live #19 overflow: no overflowing flag, sketch estimate, or
+//     overflow reason per metric, and an empty Summary.Overflow apart from
+//     the configured per-metric cap. st's cap state and workspace overflow
+//     estimate, and each FrozenMetric's OverflowSamples, carry what the
+//     source saw;
+//   - keeps Generation constant (Freeze itself advances it once).
+//
+// Freeze creates and charges nothing, so it cannot fail. A FrozenMetric
+// naming a metric the Catalogue does not hold, or repeating a name, is
+// ignored; a metric st does not name reports zero DPM and counters. Callers
+// check names first. A second Freeze replaces the state.
+func (c *Catalogue) Freeze(st FrozenState) {
+	c.purgeMu.Lock()
+	defer c.purgeMu.Unlock()
+	if c.closed {
+		return
+	}
+
+	st.Metrics = slices.Clone(st.Metrics)
+	v := &frozenView{
+		state: st,
+		byID:  make(map[uint32]*FrozenMetric, len(st.Metrics)),
+	}
+	c.metaMu.RLock()
+	v.order = make([]*metricEntry, 0, len(c.metricsByID))
+	for i := range st.Metrics {
+		m := c.metricsByName[st.Metrics[i].Name]
+		if m == nil || v.byID[m.id] != nil {
+			continue
+		}
+		v.byID[m.id] = &st.Metrics[i]
+		v.order = append(v.order, m)
+	}
+	listed := len(v.order)
+	for _, m := range c.metricsByID {
+		if v.byID[m.id] == nil {
+			v.order = append(v.order, m)
+		}
+	}
+	c.metaMu.RUnlock()
+	slices.SortFunc(v.order[listed:], func(a, b *metricEntry) int { return cmp.Compare(a.id, b.id) })
+
+	for _, m := range v.order[:listed] {
+		v.totalDPM += v.byID[m.id].EstimatedDPM
+	}
+	c.frozen = v
+	c.seriesSetGen.Add(1)
 }
 
 // Close permanently closes the catalogue (idempotent), draining in-flight
