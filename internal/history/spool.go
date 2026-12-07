@@ -1425,9 +1425,9 @@ func scanSpool(ctx context.Context, opts scanSpoolOptions) ([]csgSeriesInput, fu
 	}
 
 	const (
-		readerScratchBytes    = int64(spoolReadBufBytes + spoolS2BlockSize)
-		localMapEntryBytes    = int64(unsafe.Sizeof(uint32(0)) + unsafe.Sizeof((*scannedSeriesAcc)(nil)))
-		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
+		readerScratchBytes    = scanReaderScratchBytes
+		localMapEntryBytes    = scanLocalMapEntryBytes
+		byCanonicalEntryBytes = scanByCanonicalEntryBytes
 	)
 
 	transient := &poolReservation{pool: opts.Mem}
@@ -1611,6 +1611,35 @@ func scanSpool(ctx context.Context, opts scanSpoolOptions) ([]csgSeriesInput, fu
 	transient.release()
 	committed = true
 	return out, retained.releaseFunc(), nil
+}
+
+// scanSpool's fixed per-scan and per-series accounting, shared with the
+// seal's decode estimate (scanSeriesDecodeBytes, scanObsSlabBytes).
+const (
+	scanReaderScratchBytes    = int64(spoolReadBufBytes + spoolS2BlockSize)
+	scanLocalMapEntryBytes    = int64(unsafe.Sizeof(uint32(0)) + unsafe.Sizeof((*scannedSeriesAcc)(nil)))
+	scanByCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
+)
+
+// scanSeriesDecodeBytes is what scanSpool reserves at its peak for one
+// series' identity: its labels, lookup key, map entries and output slot.
+func scanSeriesDecodeBytes(ls []pipeline.LabelPair) int64 {
+	return labelsHeapBytes(ls) + canonicalLabelsKeyLen(ls) +
+		scanByCanonicalEntryBytes + scanLocalMapEntryBytes +
+		int64(unsafe.Sizeof(csgSeriesInput{}))
+}
+
+// scanObsSlabBytes is the observation slice scanSpool holds at its peak for
+// a series of n observations: capacity starts at 4 and doubles.
+func scanObsSlabBytes(n uint32) int64 {
+	if n == 0 {
+		return 0
+	}
+	c := int64(4)
+	for c < int64(n) {
+		c *= 2
+	}
+	return c * int64(unsafe.Sizeof(orderedSpoolObs{}))
 }
 
 // sortAndDedupObservations orders observations by (TimestampMs asc,

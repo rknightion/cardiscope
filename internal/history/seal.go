@@ -16,10 +16,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/klauspost/compress/s2"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
@@ -37,6 +39,13 @@ const (
 	sealSkewedMinReservoir     = 64
 	sealPartWriteBufBytes      = 32 << 10 // 32 KiB per partition writer (<= 64 files => <= 2 MiB bufio)
 	sealLocalPartSliceCap      = 1 << 20
+	// defaultSealDecodeBudget caps the bytes one scan of the spool or of a
+	// partition temp file may decode, as scanSpool accounts them. A range
+	// that needs more (one dense with native histograms) is split by its
+	// estimated decoded bytes into smaller partitions before it is decoded.
+	defaultSealDecodeBudget = 8 << 20
+	// sealMaxSplitDepth bounds how many times one range is split again.
+	sealMaxSplitDepth = 4
 )
 
 // sealOptions configures sealing a closed ActiveSpool into one or more
@@ -57,6 +66,11 @@ type sealOptions struct {
 	MaxPartitions      int
 	AllocSeq           func() uint64
 	Now                func() time.Time
+	// DecodeBudget overrides defaultSealDecodeBudget (zero selects it).
+	DecodeBudget int64
+	// OnScan, when set, observes each spool or partition file the seal
+	// decodes and whether that decode stayed within DecodeBudget.
+	OnScan func(relPath string, bounded bool)
 
 	// Optional csgWriter tuning overrides (zero values select defaults).
 	SubBlockMaxSeries int
@@ -84,6 +98,9 @@ type sealedSegmentMeta struct {
 // range-partition temp files (MaxPartitions defaults to and is capped at 64;
 // any metric exceeding the threshold is split at reservoir-sampled canonical
 // label keys) and process partitions one at a time to bound peak transient RAM.
+// No single scan decodes more than DecodeBudget (default 8 MiB): a spool or
+// partition that would is first split again by estimated decoded bytes, which
+// changes neither the series order nor the segment bytes.
 func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, error) {
 	if opts.PublishedOffset <= 0 {
 		return nil, nil
@@ -127,11 +144,28 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 		nowFn:            nowFn,
 	}
 
+	budget := opts.DecodeBudget
+	if budget <= 0 {
+		budget = defaultSealDecodeBudget
+	}
+	d := &sealDecoder{
+		opts:     opts,
+		maxParts: maxParts,
+		budget:   budget,
+		mem:      limit.NewBytePool(budget),
+		emitter:  emitter,
+	}
+	spoolRange := sealRangeFile{
+		relPath:     opts.SpoolRelPath,
+		offset:      opts.PublishedOffset,
+		childPrefix: fmt.Sprintf("seal-%d-p", opts.SegmentSeq),
+	}
+
 	var sealErr error
 	if totalSeries <= threshold {
-		sealErr = sealSpoolDirect(ctx, opts, emitter)
+		sealErr = d.sealRange(ctx, spoolRange, 0)
 	} else {
-		sealErr = sealSpoolPartitioned(ctx, opts, totalSeries, threshold, maxParts, emitter)
+		sealErr = d.sealPartitioned(ctx, spoolRange, totalSeries, threshold)
 	}
 	if sealErr != nil {
 		emitter.abortAll()
@@ -149,16 +183,108 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 	return emitter.results, nil
 }
 
-func sealSpoolDirect(ctx context.Context, opts sealOptions, emitter *sealedSegmentEmitter) error {
-	series, release, err := scanSpool(ctx, scanSpoolOptions{
-		Root:            opts.Root,
-		RelPath:         opts.SpoolRelPath,
-		PublishedOffset: opts.PublishedOffset,
-	})
+// sealDecoder decodes a spool's ranges in output order, at most budget
+// bytes (as scanSpool accounts them) at a time, and feeds the emitter.
+type sealDecoder struct {
+	opts     sealOptions
+	maxParts int
+	budget   int64
+	mem      *limit.BytePool
+	emitter  *sealedSegmentEmitter
+}
+
+// sealRangeFile is one file a seal decodes: the spool itself, or a range
+// partition temp file (part), which the seal unlinks once it is read.
+type sealRangeFile struct {
+	relPath     string
+	offset      int64
+	childPrefix string
+	part        *sealPartitionFile
+}
+
+func partitionRange(pf *sealPartitionFile) sealRangeFile {
+	return sealRangeFile{
+		relPath:     pf.relPath,
+		offset:      pf.writtenOffset,
+		childPrefix: pf.name + ".",
+		part:        pf,
+	}
+}
+
+func (d *sealDecoder) sealPartitioned(ctx context.Context, spool sealRangeFile, totalSeries, threshold int) error {
+	plan, err := buildPartitionPlan(ctx, d.opts, totalSeries, threshold, d.maxParts)
+	if err != nil {
+		return err
+	}
+	if len(plan.boundaries) == 0 {
+		return d.sealRange(ctx, spool, 0)
+	}
+	return d.sealParts(ctx, d.opts, nil, plan, spool.childPrefix, 0)
+}
+
+// sealParts routes src's frames into the plan's range partition temp files,
+// unlinks src when it is itself a partition temp file (parent), then seals
+// the partitions in ascending order.
+func (d *sealDecoder) sealParts(
+	ctx context.Context,
+	src sealOptions,
+	parent *sealPartitionFile,
+	plan *partitionPlan,
+	prefix string,
+	depth int,
+) error {
+	parts, err := splitSpoolIntoPartitions(ctx, src, plan, prefix)
+	if err != nil {
+		return err
+	}
+	defer cleanupPartitionFiles(parts)
+	if parent != nil {
+		cleanupOnePartitionFile(parent)
+	}
+
+	for k, pf := range parts {
+		if pf == nil || pf.writtenOffset <= 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := d.sealRange(ctx, partitionRange(pf), depth); err != nil {
+			return err
+		}
+		parts[k] = nil
+	}
+	return nil
+}
+
+// sealRange decodes one file within the decode budget and emits its series.
+// A file that needs more than the budget is split by estimated decoded bytes
+// into smaller ranges, each sealed in turn; one that cannot be split further
+// (a single series, or sealMaxSplitDepth splits deep) is decoded whole.
+func (d *sealDecoder) sealRange(ctx context.Context, r sealRangeFile, depth int) error {
+	bounded := true
+	series, release, err := d.scan(ctx, r, d.mem)
+	if errors.Is(err, limit.ErrPoolExhausted) || errors.Is(err, limit.ErrPoolLimitExceeded) {
+		split, splitErr := d.splitRange(ctx, r, depth)
+		if splitErr != nil || split {
+			return splitErr
+		}
+		bounded = false
+		series, release, err = d.scan(ctx, r, nil)
+	}
 	if err != nil {
 		return err
 	}
 	defer release()
+	if d.opts.OnScan != nil {
+		d.opts.OnScan(r.relPath, bounded)
+	}
+
+	// A partition temp file has been completely scanned; unlink it and deduct
+	// its disk budget immediately before emitting.
+	if r.part != nil {
+		cleanupOnePartitionFile(r.part)
+	}
 
 	for i := range series {
 		if i%spoolCtxCheckInterval == 0 {
@@ -166,74 +292,47 @@ func sealSpoolDirect(ctx context.Context, opts sealOptions, emitter *sealedSegme
 				return err
 			}
 		}
-		if err := emitter.addSeries(ctx, series[i]); err != nil {
+		if err := d.emitter.addSeries(ctx, series[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sealSpoolPartitioned(
-	ctx context.Context,
-	opts sealOptions,
-	totalSeries int,
-	threshold int,
-	maxParts int,
-	emitter *sealedSegmentEmitter,
-) error {
-	plan, err := buildPartitionPlan(ctx, opts, totalSeries, threshold, maxParts)
+func (d *sealDecoder) scan(ctx context.Context, r sealRangeFile, mem *limit.BytePool) ([]csgSeriesInput, func(), error) {
+	return scanSpool(ctx, scanSpoolOptions{
+		Root:            d.opts.Root,
+		RelPath:         r.relPath,
+		PublishedOffset: r.offset,
+		Mem:             mem,
+	})
+}
+
+// splitRange splits r into contiguous ascending ranges of at most the decode
+// budget by estimated decoded bytes and seals them. It reports false, having
+// written nothing, when r cannot be split.
+func (d *sealDecoder) splitRange(ctx context.Context, r sealRangeFile, depth int) (bool, error) {
+	if depth >= sealMaxSplitDepth {
+		return false, nil
+	}
+	src := d.opts
+	src.SpoolRelPath = r.relPath
+	src.PublishedOffset = r.offset
+
+	metrics, total, err := measureSpoolDecodeBytes(ctx, src)
 	if err != nil {
-		return err
+		return false, err
+	}
+	// Each range's scan also holds its reader buffers.
+	target := int(max(d.budget-scanReaderScratchBytes, 1))
+	plan, err := planPartitions(ctx, src, metrics, total, target, d.maxParts)
+	if err != nil {
+		return false, err
 	}
 	if len(plan.boundaries) == 0 {
-		return sealSpoolDirect(ctx, opts, emitter)
+		return false, nil
 	}
-
-	parts, err := splitSpoolIntoPartitions(ctx, opts, plan)
-	if err != nil {
-		return err
-	}
-	defer cleanupPartitionFiles(parts)
-
-	for k := range parts {
-		pf := parts[k]
-		if pf == nil || pf.writtenOffset <= 0 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		series, release, err := scanSpool(ctx, scanSpoolOptions{
-			Root:            opts.Root,
-			RelPath:         pf.relPath,
-			PublishedOffset: pf.writtenOffset,
-		})
-		if err != nil {
-			return err
-		}
-
-		// Partition temp file has been completely scanned; unlink and deduct its
-		// disk budget immediately before moving on to the next partition.
-		cleanupOnePartitionFile(pf)
-		parts[k] = nil
-
-		for i := range series {
-			if i%spoolCtxCheckInterval == 0 {
-				if err := ctx.Err(); err != nil {
-					release()
-					return err
-				}
-			}
-			if err := emitter.addSeries(ctx, series[i]); err != nil {
-				release()
-				return err
-			}
-		}
-		release()
-	}
-
-	return nil
+	return true, d.sealParts(ctx, src, r.part, plan, r.childPrefix, depth+1)
 }
 
 // --- Sealed Segment Emitter ---
@@ -458,6 +557,8 @@ func (e *sealedSegmentEmitter) abortAll() {
 
 // --- Contiguous Ascending Range-Partition Planner ---
 
+// metricCountEntry weights one metric for partition planning: its series
+// count, or the bytes scanSpool would account to decode its series.
 type metricCountEntry struct {
 	name  string
 	count int
@@ -536,23 +637,41 @@ func buildPartitionPlan(
 	threshold int,
 	maxParts int,
 ) (*partitionPlan, error) {
+	metrics := make([]metricCountEntry, 0, len(opts.MetricCounts))
+	for name, cnt := range opts.MetricCounts {
+		metrics = append(metrics, metricCountEntry{name: name, count: int(cnt)})
+	}
+	return planPartitions(ctx, opts, metrics, totalSeries, threshold, maxParts)
+}
+
+// planPartitions cuts metrics, weighted by count (series, or estimated
+// decoded bytes), into min(maxParts, max(2, ceil(total / threshold)))
+// contiguous ascending ranges of near-equal weight, splitting a metric
+// heavier than threshold at label sets sampled from opts.SpoolRelPath.
+func planPartitions(
+	ctx context.Context,
+	opts sealOptions,
+	weighted []metricCountEntry,
+	total int,
+	threshold int,
+	maxParts int,
+) (*partitionPlan, error) {
 	if maxParts <= 0 || maxParts > defaultSealMaxPartitions {
 		maxParts = defaultSealMaxPartitions
 	}
 	if maxParts < 2 {
 		maxParts = 2
 	}
-	metrics := make([]metricCountEntry, 0, len(opts.MetricCounts))
+	metrics := make([]metricCountEntry, 0, len(weighted))
 	hasSkewed := false
-	for name, cnt := range opts.MetricCounts {
-		if cnt == 0 {
+	for _, m := range weighted {
+		if m.count <= 0 {
 			continue
 		}
-		c := int(cnt)
-		if c > threshold {
+		if m.count > threshold {
 			hasSkewed = true
 		}
-		metrics = append(metrics, metricCountEntry{name: name, count: c})
+		metrics = append(metrics, m)
 	}
 	if len(metrics) == 0 {
 		return &partitionPlan{}, nil
@@ -561,8 +680,8 @@ func buildPartitionPlan(
 		return strings.Compare(a.name, b.name)
 	})
 
-	numParts := min(maxParts, max(2, (totalSeries+threshold-1)/threshold))
-	targetPerPart := max(1, (totalSeries+numParts-1)/numParts)
+	numParts := min(maxParts, max(2, (total+threshold-1)/threshold))
+	targetPerPart := max(1, (total+numParts-1)/numParts)
 
 	// Fast path: when no individual metric exceeds threshold, try balanced
 	// greedy metric-run packing first (then threshold-capped fallback) so
@@ -588,7 +707,7 @@ func buildPartitionPlan(
 	skewedCuts := make(map[string][]float64)
 
 	for p := 1; p < numParts; p++ {
-		cut := (p * totalSeries) / numParts
+		cut := (p * total) / numParts
 		cum := 0
 		for i, m := range metrics {
 			start := cum
@@ -619,7 +738,7 @@ func buildPartitionPlan(
 				if i+1 < len(metrics) {
 					boundaries = append(boundaries, partitionBoundary{metricName: metrics[i+1].name})
 				}
-			} else if end == totalSeries {
+			} else if end == total {
 				boundaries = append(boundaries, partitionBoundary{metricName: m.name})
 			} else if cut-start <= end-cut {
 				boundaries = append(boundaries, partitionBoundary{metricName: m.name})
@@ -654,6 +773,87 @@ func buildPartitionPlan(
 		dedup = dedup[:maxParts-1]
 	}
 	return &partitionPlan{boundaries: dedup}, nil
+}
+
+// measureSpoolDecodeBytes reads opts.SpoolRelPath once and returns, per
+// metric, the bytes scanSpool would account to decode that metric's series
+// in the file, and their total. It holds one small entry per series.
+func measureSpoolDecodeBytes(ctx context.Context, opts sealOptions) ([]metricCountEntry, int, error) {
+	rf, err := opts.Root.Open(opts.SpoolRelPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("history: open spool for decode estimate: %w", err)
+	}
+	defer func() { _ = rf.Close() }()
+
+	sr := io.NewSectionReader(rf, 0, opts.PublishedOffset)
+	s2r := s2.NewReader(sr)
+	br := bufio.NewReaderSize(s2r, spoolReadBufBytes)
+
+	type localSeries struct {
+		metric int
+		obs    uint32
+	}
+	var (
+		metrics    []metricCountEntry
+		metricIdx  = make(map[string]int)
+		locals     = make(map[uint32]localSeries)
+		scratch    []byte
+		frameCount int
+	)
+	for {
+		if frameCount%spoolCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		frameCount++
+
+		frame, ok, err := readSpoolFrame(br, &scratch, nil, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			break
+		}
+		if frame.tag == spoolTagSeriesDef {
+			name := metricNameFromLabels(frame.labels)
+			idx, seen := metricIdx[name]
+			if !seen {
+				idx = len(metrics)
+				metricIdx[name] = idx
+				metrics = append(metrics, metricCountEntry{name: name})
+			}
+			metrics[idx].count += int(scanSeriesDecodeBytes(frame.labels))
+			ls := locals[frame.localID]
+			ls.metric = idx
+			locals[frame.localID] = ls
+			continue
+		}
+		ls, found := locals[frame.localID]
+		if !found {
+			return nil, 0, fmt.Errorf("%w: frame references unknown localID %d", errCorruptSpool, frame.localID)
+		}
+		switch frame.tag {
+		case spoolTagFloat, spoolTagFloatST, spoolTagHist:
+			ls.obs++
+			locals[frame.localID] = ls
+			metrics[ls.metric].count += int(obsPayloadHeapBytes(frame.obs))
+		case spoolTagExemplar:
+			metrics[ls.metric].count += int(int64(unsafe.Sizeof(csgExemplar{})) + labelsHeapBytes(frame.exemplar.Labels))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	for _, ls := range locals {
+		metrics[ls.metric].count += int(scanObsSlabBytes(ls.obs))
+	}
+	total := 0
+	for _, m := range metrics {
+		total += m.count
+	}
+	return metrics, total, nil
 }
 
 // deterministicPRNG is a tiny splitmix64 generator for reproducible reservoir
@@ -926,6 +1126,7 @@ func sampleSkewedMetricSplitters(
 // --- Streaming Partition Temp Files ---
 
 type sealPartitionFile struct {
+	name          string // relPath's base name without ".tmp"
 	relPath       string
 	fileRef       *fileRef
 	file          *os.File
@@ -937,8 +1138,8 @@ type sealPartitionFile struct {
 	closed        bool
 }
 
-func openSealPartitionFile(opts sealOptions, outDir string, partIdx int) (*sealPartitionFile, error) {
-	relPath := sealRelPath(outDir, fmt.Sprintf("seal-%d-p%d.tmp", opts.SegmentSeq, partIdx))
+func openSealPartitionFile(opts sealOptions, outDir, name string) (*sealPartitionFile, error) {
+	relPath := sealRelPath(outDir, name+".tmp")
 	f, err := opts.Root.OpenFile(relPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("history: create seal partition temp file: %w", err)
@@ -951,6 +1152,7 @@ func openSealPartitionFile(opts sealOptions, outDir string, partIdx int) (*sealP
 	)
 	fref := newFileRef(opts.Root, relPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
 	return &sealPartitionFile{
+		name:    name,
 		relPath: relPath,
 		fileRef: fref,
 		file:    f,
@@ -1024,10 +1226,13 @@ func cleanupPartitionFiles(parts []*sealPartitionFile) {
 	}
 }
 
+// splitSpoolIntoPartitions routes the frames of opts.SpoolRelPath into one
+// temp file per plan partition, named prefix plus the partition index.
 func splitSpoolIntoPartitions(
 	ctx context.Context,
 	opts sealOptions,
 	plan *partitionPlan,
+	prefix string,
 ) ([]*sealPartitionFile, error) {
 	rf, err := opts.Root.Open(opts.SpoolRelPath)
 	if err != nil {
@@ -1052,7 +1257,7 @@ func splitSpoolIntoPartitions(
 		if parts[idx] != nil {
 			return parts[idx], nil
 		}
-		pf, err := openSealPartitionFile(opts, outDir, idx)
+		pf, err := openSealPartitionFile(opts, outDir, fmt.Sprintf("%s%d", prefix, idx))
 		if err != nil {
 			return nil, err
 		}
