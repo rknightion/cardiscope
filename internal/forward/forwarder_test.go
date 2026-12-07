@@ -467,8 +467,8 @@ func TestForwardAllDroppedAndExpositionSkipHTTP(t *testing.T) {
 	// Exposition batch is never forwarded (defence in depth).
 	expo := pipeline.EvaluatedBatch{
 		Input: &pipeline.Batch{
-			Protocol:  pipeline.ProtocolExposition,
-			Series:    batch.Series,
+			Protocol: pipeline.ProtocolExposition,
+			Series:   batch.Series,
 		},
 	}
 	resExpo, err := fwd.Forward(context.Background(), &expo)

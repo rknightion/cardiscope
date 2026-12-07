@@ -222,7 +222,7 @@ func TestPipelineErrorsShortCircuit(t *testing.T) {
 
 func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 	batch := &Batch{
-		Protocol:  ProtocolPRW2,
+		Protocol: ProtocolPRW2,
 		Series: []SeriesRecord{
 			{SampleCount: 2, HistogramCount: 0, ExemplarCount: 1},
 			{SampleCount: 0, HistogramCount: 4, ExemplarCount: 3},
@@ -256,7 +256,7 @@ func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 
 func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 	batch := &Batch{
-		Protocol:  ProtocolPRW2,
+		Protocol: ProtocolPRW2,
 		Series: []SeriesRecord{
 			{
 				Labels:      []LabelPair{{Name: "__name__", Value: "demo_total"}},

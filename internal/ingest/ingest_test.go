@@ -2692,8 +2692,8 @@ func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
 				Observer: obs,
 				Pipeline: pipe,
 				Resolver: stubEnforceResolver{target: Target{
-					Recorder:  pipeline.NopRecorder{},
-					Enforce:   true,
+					Recorder: pipeline.NopRecorder{},
+					Enforce:  true,
 				}},
 				RetainSamples: true,
 			})
@@ -2747,8 +2747,8 @@ func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
 				Observer:  obs,
 				Pipeline:  pipe,
 				Resolver: stubEnforceResolver{target: Target{
-					Recorder:  pipeline.NopRecorder{},
-					Enforce:   true,
+					Recorder: pipeline.NopRecorder{},
+					Enforce:  true,
 				}},
 				RetainSamples: true,
 			})

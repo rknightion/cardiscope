@@ -24,7 +24,7 @@ func TestForwardEncodePRW2RoundTripAgainstUpstream(t *testing.T) {
 	negZero := math.Copysign(0, -1)
 
 	batch := &pipeline.Batch{
-		Protocol:  pipeline.ProtocolPRW2,
+		Protocol: pipeline.ProtocolPRW2,
 		Series: []pipeline.SeriesRecord{
 			{
 				Labels: []pipeline.LabelPair{
@@ -232,7 +232,7 @@ func TestForwardEncodePRW1RoundTripAndDowngradeAgainstUpstream(t *testing.T) {
 	negZero := math.Copysign(0, -1)
 
 	batch := &pipeline.Batch{
-		Protocol:  pipeline.ProtocolPRW2, // test PRW 2.0 -> PRW 1.0 downgrade + metadata dedup
+		Protocol: pipeline.ProtocolPRW2, // test PRW 2.0 -> PRW 1.0 downgrade + metadata dedup
 		Series: []pipeline.SeriesRecord{
 			{
 				Labels: []pipeline.LabelPair{
@@ -365,7 +365,7 @@ func TestModeEnforceDifferentialParityAgainstUpstreamRelabel(t *testing.T) {
 	upCfgs := toUpstreamConfigs(t, compiled.Steps())
 
 	batch := &pipeline.Batch{
-		Protocol:  pipeline.ProtocolPRW2,
+		Protocol: pipeline.ProtocolPRW2,
 		Series: []pipeline.SeriesRecord{
 			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "drop_metric"}, {Name: "service", Value: "web"}}},
 			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "ok_metric"}, {Name: "env", Value: "prod"}, {Name: "service", Value: "api"}, {Name: "tmp_pod", Value: "p1"}}},

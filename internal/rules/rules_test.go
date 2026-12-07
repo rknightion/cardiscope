@@ -2832,7 +2832,7 @@ func TestModeEnforceEvaluatorAllKindsAndBounds(t *testing.T) {
 	eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
 
 	batch := &pipeline.Batch{
-		Protocol:  pipeline.ProtocolPRW2,
+		Protocol: pipeline.ProtocolPRW2,
 		Series: []pipeline.SeriesRecord{
 			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "drop_me"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "drop_me"}}},
 			{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "keep_exact"}, {Name: "job", Value: "api"}, {Name: "override_name", Value: "keep_exact"}}},
@@ -2909,7 +2909,7 @@ func TestModeEnforceExpansionLimits(t *testing.T) {
 		}
 		eval := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
 		batch := &pipeline.Batch{
-			Protocol:  pipeline.ProtocolPRW2,
+			Protocol: pipeline.ProtocolPRW2,
 			Series: []pipeline.SeriesRecord{{
 				Labels: []pipeline.LabelPair{
 					{Name: "__name__", Value: "m"},
@@ -2944,8 +2944,8 @@ func TestModeEnforceExpansionLimits(t *testing.T) {
 			lbls = append(lbls, pipeline.LabelPair{Name: fmt.Sprintf("k%03d", i), Value: "v"})
 		}
 		batch := &pipeline.Batch{
-			Protocol:  pipeline.ProtocolPRW2,
-			Series:    []pipeline.SeriesRecord{{Labels: lbls}},
+			Protocol: pipeline.ProtocolPRW2,
+			Series:   []pipeline.SeriesRecord{{Labels: lbls}},
 		}
 		if _, err := eval.Evaluate(context.Background(), pipeline.ModeEnforce, batch); !errors.Is(err, rules.ErrEnforceLimitExceeded) {
 			t.Fatalf("Evaluate error = %v, want ErrEnforceLimitExceeded", err)
@@ -2998,8 +2998,8 @@ func TestModeEnforceVerdictMemoryBudgetConcurrentStress(t *testing.T) {
 			}
 		}
 		return &pipeline.Batch{
-			Protocol:  pipeline.ProtocolPRW2,
-			Series:    series,
+			Protocol: pipeline.ProtocolPRW2,
+			Series:   series,
 		}
 	}
 
