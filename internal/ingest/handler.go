@@ -38,7 +38,16 @@ var (
 	// ErrRateLimited signals that the failed-auth limiter is exhausted
 	// (HTTP 429 with Retry-After: 1).
 	ErrRateLimited = errors.New("ingest: rate limited")
+	// ErrReadOnly signals a workspace that is importing or holds an imported
+	// snapshot (#18). A Resolver returns it after authentication, and a
+	// Recorder returns it when the state changed after the request was
+	// resolved; both produce HTTP 409, which Remote-Write senders treat as
+	// not retryable and drop.
+	ErrReadOnly = errors.New("ingest: workspace is read-only")
 )
+
+// readOnlyBody is the fixed 409 response body.
+const readOnlyBody = "conflict: workspace holds an imported snapshot; reset it to receive data\n"
 
 // Target is the authenticated workspace destination resolved for a single
 // remote-write request.
@@ -184,6 +193,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="cardiscope"`)
 			writePlain(w, http.StatusUnauthorized, "unauthenticated\n")
 			observe(http.StatusUnauthorized)
+		case errors.Is(err, ErrReadOnly):
+			writePlain(w, http.StatusConflict, readOnlyBody)
+			observe(http.StatusConflict)
 		default:
 			h.logger.Error("ingest auth resolution failed")
 			writePlain(w, http.StatusInternalServerError, "internal server error\n")
@@ -264,6 +276,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			procCtx = pipeline.WithForwardTimeout(procCtx, budget)
 		}
 		procRes, err = h.pipeline.ProcessBatch(procCtx, decodeRes.Batch, target.Enforce, target.Evaluator, target.Recorder)
+		if errors.Is(err, ErrReadOnly) {
+			writePostNegotiationError(http.StatusConflict, readOnlyBody, 0, 0, 0)
+			return
+		}
 		if err != nil {
 			h.logger.Error("ingest pipeline processing failed", "protocol", protoLabel)
 			writePlain(w, http.StatusInternalServerError, "internal server error\n")
