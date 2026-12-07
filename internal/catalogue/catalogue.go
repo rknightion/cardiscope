@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -128,6 +129,9 @@ func (c *capCounter) tryAcquire(n int64) bool {
 			return false
 		}
 		if c.used.CompareAndSwap(cur, cur+n) {
+			if c.countAcquires {
+				c.acquires.Add(1)
+			}
 			return true
 		}
 	}
@@ -167,6 +171,7 @@ func NewGlobalBudget(cfg BudgetConfig) *GlobalBudget {
 	cfg = sanitiseBudgetConfig(cfg)
 	b := &GlobalBudget{cfg: cfg}
 	b.series.limit = int64(cfg.MaxSeriesGlobal)
+	b.series.countAcquires = true
 	b.strings.limit = cfg.MaxStringBytesGlobal
 	b.metrics.limit = int64(cfg.MaxMetricsGlobal)
 	b.labelNames.limit = int64(cfg.MaxLabelNamesGlobal)
@@ -464,8 +469,14 @@ type metricEntry struct {
 	oooSamples        atomic.Uint64
 	dupSamples        atomic.Uint64
 	overflowSamples   atomic.Uint64
+	// overflowRecords counts refused series records since the last Sweep,
+	// which moves it into rank (#19).
+	overflowRecords atomic.Uint64
+	// rank holds overflowRecords of the last OverflowRankSweeps sweeps.
+	// Written by Sweep under metaMu.Lock(), read under metaMu.RLock().
+	rank [config.OverflowRankSweeps]uint32
 
-	mu                 sync.Mutex // guards metadata, native histogram flag, DPM ring, overflow time, evicted
+	mu                 sync.Mutex // guards metadata, native histogram flag, DPM ring, overflow time and reason, evicted
 	mtype              pipeline.MetricType
 	help               string
 	unit               string
@@ -473,6 +484,23 @@ type metricEntry struct {
 	dpm                dpmRing
 	lastOverflowAt     time.Time
 	evicted            bool
+	lastOverflowReason uint8 // index into overflowReasons
+
+	slot int32 // overflow sketch slot, -1 when untracked; guarded by overflowTable.mu
+}
+
+func newMetricEntry(id uint32, name string) *metricEntry {
+	return &metricEntry{id: id, name: name, slot: -1}
+}
+
+// rankSum is the metric's overflow records over the last
+// OverflowRankSweeps sweeps. The caller holds metaMu.
+func (m *metricEntry) rankSum() uint64 {
+	var sum uint64
+	for _, r := range m.rank {
+		sum += uint64(r)
+	}
+	return sum
 }
 
 type labelEntry struct {
@@ -493,7 +521,7 @@ type familyMetaEntry struct {
 //
 // Strict acyclic lock hierarchy:
 //
-//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[0].mu -> ... -> valueShard[15].mu | hllRing.mu} -> stateMu
+//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[0].mu -> ... -> valueShard[15].mu | overflowTable.mu -> hllRing.mu} -> stateMu
 //
 // GlobalBudget counters are lock-free atomics outside this hierarchy.
 //
@@ -508,9 +536,18 @@ type Catalogue struct {
 	purgeMu sync.RWMutex
 	closed  bool
 
-	shards [numSeriesShards]seriesShard
-	values *valueTable
-	hll    *hllRing
+	shards   [numSeriesShards]seriesShard
+	values   *valueTable
+	overflow *overflowTable
+
+	// metricCap is the per-metric series cap (#19), 0 when off.
+	metricCap int64
+	// overflowLive is 3 * (activeWindow / 4): a metric is overflowing, and
+	// cap_overflowing is set, while the last refusal is younger than this.
+	overflowLive time.Duration
+	// overflowRecords counts refused series records per overflowReasons
+	// index. Reset never clears them.
+	overflowRecords [len(overflowReasons)]atomic.Uint64
 
 	metaMu        sync.RWMutex
 	nextMetricID  uint32
@@ -520,6 +557,10 @@ type Catalogue struct {
 	labelsByName  map[string]*labelEntry
 	labelsByID    map[uint32]*labelEntry
 	familyMeta    map[string]*familyMetaEntry
+	// sweepSeq picks the rank window Sweep writes; guarded by metaMu.
+	sweepSeq uint64
+	// overflowScratch is reused by Sweep's overflow ranking; guarded by metaMu.
+	overflowScratch []rankedMetric
 
 	stateMu         sync.Mutex
 	hasIngest       bool
@@ -528,6 +569,10 @@ type Catalogue struct {
 	lastIngestAt    time.Time
 	capReached      bool
 	capReason       string
+	// lastCapOverflowAt and lastCapOverflowReason record the latest series
+	// refused by a workspace limit, for the live cap_overflowing state.
+	lastCapOverflowAt     time.Time
+	lastCapOverflowReason string
 
 	capturedSeries            atomic.Int64
 	seriesSetGen              atomic.Uint64
@@ -546,26 +591,185 @@ type Catalogue struct {
 	testHookAfterPreCheck func()
 }
 
-// overflowSlot is one per-metric overflow sketch slot.
+// overflowReasons lists every overflow reason; metricEntry.lastOverflowReason
+// and Catalogue.overflowRecords index into it.
+var overflowReasons = [...]string{
+	capReasonSeriesLimit,
+	capReasonMetricSeriesLimit,
+	capReasonLabelPairLimit,
+	capReasonLabelNameLimit,
+	capReasonStringMemory,
+	capReasonMetricLimit,
+}
+
+func overflowReasonIndex(reason string) uint8 {
+	for i, r := range overflowReasons {
+		if r == reason {
+			return uint8(i) //nolint:gosec // len(overflowReasons) is 6
+		}
+	}
+	panic("catalogue: unknown overflow reason " + reason)
+}
+
+// overflowSlot is one per-metric overflow sketch slot (#19).
 type overflowSlot struct {
-	metricID     uint32 // 0 when free
-	hashed       bool   // the ring received a hash since assignment
-	ring         *hllRing
+	metricID     uint32   // owner; 0 when free (metric IDs start at 1)
+	hashed       bool     // the ring received a hash since assignment
+	ring         *hllRing // allocated on first use and kept
 	assignedAt   time.Time
-	partialUntil time.Time
+	partialUntil time.Time // before it, the estimate is a lower bound
+}
+
+// overflowTable holds the workspace overflow ring and the per-metric sketch
+// slots. mu sits below metaMu in the lock hierarchy and above the rings' own
+// mutexes. A slot changes owner only in add (a free slot, first-come, with
+// metaMu held for reading) and in Sweep (with metaMu held for writing).
+type overflowTable struct {
+	mu           sync.Mutex
+	activeWindow time.Duration
+	workspace    *hllRing
+	inUse        int
+	slots        [config.OverflowSketchSlots]overflowSlot
+}
+
+func newOverflowTable(activeWindow time.Duration) *overflowTable {
+	return &overflowTable{activeWindow: activeWindow, workspace: newHLLRing(activeWindow)}
+}
+
+// add records one refused series in the workspace ring and, when m is not
+// nil, in m's slot, taking a free slot first-come when m holds none.
+// priorOverflow says m already overflowed within the active window, so a slot
+// taken now starts with a partial estimate. The caller holds metaMu when m is
+// not nil, so m cannot be deleted meanwhile.
+func (t *overflowTable) add(m *metricEntry, hash uint64, now time.Time, priorOverflow bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.workspace.add(hash, now)
+	if m == nil {
+		return
+	}
+	idx := int(m.slot)
+	if idx < 0 || t.slots[idx].metricID != m.id {
+		if t.inUse == len(t.slots) {
+			return
+		}
+		idx = slices.IndexFunc(t.slots[:], func(s overflowSlot) bool { return s.metricID == 0 })
+		t.assignLocked(idx, m, now, priorOverflow)
+	}
+	s := &t.slots[idx]
+	s.ring.add(hash, now)
+	s.hashed = true
+}
+
+func (t *overflowTable) assignLocked(idx int, m *metricEntry, now time.Time, partial bool) {
+	s := &t.slots[idx]
+	if s.ring == nil {
+		s.ring = newHLLRing(t.activeWindow)
+	} else {
+		s.ring.clear()
+	}
+	s.metricID = m.id
+	s.hashed = false
+	s.assignedAt = now
+	s.partialUntil = time.Time{}
+	if partial {
+		s.partialUntil = now.Add(t.activeWindow)
+	}
+	m.slot = int32(idx) //nolint:gosec // idx < OverflowSketchSlots
+	t.inUse++
+}
+
+// releaseLocked frees slot idx; m is its owner, or nil when deleted.
+func (t *overflowTable) releaseLocked(idx int, m *metricEntry) {
+	s := &t.slots[idx]
+	s.metricID = 0
+	s.hashed = false
+	s.assignedAt = time.Time{}
+	s.partialUntil = time.Time{}
+	if m != nil && int(m.slot) == idx {
+		m.slot = -1
+	}
+	t.inUse--
+}
+
+// estimateFor returns m's estimate of refused series within the active
+// window: tracked reports whether m holds a slot, est is nil when it holds
+// none or its slot has not received a hash since assignment, and partial
+// marks a lower bound. It holds mu for one ring merge at most.
+func (t *overflowTable) estimateFor(m *metricEntry, now time.Time) (est *int64, partial, tracked bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	idx := int(m.slot)
+	if idx < 0 || t.slots[idx].metricID != m.id {
+		return nil, false, false
+	}
+	s := &t.slots[idx]
+	if !s.hashed {
+		return nil, true, true
+	}
+	v := s.ring.estimate(now)
+	return &v, now.Before(s.partialUntil), true
+}
+
+// rotate clears expired buckets of the workspace ring and every slot ring.
+func (t *overflowTable) rotate(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.workspace.rotate(now)
+	for i := range t.slots {
+		if t.slots[i].metricID != 0 {
+			t.slots[i].ring.rotate(now)
+		}
+	}
+}
+
+// reset frees every slot and zeroes every ring, keeping the allocations.
+func (t *overflowTable) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.workspace.clear()
+	for i := range t.slots {
+		s := &t.slots[i]
+		if s.ring != nil {
+			s.ring.clear()
+		}
+		s.metricID = 0
+		s.hashed = false
+		s.assignedAt = time.Time{}
+		s.partialUntil = time.Time{}
+	}
+	t.inUse = 0
 }
 
 // overflowSlotOwners returns the metric ID of each sketch slot in slot order,
 // 0 for a free slot.
 func (c *Catalogue) overflowSlotOwners() []uint32 {
-	return nil
+	t := c.overflow
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]uint32, len(t.slots))
+	for i := range t.slots {
+		out[i] = t.slots[i].metricID
+	}
+	return out
 }
 
 // OverflowRecordsByReason returns, for every overflow reason, how many
 // series records were refused since the Catalogue was created. Reset does not
-// clear them.
+// clear them, so they suit monotonic counters.
 func (c *Catalogue) OverflowRecordsByReason() map[string]uint64 {
-	return nil
+	out := make(map[string]uint64, len(overflowReasons))
+	for i, reason := range overflowReasons {
+		out[reason] = c.overflowRecords[i].Load()
+	}
+	return out
+}
+
+// isOverflowing reports whether a series refused at last is recent enough
+// that its bucket is still in every overflow ring: within 3 * (activeWindow /
+// 4), the window of the overflowing flags.
+func (c *Catalogue) isOverflowing(last, now time.Time) bool {
+	return !last.IsZero() && now.Sub(last) < c.overflowLive
 }
 
 var _ pipeline.Recorder = (*Catalogue)(nil)
@@ -591,13 +795,24 @@ func New(opts Options) *Catalogue {
 		panic("catalogue: GlobalBudget already backs an open Catalogue")
 	}
 
+	span := activeWindow / hllRingBuckets
+	if span <= 0 {
+		span = time.Nanosecond
+	}
+	var metricCap int64
+	if pct := opts.MaxSeriesPerMetricPercent; pct > 0 && pct < 100 {
+		metricCap = max(1, int64(budget.cfg.MaxSeriesGlobal)*int64(pct)/100)
+	}
+
 	seed := maphash.MakeSeed()
 	c := &Catalogue{
 		activeWindow:  activeWindow,
 		budget:        budget,
 		seed:          seed,
 		values:        newValueTable(seed, &budget.strings),
-		hll:           newHLLRing(activeWindow),
+		overflow:      newOverflowTable(activeWindow),
+		metricCap:     metricCap,
+		overflowLive:  3 * span,
 		nextMetricID:  1,
 		metricsByName: make(map[string]*metricEntry),
 		metricsByID:   make(map[uint32]*metricEntry),
@@ -629,7 +844,8 @@ func (c *Catalogue) Record(ctx context.Context, eval pipeline.EvaluatedBatch, fw
 // admitted[i] is true when series i is captured (inserted or updated) in the
 // catalogue, when an existing captured series receives a StaleNaN deletion, or
 // when an unseen short-lived [sample, StaleNaN] series (HasNonStale &&
-// LastIsStale) is recorded while the catalogue is not at cap_reached.
+// LastIsStale) is recorded while the catalogue is not at cap_reached and its
+// metric is under its per-metric cap.
 // admitted[i] is false when label normalisation fails, when the series routes
 // to HLL overflow, or when an unseen stale-only (!HasNonStale && LastIsStale)
 // series arrives.
@@ -773,6 +989,24 @@ func (c *Catalogue) noteCapReached(reason string) {
 	c.stateMu.Unlock()
 }
 
+// noteRefusal counts one refused series record and, for a workspace limit
+// (every reason but metric_series_limit), sets the sticky cap_reached and the
+// live cap_overflowing state.
+func (c *Catalogue) noteRefusal(reason string, now time.Time) {
+	c.overflowRecords[overflowReasonIndex(reason)].Add(1)
+	if reason == capReasonMetricSeriesLimit {
+		return
+	}
+	c.stateMu.Lock()
+	c.capReached = true
+	c.capReason = reason
+	if now.After(c.lastCapOverflowAt) {
+		c.lastCapOverflowAt = now
+	}
+	c.lastCapOverflowReason = reason
+	c.stateMu.Unlock()
+}
+
 func (c *Catalogue) isCapReached() bool {
 	c.stateMu.Lock()
 	reached := c.capReached
@@ -900,30 +1134,40 @@ func (c *Catalogue) recordSeries(
 		return overflowed, touched, !overflowed && !wasCapReached
 	}
 
-	// Check series cap BEFORE mutating valueTable or structural maps.
-	if !c.budget.series.tryAcquire(1) {
+	// Refusal pre-checks (#19). They only refuse, never admit, and take no
+	// metaMu write lock, so a flood of refused series costs what the
+	// cap-reached path always did.
+	if c.budget.series.used.Load() >= c.budget.series.limit {
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonSeriesLimit, true, commitAnomalies)
 		return true, true, false
 	}
-
-	pairCount := int64(len(labels))
-	if !c.budget.labelPairs.tryAcquire(pairCount) {
-		c.budget.series.release(1)
-		shard.mu.Unlock()
-		c.handleOverflow(hash, metricName, rec, now, capReasonLabelPairLimit, false, commitAnomalies)
-		return true, true, false
+	if c.metricCap > 0 {
+		c.metaMu.RLock()
+		if m := c.metricsByName[metricName]; m != nil && m.activeSeriesCount.Load() >= c.metricCap {
+			shard.mu.Unlock()
+			c.recordMetricOverflowLocked(m, hash, rec, now, capReasonMetricSeriesLimit, commitAnomalies)
+			c.metaMu.RUnlock()
+			if rec.Metadata != nil {
+				c.maybeApplySeriesMetadata(m, rec.Metadata)
+			}
+			return true, true, false
+		}
+		c.metaMu.RUnlock()
+	}
+	if hook := c.testHookAfterPreCheck; hook != nil {
+		hook()
 	}
 
-	// Reserve metric and label-name entries atomically before interning values.
+	// The exact check and every quota, under metaMu.Lock(), before mutating
+	// valueTable.
 	metric, labelIDs, createdMetric, capReason := c.acquireStructuralForSeries(metricName, labels, rec.Metadata, now)
 	if capReason != "" {
-		c.budget.labelPairs.release(pairCount)
-		c.budget.series.release(1)
 		shard.mu.Unlock()
-		c.handleOverflow(hash, metricName, rec, now, capReason, false, commitAnomalies)
+		c.handleOverflow(hash, metricName, rec, now, capReason, capReason == capReasonSeriesLimit, commitAnomalies)
 		return true, true, false
 	}
+	pairCount := int64(len(labels))
 
 	// Intern label values into the leaf-locked 16-shard valueTable.
 	pairs := make([]labelPairID, len(labels))
@@ -1089,19 +1333,41 @@ func (c *Catalogue) recordMixedUnseenStale(
 		}
 	}
 
+	// A metric at its cap refuses the series (#19), so history never holds
+	// a series of a capped metric that the catalogue refused.
+	atCap := func(m *metricEntry) bool {
+		if c.metricCap == 0 || m.activeSeriesCount.Load() < c.metricCap {
+			return false
+		}
+		c.recordMetricOverflowLocked(m, hash, rec, now, capReasonMetricSeriesLimit, commitAnomalies)
+		return true
+	}
+
 	c.metaMu.RLock()
 	if m := c.metricsByName[metricName]; m != nil {
-		applyObs(m)
+		capped := atCap(m)
+		if !capped {
+			applyObs(m)
+		}
 		c.metaMu.RUnlock()
-		return false, true
+		if capped && rec.Metadata != nil {
+			c.maybeApplySeriesMetadata(m, rec.Metadata)
+		}
+		return capped, true
 	}
 	c.metaMu.RUnlock()
 
 	c.metaMu.Lock()
 	if existing := c.metricsByName[metricName]; existing != nil {
-		applyObs(existing)
+		capped := atCap(existing)
+		if !capped {
+			applyObs(existing)
+		}
 		c.metaMu.Unlock()
-		return false, true
+		if capped && rec.Metadata != nil {
+			c.maybeApplySeriesMetadata(existing, rec.Metadata)
+		}
+		return capped, true
 	}
 
 	if !c.budget.metrics.tryAcquire(1) {
@@ -1116,10 +1382,7 @@ func (c *Catalogue) recordMixedUnseenStale(
 		return true, true
 	}
 
-	m := &metricEntry{
-		id:   c.nextMetricID,
-		name: metricName,
-	}
+	m := newMetricEntry(c.nextMetricID, metricName)
 	c.nextMetricID++
 	c.metricsByName[metricName] = m
 	c.metricsByID[m.id] = m
@@ -1132,6 +1395,9 @@ func (c *Catalogue) recordMixedUnseenStale(
 	return false, true
 }
 
+// handleOverflow routes one refused series: it counts the refusal, feeds the
+// workspace overflow ring, and records it on the series' metric (registering
+// an unseen metric for series_limit, up to the metric and string caps).
 func (c *Catalogue) handleOverflow(
 	hash uint64,
 	metricName string,
@@ -1141,33 +1407,11 @@ func (c *Catalogue) handleOverflow(
 	registerUnseenMetric bool,
 	countOverflowSamples bool,
 ) {
-	c.hll.add(hash, now)
-	c.noteCapReached(reason)
-
-	overflowDelta := uint64(rec.SampleCount) + uint64(rec.HistogramCount)
-	if overflowDelta == 0 && rec.ExemplarCount > 0 {
-		overflowDelta = 1
-	}
-
-	recordOverflowOnMetric := func(m *metricEntry) {
-		m.mu.Lock()
-		if now.After(m.lastOverflowAt) {
-			m.lastOverflowAt = now
-		}
-		if rec.HistogramCount > 0 {
-			m.hasNativeHistogram = true
-		}
-		m.mu.Unlock()
-		if countOverflowSamples && overflowDelta > 0 {
-			m.overflowSamples.Add(overflowDelta)
-		}
-	}
-
 	// Fast lookup under metaMu.RLock so Sweep cannot evict m between lookup
-	// and recording overflowSamples/lastOverflowAt.
+	// and recording the overflow.
 	c.metaMu.RLock()
 	if m := c.metricsByName[metricName]; m != nil {
-		recordOverflowOnMetric(m)
+		c.recordMetricOverflowLocked(m, hash, rec, now, reason, countOverflowSamples)
 		c.metaMu.RUnlock()
 		if rec.Metadata != nil {
 			c.maybeApplySeriesMetadata(m, rec.Metadata)
@@ -1177,14 +1421,16 @@ func (c *Catalogue) handleOverflow(
 	c.metaMu.RUnlock()
 
 	if !registerUnseenMetric {
+		c.noteRefusal(reason, now)
+		c.overflow.add(nil, hash, now, false)
 		return
 	}
 
 	// Register unseen metric during series_limit overflow up to metric and
-	// string-byte caps, recording overflowSamples before releasing metaMu.Lock.
+	// string-byte caps, recording the overflow before releasing metaMu.Lock.
 	c.metaMu.Lock()
 	if existing := c.metricsByName[metricName]; existing != nil {
-		recordOverflowOnMetric(existing)
+		c.recordMetricOverflowLocked(existing, hash, rec, now, reason, countOverflowSamples)
 		c.metaMu.Unlock()
 		if rec.Metadata != nil {
 			c.maybeApplySeriesMetadata(existing, rec.Metadata)
@@ -1194,19 +1440,19 @@ func (c *Catalogue) handleOverflow(
 
 	if !c.budget.metrics.tryAcquire(1) {
 		c.metaMu.Unlock()
+		c.noteRefusal(reason, now)
+		c.overflow.add(nil, hash, now, false)
 		return
 	}
 	if !c.budget.strings.tryAcquire(int64(len(metricName))) {
 		c.budget.metrics.release(1)
 		c.metaMu.Unlock()
+		c.noteRefusal(reason, now)
+		c.overflow.add(nil, hash, now, false)
 		return
 	}
 
-	m := &metricEntry{
-		id:             c.nextMetricID,
-		name:           metricName,
-		lastOverflowAt: now,
-	}
+	m := newMetricEntry(c.nextMetricID, metricName)
 	c.nextMetricID++
 	c.metricsByName[metricName] = m
 	c.metricsByID[m.id] = m
@@ -1214,12 +1460,48 @@ func (c *Catalogue) handleOverflow(
 	if fm := c.lookupFamilyMetaLocked(metricName); fm != nil {
 		c.applyMetadataStringsToMetric(m, fm.mtype, fm.help, fm.unit)
 	}
-	recordOverflowOnMetric(m)
+	c.recordMetricOverflowLocked(m, hash, rec, now, reason, countOverflowSamples)
 	c.metaMu.Unlock()
 
 	if rec.Metadata != nil {
 		c.maybeApplySeriesMetadata(m, rec.Metadata)
 	}
+}
+
+// recordMetricOverflowLocked records one series of m refused for reason: the
+// refusal counters and cap state, m's overflow time, reason, samples and
+// records, and the hash in the workspace ring and m's sketch slot. The caller
+// holds metaMu (read or write).
+func (c *Catalogue) recordMetricOverflowLocked(
+	m *metricEntry,
+	hash uint64,
+	rec *pipeline.SeriesRecord,
+	now time.Time,
+	reason string,
+	countOverflowSamples bool,
+) {
+	c.noteRefusal(reason, now)
+
+	overflowDelta := uint64(rec.SampleCount) + uint64(rec.HistogramCount)
+	if overflowDelta == 0 && rec.ExemplarCount > 0 {
+		overflowDelta = 1
+	}
+
+	m.mu.Lock()
+	priorOverflow := !m.lastOverflowAt.IsZero() && now.Sub(m.lastOverflowAt) < c.activeWindow
+	if now.After(m.lastOverflowAt) {
+		m.lastOverflowAt = now
+	}
+	m.lastOverflowReason = overflowReasonIndex(reason)
+	if rec.HistogramCount > 0 {
+		m.hasNativeHistogram = true
+	}
+	m.mu.Unlock()
+	if countOverflowSamples && overflowDelta > 0 {
+		m.overflowSamples.Add(overflowDelta)
+	}
+	m.overflowRecords.Add(1)
+	c.overflow.add(m, hash, now, priorOverflow)
 }
 
 func (c *Catalogue) acquireStructuralForSeries(
@@ -1232,9 +1514,30 @@ func (c *Catalogue) acquireStructuralForSeries(
 	defer c.metaMu.Unlock()
 
 	existingMetric := c.metricsByName[metricName]
+	// The metric cap is checked before any quota is taken, so a series it
+	// refuses never holds series or label-pair quota, even briefly (#19).
+	// activeSeriesCount changes only under metaMu.Lock(), so check and
+	// increment below are one step and the cap is exact.
+	if c.metricCap > 0 && existingMetric != nil && existingMetric.activeSeriesCount.Load() >= c.metricCap {
+		return nil, nil, false, capReasonMetricSeriesLimit
+	}
+	if !c.budget.series.tryAcquire(1) {
+		return nil, nil, false, capReasonSeriesLimit
+	}
+	pairCount := int64(len(labels))
+	if !c.budget.labelPairs.tryAcquire(pairCount) {
+		c.budget.series.release(1)
+		return nil, nil, false, capReasonLabelPairLimit
+	}
+	releaseSeries := func() {
+		c.budget.labelPairs.release(pairCount)
+		c.budget.series.release(1)
+	}
+
 	var unseenMetricBytes int64
 	if existingMetric == nil {
 		if !c.budget.metrics.tryAcquire(1) {
+			releaseSeries()
 			return nil, nil, false, capReasonMetricLimit
 		}
 		unseenMetricBytes = int64(len(metricName))
@@ -1258,6 +1561,7 @@ func (c *Catalogue) acquireStructuralForSeries(
 		if existingMetric == nil {
 			c.budget.metrics.release(1)
 		}
+		releaseSeries()
 		return nil, nil, false, capReasonLabelNameLimit
 	}
 
@@ -1269,14 +1573,12 @@ func (c *Catalogue) acquireStructuralForSeries(
 		if existingMetric == nil {
 			c.budget.metrics.release(1)
 		}
+		releaseSeries()
 		return nil, nil, false, capReasonStringMemory
 	}
 
 	if existingMetric == nil {
-		existingMetric = &metricEntry{
-			id:   c.nextMetricID,
-			name: metricName,
-		}
+		existingMetric = newMetricEntry(c.nextMetricID, metricName)
 		c.nextMetricID++
 		c.metricsByName[metricName] = existingMetric
 		c.metricsByID[existingMetric.id] = existingMetric
@@ -2073,6 +2375,8 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 	c.stateMu.Lock()
 	capReached := c.capReached
 	capReason := c.capReason
+	lastCapOverflowAt := c.lastCapOverflowAt
+	lastCapOverflowReason := c.lastCapOverflowReason
 	c.stateMu.Unlock()
 
 	elapsedMin, dpmOK := c.dpmWindow(now)
@@ -2080,16 +2384,31 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 	var (
 		metricCount int
 		totalDPM    float64
+		overflowing []overflowEntry
 	)
 	c.metaMu.RLock()
 	metricCount = len(c.metricsByID)
-	if dpmOK {
-		for _, m := range c.metricsByID {
-			m.mu.Lock()
-			ringSum := m.dpm.sum(now)
-			m.mu.Unlock()
+	for _, m := range c.metricsByID {
+		m.mu.Lock()
+		var ringSum uint64
+		if dpmOK {
+			ringSum = m.dpm.sum(now)
+		}
+		lastOverflow := m.lastOverflowAt
+		reason := m.lastOverflowReason
+		m.mu.Unlock()
+		if dpmOK {
 			totalDPM += float64(ringSum) / elapsedMin
 		}
+		if c.isOverflowing(lastOverflow, now) {
+			overflowing = append(overflowing, overflowEntry{m: m, reason: reason})
+		}
+	}
+	for i := range overflowing {
+		e := &overflowing[i]
+		e.est, e.partial, e.tracked = c.overflow.estimateFor(e.m, now)
+		e.rank = e.m.rankSum()
+		e.captured = e.m.activeSeriesCount.Load()
 	}
 	c.metaMu.RUnlock()
 
@@ -2098,21 +2417,78 @@ func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 		dpmPtr = &totalDPM
 	}
 
+	maxPerMetric := c.metricCap
+	if maxPerMetric == 0 {
+		maxPerMetric = c.budget.series.limit
+	}
+	ov := OverflowSnapshot{
+		MetricsOverflowing: len(overflowing),
+		CapOverflowing:     c.isOverflowing(lastCapOverflowAt, now),
+		CapOverflowReason:  lastCapOverflowReason,
+		MaxSeriesPerMetric: maxPerMetric,
+	}
+	for _, e := range overflowing {
+		if e.tracked {
+			ov.MetricsEstimated++
+		}
+	}
+	// Metrics with an estimate first, by estimate; then the rest by rank.
+	slices.SortFunc(overflowing, func(a, b overflowEntry) int {
+		if (a.est != nil) != (b.est != nil) {
+			if a.est != nil {
+				return -1
+			}
+			return 1
+		}
+		if a.est != nil && *a.est != *b.est {
+			return cmp.Compare(*b.est, *a.est)
+		}
+		if a.est == nil && a.rank != b.rank {
+			return cmp.Compare(b.rank, a.rank)
+		}
+		return cmp.Compare(a.m.id, b.m.id)
+	})
+	ov.Top = make([]OverflowMetricSnapshot, 0, min(len(overflowing), config.OverflowTopMetrics))
+	for _, e := range overflowing[:min(len(overflowing), config.OverflowTopMetrics)] {
+		ov.Top = append(ov.Top, OverflowMetricSnapshot{
+			MetricID:        e.m.id,
+			Name:            e.m.name,
+			CapturedSeries:  e.captured,
+			EstimatedSeries: e.est,
+			EstimatePartial: e.partial,
+			Reason:          overflowReasons[e.reason],
+		})
+	}
+
 	return SummarySnapshot{
 		ActiveWindow:              c.activeWindow,
 		CapReached:                capReached,
 		CapReason:                 capReason,
 		CapturedSeries:            c.capturedSeries.Load(),
-		OverflowEstimatedSeries:   c.hll.estimate(now),
+		OverflowEstimatedSeries:   c.overflow.workspace.estimate(now),
 		MetricCount:               metricCount,
 		EstimatedDPM:              dpmPtr,
 		OutOfOrderSamples:         c.totalOOOSamples.Load(),
 		DuplicateTimestampSamples: c.totalDupSamples.Load(),
 		DownstreamRejectedBatches: c.downstreamRejectedBatches.Load(),
+		Overflow:                  ov,
 	}
 }
 
-func snapshotMetricEntry(m *metricEntry, now time.Time, elapsedMin float64, dpmOK bool) MetricSnapshot {
+// overflowEntry is one overflowing metric while Summary builds its overflow
+// list.
+type overflowEntry struct {
+	m        *metricEntry
+	reason   uint8
+	est      *int64
+	partial  bool
+	tracked  bool
+	rank     uint64
+	captured int64
+}
+
+// snapshotMetricEntry snapshots m. The caller holds metaMu for reading.
+func (c *Catalogue) snapshotMetricEntry(m *metricEntry, now time.Time, elapsedMin float64, dpmOK bool) MetricSnapshot {
 	m.mu.Lock()
 	mtype := m.mtype
 	help := m.help
@@ -2123,9 +2499,28 @@ func snapshotMetricEntry(m *metricEntry, now time.Time, elapsedMin float64, dpmO
 		v := float64(m.dpm.sum(now)) / elapsedMin
 		dpmPtr = &v
 	}
+	lastOverflow := m.lastOverflowAt
+	reason := m.lastOverflowReason
 	m.mu.Unlock()
 
+	var (
+		est     *int64
+		partial bool
+		reasonS string
+	)
+	overflowing := c.isOverflowing(lastOverflow, now)
+	if overflowing {
+		reasonS = overflowReasons[reason]
+	}
+	if !lastOverflow.IsZero() {
+		est, partial, _ = c.overflow.estimateFor(m, now)
+	}
+
 	return MetricSnapshot{
+		Overflowing:               overflowing,
+		OverflowEstimatedSeries:   est,
+		OverflowEstimatePartial:   partial,
+		OverflowReason:            reasonS,
 		MetricID:                  m.id,
 		Name:                      m.name,
 		Type:                      mtype,
@@ -2154,7 +2549,7 @@ func (c *Catalogue) Metrics(now time.Time) []MetricSnapshot {
 	c.metaMu.RLock()
 	out := make([]MetricSnapshot, 0, len(c.metricsByID))
 	for _, m := range c.metricsByID {
-		out = append(out, snapshotMetricEntry(m, now, elapsedMin, dpmOK))
+		out = append(out, c.snapshotMetricEntry(m, now, elapsedMin, dpmOK))
 	}
 	c.metaMu.RUnlock()
 
@@ -2181,7 +2576,7 @@ func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (Metr
 		c.metaMu.RUnlock()
 		return MetricDetailSnapshot{}, false
 	}
-	metricSnap := snapshotMetricEntry(m, now, elapsedMin, dpmOK)
+	metricSnap := c.snapshotMetricEntry(m, now, elapsedMin, dpmOK)
 	c.metaMu.RUnlock()
 
 	labelNames := make(map[uint32]string)
@@ -2519,12 +2914,13 @@ func (c *Catalogue) Sweep(now time.Time) {
 		c.seriesSetGen.Add(1)
 	}
 
-	c.hll.rotate(now)
+	c.overflow.rotate(now)
 
 	c.metaMu.Lock()
 	for _, m := range c.metricsByID {
 		c.deleteMetricIfDrainedLocked(m, now)
 	}
+	c.rankOverflowLocked(now)
 	for id, le := range c.labelsByID {
 		if le.refCount == 0 {
 			delete(c.labelsByID, id)
@@ -2543,6 +2939,106 @@ func (c *Catalogue) Sweep(now time.Time) {
 	c.metaMu.Unlock()
 }
 
+// rankedMetric is an overflowing metric with its rank, while Sweep ranks
+// overflow sketch slots.
+type rankedMetric struct {
+	m    *metricEntry
+	rank uint64
+}
+
+// rankOverflowLocked moves each metric's overflow records into its rank
+// window, releases the sketch slots of metrics that are no longer
+// overflowing or were deleted, gives free slots to the highest-ranked
+// untracked overflowing metrics, and then lets an untracked metric replace
+// the lowest-ranked tracked one only when its rank is more than
+// OverflowReplaceRatio times higher, at most OverflowMaxSwapsPerSweep times.
+// Ties go to the lower metric ID. The caller holds metaMu.Lock(), so no
+// overflow hot path (which holds metaMu for reading) runs meanwhile.
+func (c *Catalogue) rankOverflowLocked(now time.Time) {
+	window := int(c.sweepSeq % config.OverflowRankSweeps)
+	c.sweepSeq++
+
+	ranked := c.overflowScratch[:0]
+	for _, m := range c.metricsByID {
+		m.rank[window] = uint32(min(m.overflowRecords.Swap(0), math.MaxUint32))
+		m.mu.Lock()
+		lastOverflow := m.lastOverflowAt
+		m.mu.Unlock()
+		if c.isOverflowing(lastOverflow, now) {
+			ranked = append(ranked, rankedMetric{m: m, rank: m.rankSum()})
+		}
+	}
+	defer func() {
+		clear(ranked)
+		c.overflowScratch = ranked[:0]
+	}()
+
+	t := c.overflow
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var keep [config.OverflowSketchSlots]bool
+	var candidates, tracked []rankedMetric
+	for _, r := range ranked {
+		if idx := int(r.m.slot); idx >= 0 && t.slots[idx].metricID == r.m.id {
+			keep[idx] = true
+			continue
+		}
+		if r.rank > 0 {
+			candidates = append(candidates, r)
+		}
+	}
+	for i := range t.slots {
+		if id := t.slots[i].metricID; id != 0 && !keep[i] {
+			t.releaseLocked(i, c.metricsByID[id])
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	slices.SortFunc(candidates, func(a, b rankedMetric) int {
+		if a.rank != b.rank {
+			return cmp.Compare(b.rank, a.rank)
+		}
+		return cmp.Compare(a.m.id, b.m.id)
+	})
+
+	// An overflowing metric assigned here already overflowed untracked inside
+	// the active window, so its estimate starts partial.
+	next := 0
+	for i := range t.slots {
+		if next == len(candidates) {
+			return
+		}
+		if t.slots[i].metricID == 0 {
+			t.assignLocked(i, candidates[next].m, now, true)
+			next++
+		}
+	}
+
+	for _, r := range ranked {
+		if idx := int(r.m.slot); idx >= 0 && t.slots[idx].metricID == r.m.id {
+			tracked = append(tracked, r)
+		}
+	}
+	slices.SortFunc(tracked, func(a, b rankedMetric) int {
+		if a.rank != b.rank {
+			return cmp.Compare(a.rank, b.rank)
+		}
+		return cmp.Compare(b.m.id, a.m.id)
+	})
+	for swaps := 0; swaps < config.OverflowMaxSwapsPerSweep && next < len(candidates) && swaps < len(tracked); swaps++ {
+		candidate, victim := candidates[next], tracked[swaps]
+		if float64(candidate.rank) <= config.OverflowReplaceRatio*float64(victim.rank) {
+			return
+		}
+		idx := int(victim.m.slot)
+		t.releaseLocked(idx, victim.m)
+		t.assignLocked(idx, candidate.m, now, true)
+		next++
+	}
+}
+
 func (c *Catalogue) clearContentsLocked() {
 	for i := range c.shards {
 		c.shards[i].buckets = make(map[uint64]seriesBucket)
@@ -2550,7 +3046,7 @@ func (c *Catalogue) clearContentsLocked() {
 		c.shards[i].count = 0
 	}
 	c.values.clear()
-	c.hll.clear()
+	c.overflow.reset()
 
 	c.metricsByName = make(map[string]*metricEntry)
 	c.metricsByID = make(map[uint32]*metricEntry)
@@ -2564,6 +3060,8 @@ func (c *Catalogue) clearContentsLocked() {
 	c.lastIngestAt = time.Time{}
 	c.capReached = false
 	c.capReason = ""
+	c.lastCapOverflowAt = time.Time{}
+	c.lastCapOverflowReason = ""
 
 	c.capturedSeries.Store(0)
 	c.totalOOOSamples.Store(0)

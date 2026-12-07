@@ -65,7 +65,6 @@ func TestOverflowSketchHeap(t *testing.T) {
 		recs[i] = makeSeries(fmt.Sprintf("heap_%05d_total", i), 1000, pipeline.LabelPair{Name: "id", Value: "1"})
 	}
 	record(recs)
-	recs = nil
 	after := overflowPostGCHeapInuse()
 
 	if got := cat.Summary(now).Overflow.MetricsEstimated; got != config.OverflowSketchSlots {
@@ -76,7 +75,6 @@ func TestOverflowSketchHeap(t *testing.T) {
 	if delta > 1_310_720 {
 		t.Fatalf("64 sketch slots grew post-GC HeapInuse by %d B, want at most 1.25 MiB", delta)
 	}
-	runtime.KeepAlive(recs)
 }
 
 // overflowSendConcurrently records batches from GOMAXPROCS writers and returns
@@ -185,7 +183,6 @@ func TestOverflowFlood1M(t *testing.T) {
 		batches = append(batches, all[start:min(start+1_000, len(all))])
 	}
 	overflowSendConcurrently(t, cat, now, batches)
-	all, batches = nil, nil
 
 	sum := cat.Summary(now)
 	if sum.CapReached {
