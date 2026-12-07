@@ -647,7 +647,11 @@ func (h *Handler) routeReset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ws.Reset()
+	if err := ws.Reset(); err != nil {
+		// The only refusal: an import owns the catalogue (#18).
+		writeError(w, http.StatusConflict, "conflict", "a snapshot import is in progress")
+		return
+	}
 	writeJSON(w, http.StatusOK, ResetResponse{Reset: true})
 }
 

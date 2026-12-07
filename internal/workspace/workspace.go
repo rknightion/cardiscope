@@ -9,11 +9,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/catalogue"
@@ -25,6 +27,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
+	"github.com/rknightion/cardiscope/internal/snapshot"
 )
 
 // Compile-time seam checks guaranteeing *catalogue.Catalogue feeds rules.Predict
@@ -50,14 +53,111 @@ const (
 // ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
 var ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
 
+// Import lifecycle errors (#18).
+var (
+	// ErrReadOnly reports a write refused because the workspace is importing
+	// or holds an imported snapshot. It is ingest.ErrReadOnly, so the
+	// Remote-Write handler answers 409 whether the early state check in
+	// ResolveIngest or the recorder's check under recordMu refused it.
+	ErrReadOnly = ingest.ErrReadOnly
+	// ErrImporting reports an import or reset refused because another import
+	// owns the catalogue.
+	ErrImporting = errors.New("workspace: a snapshot import is in progress")
+	// ErrIntervalTargets reports an import refused because interval scrape
+	// targets exist; they would scrape into a read-only workspace.
+	ErrIntervalTargets = errors.New("workspace: remove interval scrape targets before importing a snapshot")
+	// ErrInvalidImportRules reports an ImportOptions.Rules value other than
+	// ImportRulesKeep or ImportRulesReplace.
+	ErrInvalidImportRules = errors.New("workspace: import rules must be keep or replace")
+)
+
+// State is the workspace's import state (#18): live, importing, or holding
+// an imported snapshot.
+type State int32
+
+const (
+	// StateLive accepts ingest. A workspace starts live and returns to live
+	// on reset and on a failed import.
+	StateLive State = iota
+	// StateImporting refuses ingest while an import loads the catalogue.
+	StateImporting
+	// StateSnapshot refuses ingest and serves a frozen, imported catalogue
+	// until the next reset or import.
+	StateSnapshot
+)
+
+// String returns the state's lower-case name.
+func (s State) String() string {
+	switch s {
+	case StateLive:
+		return "live"
+	case StateImporting:
+		return "importing"
+	case StateSnapshot:
+		return "snapshot"
+	default:
+		return "unknown"
+	}
+}
+
+// SnapshotInfo describes the imported snapshot a workspace holds.
+type SnapshotInfo struct {
+	CapturedAt    time.Time
+	ExportedAt    time.Time
+	ImportedAt    time.Time
+	SourceVersion string
+	FormatVersion int
+}
+
+// ImportRules chooses the rule set an import leaves installed.
+type ImportRules string
+
+const (
+	// ImportRulesKeep keeps the workspace's rule set and revision.
+	ImportRulesKeep ImportRules = "keep"
+	// ImportRulesReplace installs the snapshot's rule set as a new revision.
+	ImportRulesReplace ImportRules = "replace"
+)
+
+// ImportOptions configures Workspace.Import.
+type ImportOptions struct {
+	Rules ImportRules
+	// IncludedDPM overrides the snapshot header's included_dpm when non-nil.
+	IncludedDPM *float64
+}
+
+// ImportResult is a committed import.
+type ImportResult struct {
+	Snapshot          SnapshotInfo
+	Series            int64
+	Metrics           int64
+	DecompressedBytes int64
+}
+
+// ImportError is an import that failed after its preflight: the workspace
+// was reset and is empty and live. Err is the cause: a *snapshot.Error, the
+// context's error, or the request body's own error.
+type ImportError struct {
+	Err error
+}
+
+func (e *ImportError) Error() string {
+	return "workspace: snapshot rejected after reset: " + e.Err.Error()
+}
+
+func (e *ImportError) Unwrap() error { return e.Err }
+
 // LifecycleHook receives workspace reset and shutdown transitions without
 // importing downstream subsystems such as internal/scrape.
 type LifecycleHook interface {
 	// CancelInflight aborts in-flight one-shot and interval scrape attempts
-	// without removing interval targets (called by Reset).
+	// without removing interval targets (called by Reset and Import).
 	CancelInflight()
 	// Close stops every scrape and interval target (called by Close).
 	Close()
+	// ActiveTargets returns the number of interval scrape targets. Import
+	// refuses while it is non-zero.
+	ActiveTargets() int
 }
 
 // Options configures the one Workspace.
@@ -70,6 +170,10 @@ type Options struct {
 	SweepInterval      time.Duration
 	Now                func() time.Time
 	ForwardVerdictPool *limit.BytePool // optional test override; nil allocates lazily on first ModeEnforce
+
+	// budgetConfig overrides the catalogue caps in tests; nil uses the
+	// defaults with MaxSeriesGlobal from Config.
+	budgetConfig *catalogue.BudgetConfig
 }
 
 // Workspace holds the in-memory catalogue, optional rolling scratch-disk
@@ -103,11 +207,13 @@ type Workspace struct {
 	evaluator       pipeline.Evaluator
 
 	recordMu          sync.RWMutex // lifecycle barrier across Catalogue and History
+	state             atomic.Int32 // State; written only under recordMu.Lock()
 	writeMu           sync.Mutex   // serialises SetRules updates
 	mu                sync.RWMutex
 	includedDPM       float64
 	enforceForwarding bool
 	lastResetAt       *time.Time
+	snapshot          *SnapshotInfo // non-nil only in StateSnapshot
 	rules             rules.RuleSet
 	compiled          *rules.CompiledRuleSet
 	rulesRevision     uint64
@@ -157,6 +263,9 @@ func New(opts Options) *Workspace {
 	}
 
 	budgetCfg := catalogue.DefaultBudgetConfig()
+	if opts.budgetConfig != nil {
+		budgetCfg = *opts.budgetConfig
+	}
 	budgetCfg.MaxSeriesGlobal = cfg.MaxSeriesGlobal
 	budget := catalogue.NewGlobalBudget(budgetCfg)
 
@@ -252,6 +361,12 @@ func (r workspaceRecorder) Record(
 	w.recordMu.RLock()
 	defer w.recordMu.RUnlock()
 
+	// The guard: read under the lock that Import changes the state under, so
+	// a writer either finished before the import's purge or records nothing.
+	// The early check in ResolveIngest only saves decode work.
+	if State(w.state.Load()) != StateLive {
+		return pipeline.RecordResult{}, ErrReadOnly
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return pipeline.RecordResult{}, ctx.Err()
 	}
@@ -475,34 +590,236 @@ func (w *Workspace) AdaptiveMetrics(now time.Time) ([]emit.AggregationRule, emit
 }
 
 // Reset clears captured data: the catalogue (series, value table, HLL
-// overflow, DPM rings, downstream rejection counters) and the rolling history
-// store, after cancelling in-flight scrapes. It keeps the rule set,
-// included_dpm, interval scrape targets, and login cookies, sets
-// enforce_forwarding to false (the next sender has not been reviewed against
-// the kept rules), records LastResetAt, and invalidates the prediction and
-// Adaptive Metrics caches.
-func (w *Workspace) Reset() {
+// overflow, DPM rings, downstream rejection counters, and any imported
+// snapshot) and the rolling history store, after cancelling in-flight
+// scrapes. It keeps the rule set, included_dpm, interval scrape targets, and
+// login cookies, sets enforce_forwarding to false (the next sender has not
+// been reviewed against the kept rules), records LastResetAt, returns the
+// workspace to StateLive, and invalidates the prediction and Adaptive Metrics
+// caches. It returns ErrImporting, changing nothing, while an import owns the
+// catalogue.
+func (w *Workspace) Reset() error {
+	if w.State() == StateImporting {
+		return ErrImporting
+	}
 	if w.lifecycleHook != nil {
 		w.lifecycleHook.CancelInflight()
 	}
-	w.mu.Lock()
-	w.enforceForwarding = false
-	w.mu.Unlock()
 
 	w.recordMu.Lock()
+	if State(w.state.Load()) == StateImporting {
+		w.recordMu.Unlock()
+		return ErrImporting
+	}
+	w.purgeLocked()
+	w.state.Store(int32(StateLive))
+	w.recordMu.Unlock()
+
+	w.predCache.Invalidate()
+	w.amCache.invalidate()
+	return nil
+}
+
+// purgeLocked clears the catalogue and history store, sets
+// enforce_forwarding to false, records LastResetAt, and drops the snapshot
+// info. The caller holds recordMu.Lock().
+func (w *Workspace) purgeLocked() {
 	w.Catalogue.Purge()
 	if w.History != nil {
 		w.History.Purge()
 	}
-	w.recordMu.Unlock()
-
 	now := w.now().UTC()
 	w.mu.Lock()
+	w.enforceForwarding = false
 	w.lastResetAt = &now
+	w.snapshot = nil
 	w.mu.Unlock()
+}
 
+// State returns the workspace's import state.
+func (w *Workspace) State() State {
+	return State(w.state.Load())
+}
+
+// Snapshot returns the imported snapshot the workspace holds, or nil unless
+// the state is StateSnapshot.
+func (w *Workspace) Snapshot() *SnapshotInfo {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.snapshot == nil {
+		return nil
+	}
+	info := *w.snapshot
+	return &info
+}
+
+// IntervalTargets returns the number of interval scrape targets, for a
+// handler's early import refusal. Import checks again under the lock.
+func (w *Workspace) IntervalTargets() int {
+	if w.lifecycleHook == nil {
+		return 0
+	}
+	return w.lifecycleHook.ActiveTargets()
+}
+
+// WhileLive runs fn while the workspace is live and returns its error, or
+// returns ErrReadOnly without calling fn while the workspace is importing or
+// holds a snapshot. It holds recordMu.RLock() around the state check and fn,
+// so an import cannot pass its interval-target check while fn adds a target:
+// either fn's target exists when the import checks, or fn is refused.
+//
+// fn must not take recordMu again, directly or by recording into the
+// workspace: sync.RWMutex blocks a new reader while a writer waits, so a
+// nested read lock deadlocks against a pending Import or Reset.
+// scrape.Manager.AddTarget, which only starts the target's goroutine, is safe.
+func (w *Workspace) WhileLive(fn func() error) error {
+	w.recordMu.RLock()
+	defer w.recordMu.RUnlock()
+	if State(w.state.Load()) != StateLive {
+		return ErrReadOnly
+	}
+	return fn()
+}
+
+// Import replaces the workspace's data with the snapshot read from body
+// (#18, docs/design.md Section 15) and leaves the workspace read-only in
+// StateSnapshot until the next reset or import.
+//
+// It reads and validates the snapshot header first; a failure there returns
+// the *snapshot.Error, or body's own error, with the workspace untouched.
+// It then cancels in-flight scrapes and, under recordMu.Lock(), refuses with
+// ErrIntervalTargets (workspace untouched) while interval scrape targets
+// exist, or with ErrImporting while another import runs; otherwise it purges
+// the catalogue and history store as Reset does and enters StateImporting.
+// Writers are refused from then on, and Sweep leaves the catalogue alone.
+// snapshot.Load streams the rest of the file into the catalogue and checks
+// its caps and metadata before anything is frozen. On success Import freezes
+// the catalogue, sets included_dpm (opts.IncludedDPM or the header's), with
+// ImportRulesReplace installs the snapshot's rule set as a new revision, and
+// enters StateSnapshot. Any failure after the reset purges the catalogue
+// again and returns the workspace to StateLive, empty, with an *ImportError.
+//
+// Import never logs: the file holds raw label values, and errors carry only
+// fixed reasons, field paths, and line numbers.
+func (w *Workspace) Import(ctx context.Context, body io.Reader, opts ImportOptions) (ImportResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Rules != ImportRulesKeep && opts.Rules != ImportRulesReplace {
+		return ImportResult{}, ErrInvalidImportRules
+	}
+	if d := opts.IncludedDPM; d != nil && (math.IsNaN(*d) || math.IsInf(*d, 0) || *d < MinIncludedDPM || *d > MaxIncludedDPM) {
+		return ImportResult{}, ErrInvalidIncludedDPM
+	}
+	if w.State() == StateImporting {
+		return ImportResult{}, ErrImporting
+	}
+
+	// Step 2: the preflight. Nothing has changed yet.
+	rd, err := snapshot.ReadHeader(body, snapshot.LoadOptions{
+		MaxSeries: int64(w.cfg.MaxSeriesGlobal),
+		Now:       w.now().UTC(),
+	})
+	if err != nil {
+		return ImportResult{}, err
+	}
+
+	// Step 3: reset into importing.
+	if w.lifecycleHook != nil {
+		w.lifecycleHook.CancelInflight()
+	}
+	w.recordMu.Lock()
+	if State(w.state.Load()) == StateImporting {
+		w.recordMu.Unlock()
+		return ImportResult{}, ErrImporting
+	}
+	// WhileLive adds targets under recordMu.RLock(), so none can appear
+	// between this check and the state change.
+	if w.lifecycleHook != nil && w.lifecycleHook.ActiveTargets() > 0 {
+		w.recordMu.Unlock()
+		return ImportResult{}, ErrIntervalTargets
+	}
+	w.state.Store(int32(StateImporting))
+	w.purgeLocked()
+	w.recordMu.Unlock()
 	w.predCache.Invalidate()
 	w.amCache.invalidate()
+
+	// Step 4: load. snapshot.Load feeds the catalogue directly, not through
+	// the recorder, and checks caps and stored metadata before returning.
+	res, err := rd.Load(ctx, w.Catalogue)
+	var (
+		replaced rules.RuleSet
+		compiled *rules.CompiledRuleSet
+	)
+	if err == nil && opts.Rules == ImportRulesReplace {
+		replaced, compiled, err = compileImportedRules(res.Rules)
+	}
+	if err != nil {
+		w.failImport()
+		return ImportResult{}, &ImportError{Err: err}
+	}
+
+	// Step 5: commit.
+	incDPM := res.Header.IncludedDPM
+	if opts.IncludedDPM != nil {
+		incDPM = *opts.IncludedDPM
+	}
+	info := SnapshotInfo{
+		CapturedAt:    res.Header.CapturedAt,
+		ExportedAt:    res.Header.ExportedAt,
+		ImportedAt:    w.now().UTC(),
+		SourceVersion: res.Header.CardiscopeVersion,
+		FormatVersion: res.Header.Version,
+	}
+	w.recordMu.Lock()
+	w.Catalogue.Freeze(res.Frozen)
+	w.writeMu.Lock()
+	w.mu.Lock()
+	w.includedDPM = incDPM
+	w.snapshot = &info
+	if compiled != nil {
+		w.rules = replaced
+		w.compiled = compiled
+		w.rulesRevision++
+	}
+	w.mu.Unlock()
+	w.writeMu.Unlock()
+	w.state.Store(int32(StateSnapshot))
+	w.recordMu.Unlock()
+	w.predCache.Invalidate()
+	w.amCache.invalidate()
+
+	return ImportResult{
+		Snapshot:          info,
+		Series:            res.Series,
+		Metrics:           res.Metrics,
+		DecompressedBytes: res.DecompressedBytes,
+	}, nil
+}
+
+// failImport is step 6: purge whatever was loaded and return to live.
+func (w *Workspace) failImport() {
+	w.recordMu.Lock()
+	w.Catalogue.Purge()
+	w.state.Store(int32(StateLive))
+	w.recordMu.Unlock()
+	w.predCache.Invalidate()
+	w.amCache.invalidate()
+}
+
+// compileImportedRules prepares a snapshot's rule set, which snapshot.Load
+// has validated, for installation.
+func compileImportedRules(rs rules.RuleSet) (rules.RuleSet, *rules.CompiledRuleSet, error) {
+	cloned := cloneRuleSet(rs)
+	if err := rules.EnsureIDs(&cloned); err != nil {
+		return rules.RuleSet{}, nil, &snapshot.Error{Reason: snapshot.ReasonInvalidRules, Field: "rules"}
+	}
+	compiled, err := rules.Compile(cloned)
+	if err != nil {
+		return rules.RuleSet{}, nil, &snapshot.Error{Reason: snapshot.ReasonInvalidRules, Field: "rules"}
+	}
+	return cloned, compiled, nil
 }
 
 // Start launches the background sweep goroutine (catalogue eviction and
@@ -540,10 +857,19 @@ func (w *Workspace) Start(ctx context.Context) {
 	}()
 }
 
-// Sweep reaps expired login cookies and runs Catalogue.Sweep(now).
+// Sweep reaps expired login cookies and, while the workspace is live, runs
+// Catalogue.Sweep(now). From an import's reset until the workspace is live
+// again it leaves the catalogue alone: loaded series carry the import's start
+// time, so a short active window would otherwise evict them before the
+// commit. The state is read under recordMu.RLock(), which Import changes it
+// under, so no sweep that saw live runs after the import's purge.
 func (w *Workspace) Sweep(now time.Time) {
 	w.cookies.sweep(now)
-	w.Catalogue.Sweep(now)
+	w.recordMu.RLock()
+	defer w.recordMu.RUnlock()
+	if State(w.state.Load()) == StateLive {
+		w.Catalogue.Sweep(now)
+	}
 }
 
 // Close stops the sweep goroutine and the lifecycle hook (scrapes), clears
@@ -605,6 +931,12 @@ func (w *Workspace) ResolveIngest(r *http.Request) (ingest.Target, error) {
 		}
 	} else if len(r.Header.Values("Authorization")) > 0 {
 		return failAuth()
+	}
+
+	// An early answer so a refused request does no decode work; the
+	// recorder's check under recordMu is the guard.
+	if w.State() != StateLive {
+		return ingest.Target{}, ErrReadOnly
 	}
 
 	enforce := w.EnforceForwarding()
