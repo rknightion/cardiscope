@@ -93,6 +93,7 @@ func newOverflowTestAPI(t *testing.T, now time.Time, maxSeries int) (*workspace.
 	h := workspace.CSRF(NewHandler(Options{
 		Workspace: store,
 		Now:       func() time.Time { return now },
+		MaxSeries: cfg.MaxSeriesGlobal,
 	}))
 	return store, h
 }
@@ -435,5 +436,59 @@ func TestHistorySeriesReportsMetricsOverflowing(t *testing.T) {
 	}
 	if !resp.CapReached || resp.Total != 100 {
 		t.Errorf("cap_reached = %v, total = %d; want true, 100", resp.CapReached, resp.Total)
+	}
+}
+
+// The limits table follows the settings the workspace was started with:
+// raisable while a flag is below its maximum, never for fixed limits.
+func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name              string
+		maxSeries, pct    int
+		wantMetric        overflowLimitWire
+		wantSeriesValue   int64
+		wantSeriesRaisble bool
+	}{
+		{"per-metric cap at 50 of 100 series", 100, 50,
+			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 50, Max: 100, Raisable: true},
+			100, true},
+		{"per-metric cap off at 100", 100, 100,
+			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 100, Max: 100, Raisable: false},
+			100, true},
+		{"maximum series", 1_000_000, 99,
+			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 99, Max: 100, Raisable: true},
+			1_000_000, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.MaxSeriesGlobal = tc.maxSeries
+			store := workspace.New(workspace.Options{Config: cfg, Now: func() time.Time { return now }})
+			t.Cleanup(store.Close)
+			h := NewHandler(Options{
+				Workspace:                 store,
+				Now:                       func() time.Time { return now },
+				MaxSeries:                 tc.maxSeries,
+				MaxSeriesPerMetricPercent: tc.pct,
+			})
+			var sum overflowSummaryResp
+			getJSON(t, h, "/api/v1/summary", &sum)
+			limits := sum.Ingest.Overflow.Limits
+			if got := limits["metric_series_limit"]; got != tc.wantMetric {
+				t.Errorf("metric_series_limit = %+v, want %+v", got, tc.wantMetric)
+			}
+			for _, reason := range []string{"series_limit", "label_pair_limit"} {
+				want := overflowLimitWire{Flag: "-max-series", Env: "CARDISCOPE_MAX_SERIES", Value: tc.wantSeriesValue, Max: 1_000_000, Raisable: tc.wantSeriesRaisble}
+				if got := limits[reason]; got != want {
+					t.Errorf("%s = %+v, want %+v", reason, got, want)
+				}
+			}
+			for _, reason := range []string{"label_name_limit", "string_memory", "metric_limit"} {
+				if got := limits[reason]; got != (overflowLimitWire{}) {
+					t.Errorf("%s = %+v, want a fixed limit (no flag, not raisable)", reason, got)
+				}
+			}
+		})
 	}
 }
