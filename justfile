@@ -82,7 +82,7 @@ tools-check:
 bench-load:
     go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k|TestOverflowSketchHeap' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace ./internal/catalogue
 
-# Owner-run 1M-series gates (#117, #19): workspace memory, Predict p95, history seal and per-metric overflow flood; minutes and several GiB, not a CI step
+# Owner-run 1M-series gates (#117, #19, #110): workspace memory, Predict p95, history seal, history query p95 and per-metric overflow flood; minutes and several GiB, not a CI step
 [group('check')]
 [no-exit-message]
 bench-load-1m:
