@@ -299,18 +299,17 @@ func writeScanFixtureSpool(t *testing.T, fillerPerSide int) scanFixture {
 
 func runScan(t *testing.T, fn spoolScanFunc, root *os.Root, relPath string, off int64, cm *compiledMatcherSet, mint, maxt int64, includeObs bool) (enc []byte, held int64, pool *limit.BytePool, release func(), err error) {
 	t.Helper()
-	pool = limit.NewBytePool(1<<30, 1<<30)
+	pool = limit.NewBytePool(1 << 30)
 	series, rel, err := fn(context.Background(), scanSpoolOptions{
 		Root:            root,
 		RelPath:         relPath,
 		PublishedOffset: off,
 		Mem:             pool,
-		SessionID:       "sess-f",
 	}, cm, mint, maxt, includeObs)
 	if err != nil {
-		return nil, pool.SessionUsed("sess-f"), pool, nil, err
+		return nil, pool.GlobalUsed(), pool, nil, err
 	}
-	return encodeScanResult(series), pool.SessionUsed("sess-f"), pool, rel, nil
+	return encodeScanResult(series), pool.GlobalUsed(), pool, rel, nil
 }
 
 // TestScanSpoolFilteredMatchesLegacy proves the allocation-free SERIES_DEF
@@ -389,10 +388,10 @@ func TestScanSpoolFilteredMatchesLegacy(t *testing.T) {
 					}
 					wantRel()
 					gotRel()
-					if u := wantPool.SessionUsed("sess-f"); u != 0 {
+					if u := wantPool.GlobalUsed(); u != 0 {
 						t.Fatalf("%s: legacy pool not released: %d", name, u)
 					}
-					if u := gotPool.SessionUsed("sess-f"); u != 0 {
+					if u := gotPool.GlobalUsed(); u != 0 {
 						t.Fatalf("%s: current pool not released after release(): %d", name, u)
 					}
 					sawIntHist = sawIntHist || bytes.Contains(gotEnc, []byte(" ih hint="))
@@ -579,13 +578,12 @@ func TestScanSpoolFilteredNonMatchingSeriesDoNotAllocate(t *testing.T) {
 	root := openTestRoot(t)
 	spool := writeSelectiveSpool(t, root, total, every)
 	cm := mustCompileMatcherSet(t, "target_metric")
-	pool := limit.NewBytePool(1<<32, 1<<32)
+	pool := limit.NewBytePool(1 << 32)
 	opts := scanSpoolOptions{
 		Root:            root,
 		RelPath:         spool.relPath,
 		PublishedOffset: spool.publishedOffsetBytes(),
 		Mem:             pool,
-		SessionID:       "sess-sel",
 	}
 	matched := -1
 	allocs := testing.AllocsPerRun(3, func() {
@@ -606,7 +604,7 @@ func TestScanSpoolFilteredNonMatchingSeriesDoNotAllocate(t *testing.T) {
 		t.Fatalf("allocs/scan = %.0f over %d non-matching series (%.4f per series), want <= 0.05 per series: "+
 			"non-matching SERIES_DEF records must be filtered without allocating", allocs, nonMatching, perSeries)
 	}
-	if u := pool.SessionUsed("sess-sel"); u != 0 {
+	if u := pool.GlobalUsed(); u != 0 {
 		t.Fatalf("BytePool held %d bytes after release", u)
 	}
 }
@@ -635,13 +633,12 @@ func BenchmarkScanSpoolFilteredSelective110k(b *testing.B) {
 	}{{"series", true}, {"names", false}} {
 		for _, impl := range impls {
 			b.Run("mode="+mode.name+"/impl="+impl.name, func(b *testing.B) {
-				pool := limit.NewBytePool(1<<32, 1<<32)
+				pool := limit.NewBytePool(1 << 32)
 				opts := scanSpoolOptions{
 					Root:            root,
 					RelPath:         spool.relPath,
 					PublishedOffset: spool.publishedOffsetBytes(),
 					Mem:             pool,
-					SessionID:       "sess-sel",
 				}
 				b.ReportAllocs()
 				for b.Loop() {

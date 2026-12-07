@@ -169,7 +169,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		nowFn = time.Now
 	}
 
-	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes)
+	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes)
 	client := NewClient(ClientOptions{
 		Policy:        opts.Policy,
 		Limiter:       limiter,
@@ -206,10 +206,6 @@ func NewManager(opts ManagerOptions) *Manager {
 		},
 	}
 }
-
-// scrapePoolKey is the one byte-pool key the workspace charges; it matches
-// the key internal/ingest uses for the shared PoolB (#117-B removes keys).
-const scrapePoolKey = ""
 
 func defaultJitterFraction() float64 {
 	// #nosec G404 -- non-cryptographic jitter for scrape retry backoff.
@@ -582,7 +578,7 @@ func (m *Manager) executeAttempt(ctx context.Context, mode string, sink TargetSi
 	batch, poolBHeld, err := m.client.FetchAndParse(ctx, target)
 	defer func() {
 		if poolBHeld > 0 {
-			m.limiter.PoolB.Release(scrapePoolKey, poolBHeld)
+			m.limiter.PoolB.Release(poolBHeld)
 		}
 	}()
 	if err != nil {

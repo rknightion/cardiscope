@@ -36,11 +36,6 @@ const (
 	dpmMinWindow   = 10 * time.Second
 	dpmMaxWindow   = 5 * time.Minute
 
-	maxSeriesFloor    = 4_000
-	maxStringFloor    = 2 << 20 // 2 MiB
-	maxMetricFloor    = 500
-	maxLabelNameFloor = 500
-
 	capReasonSeriesLimit    = "series_limit"
 	capReasonLabelPairLimit = "label_pair_limit"
 	capReasonLabelNameLimit = "label_name_limit"
@@ -57,19 +52,13 @@ var canonicalMetadataSuffixes = [...]string{
 	"_info",
 }
 
-// BudgetConfig defines process-wide and per-session hard caps shared across
-// Catalogue instances attached to the same GlobalBudget.
+// BudgetConfig defines the catalogue's hard caps. The label-pair cap is not
+// set on its own: it is config.LabelPairsPerSeries * MaxSeriesGlobal.
 type BudgetConfig struct {
-	MaxSessions             int
-	MaxSeriesPerSession     int
 	MaxSeriesGlobal         int
-	MaxLabelPairsGlobal     int64
-	MaxMetricsPerSession    int
 	MaxMetricsGlobal        int
-	MaxLabelNamesPerSession int
 	MaxLabelNamesGlobal     int
 	MaxFamilyMetadataGlobal int
-	MaxSessionStringBytes   int64
 	MaxStringBytesGlobal    int64
 }
 
@@ -77,42 +66,21 @@ type BudgetConfig struct {
 // defaults and fixed internal safety constants.
 func DefaultBudgetConfig() BudgetConfig {
 	return BudgetConfig{
-		MaxSessions:             config.DefaultMaxSessions,
-		MaxSeriesPerSession:     config.DefaultMaxSeriesPerSession,
-		MaxSeriesGlobal:         config.DefaultMaxSeriesGlobal,
-		MaxLabelPairsGlobal:     config.MaxLabelPairsGlobal,
-		MaxMetricsPerSession:    config.MaxMetricsPerSession,
+		MaxSeriesGlobal:         config.DefaultMaxSeries,
 		MaxMetricsGlobal:        config.MaxMetricsGlobal,
-		MaxLabelNamesPerSession: config.MaxLabelNamesPerSession,
 		MaxLabelNamesGlobal:     config.MaxLabelNamesGlobal,
 		MaxFamilyMetadataGlobal: config.MaxFamilyMetadataGlobal,
-		MaxSessionStringBytes:   config.MaxSessionStringBytes,
 		MaxStringBytesGlobal:    config.MaxStringBytesGlobal,
 	}
 }
 
 func sanitiseBudgetConfig(cfg BudgetConfig) BudgetConfig {
 	def := DefaultBudgetConfig()
-	if cfg.MaxSessions <= 0 {
-		cfg.MaxSessions = def.MaxSessions
-	}
-	if cfg.MaxSeriesPerSession <= 0 {
-		cfg.MaxSeriesPerSession = def.MaxSeriesPerSession
-	}
 	if cfg.MaxSeriesGlobal <= 0 {
 		cfg.MaxSeriesGlobal = def.MaxSeriesGlobal
 	}
-	if cfg.MaxLabelPairsGlobal <= 0 {
-		cfg.MaxLabelPairsGlobal = def.MaxLabelPairsGlobal
-	}
-	if cfg.MaxMetricsPerSession <= 0 {
-		cfg.MaxMetricsPerSession = def.MaxMetricsPerSession
-	}
 	if cfg.MaxMetricsGlobal <= 0 {
 		cfg.MaxMetricsGlobal = def.MaxMetricsGlobal
-	}
-	if cfg.MaxLabelNamesPerSession <= 0 {
-		cfg.MaxLabelNamesPerSession = def.MaxLabelNamesPerSession
 	}
 	if cfg.MaxLabelNamesGlobal <= 0 {
 		cfg.MaxLabelNamesGlobal = def.MaxLabelNamesGlobal
@@ -120,270 +88,115 @@ func sanitiseBudgetConfig(cfg BudgetConfig) BudgetConfig {
 	if cfg.MaxFamilyMetadataGlobal <= 0 {
 		cfg.MaxFamilyMetadataGlobal = def.MaxFamilyMetadataGlobal
 	}
-	if cfg.MaxSessionStringBytes <= 0 {
-		cfg.MaxSessionStringBytes = def.MaxSessionStringBytes
-	}
 	if cfg.MaxStringBytesGlobal <= 0 {
 		cfg.MaxStringBytesGlobal = def.MaxStringBytesGlobal
 	}
 	return cfg
 }
 
-// BudgetStats reports live global usage and reserved per-session floor counts
-// across a GlobalBudget.
+// BudgetStats reports live usage of each GlobalBudget cap.
 type BudgetStats struct {
-	SeriesUsed          int64
-	SeriesReserved      int64
-	LabelPairsUsed      int64
-	StringBytesUsed     int64
-	StringBytesReserved int64
-	MetricsUsed         int64
-	MetricsReserved     int64
-	LabelNamesUsed      int64
-	LabelNamesReserved  int64
-	FamilyMetadataUsed  int64
+	SeriesUsed         int64
+	LabelPairsUsed     int64
+	StringBytesUsed    int64
+	MetricsUsed        int64
+	LabelNamesUsed     int64
+	FamilyMetadataUsed int64
 }
 
-// tieredPool implements coupled dynamic guaranteed per-session floors plus a
-// shared global burst pool. tieredPool.mu is strictly the innermost leaf lock.
-type tieredPool struct {
-	mu           sync.Mutex
-	cap          int64
-	defaultFloor int64
-	maxSessions  int64
-	openCount    int64
-	reserved     int64
-	burstUsed    int64
-	globalUsed   int64
+// capCounter is one hard cap with a lock-free usage counter.
+type capCounter struct {
+	limit int64
+	used  atomic.Int64
 }
 
-type sessionQuota struct {
-	sessionCap int64
-	floor      int64
-	used       int64
-	closed     bool
-}
-
-func newTieredPool(globalCap, perSessionCap, maxFloor int64, maxSessions int) *tieredPool {
-	halfPerSession := globalCap / (2 * int64(maxSessions))
-	floor := min(maxFloor, perSessionCap, halfPerSession)
-	if floor < 0 {
-		floor = 0
-	}
-	return &tieredPool{
-		cap:          globalCap,
-		defaultFloor: floor,
-		maxSessions:  int64(maxSessions),
-	}
-}
-
-func (p *tieredPool) open(sessionCap int64) *sessionQuota {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if sessionCap <= 0 {
-		sessionCap = p.cap
-	}
-	// The floor is always granted in full. The first spare floor is held back
-	// from burst lending, so it is available immediately; later openers fill
-	// their floor as burst series expire or are released.
-	floor := min(p.defaultFloor, sessionCap)
-	p.reserved += floor
-	p.openCount++
-	return &sessionQuota{
-		sessionCap: sessionCap,
-		floor:      floor,
-	}
-}
-
-// spareFloor is the one floor held back from burst lending for the next
-// session to open; zero once max sessions are open. Caller holds p.mu.
-func (p *tieredPool) spareFloor() int64 {
-	if p.openCount < p.maxSessions {
-		return p.defaultFloor
-	}
-	return 0
-}
-
-func (p *tieredPool) tryAcquire(q *sessionQuota, n int64) bool {
+func (c *capCounter) tryAcquire(n int64) bool {
 	if n <= 0 {
 		return true
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if q.closed {
-		return false
+	for {
+		cur := c.used.Load()
+		if cur+n > c.limit {
+			return false
+		}
+		if c.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
 	}
-	oldUsed := q.used
-	newUsed := oldUsed + n
-	if newUsed > q.sessionCap {
-		return false
-	}
-	oldBurst := max(int64(0), oldUsed-q.floor)
-	newBurst := max(int64(0), newUsed-q.floor)
-	burstDelta := newBurst - oldBurst
-	if burstDelta > 0 && p.reserved+p.burstUsed+burstDelta+p.spareFloor() > p.cap {
-		return false
-	}
-	if p.globalUsed+n > p.cap {
-		return false
-	}
-
-	q.used = newUsed
-	p.globalUsed += n
-	p.burstUsed += burstDelta
-	return true
 }
 
-func (p *tieredPool) release(q *sessionQuota, n int64) {
+// release returns n units, never taking usage below zero.
+func (c *capCounter) release(n int64) {
 	if n <= 0 {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if n > q.used {
-		n = q.used
+	for {
+		cur := c.used.Load()
+		next := max(int64(0), cur-n)
+		if c.used.CompareAndSwap(cur, next) {
+			return
+		}
 	}
-	oldBurst := max(int64(0), q.used-q.floor)
-	q.used -= n
-	newBurst := max(int64(0), q.used-q.floor)
-	p.globalUsed -= n
-	p.burstUsed -= oldBurst - newBurst
 }
 
-func (p *tieredPool) purge(q *sessionQuota) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if q.used == 0 {
-		return
-	}
-	oldBurst := max(int64(0), q.used-q.floor)
-	p.globalUsed -= q.used
-	p.burstUsed -= oldBurst
-	q.used = 0
-}
-
-func (p *tieredPool) close(q *sessionQuota) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if q.closed {
-		return
-	}
-	if q.used > 0 {
-		oldBurst := max(int64(0), q.used-q.floor)
-		p.globalUsed -= q.used
-		p.burstUsed -= oldBurst
-		q.used = 0
-	}
-	p.reserved -= q.floor
-	p.openCount--
-	q.floor = 0
-	q.closed = true
-}
-
-func (p *tieredPool) stats() (used, reserved int64) {
-	p.mu.Lock()
-	used = p.globalUsed
-	reserved = p.reserved
-	p.mu.Unlock()
-	return used, reserved
-}
-
-// GlobalBudget coordinates coupled per-session guaranteed floors and shared
-// global burst pools across all open Catalogue instances.
+// GlobalBudget holds the catalogue's single caps (#117): series, string
+// bytes, metrics, label names, label pairs, and family metadata, each a plain
+// atomic counter. A GlobalBudget backs one open Catalogue at a time.
 type GlobalBudget struct {
-	cfg            BudgetConfig
-	series         *tieredPool
-	strings        *tieredPool
-	metrics        *tieredPool
-	labelNames     *tieredPool
-	labelPairsUsed atomic.Int64
-	familyMetaUsed atomic.Int64
+	cfg        BudgetConfig
+	series     capCounter
+	strings    capCounter
+	metrics    capCounter
+	labelNames capCounter
+	labelPairs capCounter
+	familyMeta capCounter
+	attached   atomic.Bool
 }
 
 // NewGlobalBudget constructs a GlobalBudget from cfg. Any zero or negative
 // field falls back to DefaultBudgetConfig.
 func NewGlobalBudget(cfg BudgetConfig) *GlobalBudget {
 	cfg = sanitiseBudgetConfig(cfg)
-	return &GlobalBudget{
-		cfg:        cfg,
-		series:     newTieredPool(int64(cfg.MaxSeriesGlobal), int64(cfg.MaxSeriesPerSession), maxSeriesFloor, cfg.MaxSessions),
-		strings:    newTieredPool(cfg.MaxStringBytesGlobal, cfg.MaxSessionStringBytes, maxStringFloor, cfg.MaxSessions),
-		metrics:    newTieredPool(int64(cfg.MaxMetricsGlobal), int64(cfg.MaxMetricsPerSession), maxMetricFloor, cfg.MaxSessions),
-		labelNames: newTieredPool(int64(cfg.MaxLabelNamesGlobal), int64(cfg.MaxLabelNamesPerSession), maxLabelNameFloor, cfg.MaxSessions),
-	}
+	b := &GlobalBudget{cfg: cfg}
+	b.series.limit = int64(cfg.MaxSeriesGlobal)
+	b.strings.limit = cfg.MaxStringBytesGlobal
+	b.metrics.limit = int64(cfg.MaxMetricsGlobal)
+	b.labelNames.limit = int64(cfg.MaxLabelNamesGlobal)
+	b.labelPairs.limit = config.LabelPairsPerSeries * int64(cfg.MaxSeriesGlobal)
+	b.familyMeta.limit = int64(cfg.MaxFamilyMetadataGlobal)
+	return b
 }
 
-func (b *GlobalBudget) tryAcquireLabelPairs(n int64) bool {
-	if n <= 0 {
-		return true
-	}
-	for {
-		cur := b.labelPairsUsed.Load()
-		if cur+n > b.cfg.MaxLabelPairsGlobal {
-			return false
-		}
-		if b.labelPairsUsed.CompareAndSwap(cur, cur+n) {
-			return true
-		}
-	}
+// reset zeroes every counter. The caller holds the attached Catalogue's
+// purgeMu write lock, so no acquire or release runs concurrently.
+func (b *GlobalBudget) reset() {
+	b.series.used.Store(0)
+	b.strings.used.Store(0)
+	b.metrics.used.Store(0)
+	b.labelNames.used.Store(0)
+	b.labelPairs.used.Store(0)
+	b.familyMeta.used.Store(0)
 }
 
-func (b *GlobalBudget) releaseLabelPairs(n int64) {
-	if n <= 0 {
-		return
-	}
-	b.labelPairsUsed.Add(-n)
-}
-
-func (b *GlobalBudget) tryAcquireFamilyMeta() bool {
-	for {
-		cur := b.familyMetaUsed.Load()
-		if cur+1 > int64(b.cfg.MaxFamilyMetadataGlobal) {
-			return false
-		}
-		if b.familyMetaUsed.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-	}
-}
-
-func (b *GlobalBudget) releaseFamilyMeta(n int64) {
-	if n <= 0 {
-		return
-	}
-	b.familyMetaUsed.Add(-n)
-}
-
-// Stats returns a point-in-time snapshot of live and reserved global counters.
+// Stats returns a point-in-time snapshot of the live counters.
 func (b *GlobalBudget) Stats() BudgetStats {
-	sUsed, sRes := b.series.stats()
-	strUsed, strRes := b.strings.stats()
-	mUsed, mRes := b.metrics.stats()
-	lUsed, lRes := b.labelNames.stats()
 	return BudgetStats{
-		SeriesUsed:          sUsed,
-		SeriesReserved:      sRes,
-		LabelPairsUsed:      b.labelPairsUsed.Load(),
-		StringBytesUsed:     strUsed,
-		StringBytesReserved: strRes,
-		MetricsUsed:         mUsed,
-		MetricsReserved:     mRes,
-		LabelNamesUsed:      lUsed,
-		LabelNamesReserved:  lRes,
-		FamilyMetadataUsed:  b.familyMetaUsed.Load(),
+		SeriesUsed:         b.series.used.Load(),
+		LabelPairsUsed:     b.labelPairs.used.Load(),
+		StringBytesUsed:    b.strings.used.Load(),
+		MetricsUsed:        b.metrics.used.Load(),
+		LabelNamesUsed:     b.labelNames.used.Load(),
+		FamilyMetadataUsed: b.familyMeta.used.Load(),
 	}
 }
 
 // Options configures a Catalogue instance.
 type Options struct {
 	ActiveWindow time.Duration
-	MaxSeries    int
-	Budget       *GlobalBudget
+	// MaxSeries is the series cap of the budget New creates when Budget is
+	// nil. With Budget set it must be 0 or equal Budget's MaxSeriesGlobal.
+	MaxSeries int
+	Budget    *GlobalBudget
 }
 
 // SummarySnapshot holds session-level ingest and cardinality summary fields.
@@ -619,21 +432,17 @@ type familyMetaEntry struct {
 //
 // Strict acyclic lock hierarchy:
 //
-//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[0].mu -> ... -> valueShard[15].mu | hllRing.mu} -> {stateMu | tieredPool.mu}
+//	purgeMu -> labelListMu -> seriesShard[i].mu -> metaMu -> {seriesEntry.mu | metricEntry.mu | valueShard[0].mu -> ... -> valueShard[15].mu | hllRing.mu} -> stateMu
+//
+// GlobalBudget counters are lock-free atomics outside this hierarchy.
 //
 // Two seriesShard locks are never held simultaneously. Multiple valueShard
 // locks are acquired only in strict ascending index order via valueTable.rlockAll
 // (never nested with metaMu), and no leaf lock ever acquires an outer lock.
 type Catalogue struct {
 	activeWindow time.Duration
-	maxSeries    int
 	budget       *GlobalBudget
 	seed         maphash.Seed
-
-	seriesQuota     *sessionQuota
-	stringQuota     *sessionQuota
-	metricsQuota    *sessionQuota
-	labelNamesQuota *sessionQuota
 
 	purgeMu sync.RWMutex
 	closed  bool
@@ -660,7 +469,6 @@ type Catalogue struct {
 	capReason       string
 
 	capturedSeries            atomic.Int64
-	sessionLabelPairs         atomic.Int64
 	seriesSetGen              atomic.Uint64
 	totalOOOSamples           atomic.Uint64
 	totalDupSamples           atomic.Uint64
@@ -684,43 +492,31 @@ func New(opts Options) *Catalogue {
 	budget := opts.Budget
 	if budget == nil {
 		cfg := DefaultBudgetConfig()
-		cfg.MaxSessions = 1
 		if opts.MaxSeries > 0 {
-			cfg.MaxSeriesPerSession = opts.MaxSeries
 			cfg.MaxSeriesGlobal = opts.MaxSeries
 		}
 		budget = NewGlobalBudget(cfg)
+	} else if opts.MaxSeries > 0 && opts.MaxSeries != budget.cfg.MaxSeriesGlobal {
+		panic("catalogue: Options.MaxSeries differs from Budget.MaxSeriesGlobal")
 	}
-
-	maxSeries := opts.MaxSeries
-	if maxSeries <= 0 {
-		maxSeries = budget.cfg.MaxSeriesPerSession
+	if !budget.attached.CompareAndSwap(false, true) {
+		panic("catalogue: GlobalBudget already backs an open Catalogue")
 	}
 
 	seed := maphash.MakeSeed()
-	seriesQuota := budget.series.open(int64(maxSeries))
-	stringQuota := budget.strings.open(budget.cfg.MaxSessionStringBytes)
-	metricsQuota := budget.metrics.open(int64(budget.cfg.MaxMetricsPerSession))
-	labelNamesQuota := budget.labelNames.open(int64(budget.cfg.MaxLabelNamesPerSession))
-
 	c := &Catalogue{
-		activeWindow:    activeWindow,
-		maxSeries:       maxSeries,
-		budget:          budget,
-		seed:            seed,
-		seriesQuota:     seriesQuota,
-		stringQuota:     stringQuota,
-		metricsQuota:    metricsQuota,
-		labelNamesQuota: labelNamesQuota,
-		values:          newValueTable(seed, budget.strings, stringQuota),
-		hll:             newHLLRing(activeWindow),
-		nextMetricID:    1,
-		metricsByName:   make(map[string]*metricEntry),
-		metricsByID:     make(map[uint32]*metricEntry),
-		nextLabelID:     1,
-		labelsByName:    make(map[string]*labelEntry),
-		labelsByID:      make(map[uint32]*labelEntry),
-		familyMeta:      make(map[string]*familyMetaEntry),
+		activeWindow:  activeWindow,
+		budget:        budget,
+		seed:          seed,
+		values:        newValueTable(seed, &budget.strings),
+		hll:           newHLLRing(activeWindow),
+		nextMetricID:  1,
+		metricsByName: make(map[string]*metricEntry),
+		metricsByID:   make(map[uint32]*metricEntry),
+		nextLabelID:   1,
+		labelsByName:  make(map[string]*labelEntry),
+		labelsByID:    make(map[uint32]*labelEntry),
+		familyMeta:    make(map[string]*familyMetaEntry),
 	}
 	for i := range c.shards {
 		c.shards[i].buckets = make(map[uint64]seriesBucket)
@@ -1017,15 +813,15 @@ func (c *Catalogue) recordSeries(
 	}
 
 	// Check series cap BEFORE mutating valueTable or structural maps.
-	if !c.budget.series.tryAcquire(c.seriesQuota, 1) {
+	if !c.budget.series.tryAcquire(1) {
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonSeriesLimit, true, commitAnomalies)
 		return true, true, false
 	}
 
 	pairCount := int64(len(labels))
-	if !c.budget.tryAcquireLabelPairs(pairCount) {
-		c.budget.series.release(c.seriesQuota, 1)
+	if !c.budget.labelPairs.tryAcquire(pairCount) {
+		c.budget.series.release(1)
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonLabelPairLimit, false, commitAnomalies)
 		return true, true, false
@@ -1034,8 +830,8 @@ func (c *Catalogue) recordSeries(
 	// Reserve metric and label-name entries atomically before interning values.
 	metric, labelIDs, createdMetric, capReason := c.acquireStructuralForSeries(metricName, labels, rec.Metadata, now)
 	if capReason != "" {
-		c.budget.releaseLabelPairs(pairCount)
-		c.budget.series.release(c.seriesQuota, 1)
+		c.budget.labelPairs.release(pairCount)
+		c.budget.series.release(1)
 		shard.mu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReason, false, commitAnomalies)
 		return true, true, false
@@ -1050,8 +846,8 @@ func (c *Catalogue) recordSeries(
 				c.values.release(pairs[j].valueID)
 			}
 			c.rollbackStructuralForSeries(metric, labelIDs, createdMetric, now)
-			c.budget.releaseLabelPairs(pairCount)
-			c.budget.series.release(c.seriesQuota, 1)
+			c.budget.labelPairs.release(pairCount)
+			c.budget.series.release(1)
 			shard.mu.Unlock()
 			c.handleOverflow(hash, metricName, rec, now, capReasonStringMemory, false, commitAnomalies)
 			return true, true, false
@@ -1087,7 +883,6 @@ func (c *Catalogue) recordSeries(
 		metric.mu.Unlock()
 	}
 	c.capturedSeries.Add(1)
-	c.sessionLabelPairs.Add(pairCount)
 	c.seriesSetGen.Add(1)
 	shard.mu.Unlock()
 
@@ -1221,13 +1016,13 @@ func (c *Catalogue) recordMixedUnseenStale(
 		return false, true
 	}
 
-	if !c.budget.metrics.tryAcquire(c.metricsQuota, 1) {
+	if !c.budget.metrics.tryAcquire(1) {
 		c.metaMu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonMetricLimit, false, commitAnomalies)
 		return true, true
 	}
-	if !c.budget.strings.tryAcquire(c.stringQuota, int64(len(metricName))) {
-		c.budget.metrics.release(c.metricsQuota, 1)
+	if !c.budget.strings.tryAcquire(int64(len(metricName))) {
+		c.budget.metrics.release(1)
 		c.metaMu.Unlock()
 		c.handleOverflow(hash, metricName, rec, now, capReasonStringMemory, false, commitAnomalies)
 		return true, true
@@ -1309,12 +1104,12 @@ func (c *Catalogue) handleOverflow(
 		return
 	}
 
-	if !c.budget.metrics.tryAcquire(c.metricsQuota, 1) {
+	if !c.budget.metrics.tryAcquire(1) {
 		c.metaMu.Unlock()
 		return
 	}
-	if !c.budget.strings.tryAcquire(c.stringQuota, int64(len(metricName))) {
-		c.budget.metrics.release(c.metricsQuota, 1)
+	if !c.budget.strings.tryAcquire(int64(len(metricName))) {
+		c.budget.metrics.release(1)
 		c.metaMu.Unlock()
 		return
 	}
@@ -1351,7 +1146,7 @@ func (c *Catalogue) acquireStructuralForSeries(
 	existingMetric := c.metricsByName[metricName]
 	var unseenMetricBytes int64
 	if existingMetric == nil {
-		if !c.budget.metrics.tryAcquire(c.metricsQuota, 1) {
+		if !c.budget.metrics.tryAcquire(1) {
 			return nil, nil, false, capReasonMetricLimit
 		}
 		unseenMetricBytes = int64(len(metricName))
@@ -1371,20 +1166,20 @@ func (c *Catalogue) acquireStructuralForSeries(
 		}
 	}
 
-	if unseenLabels > 0 && !c.budget.labelNames.tryAcquire(c.labelNamesQuota, unseenLabels) {
+	if unseenLabels > 0 && !c.budget.labelNames.tryAcquire(unseenLabels) {
 		if existingMetric == nil {
-			c.budget.metrics.release(c.metricsQuota, 1)
+			c.budget.metrics.release(1)
 		}
 		return nil, nil, false, capReasonLabelNameLimit
 	}
 
 	totalNameBytes := unseenMetricBytes + unseenLabelBytes
-	if totalNameBytes > 0 && !c.budget.strings.tryAcquire(c.stringQuota, totalNameBytes) {
+	if totalNameBytes > 0 && !c.budget.strings.tryAcquire(totalNameBytes) {
 		if unseenLabels > 0 {
-			c.budget.labelNames.release(c.labelNamesQuota, unseenLabels)
+			c.budget.labelNames.release(unseenLabels)
 		}
 		if existingMetric == nil {
-			c.budget.metrics.release(c.metricsQuota, 1)
+			c.budget.metrics.release(1)
 		}
 		return nil, nil, false, capReasonStringMemory
 	}
@@ -1438,8 +1233,8 @@ func (c *Catalogue) rollbackStructuralForSeries(metric *metricEntry, labelIDs []
 			if le.refCount == 0 {
 				delete(c.labelsByID, id)
 				delete(c.labelsByName, le.name)
-				c.budget.labelNames.release(c.labelNamesQuota, 1)
-				c.budget.strings.release(c.stringQuota, int64(len(le.name)))
+				c.budget.labelNames.release(1)
+				c.budget.strings.release(int64(len(le.name)))
 			}
 		}
 	}
@@ -1457,9 +1252,8 @@ func (c *Catalogue) cleanupRemovedSeries(entry *seriesEntry, now time.Time) {
 
 	pairCount := int64(len(entry.labels))
 	c.capturedSeries.Add(-1)
-	c.sessionLabelPairs.Add(-pairCount)
-	c.budget.releaseLabelPairs(pairCount)
-	c.budget.series.release(c.seriesQuota, 1)
+	c.budget.labelPairs.release(pairCount)
+	c.budget.series.release(1)
 
 	c.metaMu.Lock()
 	for _, pair := range entry.labels {
@@ -1468,8 +1262,8 @@ func (c *Catalogue) cleanupRemovedSeries(entry *seriesEntry, now time.Time) {
 			if le.refCount == 0 {
 				delete(c.labelsByID, pair.labelID)
 				delete(c.labelsByName, le.name)
-				c.budget.labelNames.release(c.labelNamesQuota, 1)
-				c.budget.strings.release(c.stringQuota, int64(len(le.name)))
+				c.budget.labelNames.release(1)
+				c.budget.strings.release(int64(len(le.name)))
 			}
 		}
 	}
@@ -1510,8 +1304,8 @@ func (c *Catalogue) deleteMetricIfDrainedLocked(m *metricEntry, now time.Time) b
 
 	delete(c.metricsByID, m.id)
 	delete(c.metricsByName, m.name)
-	c.budget.metrics.release(c.metricsQuota, 1)
-	c.budget.strings.release(c.stringQuota, strBytes)
+	c.budget.metrics.release(1)
+	c.budget.strings.release(strBytes)
 	return true
 }
 
@@ -1652,14 +1446,14 @@ func (c *Catalogue) applyMetadataStringsToMetric(m *metricEntry, mtype pipeline.
 		delta := int64(len(help)) - int64(len(m.help))
 		switch {
 		case delta > 0:
-			if c.budget.strings.tryAcquire(c.stringQuota, delta) {
+			if c.budget.strings.tryAcquire(delta) {
 				m.help = help
 			} else {
 				c.noteCapReached(capReasonStringMemory)
 			}
 		case delta < 0:
 			m.help = help
-			c.budget.strings.release(c.stringQuota, -delta)
+			c.budget.strings.release(-delta)
 		default:
 			m.help = help
 		}
@@ -1668,14 +1462,14 @@ func (c *Catalogue) applyMetadataStringsToMetric(m *metricEntry, mtype pipeline.
 		delta := int64(len(unit)) - int64(len(m.unit))
 		switch {
 		case delta > 0:
-			if c.budget.strings.tryAcquire(c.stringQuota, delta) {
+			if c.budget.strings.tryAcquire(delta) {
 				m.unit = unit
 			} else {
 				c.noteCapReached(capReasonStringMemory)
 			}
 		case delta < 0:
 			m.unit = unit
-			c.budget.strings.release(c.stringQuota, -delta)
+			c.budget.strings.release(-delta)
 		default:
 			m.unit = unit
 		}
@@ -1708,14 +1502,14 @@ func (c *Catalogue) upsertFamilyMetaLocked(familyName string, mtype pipeline.Met
 			delta := int64(len(help)) - int64(len(fm.help))
 			switch {
 			case delta > 0:
-				if c.budget.strings.tryAcquire(c.stringQuota, delta) {
+				if c.budget.strings.tryAcquire(delta) {
 					fm.help = help
 				} else {
 					c.noteCapReached(capReasonStringMemory)
 				}
 			case delta < 0:
 				fm.help = help
-				c.budget.strings.release(c.stringQuota, -delta)
+				c.budget.strings.release(-delta)
 			default:
 				fm.help = help
 			}
@@ -1724,14 +1518,14 @@ func (c *Catalogue) upsertFamilyMetaLocked(familyName string, mtype pipeline.Met
 			delta := int64(len(unit)) - int64(len(fm.unit))
 			switch {
 			case delta > 0:
-				if c.budget.strings.tryAcquire(c.stringQuota, delta) {
+				if c.budget.strings.tryAcquire(delta) {
 					fm.unit = unit
 				} else {
 					c.noteCapReached(capReasonStringMemory)
 				}
 			case delta < 0:
 				fm.unit = unit
-				c.budget.strings.release(c.stringQuota, -delta)
+				c.budget.strings.release(-delta)
 			default:
 				fm.unit = unit
 			}
@@ -1739,12 +1533,12 @@ func (c *Catalogue) upsertFamilyMetaLocked(familyName string, mtype pipeline.Met
 		return
 	}
 
-	if !c.budget.tryAcquireFamilyMeta() {
+	if !c.budget.familyMeta.tryAcquire(1) {
 		return
 	}
 	bytesNeeded := int64(len(familyName) + len(help) + len(unit))
-	if !c.budget.strings.tryAcquire(c.stringQuota, bytesNeeded) {
-		c.budget.releaseFamilyMeta(1)
+	if !c.budget.strings.tryAcquire(bytesNeeded) {
+		c.budget.familyMeta.release(1)
 		c.noteCapReached(capReasonStringMemory)
 		return
 	}
@@ -2552,15 +2346,15 @@ func (c *Catalogue) Sweep(now time.Time) {
 		if le.refCount == 0 {
 			delete(c.labelsByID, id)
 			delete(c.labelsByName, le.name)
-			c.budget.labelNames.release(c.labelNamesQuota, 1)
-			c.budget.strings.release(c.stringQuota, int64(len(le.name)))
+			c.budget.labelNames.release(1)
+			c.budget.strings.release(int64(len(le.name)))
 		}
 	}
 	for name, fm := range c.familyMeta {
 		if now.Sub(fm.lastSeenAt) > c.activeWindow && !c.hasMatchingMetricLocked(name) {
 			delete(c.familyMeta, name)
-			c.budget.releaseFamilyMeta(1)
-			c.budget.strings.release(c.stringQuota, int64(len(fm.familyName)+len(fm.help)+len(fm.unit)))
+			c.budget.familyMeta.release(1)
+			c.budget.strings.release(int64(len(fm.familyName) + len(fm.help) + len(fm.unit)))
 		}
 	}
 	c.metaMu.Unlock()
@@ -2575,7 +2369,6 @@ func (c *Catalogue) clearContentsLocked() {
 	c.values.clear()
 	c.hll.clear()
 
-	familyCount := int64(len(c.familyMeta))
 	c.metricsByName = make(map[string]*metricEntry)
 	c.metricsByID = make(map[uint32]*metricEntry)
 	c.labelsByName = make(map[string]*labelEntry)
@@ -2599,12 +2392,11 @@ func (c *Catalogue) clearContentsLocked() {
 	c.labelListValid = false
 	c.labelListGen = 0
 
-	c.budget.releaseLabelPairs(c.sessionLabelPairs.Swap(0))
-	c.budget.releaseFamilyMeta(familyCount)
+	c.budget.reset()
 }
 
-// Purge clears all catalogue state, returning live and burst budget counters to
-// GlobalBudget while keeping the session open with its reserved floors intact.
+// Purge clears all catalogue state and zeroes the GlobalBudget counters,
+// keeping the catalogue open.
 func (c *Catalogue) Purge() {
 	c.purgeMu.Lock()
 	defer c.purgeMu.Unlock()
@@ -2613,15 +2405,11 @@ func (c *Catalogue) Purge() {
 	}
 
 	c.clearContentsLocked()
-	c.budget.series.purge(c.seriesQuota)
-	c.budget.strings.purge(c.stringQuota)
-	c.budget.metrics.purge(c.metricsQuota)
-	c.budget.labelNames.purge(c.labelNamesQuota)
 }
 
 // Close permanently closes the catalogue (idempotent), draining in-flight
-// operations, clearing all state, and returning both live usage and reserved
-// per-session floors back to GlobalBudget.
+// operations, clearing all state, zeroing the GlobalBudget counters, and
+// freeing the budget for another Catalogue.
 func (c *Catalogue) Close() {
 	c.purgeMu.Lock()
 	defer c.purgeMu.Unlock()
@@ -2631,8 +2419,5 @@ func (c *Catalogue) Close() {
 
 	c.clearContentsLocked()
 	c.closed = true
-	c.budget.series.close(c.seriesQuota)
-	c.budget.strings.close(c.stringQuota)
-	c.budget.metrics.close(c.metricsQuota)
-	c.budget.labelNames.close(c.labelNamesQuota)
+	c.budget.attached.Store(false)
 }

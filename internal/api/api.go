@@ -1196,7 +1196,7 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	var poolBHeld int64
 	defer func() {
 		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(ingestPoolKey, poolBHeld)
+			h.limiter.PoolB.Release(poolBHeld)
 		}
 	}()
 
@@ -1273,10 +1273,6 @@ func (h *Handler) parseExpositionRequest(
 	*poolBHeld = heldB
 	return batch, 0, "", ""
 }
-
-// ingestPoolKey is the one ingest byte-pool key the workspace charges; it
-// matches internal/ingest (limit.BytePool loses keys in #117-B).
-const ingestPoolKey = ""
 
 func countDistinctBatchMetrics(batch *pipeline.Batch) int {
 	if batch == nil {

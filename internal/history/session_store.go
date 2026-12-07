@@ -914,7 +914,7 @@ func (s *SessionStore) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 
 	s.metaMu.RUnlock()
 
-	sr := newSegmentReader(config.QueryMaxOpenFDs, s.mgr.zstdPool, nil, "")
+	sr := newSegmentReader(config.QueryMaxOpenFDs, s.mgr.zstdPool, nil)
 	sr.chunkWindowBytes = chunkWindowBytesFor(len(pinnedSegs))
 
 	return &ReadSnapshot{

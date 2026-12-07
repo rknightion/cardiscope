@@ -128,9 +128,9 @@ type Workspace struct {
 	sweepWG     sync.WaitGroup
 }
 
-// New constructs the Workspace from opts. Interim (#117-A): the catalogue
-// budget is sized for one open catalogue with its per-session cap equal to
-// -max-series, so the workspace is never capped below the global limits.
+// New constructs the Workspace from opts. The catalogue caps come from
+// -max-series (#117-B). Interim (#117-A): the history per-session fields are
+// set from -max-series too until #117-C removes them.
 func New(opts Options) *Workspace {
 	cfg := opts.Config
 	if cfg.ActiveWindow <= 0 {
@@ -160,8 +160,6 @@ func New(opts Options) *Workspace {
 	}
 
 	budgetCfg := catalogue.DefaultBudgetConfig()
-	budgetCfg.MaxSessions = 1
-	budgetCfg.MaxSeriesPerSession = cfg.MaxSeriesGlobal
 	budgetCfg.MaxSeriesGlobal = cfg.MaxSeriesGlobal
 	budget := catalogue.NewGlobalBudget(budgetCfg)
 
@@ -334,7 +332,7 @@ func (w *Workspace) LastResetAt() *time.Time {
 func (w *Workspace) forwardVerdictPool() *limit.BytePool {
 	w.verdictPoolOnce.Do(func() {
 		if w.verdictPool == nil {
-			w.verdictPool = limit.NewBytePool(config.ForwardVerdictPoolGlobalBytes, config.ForwardVerdictPoolSessionBytes)
+			w.verdictPool = limit.NewBytePool(config.ForwardVerdictPoolGlobalBytes)
 		}
 	})
 	return w.verdictPool

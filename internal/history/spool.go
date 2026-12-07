@@ -1117,7 +1117,7 @@ func (r *poolReservation) releasePartial(n int64) {
 	if n > r.held {
 		n = r.held
 	}
-	r.pool.ReleasePartial(r.sessionID, n)
+	r.pool.ReleasePartial(n)
 	r.held -= n
 }
 
@@ -1553,7 +1553,6 @@ type scanSpoolOptions struct {
 	RelPath         string
 	PublishedOffset int64
 	Mem             *limit.BytePool
-	SessionID       string
 }
 
 // scanSpool opens an independent read-only handle via os.Root, reads the s2
@@ -1582,8 +1581,8 @@ func scanSpool(ctx context.Context, opts scanSpoolOptions) ([]csgSeriesInput, fu
 		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
 	)
 
-	transient := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
-	retained := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
+	transient := &poolReservation{pool: opts.Mem}
+	retained := &poolReservation{pool: opts.Mem}
 	committed := false
 	defer func() {
 		transient.release()

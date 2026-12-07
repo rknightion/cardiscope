@@ -20,6 +20,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
@@ -1603,4 +1604,104 @@ func TestWorkspaceEnforceForwardingDefaultAndAtomicRuleSnapshot(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// TestWorkspaceLabelPairCapFollowsMaxSeries checks that -max-series also sizes
+// the label-pair cap at 16 pairs per series (#117-B): 33-pair series stop at
+// floor(16 * 100 / 33) = 48 with cap_reason label_pair_limit.
+func TestWorkspaceLabelPairCapFollowsMaxSeries(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.MaxSeriesGlobal = 100
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	ws := New(Options{Config: cfg, Now: func() time.Time { return now }})
+	defer ws.Close()
+
+	series := make([]pipeline.SeriesRecord, 0, 100)
+	for i := range 100 {
+		labels := []pipeline.LabelPair{{Name: "__name__", Value: "pairs_total"}, {Name: "i", Value: fmt.Sprint(i)}}
+		for j := range 31 {
+			labels = append(labels, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", j), Value: "v"})
+		}
+		series = append(series, pipeline.SeriesRecord{Labels: labels, SampleCount: 1, HasNonStale: true})
+	}
+	batch := &pipeline.Batch{Protocol: pipeline.ProtocolPRW2, ReceivedAt: now, Series: series}
+	if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), batch, ws.Recorder()); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	snap := ws.Catalogue.Summary(now)
+	if snap.CapturedSeries != 48 || !snap.CapReached || snap.CapReason != "label_pair_limit" {
+		t.Fatalf("summary = captured %d cap_reached %v reason %q, want 48 true label_pair_limit", snap.CapturedSeries, snap.CapReached, snap.CapReason)
+	}
+}
+
+type countingForwarder struct{ calls int }
+
+func (f *countingForwarder) Forward(_ context.Context, eval *pipeline.EvaluatedBatch) (pipeline.ForwardResult, error) {
+	f.calls++
+	eval.ReleaseVerdicts()
+	return pipeline.ForwardResult{Accepted: true, StatusCode: http.StatusNoContent}, nil
+}
+
+// TestWorkspaceFullForwardVerdictPoolReturns429 drives a real enforce-mode
+// batch through the workspace evaluator: with the single ForwardVerdictPool
+// full, Stage 3 fails closed with a retryable 429 and nothing reaches Stage 4
+// or the catalogue; with headroom the same batch is forwarded (#117-B).
+func TestWorkspaceFullForwardVerdictPoolReturns429(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	const poolBytes = 1 << 20
+	pool := limit.NewBytePool(poolBytes)
+	ws := New(Options{Config: config.Defaults(), Now: func() time.Time { return now }, ForwardVerdictPool: pool})
+	defer ws.Close()
+	if _, _, _, err := ws.SetRules(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID: "drop-pod", Kind: rules.KindDropMetricLabel, Enabled: true,
+			Metric: "verdict_total", MatchType: rules.MatchExact, Label: "pod",
+		}},
+	}, now); err != nil {
+		t.Fatalf("SetRules: %v", err)
+	}
+	ws.SetEnforceForwarding(true)
+
+	makeBatch := func() *pipeline.Batch {
+		return &pipeline.Batch{Protocol: pipeline.ProtocolPRW2, ReceivedAt: now, Series: []pipeline.SeriesRecord{{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "verdict_total"}, {Name: "pod", Value: "a"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		}}}
+	}
+
+	if err := pool.TryAcquire(poolBytes); err != nil {
+		t.Fatalf("fill pool: %v", err)
+	}
+	fwd := &countingForwarder{}
+	p := &pipeline.Pipeline{Forwarder: fwd}
+	res, err := p.ProcessBatch(context.Background(), makeBatch(), true, ws.Evaluator(), ws.Recorder())
+	if err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if res.Forward.Accepted || !res.Forward.Retryable || res.Forward.StatusCode != http.StatusTooManyRequests || res.Forward.Outcome != "saturated" {
+		t.Fatalf("full pool result = %+v, want retryable 429 saturated", res.Forward)
+	}
+	if fwd.calls != 0 {
+		t.Fatalf("forwarder called %d times with a full verdict pool, want 0", fwd.calls)
+	}
+	if got := ws.Catalogue.Summary(now).CapturedSeries; got != 0 {
+		t.Fatalf("captured %d series after a 429, want 0", got)
+	}
+	if got := pool.GlobalUsed(); got != poolBytes {
+		t.Fatalf("pool used = %d after the 429, want %d (no leak)", got, poolBytes)
+	}
+
+	pool.Release(poolBytes)
+	res, err = p.ProcessBatch(context.Background(), makeBatch(), true, ws.Evaluator(), ws.Recorder())
+	if err != nil {
+		t.Fatalf("ProcessBatch with headroom: %v", err)
+	}
+	if !res.Forward.Accepted || fwd.calls != 1 {
+		t.Fatalf("with headroom: result = %+v calls = %d, want accepted and 1 call", res.Forward, fwd.calls)
+	}
+	if got := pool.GlobalUsed(); got != 0 {
+		t.Fatalf("pool used = %d after forwarding, want 0", got)
+	}
 }

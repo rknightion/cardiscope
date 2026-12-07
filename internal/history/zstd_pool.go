@@ -102,7 +102,7 @@ func (p *zstdCodecPool) encode(src []byte) ([]byte, error) {
 // backing capacity via ReleasePartial after copy, and returns a release callback
 // holding exact int64(cap(out)) bytes (on error, 100% of reserved bytes are
 // released).
-func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
+func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.BytePool) ([]byte, func(), error) {
 	if len(src) == 0 {
 		return nil, nil, fmt.Errorf("%w: empty zstd section", errCorruptSegment)
 	}
@@ -133,7 +133,7 @@ func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.Byt
 	)
 	releaseOnErr := func() {
 		if mem != nil && held > 0 {
-			mem.Release(sessionID, held)
+			mem.Release(held)
 			held = 0
 		}
 	}
@@ -155,7 +155,7 @@ func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.Byt
 				}
 				oldCap := int64(cap(out))
 				if mem != nil {
-					if err := mem.TryAcquire(sessionID, int64(newCap)); err != nil {
+					if err := mem.TryAcquire(int64(newCap)); err != nil {
 						releaseOnErr()
 						return nil, nil, err
 					}
@@ -165,7 +165,7 @@ func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.Byt
 				copy(next, out)
 				out = next
 				if mem != nil && oldCap > 0 {
-					mem.ReleasePartial(sessionID, oldCap)
+					mem.ReleasePartial(oldCap)
 					held -= oldCap
 				}
 			}
@@ -182,5 +182,5 @@ func (p *zstdCodecPool) decodeBounded(src []byte, maxDecoded int, mem *limit.Byt
 		}
 	}
 
-	return out, makeMemRelease(mem, sessionID, held), nil
+	return out, makeMemRelease(mem, held), nil
 }

@@ -61,7 +61,7 @@ type Engine struct {
 }
 
 // NewEngine constructs an Engine enforcing config.MaxConcurrentQueries,
-// config.QueryMemPoolGlobalBytes/SessionBytes, config.QueryTimeout,
+// config.QueryMemPoolGlobalBytes, config.QueryTimeout,
 // config.QueryMaxSamples, and config.QueryMaxHistogramBuckets.
 func NewEngine(obs selfobs.QueryObserver) *Engine {
 	if obs == nil {
@@ -86,7 +86,7 @@ func NewEngine(obs selfobs.QueryObserver) *Engine {
 		parser:                      p,
 		obs:                         obs,
 		sem:                         limit.NewCountSemaphore(config.MaxConcurrentQueries),
-		mem:                         limit.NewBytePool(config.QueryMemPoolGlobalBytes, config.QueryMemPoolSessionBytes),
+		mem:                         limit.NewBytePool(config.QueryMemPoolGlobalBytes),
 		queryTimeout:                config.QueryTimeout,
 		maxHistogramBuckets:         config.QueryMaxHistogramBuckets,
 		maxCollapseFanIn:            config.QueryMaxCollapseFanIn,
@@ -179,7 +179,6 @@ func (e *Engine) admit(ctx context.Context, reqTimeout time.Duration) (context.C
 
 // InstantQueryRequest configures an Engine.InstantQuery call.
 type InstantQueryRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string // "" | "before" | "after"
 	CompiledRules *rules.CompiledRuleSet
@@ -193,7 +192,6 @@ type InstantQueryRequest struct {
 
 // RangeQueryRequest configures an Engine.RangeQuery call.
 type RangeQueryRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string // "" | "before" | "after"
 	CompiledRules *rules.CompiledRuleSet
@@ -209,7 +207,6 @@ type RangeQueryRequest struct {
 
 // SeriesRequest configures an Engine.Series call.
 type SeriesRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
@@ -224,7 +221,6 @@ type SeriesRequest struct {
 
 // LabelNamesRequest configures an Engine.LabelNames call.
 type LabelNamesRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
@@ -239,7 +235,6 @@ type LabelNamesRequest struct {
 
 // LabelValuesRequest configures an Engine.LabelValues call.
 type LabelValuesRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
@@ -255,7 +250,6 @@ type LabelValuesRequest struct {
 
 // ExemplarsRequest configures an Engine.Exemplars call.
 type ExemplarsRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
@@ -270,7 +264,6 @@ type ExemplarsRequest struct {
 
 // HistorySeriesRequest configures an Engine.HistorySeries call.
 type HistorySeriesRequest struct {
-	SessionID     string
 	Store         *history.SessionStore
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -324,7 +317,6 @@ func (e *Engine) InstantQuery(ctx context.Context, req InstantQueryRequest) (out
 	var bucketCount atomic.Int64
 	qable := &ruleOverlayQueryable{
 		store:            req.Store,
-		sessionID:        req.SessionID,
 		ruleMode:         ruleMode,
 		compiled:         req.CompiledRules,
 		mem:              e.mem,
@@ -517,7 +509,6 @@ func (e *Engine) RangeQuery(ctx context.Context, req RangeQueryRequest) (out *Ra
 	var bucketCount atomic.Int64
 	qable := &ruleOverlayQueryable{
 		store:            req.Store,
-		sessionID:        req.SessionID,
 		ruleMode:         ruleMode,
 		compiled:         req.CompiledRules,
 		mem:              e.mem,
@@ -648,14 +639,14 @@ func (e *Engine) Series(ctx context.Context, req SeriesRequest) (out *SeriesResu
 		ws = req.CompiledRules.NewEvalWorkspace()
 	}
 
-	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
 	seen := make(map[string]struct{})
 	var unique [][]pipeline.LabelPair
 
 	for _, ms := range matcherSets {
-		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, ms, e.mem, req.SessionID)
+		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, ms, e.mem)
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
 		}
@@ -746,11 +737,10 @@ func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (out *La
 	defer finish()
 
 	qable := &ruleOverlayQueryable{
-		store:     req.Store,
-		sessionID: req.SessionID,
-		ruleMode:  ruleMode,
-		compiled:  req.CompiledRules,
-		mem:       e.mem,
+		store:    req.Store,
+		ruleMode: ruleMode,
+		compiled: req.CompiledRules,
+		mem:      e.mem,
 	}
 	qrRaw, err := qable.Querier(mint, maxt)
 	if err != nil {
@@ -759,7 +749,7 @@ func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (out *La
 	defer func() { _ = qrRaw.Close() }()
 	qr := qrRaw.(*ruleOverlayQuerier)
 
-	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
 	nameSet := make(map[string]struct{})
@@ -830,11 +820,10 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 	defer finish()
 
 	qable := &ruleOverlayQueryable{
-		store:     req.Store,
-		sessionID: req.SessionID,
-		ruleMode:  ruleMode,
-		compiled:  req.CompiledRules,
-		mem:       e.mem,
+		store:    req.Store,
+		ruleMode: ruleMode,
+		compiled: req.CompiledRules,
+		mem:      e.mem,
 	}
 	qrRaw, err := qable.Querier(mint, maxt)
 	if err != nil {
@@ -843,7 +832,7 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 	defer func() { _ = qrRaw.Close() }()
 	qr := qrRaw.(*ruleOverlayQuerier)
 
-	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
 	valSet := make(map[string]struct{})
@@ -942,14 +931,14 @@ func (e *Engine) Exemplars(ctx context.Context, req ExemplarsRequest) (out *Exem
 		preKey       string
 	}
 
-	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
 	byKey := make(map[string]int)
 	var accs []exAcc
 
 	for _, ms := range selectors {
-		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, ms, e.mem, req.SessionID)
+		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, ms, e.mem)
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
 		}
@@ -1159,7 +1148,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		afterScanReq history.ScanRequest
 	)
 
-	lease := poolLease{pool: e.mem, sessionID: req.SessionID}
+	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
 	if !applyAfter {
@@ -1169,9 +1158,8 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 			return nil, convErr
 		}
 		scanReq := history.ScanRequest{
-			Matchers:  hms,
-			Mem:       e.mem,
-			SessionID: req.SessionID,
+			Matchers: hms,
+			Mem:      e.mem,
 		}
 		scanErr := snap.ScanSeries(qctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
 			if err := qctx.Err(); err != nil {
@@ -1231,7 +1219,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	} else {
 		// rule_mode="after": omit dropped series, deduplicate collapsed post-rule
 		// series with NO QueryMaxCollapseFanIn cap (bounded only by QueryMemPool).
-		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, parsedMatchers, e.mem, req.SessionID)
+		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, parsedMatchers, e.mem)
 		if pErr != nil {
 			return nil, mapError(qctx, pErr)
 		}

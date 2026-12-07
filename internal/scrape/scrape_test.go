@@ -435,7 +435,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 		c := newClientWithOverrides(ClientOptions{
 			Policy:      pol,
 			Limiter:     ingest.NewLimiter(),
-			ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes),
+			ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes),
 			Resolver:    res,
 		}, clientTestOverrides{rootCAs: pool})
 
@@ -450,7 +450,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 
 		batch, poolB, err := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			c.limiter.PoolB.Release(scrapePoolKey, poolB)
+			c.limiter.PoolB.Release(poolB)
 		}
 		if err != nil {
 			t.Fatalf("FetchAndParse error = %v", err)
@@ -506,7 +506,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 				c := NewClient(ClientOptions{
 					Policy:      pol,
 					Limiter:     ingest.NewLimiter(),
-					ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes),
+					ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes),
 					Resolver:    res,
 				})
 				c.dialRaw = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -553,7 +553,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 		c := newClientWithOverrides(ClientOptions{
 			Policy:      pol,
 			Limiter:     ingest.NewLimiter(),
-			ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes),
+			ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes),
 			Resolver:    res,
 		}, clientTestOverrides{
 			dialTimeout:     1 * time.Second,
@@ -577,7 +577,7 @@ func TestDNSRebindingPoisonedRRsetLoopbackIsolationAndFailover(t *testing.T) {
 
 		batch, poolB, err := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			c.limiter.PoolB.Release(scrapePoolKey, poolB)
+			c.limiter.PoolB.Release(poolB)
 		}
 		if err != nil {
 			t.Fatalf("failover FetchAndParse err = %v", err)
@@ -644,7 +644,7 @@ func TestRedirectBlockingAll3xxCodes(t *testing.T) {
 			c := NewClient(ClientOptions{
 				Policy:      pol,
 				Limiter:     ingest.NewLimiter(),
-				ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes),
+				ScrapePoolA: limit.NewBytePool(config.ScrapePoolABytes),
 			})
 			_, _, err = c.FetchAndParse(context.Background(), target)
 			if !errors.Is(err, ErrRedirectBlocked) {
@@ -734,7 +734,7 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 		t.Fatalf("ParsePolicy error = %v", err)
 	}
 	limiter := ingest.NewLimiter()
-	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes)
+	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes)
 	c := NewClient(ClientOptions{
 		Policy:      pol,
 		Limiter:     limiter,
@@ -760,7 +760,7 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 			}
 			_, poolB, err := c.FetchAndParse(context.Background(), target)
 			if poolB > 0 {
-				limiter.PoolB.Release(scrapePoolKey, poolB)
+				limiter.PoolB.Release(poolB)
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("FetchAndParse(%s) err = %v, want %v", tc.path, err, tc.wantErr)
@@ -785,7 +785,7 @@ func TestGzipBombOversizedBodiesMediaAndEncoding(t *testing.T) {
 		t.Errorf("ScrapePoolA used after parse = %d, want 0", scrapePoolA.GlobalUsed())
 	}
 	if poolB > 0 {
-		limiter.PoolB.Release(scrapePoolKey, poolB)
+		limiter.PoolB.Release(poolB)
 	}
 	if len(batch.Series) != 1 {
 		t.Fatalf("series = %d, want 1", len(batch.Series))
@@ -830,7 +830,7 @@ func TestScrapePoolADisjointFromWritePools(t *testing.T) {
 	}
 
 	limiter := ingest.NewLimiter()
-	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes)
+	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes)
 	c := NewClient(ClientOptions{
 		Policy:      pol,
 		Limiter:     limiter,
@@ -841,7 +841,7 @@ func TestScrapePoolADisjointFromWritePools(t *testing.T) {
 	go func() {
 		_, poolB, fetchErr := c.FetchAndParse(context.Background(), target)
 		if poolB > 0 {
-			limiter.PoolB.Release(scrapePoolKey, poolB)
+			limiter.PoolB.Release(poolB)
 		}
 		scrapeDone <- fetchErr
 	}()
@@ -853,13 +853,13 @@ func TestScrapePoolADisjointFromWritePools(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if scrapePoolA.SessionUsed(scrapePoolKey) >= 7<<20 {
+		if scrapePoolA.GlobalUsed() >= 7<<20 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if scrapePoolA.SessionUsed(scrapePoolKey) < 7<<20 {
-		t.Fatalf("ScrapePoolA used = %d, want >= 7 MiB saturation", scrapePoolA.SessionUsed(scrapePoolKey))
+	if scrapePoolA.GlobalUsed() < 7<<20 {
+		t.Fatalf("ScrapePoolA used = %d, want >= 7 MiB saturation", scrapePoolA.GlobalUsed())
 	}
 	if limiter.PoolA.GlobalUsed() != 0 {
 		t.Fatalf("limiter.PoolA used = %d during scrape, want 0 (must be disjoint)", limiter.PoolA.GlobalUsed())
@@ -936,7 +936,7 @@ func TestSlowDripTarpitTimeoutsAndProxyEnvIgnore(t *testing.T) {
 		t.Fatalf("ParsePolicy error = %v", err)
 	}
 	limiter := ingest.NewLimiter()
-	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes)
+	scrapePoolA := limit.NewBytePool(config.ScrapePoolABytes)
 	c := newClientWithOverrides(ClientOptions{
 		Policy:      pol,
 		Limiter:     limiter,
@@ -950,7 +950,7 @@ func TestSlowDripTarpitTimeoutsAndProxyEnvIgnore(t *testing.T) {
 	tOK, _ := pol.ValidateURL(srv.URL + "/ok")
 	_, poolB, err := c.FetchAndParse(context.Background(), tOK)
 	if poolB > 0 {
-		limiter.PoolB.Release(scrapePoolKey, poolB)
+		limiter.PoolB.Release(poolB)
 	}
 	if err != nil {
 		t.Fatalf("/ok scrape error = %v", err)

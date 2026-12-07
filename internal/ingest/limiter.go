@@ -27,8 +27,8 @@ type Limiter struct {
 func NewLimiter() *Limiter {
 	return &Limiter{
 		Inflight:    limit.NewCountSemaphore(config.MaxInflightWrites),
-		PoolA:       limit.NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
-		PoolB:       limit.NewBytePool(config.DecodedPoolGlobal, config.DecodedPoolPerSession),
+		PoolA:       limit.NewBytePool(config.CompressedPoolGlobal),
+		PoolB:       limit.NewBytePool(config.DecodedPoolGlobal),
 		WaitTimeout: config.SemaphoreWaitTimeout,
 	}
 }

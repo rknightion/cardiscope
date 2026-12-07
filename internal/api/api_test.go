@@ -1548,8 +1548,8 @@ func TestExpositionIngestBatchTooLarge413AndPoolBExhaustion429(t *testing.T) {
 		payload := "pool_b_metric{a=\"1\",b=\"2\",c=\"3\"} 10\n"
 		limiter := &ingest.Limiter{
 			Inflight:    limit.NewCountSemaphore(4),
-			PoolA:       limit.NewBytePool(1<<20, 1<<20),
-			PoolB:       limit.NewBytePool(128, 128),
+			PoolA:       limit.NewBytePool(1 << 20),
+			PoolB:       limit.NewBytePool(128),
 			WaitTimeout: 5 * time.Millisecond,
 		}
 		h := workspace.CSRF(NewHandler(Options{

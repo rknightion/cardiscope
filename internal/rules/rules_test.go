@@ -2982,7 +2982,7 @@ func TestModeEnforceVerdictMemoryBudgetConcurrentStress(t *testing.T) {
 	// Configure a 1 MiB global / 1 MiB per-session pool so at most ~3 concurrent
 	// batches can hold expanded verdicts simultaneously while 16 goroutines contend.
 	const poolLimit int64 = 1 << 20
-	pool := limit.NewBytePool(poolLimit, poolLimit)
+	pool := limit.NewBytePool(poolLimit)
 	eval := rules.NewEvaluatorWithPool(func() *rules.CompiledRuleSet { return compiled }, pool)
 
 	makeSmallBatch := func(sessionID string) *pipeline.Batch {

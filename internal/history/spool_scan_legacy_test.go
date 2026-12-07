@@ -53,8 +53,8 @@ func scanSpoolFilteredLegacy(
 		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
 	)
 
-	transient := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
-	retained := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
+	transient := &poolReservation{pool: opts.Mem}
+	retained := &poolReservation{pool: opts.Mem}
 	committed := false
 	defer func() {
 		transient.release()

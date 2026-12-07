@@ -68,7 +68,7 @@ func writeWindowTestSegment(t *testing.T, n int) (*os.Root, string, csgEnvelope,
 		t.Fatalf("open: %v", err)
 	}
 	defer f.Close()
-	toc, relTOC, err := readTOC(f, env, nil, nil, "")
+	toc, relTOC, err := readTOC(f, env, nil, nil)
 	if err != nil {
 		t.Fatalf("readTOC: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestCompactSubIndexWindowMatchesSourceAndChargesExactly(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer f.Close()
-	src, relSrc, err := readSubIndex(f, env, ref, nil, nil, "")
+	src, relSrc, err := readSubIndex(f, env, ref, nil, nil)
 	if err != nil {
 		t.Fatalf("readSubIndex: %v", err)
 	}
@@ -95,10 +95,10 @@ func TestCompactSubIndexWindowMatchesSourceAndChargesExactly(t *testing.T) {
 
 	for _, budget := range []int64{1, full / 9, full / 3, full - 1, full} {
 		t.Run(fmt.Sprintf("budget_%d", budget), func(t *testing.T) {
-			pool := limit.NewBytePool(1<<30, 1<<30)
+			pool := limit.NewBytePool(1 << 30)
 			from, windows := 0, 0
 			for from < len(src.series) {
-				res := poolReservation{pool: pool, sessionID: "s"}
+				res := poolReservation{pool: pool}
 				win, end, err := compactSubIndexWindow(src, from, budget, &res)
 				if err != nil {
 					t.Fatalf("compact from %d: %v", from, err)
@@ -161,7 +161,7 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer f.Close()
-	subIdx, relSub, err := readSubIndex(f, env, ref, nil, nil, "")
+	subIdx, relSub, err := readSubIndex(f, env, ref, nil, nil)
 	if err != nil {
 		t.Fatalf("readSubIndex: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 	}
 	want := make([][]byte, len(descs))
 	for i, d := range descs {
-		b, rel, err := readChunkBytes(f, env, ref, d, nil, "")
+		b, rel, err := readChunkBytes(f, env, ref, d, nil)
 		if err != nil {
 			t.Fatalf("direct read %d: %v", i, err)
 		}
@@ -186,11 +186,11 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 	}
 
 	t.Run("batched_reads_match_and_release", func(t *testing.T) {
-		pool := limit.NewBytePool(1<<30, 1<<30)
-		sr := newSegmentReader(8, nil, nil, "")
+		pool := limit.NewBytePool(1 << 30)
+		sr := newSegmentReader(8, nil, nil)
 		sr.chunkWindowBytes = winBytes
 		for i, d := range descs {
-			b, rel, err := sr.readChunkBytesWithMem(src, ref, d, pool, "s")
+			b, rel, err := sr.readChunkBytesWithMem(src, ref, d, pool)
 			if err != nil {
 				t.Fatalf("windowed read %d: %v", i, err)
 			}
@@ -219,11 +219,11 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 	})
 
 	t.Run("no_pool_no_window", func(t *testing.T) {
-		sr := newSegmentReader(8, nil, nil, "")
+		sr := newSegmentReader(8, nil, nil)
 		sr.chunkWindowBytes = winBytes
 		defer sr.Close()
 		for i, d := range descs[:20] {
-			b, rel, err := sr.readChunkBytesWithMem(src, ref, d, nil, "")
+			b, rel, err := sr.readChunkBytesWithMem(src, ref, d, nil)
 			if err != nil || !bytes.Equal(b, want[i]) {
 				t.Fatalf("nil-pool read %d: err=%v", i, err)
 			}
@@ -235,26 +235,26 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 	})
 
 	t.Run("pool_pressure_drops_window_then_reads", func(t *testing.T) {
-		pool := limit.NewBytePool(1<<20, 1<<20)
-		sr := newSegmentReader(8, nil, nil, "")
+		pool := limit.NewBytePool(1 << 20)
+		sr := newSegmentReader(8, nil, nil)
 		sr.chunkWindowBytes = winBytes
 		defer sr.Close()
-		b, rel, err := sr.readChunkBytesWithMem(src, ref, descs[0], pool, "s")
+		b, rel, err := sr.readChunkBytesWithMem(src, ref, descs[0], pool)
 		if err != nil || !bytes.Equal(b, want[0]) {
 			t.Fatalf("first read: %v", err)
 		}
 		rel()
-		window := pool.SessionUsed("s")
+		window := pool.GlobalUsed()
 		if window <= 0 {
 			t.Fatalf("no window charged after first read")
 		}
 		// Leave less free than the next chunk needs while the window is held.
 		next := int64(descs[1].len)
 		filler := int64(1<<20) - window - next + 1
-		if err := pool.TryAcquire("s", filler); err != nil {
+		if err := pool.TryAcquire(filler); err != nil {
 			t.Fatalf("filler: %v", err)
 		}
-		b, rel, err = sr.readChunkBytesWithMem(src, ref, descs[1], pool, "s")
+		b, rel, err = sr.readChunkBytesWithMem(src, ref, descs[1], pool)
 		if err != nil || !bytes.Equal(b, want[1]) {
 			t.Fatalf("read under pressure: %v", err)
 		}
@@ -262,10 +262,10 @@ func TestSegmentReaderChunkWindowReadsBatchedAndAccounted(t *testing.T) {
 		if len(sr.windows) != 0 {
 			t.Fatalf("window kept under pool pressure")
 		}
-		if used := pool.SessionUsed("s"); used != filler {
+		if used := pool.GlobalUsed(); used != filler {
 			t.Fatalf("pool holds %d, want only the filler %d", used, filler)
 		}
-		pool.Release("s", filler)
+		pool.Release(filler)
 	})
 }
 
@@ -360,12 +360,12 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 		if len(ref.csgSources) == 0 || len(ref.spoolSources) == 0 {
 			t.Fatalf("fixture: first series has %d sealed and %d spool sources, want both", len(ref.csgSources), len(ref.spoolSources))
 		}
-		chunks, err := snap.ReadChunks(context.Background(), ref, mem, faninSessionID)
+		chunks, err := snap.ReadChunks(context.Background(), ref, mem)
 		return snap, ref, chunks, err
 	}
 
 	// Calibrate with a roomy pool: retained chunk bytes and the window.
-	roomy := limit.NewBytePool(1<<30, 1<<30)
+	roomy := limit.NewBytePool(1 << 30)
 	snap, ref, chunks, err := readFirst(roomy)
 	if err != nil {
 		t.Fatalf("roomy ReadChunks: %v", err)
@@ -374,7 +374,7 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 	for _, w := range snap.sr.windows {
 		window += int64(len(w.buf))
 	}
-	retained := roomy.SessionUsed(faninSessionID) - window
+	retained := roomy.GlobalUsed() - window
 	var encoded int64
 	for _, c := range chunks {
 		if c.SegmentSeq == ref.spoolSources[0].segmentSeq {
@@ -383,7 +383,7 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 		c.Release()
 	}
 	snap.Release()
-	if got := roomy.SessionUsed(faninSessionID); got != 0 {
+	if got := roomy.GlobalUsed(); got != 0 {
 		t.Fatalf("roomy pool leaked %d bytes", got)
 	}
 	estWork := max(int64(len(ref.spoolSources[0].obs))*32, 256)
@@ -395,7 +395,7 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 		t.Fatalf("fixture: window %d bytes too small (encoded spool %d, estWork %d)", window, encoded, estWork)
 	}
 
-	tight := limit.NewBytePool(poolLimit, poolLimit)
+	tight := limit.NewBytePool(poolLimit)
 	snap, _, chunks, err = readFirst(tight)
 	defer snap.Release()
 	if err != nil {
@@ -408,7 +408,7 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 		c.Release()
 	}
 	snap.Release()
-	if got := tight.SessionUsed(faninSessionID); got != 0 {
+	if got := tight.GlobalUsed(); got != 0 {
 		t.Fatalf("tight pool leaked %d bytes", got)
 	}
 }

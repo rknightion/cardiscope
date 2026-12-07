@@ -129,10 +129,9 @@ func exemplarFromCSG(ex csgExemplar) *Exemplar {
 
 // ScanRequest configures a streaming ReadSnapshot.ScanSeries traversal.
 type ScanRequest struct {
-	Metric    string
-	Matchers  []Matcher
-	Mem       *limit.BytePool
-	SessionID string
+	Metric   string
+	Matchers []Matcher
+	Mem      *limit.BytePool
 }
 
 // SeriesHeader carries canonical labels and time-window metadata for one merged
@@ -600,7 +599,6 @@ func (s *ReadSnapshot) selectSegmentCandidateOrds(
 	toc *csgTOC,
 	cm *compiledMatcherSet,
 	mem *limit.BytePool,
-	sessionID string,
 ) ([]uint32, error) {
 	if toc == nil || len(toc.metrics) == 0 {
 		return nil, nil
@@ -634,7 +632,7 @@ func (s *ReadSnapshot) selectSegmentCandidateOrds(
 		return cands, nil
 	}
 
-	postings, relPost, err := s.sr.readPostingsWithMem(src, len(toc.metrics), mem, sessionID)
+	postings, relPost, err := s.sr.readPostingsWithMem(src, len(toc.metrics), mem)
 	if err != nil {
 		return nil, err
 	}
@@ -677,7 +675,6 @@ func (s *ReadSnapshot) MetricNames(
 	ctx context.Context,
 	matchers []Matcher,
 	mem *limit.BytePool,
-	sessionID string,
 ) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -700,7 +697,7 @@ func (s *ReadSnapshot) MetricNames(
 		s.sr.dropChunkWindows()
 	}
 
-	res := &poolReservation{pool: mem, sessionID: sessionID}
+	res := &poolReservation{pool: mem}
 	defer res.release()
 
 	nameSet := make(map[string]struct{})
@@ -742,7 +739,7 @@ func (s *ReadSnapshot) MetricNames(
 			src.env = env
 		}
 
-		toc, relTOC, tocErr := s.sr.readTOCWithMem(src, mem, sessionID)
+		toc, relTOC, tocErr := s.sr.readTOCWithMem(src, mem)
 		if tocErr != nil {
 			if errors.Is(tocErr, errCorruptSegment) {
 				s.recordCorruptSegment(segIdx)
@@ -751,7 +748,7 @@ func (s *ReadSnapshot) MetricNames(
 			return nil, tocErr
 		}
 
-		cands, candErr := s.selectSegmentCandidateOrds(src, toc, &cm, mem, sessionID)
+		cands, candErr := s.selectSegmentCandidateOrds(src, toc, &cm, mem)
 		if candErr != nil {
 			relTOC()
 			if errors.Is(candErr, errCorruptSegment) {
@@ -779,7 +776,7 @@ func (s *ReadSnapshot) MetricNames(
 				continue
 			}
 
-			matched, subErr := s.metricHasMatchInSegment(ctx, src, tm.subBlocks, &cm, mem, sessionID)
+			matched, subErr := s.metricHasMatchInSegment(ctx, src, tm.subBlocks, &cm, mem)
 			if subErr != nil {
 				if errors.Is(subErr, errCorruptSegment) {
 					s.recordCorruptSegment(segIdx)
@@ -814,7 +811,6 @@ func (s *ReadSnapshot) MetricNames(
 			RelPath:         sp.relPath,
 			PublishedOffset: sp.publishedOffset,
 			Mem:             mem,
-			SessionID:       sessionID,
 		}, &cm, s.mint, s.maxt, false)
 		if spErr != nil {
 			if errors.Is(spErr, errCorruptSpool) {
@@ -856,13 +852,12 @@ func (s *ReadSnapshot) metricHasMatchInSegment(
 	subBlocks []csgSubBlockRef,
 	cm *compiledMatcherSet,
 	mem *limit.BytePool,
-	sessionID string,
 ) (bool, error) {
 	for _, sb := range subBlocks {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		subIdx, relSub, err := s.sr.readSubIndexWithMem(src, sb, mem, sessionID)
+		subIdx, relSub, err := s.sr.readSubIndexWithMem(src, sb, mem)
 		if err != nil {
 			return false, err
 		}
@@ -937,7 +932,6 @@ type snapshotSubBlockCursor struct {
 	subBlocks  []csgSubBlockRef
 	cm         *compiledMatcherSet
 	mem        *limit.BytePool
-	sessionID  string
 	// budget is this cursor's share of scanCursorBudgetBytes; <= 0 pins
 	// whole sub-indexes.
 	budget int64
@@ -1036,7 +1030,7 @@ func (c *snapshotSubBlockCursor) advance(ctx context.Context) error {
 // is recorded and ends the cursor.
 func (c *snapshotSubBlockCursor) load(ref csgSubBlockRef, from int) error {
 	c.windowed = false
-	subIdx, rel, err := c.snap.sr.readSubIndexWithMem(c.src, ref, c.mem, c.sessionID)
+	subIdx, rel, err := c.snap.sr.readSubIndexWithMem(c.src, ref, c.mem)
 	if err != nil {
 		if errors.Is(err, errCorruptSegment) {
 			c.snap.recordCorruptSegment(c.segIdx)
@@ -1058,7 +1052,7 @@ func (c *snapshotSubBlockCursor) load(ref csgSubBlockRef, from int) error {
 		rel()
 		return nil
 	}
-	res := poolReservation{pool: c.mem, sessionID: c.sessionID}
+	res := poolReservation{pool: c.mem}
 	win, end, err := compactSubIndexWindow(subIdx, from, c.budget, &res)
 	rel()
 	if err != nil {
@@ -1101,7 +1095,7 @@ func compactSubIndexWindow(src *csgSubIndex, from int, budget int64, res *poolRe
 	if err != nil {
 		return nil, 0, limit.ErrPoolLimitExceeded
 	}
-	scratch := poolReservation{pool: res.pool, sessionID: res.sessionID}
+	scratch := poolReservation{pool: res.pool}
 	defer scratch.release()
 	if err := scratch.reserveSlice(symCount, unsafe.Sizeof(uint32(0))); err != nil {
 		return nil, 0, err
@@ -1252,7 +1246,7 @@ func (s *ReadSnapshot) ScanSeries(
 		s.sr.dropChunkWindows()
 	}
 
-	metaRes := &poolReservation{pool: req.Mem, sessionID: req.SessionID}
+	metaRes := &poolReservation{pool: req.Mem}
 	defer metaRes.release()
 
 	var segPlans []scanSegmentPlan
@@ -1283,7 +1277,7 @@ func (s *ReadSnapshot) ScanSeries(
 			src.env = env
 		}
 
-		toc, relTOC, tocErr := s.sr.readTOCWithMem(src, req.Mem, req.SessionID)
+		toc, relTOC, tocErr := s.sr.readTOCWithMem(src, req.Mem)
 		if tocErr != nil {
 			if errors.Is(tocErr, errCorruptSegment) {
 				s.recordCorruptSegment(segIdx)
@@ -1292,7 +1286,7 @@ func (s *ReadSnapshot) ScanSeries(
 			return tocErr
 		}
 
-		cands, candErr := s.selectSegmentCandidateOrds(src, toc, &cm, req.Mem, req.SessionID)
+		cands, candErr := s.selectSegmentCandidateOrds(src, toc, &cm, req.Mem)
 		if candErr != nil {
 			relTOC()
 			if errors.Is(candErr, errCorruptSegment) {
@@ -1376,7 +1370,6 @@ func (s *ReadSnapshot) ScanSeries(
 			RelPath:         sp.relPath,
 			PublishedOffset: sp.publishedOffset,
 			Mem:             req.Mem,
-			SessionID:       req.SessionID,
 		}, &cm, s.mint, s.maxt, true)
 		if spErr != nil {
 			if errors.Is(spErr, errCorruptSpool) {
@@ -1451,7 +1444,6 @@ func (s *ReadSnapshot) ScanSeries(
 				subBlocks:  tm.subBlocks,
 				cm:         &cm,
 				mem:        req.Mem,
-				sessionID:  req.SessionID,
 			})
 		}
 
@@ -1669,7 +1661,6 @@ func (s *ReadSnapshot) ReadChunks(
 	ctx context.Context,
 	ref ChunkRef,
 	mem *limit.BytePool,
-	sessionID string,
 ) ([]ChunkSlice, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1702,7 +1693,7 @@ func (s *ReadSnapshot) ReadChunks(
 			if desc.maxTS < s.mint || desc.minTS > s.maxt {
 				continue
 			}
-			raw, rel, err := s.sr.readChunkBytesWithMem(src, csgSrc.subBlock, desc, mem, sessionID)
+			raw, rel, err := s.sr.readChunkBytesWithMem(src, csgSrc.subBlock, desc, mem)
 			if err != nil {
 				if errors.Is(err, errCorruptSegment) {
 					s.recordCorruptSegment(csgSrc.segIdx)
@@ -1748,7 +1739,7 @@ func (s *ReadSnapshot) ReadChunks(
 			estWork = 256
 		}
 		if mem != nil {
-			if err := s.acquireEvictingReadAhead(mem, sessionID, estWork); err != nil {
+			if err := s.acquireEvictingReadAhead(mem, estWork); err != nil {
 				releaseAll()
 				return nil, err
 			}
@@ -1756,7 +1747,7 @@ func (s *ReadSnapshot) ReadChunks(
 		encoded, _, _, encErr := encodeSeriesObservations(spSrc.obs)
 		if encErr != nil {
 			if mem != nil {
-				mem.Release(sessionID, estWork)
+				mem.Release(estWork)
 			}
 			releaseAll()
 			return nil, encErr
@@ -1768,8 +1759,8 @@ func (s *ReadSnapshot) ReadChunks(
 			}
 			nBytes := int64(cap(ec.data))
 			if mem != nil {
-				if err := s.acquireEvictingReadAhead(mem, sessionID, nBytes); err != nil {
-					mem.Release(sessionID, estWork)
+				if err := s.acquireEvictingReadAhead(mem, nBytes); err != nil {
+					mem.Release(estWork)
 					releaseAll()
 					return nil, err
 				}
@@ -1780,11 +1771,11 @@ func (s *ReadSnapshot) ReadChunks(
 				MinTS:      ec.minTS,
 				MaxTS:      ec.maxTS,
 				SegmentSeq: spSrc.segmentSeq,
-				Release:    makeMemRelease(mem, sessionID, nBytes),
+				Release:    makeMemRelease(mem, nBytes),
 			})
 		}
 		if mem != nil {
-			mem.Release(sessionID, estWork)
+			mem.Release(estWork)
 		}
 	}
 
@@ -1801,12 +1792,12 @@ func (s *ReadSnapshot) ReadChunks(
 // acquireEvictingReadAhead charges n bytes to mem. When the pool is short it
 // drops the snapshot's optional chunk read-ahead windows and retries once, so
 // read-ahead never fails a read the pool could satisfy without it.
-func (s *ReadSnapshot) acquireEvictingReadAhead(mem *limit.BytePool, sessionID string, n int64) error {
-	err := mem.TryAcquire(sessionID, n)
+func (s *ReadSnapshot) acquireEvictingReadAhead(mem *limit.BytePool, n int64) error {
+	err := mem.TryAcquire(n)
 	if err == nil || s.sr == nil || !s.sr.dropChunkWindows() {
 		return err
 	}
-	return mem.TryAcquire(sessionID, n)
+	return mem.TryAcquire(n)
 }
 
 // --- ReadLatestPayload ---
@@ -1914,7 +1905,7 @@ func (s *ReadSnapshot) ReadLatestPayload(
 		}
 
 		src := s.segments[cand.segIdx].src
-		raw, rel, err := s.sr.readChunkBytesWithMem(src, cand.subBlock, cand.desc, nil, "")
+		raw, rel, err := s.sr.readChunkBytesWithMem(src, cand.subBlock, cand.desc, nil)
 		if err != nil {
 			if errors.Is(err, errCorruptSegment) {
 				s.recordCorruptSegment(cand.segIdx)
@@ -2082,8 +2073,8 @@ func scanSpoolFiltered(
 		localMapReserveChunk = 1024 * localMapEntryBytes
 	)
 
-	transient := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
-	retained := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
+	transient := &poolReservation{pool: opts.Mem}
+	retained := &poolReservation{pool: opts.Mem}
 	committed := false
 	defer func() {
 		transient.release()

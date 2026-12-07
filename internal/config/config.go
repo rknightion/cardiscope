@@ -22,15 +22,11 @@ import (
 // Fixed internal safety caps compiled into v1 rather than exposed as CLI flags.
 const (
 	// Ingest byte and wire caps.
-	MaxRequestBytes      = 8 << 20  // 8 MiB compressed HTTP request body cap
-	MaxDecodedBytes      = 32 << 20 // 32 MiB Snappy-decompressed payload cap
-	MaxInflightWrites    = 64       // global concurrent remote-write request cap
-	CompressedPoolGlobal = 16 << 20 // 16 MiB Pool A byte budget
-	DecodedPoolGlobal    = 48 << 20 // 48 MiB Pool B byte budget
-	// Interim (#117-A): the per-session sub-caps equal the global caps so the
-	// one workspace is never capped below them. #117-B deletes them.
-	CompressedPoolPerSession      = CompressedPoolGlobal
-	DecodedPoolPerSession         = DecodedPoolGlobal
+	MaxRequestBytes               = 8 << 20  // 8 MiB compressed HTTP request body cap
+	MaxDecodedBytes               = 32 << 20 // 32 MiB Snappy-decompressed payload cap
+	MaxInflightWrites             = 64       // global concurrent remote-write request cap
+	CompressedPoolGlobal          = 16 << 20 // 16 MiB Pool A byte budget
+	DecodedPoolGlobal             = 48 << 20 // 48 MiB Pool B byte budget
 	MaxTimeSeriesPerRequest       = 20_000
 	MaxLabelPairsPerRequest       = 320_000
 	MaxLabelsPerSeries            = 128
@@ -64,12 +60,10 @@ const (
 	MaxMetricsGlobal        = 25_000
 	MaxLabelNamesGlobal     = 25_000
 	MaxFamilyMetadataGlobal = 25_000
-	MaxLabelPairsGlobal     = 4_000_000
 	MaxStringBytesGlobal    = 96 << 20 // 96 MiB
-	// Interim (#117-A): per-session catalogue caps equal the global caps.
-	MaxMetricsPerSession    = MaxMetricsGlobal
-	MaxLabelNamesPerSession = MaxLabelNamesGlobal
-	MaxSessionStringBytes   = MaxStringBytesGlobal
+	// LabelPairsPerSeries sizes the catalogue label-pair cap at
+	// LabelPairsPerSeries * -max-series.
+	LabelPairsPerSeries = 16
 
 	// Rule and API caps.
 	MaxRules              = 200
@@ -115,8 +109,7 @@ const (
 	MaxQueryBodyBytes                    = 64 << 10 // 64 KiB
 	MaxQueryGetBytes                     = 16 << 10 // 16 KiB
 	MaxConcurrentQueries                 = 4
-	QueryMemPoolGlobalBytes        int64 = 32 << 20                // 32 MiB
-	QueryMemPoolSessionBytes             = QueryMemPoolGlobalBytes // interim (#117-A): equals the global cap
+	QueryMemPoolGlobalBytes        int64 = 32 << 20 // 32 MiB
 	QueryMaxOpenFDs                      = 8
 	QueryTimeout                         = 15 * time.Second
 	QueryLookbackDelta                   = 5 * time.Minute
@@ -133,22 +126,19 @@ const (
 	HistorySeriesMaxPageBuckets          = 2_048
 
 	// Forwarding runtime mechanics and safety caps (#14, #98).
-	ForwardTimeout                       = 10 * time.Second
-	MaxInflightForwards                  = 32
-	MaxInflightForwardsPerSession        = MaxInflightForwards // interim (#117-A): equals the global cap
-	MaxConcurrentForwardEncodes          = 4
-	ForwardVerdictPoolGlobalBytes  int64 = 48 << 20                      // 48 MiB global Stage 3 verdict budget
-	ForwardVerdictPoolSessionBytes       = ForwardVerdictPoolGlobalBytes // interim (#117-A): equals the global cap
-	ForwardEncodePoolBytes         int64 = 72 << 20                      // 72 MiB post-rule protobuf + Snappy budget
-	ForwardWirePoolGlobalBytes     int64 = 16 << 20                      // 16 MiB compressed wire body global budget
-	ForwardWirePoolSessionBytes          = ForwardWirePoolGlobalBytes    // interim (#117-A): equals the global cap
-	MaxForwardDecodedBytes               = MaxDecodedBytes
-	MaxForwardBodyBytes                  = MaxRequestBytes
-	ForwardSnappySlackBytes              = 64 << 10 // 64 KiB slack threshold for Snappy tight copy
-	MaxForwardCAFileBytes                = 1 << 20  // 1 MiB cap on -forward-ca-file
-	MaxForwardResponseDrainBytes         = 4 << 10  // 4 KiB max downstream response drain
-	DefaultForwardProtocol               = "auto"
-	MaxForwardRetryAfter                 = 60 * time.Second
+	ForwardTimeout                      = 10 * time.Second
+	MaxInflightForwards                 = 32
+	MaxConcurrentForwardEncodes         = 4
+	ForwardVerdictPoolGlobalBytes int64 = 48 << 20 // 48 MiB global Stage 3 verdict budget
+	ForwardEncodePoolBytes        int64 = 72 << 20 // 72 MiB post-rule protobuf + Snappy budget
+	ForwardWirePoolGlobalBytes    int64 = 16 << 20 // 16 MiB compressed wire body global budget
+	MaxForwardDecodedBytes              = MaxDecodedBytes
+	MaxForwardBodyBytes                 = MaxRequestBytes
+	ForwardSnappySlackBytes             = 64 << 10 // 64 KiB slack threshold for Snappy tight copy
+	MaxForwardCAFileBytes               = 1 << 20  // 1 MiB cap on -forward-ca-file
+	MaxForwardResponseDrainBytes        = 4 << 10  // 4 KiB max downstream response drain
+	DefaultForwardProtocol              = "auto"
+	MaxForwardRetryAfter                = 60 * time.Second
 
 	// Active /metrics URL scraper safety caps (#16).
 	ScrapeDialTimeout                  = 5 * time.Second
@@ -180,9 +170,9 @@ const (
 	DefaultMaxSeries    = 250_000
 	DefaultActiveWindow = 20 * time.Minute
 
-	// Interim (#117-A): the catalogue and history still size per-session
-	// pools from these, so one workspace gets the whole -max-series budget.
-	// #117-B and #117-C delete them.
+	// Interim (#117-A): history still sizes its per-session spool series
+	// budget from these, so one workspace gets the whole -max-series budget.
+	// #117-C deletes them.
 	DefaultMaxSeriesPerSession = DefaultMaxSeries
 	DefaultMaxSeriesGlobal     = DefaultMaxSeries
 	DefaultMaxSessions         = 1

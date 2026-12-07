@@ -83,7 +83,7 @@ func readAllSeriesObservations(
 	t.Helper()
 	var out []decodedObservation
 	for _, cd := range chunks {
-		raw, rel, err := readChunkBytes(r, env, ref, cd, nil, "")
+		raw, rel, err := readChunkBytes(r, env, ref, cd, nil)
 		if err != nil {
 			t.Fatalf("readChunkBytes: %v", err)
 		}
@@ -616,7 +616,7 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		t.Fatalf("envelope header mismatch: seq=%d flags=0x%x", diskEnv.segmentSeq, diskEnv.flags)
 	}
 
-	toc, relTOC, err := readTOC(f, diskEnv, nil, nil, "")
+	toc, relTOC, err := readTOC(f, diskEnv, nil, nil)
 	if err != nil {
 		t.Fatalf("readTOC: %v", err)
 	}
@@ -630,7 +630,7 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		if len(m.subBlocks) != 1 {
 			t.Fatalf("metric %s subBlocks = %d, want 1", m.name, len(m.subBlocks))
 		}
-		subIdx, relSub, err := readSubIndex(f, diskEnv, m.subBlocks[0], nil, nil, "")
+		subIdx, relSub, err := readSubIndex(f, diskEnv, m.subBlocks[0], nil, nil)
 		if err != nil {
 			t.Fatalf("readSubIndex(%s): %v", m.name, err)
 		}
@@ -813,7 +813,7 @@ func TestCSGCanonicalOrderingPreUnderscoreAndUTF8(t *testing.T) {
 	}
 	defer f.Close()
 
-	toc, relTOC, err := readTOC(f, env, nil, nil, "")
+	toc, relTOC, err := readTOC(f, env, nil, nil)
 	if err != nil {
 		t.Fatalf("readTOC: %v", err)
 	}
@@ -834,7 +834,7 @@ func TestCSGCanonicalOrderingPreUnderscoreAndUTF8(t *testing.T) {
 	if !ok {
 		t.Fatal("findMetric(http.requests) returned false")
 	}
-	subIdx, relSub, err := readSubIndex(f, env, httpMetric.subBlocks[0], nil, nil, "")
+	subIdx, relSub, err := readSubIndex(f, env, httpMetric.subBlocks[0], nil, nil)
 	if err != nil {
 		t.Fatalf("readSubIndex: %v", err)
 	}
@@ -918,7 +918,7 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 		}
 		defer f.Close()
 
-		toc, relTOC, err := readTOC(f, env, nil, nil, "")
+		toc, relTOC, err := readTOC(f, env, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC: %v", err)
 		}
@@ -927,12 +927,12 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 		if len(toc.metrics) != 1 || len(toc.metrics[0].subBlocks) != 2 {
 			t.Fatalf("subBlocks = %d, want 2", len(toc.metrics[0].subBlocks))
 		}
-		s0, rel0, err := readSubIndex(f, env, toc.metrics[0].subBlocks[0], nil, nil, "")
+		s0, rel0, err := readSubIndex(f, env, toc.metrics[0].subBlocks[0], nil, nil)
 		if err != nil {
 			t.Fatalf("readSubIndex[0]: %v", err)
 		}
 		defer rel0()
-		s1, rel1, err := readSubIndex(f, env, toc.metrics[0].subBlocks[1], nil, nil, "")
+		s1, rel1, err := readSubIndex(f, env, toc.metrics[0].subBlocks[1], nil, nil)
 		if err != nil {
 			t.Fatalf("readSubIndex[1]: %v", err)
 		}
@@ -971,7 +971,7 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 		}
 		defer f.Close()
 
-		toc, relTOC, err := readTOC(f, env, nil, nil, "")
+		toc, relTOC, err := readTOC(f, env, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC: %v", err)
 		}
@@ -982,7 +982,7 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 		}
 		total := 0
 		for i, sb := range toc.metrics[0].subBlocks {
-			si, rel, err := readSubIndex(f, env, sb, nil, nil, "")
+			si, rel, err := readSubIndex(f, env, sb, nil, nil)
 			if err != nil {
 				t.Fatalf("readSubIndex[%d]: %v", i, err)
 			}
@@ -1037,7 +1037,7 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 		}
 		defer f.Close()
 
-		toc, relTOC, err := readTOC(f, env, nil, nil, "")
+		toc, relTOC, err := readTOC(f, env, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC: %v", err)
 		}
@@ -1047,7 +1047,7 @@ func TestCSGSubBlockSplittingAndWideSeries(t *testing.T) {
 			t.Fatalf("subBlocks = %d, want 3 (small, wide-alone, small)", len(toc.metrics[0].subBlocks))
 		}
 		for i, wantLabels := range [][]pipeline.LabelPair{before.Labels, wide.Labels, after.Labels} {
-			si, rel, err := readSubIndex(f, env, toc.metrics[0].subBlocks[i], nil, nil, "")
+			si, rel, err := readSubIndex(f, env, toc.metrics[0].subBlocks[i], nil, nil)
 			if err != nil {
 				t.Fatalf("readSubIndex[%d]: %v", i, err)
 			}
@@ -1102,7 +1102,7 @@ func TestCSGTier1PostingsCardinalityCapAndTOCSpill(t *testing.T) {
 		}
 		defer f.Close()
 
-		postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil, "")
+		postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil)
 		if err != nil {
 			t.Fatalf("readPostings: %v", err)
 		}
@@ -1179,7 +1179,7 @@ func TestCSGTier1PostingsCardinalityCapAndTOCSpill(t *testing.T) {
 		raw, relRaw, err := readAndDecodeSection(
 			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
 			env.fileSize, "postings", env.postOff, env.postLen, env.postCRC,
-			csgMaxSectionReadBytes, nil, nil, "",
+			csgMaxSectionReadBytes, nil, nil,
 		)
 		if err != nil {
 			t.Fatalf("readAndDecodeSection(postings): %v", err)
@@ -1189,7 +1189,7 @@ func TestCSGTier1PostingsCardinalityCapAndTOCSpill(t *testing.T) {
 			t.Fatalf("uncompressed postings bytes = %d, exceeds write cap 1024", len(raw))
 		}
 
-		postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil, "")
+		postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil)
 		if err != nil {
 			t.Fatalf("readPostings: %v", err)
 		}
@@ -1275,7 +1275,7 @@ func TestCSGTier1PostingsCardinalityCapAndTOCSpill(t *testing.T) {
 			t.Fatalf("open seg 1: %v", err)
 		}
 		defer f1.Close()
-		toc1, rel1Fn, err := readTOC(f1, env1, nil, nil, "")
+		toc1, rel1Fn, err := readTOC(f1, env1, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC(seg1): %v", err)
 		}
@@ -1309,7 +1309,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	tocOrig, relOrig, err := readTOC(bytes.NewReader(origBytes), env, nil, nil, "")
+	tocOrig, relOrig, err := readTOC(bytes.NewReader(origBytes), env, nil, nil)
 	if err != nil {
 		t.Fatalf("baseline readTOC: %v", err)
 	}
@@ -1338,19 +1338,19 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 	t.Run("flipped bit in TOC, postings, and sub-index payloads fail CRC32C", func(t *testing.T) {
 		mutTOC := slices.Clone(origBytes)
 		mutTOC[env.tocOff] ^= 0x80
-		if _, _, err := readTOC(bytes.NewReader(mutTOC), env, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readTOC(bytes.NewReader(mutTOC), env, nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("TOC bit flip: err = %v, want errCorruptSegment", err)
 		}
 
 		mutPost := slices.Clone(origBytes)
 		mutPost[env.postOff] ^= 0x80
-		if _, _, err := readPostings(bytes.NewReader(mutPost), env, int(env.metricCount), nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readPostings(bytes.NewReader(mutPost), env, int(env.metricCount), nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("postings bit flip: err = %v, want errCorruptSegment", err)
 		}
 
 		mutSub := slices.Clone(origBytes)
 		mutSub[sbRef.subIdxOff] ^= 0x80
-		if _, _, err := readSubIndex(bytes.NewReader(mutSub), env, sbRef, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readSubIndex(bytes.NewReader(mutSub), env, sbRef, nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("sub-index bit flip: err = %v, want errCorruptSegment", err)
 		}
 	})
@@ -1372,12 +1372,12 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		// Out-of-bounds sub-block ref.
 		badRef := sbRef
 		badRef.subIdxOff = env.postOff + 1
-		if _, _, err := readSubIndex(bytes.NewReader(origBytes), env, badRef, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readSubIndex(bytes.NewReader(origBytes), env, badRef, nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("out-of-bounds subIdxOff: err = %v, want errCorruptSegment", err)
 		}
 
 		// Truncated file with stale envelope pointing beyond EOF.
-		if _, _, err := readTOC(bytes.NewReader(origBytes[:env.tocOff+1]), env, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readTOC(bytes.NewReader(origBytes[:env.tocOff+1]), env, nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("truncated TOC read: err = %v, want errCorruptSegment", err)
 		}
 	})
@@ -1428,7 +1428,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openCSGEnvelope on valid bomb envelope: %v", err)
 		}
-		if _, _, err := readTOC(bytes.NewReader(data), bombEnv, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readTOC(bytes.NewReader(data), bombEnv, nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("5 MiB Zstd bomb: err = %v, want errCorruptSegment", err)
 		}
 	})
@@ -1445,7 +1445,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 			payload[i] = byte(i * 31)
 		}
 		comp := bigEnc.EncodeAll(payload, nil)
-		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("oversized zstd window: err = %v, want errCorruptSegment", err)
 		}
 	})
@@ -1500,7 +1500,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openCSGEnvelope(empty): %v", err)
 		}
-		emptyTOC, relEmptyTOC, err := readTOC(ef, diskEmpty, nil, nil, "")
+		emptyTOC, relEmptyTOC, err := readTOC(ef, diskEmpty, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC(empty): %v", err)
 		}
@@ -1508,7 +1508,7 @@ func TestCSGCorruptionAndZstdBombRejection(t *testing.T) {
 		if len(emptyTOC.metrics) != 0 {
 			t.Fatalf("empty segment metrics = %d, want 0", len(emptyTOC.metrics))
 		}
-		emptyPost, relEmptyPost, err := readPostings(ef, diskEmpty, 0, nil, nil, "")
+		emptyPost, relEmptyPost, err := readPostings(ef, diskEmpty, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("readPostings(empty): %v", err)
 		}
@@ -1549,8 +1549,8 @@ func TestSegmentReaderFDCapAndBytePoolAccounting(t *testing.T) {
 	}
 
 	t.Run("20 segments cap open FDs at 8 and Close drops to 0", func(t *testing.T) {
-		pool := limit.NewBytePool(1<<20, 1<<20)
-		sr := newSegmentReader(config.QueryMaxOpenFDs, nil, pool, "sess-fd")
+		pool := limit.NewBytePool(1 << 20)
+		sr := newSegmentReader(config.QueryMaxOpenFDs, nil, pool)
 		defer sr.Close()
 
 		// Sequential + reverse + interleaved passes across all 20 segments.
@@ -1689,8 +1689,8 @@ func TestSegmentReaderFDCapAndBytePoolAccounting(t *testing.T) {
 	})
 
 	t.Run("tight BytePool rejects oversized read and leaks zero bytes", func(t *testing.T) {
-		tightPool := limit.NewBytePool(32, 32) // smaller than TOC section bytes
-		sr := newSegmentReader(config.QueryMaxOpenFDs, nil, tightPool, "sess-tight")
+		tightPool := limit.NewBytePool(32) // smaller than TOC section bytes
+		sr := newSegmentReader(config.QueryMaxOpenFDs, nil, tightPool)
 		defer sr.Close()
 
 		_, _, err := sr.readTOC(sources[0])
@@ -1701,28 +1701,28 @@ func TestSegmentReaderFDCapAndBytePoolAccounting(t *testing.T) {
 			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
 		}
 
-		// Also test pool exhaustion when another session holds all headroom.
-		sharedPool := limit.NewBytePool(512, 512)
-		if err := sharedPool.TryAcquire("other", 500); err != nil {
+		// Also test pool exhaustion when another holder has all headroom.
+		sharedPool := limit.NewBytePool(512)
+		if err := sharedPool.TryAcquire(500); err != nil {
 			t.Fatalf("TryAcquire(other): %v", err)
 		}
-		defer sharedPool.Release("other", 500)
+		defer sharedPool.Release(500)
 
-		sr2 := newSegmentReader(config.QueryMaxOpenFDs, nil, sharedPool, "sess-blocked")
+		sr2 := newSegmentReader(config.QueryMaxOpenFDs, nil, sharedPool)
 		defer sr2.Close()
 		_, _, err = sr2.readTOC(sources[0])
 		if !errors.Is(err, limit.ErrPoolExhausted) {
 			t.Fatalf("readTOC with exhausted pool: err = %v, want ErrPoolExhausted", err)
 		}
-		if got := sharedPool.SessionUsed("sess-blocked"); got != 0 {
-			t.Fatalf("sess-blocked used = %d after rejection, want 0", got)
+		if got := sharedPool.GlobalUsed(); got != 500 {
+			t.Fatalf("sharedPool used = %d after rejection, want 500 (the other holder only)", got)
 		}
 
 		// Mid-stream Zstd decode BytePool rejection: room for compressed TOC,
 		// not enough for compressed + uncompressed decoded bytes -> 0 leaked bytes.
 		midCap := int64(sources[0].env.tocLen) + 4
-		midPool := limit.NewBytePool(midCap, midCap)
-		srMid := newSegmentReader(config.QueryMaxOpenFDs, nil, midPool, "sess-mid")
+		midPool := limit.NewBytePool(midCap)
+		srMid := newSegmentReader(config.QueryMaxOpenFDs, nil, midPool)
 		defer srMid.Close()
 		_, _, err = srMid.readTOC(sources[0])
 		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
@@ -1793,12 +1793,12 @@ func TestCSGOversizedCompressedSectionRejectedBeforePoolOrAlloc(t *testing.T) {
 		tocLen:     oversizedLen,
 		fileSize:   fakeFileSize,
 	}
-	if _, _, err := readTOC(failOnReadAt{t: t}, forgedEnv, nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+	if _, _, err := readTOC(failOnReadAt{t: t}, forgedEnv, nil, nil); !errors.Is(err, errCorruptSegment) {
 		t.Fatalf("readTOC(mem=nil, oversized tocLen): err = %v, want errCorruptSegment", err)
 	}
 
-	smallPool := limit.NewBytePool(1024, 1024)
-	_, _, err := readTOC(failOnReadAt{t: t}, forgedEnv, nil, smallPool, "sess-oversize")
+	smallPool := limit.NewBytePool(1024)
+	_, _, err := readTOC(failOnReadAt{t: t}, forgedEnv, nil, smallPool)
 	if !errors.Is(err, errCorruptSegment) {
 		t.Fatalf("readTOC(smallPool, oversized tocLen): err = %v, want errCorruptSegment (not pool error)", err)
 	}
@@ -1878,7 +1878,7 @@ func TestCSGPostingsStage3TruncationFallback(t *testing.T) {
 			raw, relRaw, err := readAndDecodeSection(
 				func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
 				env.fileSize, "postings", env.postOff, env.postLen, env.postCRC,
-				csgMaxSectionReadBytes, nil, nil, "",
+				csgMaxSectionReadBytes, nil, nil,
 			)
 			if err != nil {
 				t.Fatalf("readAndDecodeSection(postings): %v", err)
@@ -1888,7 +1888,7 @@ func TestCSGPostingsStage3TruncationFallback(t *testing.T) {
 				t.Fatalf("uncompressed postings bytes = %d, exceeds write cap %d", len(raw), tc.cap)
 			}
 
-			postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil, "")
+			postings, relPost, err := readPostings(f, env, int(env.metricCount), nil, nil)
 			if err != nil {
 				t.Fatalf("readPostings: %v", err)
 			}
@@ -1973,7 +1973,7 @@ func TestCSGZeroMetricSegmentRejectsCorruptPostingOrdinal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("openCSGEnvelope: %v", err)
 		}
-		toc, relTOC, err := readTOC(bytes.NewReader(data), env, nil, nil, "")
+		toc, relTOC, err := readTOC(bytes.NewReader(data), env, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC: %v", err)
 		}
@@ -1981,7 +1981,7 @@ func TestCSGZeroMetricSegmentRejectsCorruptPostingOrdinal(t *testing.T) {
 		if len(toc.metrics) != 0 {
 			t.Fatalf("expected 0 metrics in TOC, got %d", len(toc.metrics))
 		}
-		if _, _, err := readPostings(bytes.NewReader(data), env, len(toc.metrics), nil, nil, ""); !errors.Is(err, errCorruptSegment) {
+		if _, _, err := readPostings(bytes.NewReader(data), env, len(toc.metrics), nil, nil); !errors.Is(err, errCorruptSegment) {
 			t.Fatalf("readPostings(ord=%d, metricCount=0): err = %v, want errCorruptSegment", badOrd, err)
 		}
 	}
@@ -2049,13 +2049,13 @@ func TestCSGWriterClonesCallerLabelAndExemplarSlices(t *testing.T) {
 	}
 	defer f.Close()
 
-	toc, relTOC, err := readTOC(f, env, nil, nil, "")
+	toc, relTOC, err := readTOC(f, env, nil, nil)
 	if err != nil {
 		t.Fatalf("readTOC: %v", err)
 	}
 	defer relTOC()
 
-	subIdx, relSub, err := readSubIndex(f, env, toc.metrics[0].subBlocks[0], nil, nil, "")
+	subIdx, relSub, err := readSubIndex(f, env, toc.metrics[0].subBlocks[0], nil, nil)
 	if err != nil {
 		t.Fatalf("readSubIndex: %v", err)
 	}
@@ -2112,7 +2112,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		raw, relRaw, err := readAndDecodeSection(
 			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
 			env.fileSize, "postings", env.postOff, env.postLen, env.postCRC,
-			csgMaxSectionReadBytes, nil, nil, "",
+			csgMaxSectionReadBytes, nil, nil,
 		)
 		if err != nil {
 			t.Fatalf("readAndDecodeSection: %v", err)
@@ -2120,7 +2120,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		rawLen := int64(len(raw))
 		relRaw()
 
-		baseline, relBase, err := readPostings(f, env, int(env.metricCount), nil, nil, "")
+		baseline, relBase, err := readPostings(f, env, int(env.metricCount), nil, nil)
 		if err != nil {
 			t.Fatalf("baseline readPostings: %v", err)
 		}
@@ -2145,8 +2145,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		if capAboveWire >= wantHeap {
 			t.Fatalf("fixture sanity: capAboveWire (%d) must be < wantHeap (%d)", capAboveWire, wantHeap)
 		}
-		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
-		_, _, err = readPostings(f, env, int(env.metricCount), nil, tightPool, "s-post")
+		tightPool := limit.NewBytePool(capAboveWire)
+		_, _, err = readPostings(f, env, int(env.metricCount), nil, tightPool)
 		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
 			t.Fatalf("readPostings with cap=%d (< parsedHeap=%d): err = %v, want pool error", capAboveWire, wantHeap, err)
 		}
@@ -2155,8 +2155,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		}
 
 		// Roomy pool must hold exact parsed Go-heap footprint (not wire bytes) until release().
-		roomyPool := limit.NewBytePool(1<<20, 1<<20)
-		_, rel, err := readPostings(f, env, int(env.metricCount), nil, roomyPool, "s-post")
+		roomyPool := limit.NewBytePool(1 << 20)
+		_, rel, err := readPostings(f, env, int(env.metricCount), nil, roomyPool)
 		if err != nil {
 			t.Fatalf("readPostings(roomy): %v", err)
 		}
@@ -2197,7 +2197,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		raw, relRaw, err := readAndDecodeSection(
 			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
 			env.fileSize, "toc", env.tocOff, env.tocLen, env.tocCRC,
-			csgMaxSectionReadBytes, nil, nil, "",
+			csgMaxSectionReadBytes, nil, nil,
 		)
 		if err != nil {
 			t.Fatalf("readAndDecodeSection: %v", err)
@@ -2205,7 +2205,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		rawLen := int64(len(raw))
 		relRaw()
 
-		baseline, relBase, err := readTOC(f, env, nil, nil, "")
+		baseline, relBase, err := readTOC(f, env, nil, nil)
 		if err != nil {
 			t.Fatalf("baseline readTOC: %v", err)
 		}
@@ -2225,8 +2225,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		if capAboveWire >= rawLen+wantHeap {
 			t.Fatalf("fixture sanity: capAboveWire (%d) must be < rawLen+wantHeap (%d)", capAboveWire, rawLen+wantHeap)
 		}
-		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
-		_, _, err = readTOC(f, env, nil, tightPool, "s-toc")
+		tightPool := limit.NewBytePool(capAboveWire)
+		_, _, err = readTOC(f, env, nil, tightPool)
 		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
 			t.Fatalf("readTOC with cap=%d (< raw+parsed=%d): err = %v, want pool error", capAboveWire, rawLen+wantHeap, err)
 		}
@@ -2234,8 +2234,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
 		}
 
-		roomyPool := limit.NewBytePool(1<<20, 1<<20)
-		_, rel, err := readTOC(f, env, nil, roomyPool, "s-toc")
+		roomyPool := limit.NewBytePool(1 << 20)
+		_, rel, err := readTOC(f, env, nil, roomyPool)
 		if err != nil {
 			t.Fatalf("readTOC(roomy): %v", err)
 		}
@@ -2273,7 +2273,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		}
 		defer f.Close()
 
-		toc, relTOC, err := readTOC(f, env, nil, nil, "")
+		toc, relTOC, err := readTOC(f, env, nil, nil)
 		if err != nil {
 			t.Fatalf("readTOC: %v", err)
 		}
@@ -2283,7 +2283,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		raw, relRaw, err := readAndDecodeSection(
 			func(dst []byte, off int64) error { return readFullAt(f, dst, off) },
 			env.fileSize, "sub-index", sbRef.subIdxOff, sbRef.subIdxLen, sbRef.subIdxCRC,
-			csgMaxSectionReadBytes, nil, nil, "",
+			csgMaxSectionReadBytes, nil, nil,
 		)
 		if err != nil {
 			t.Fatalf("readAndDecodeSection: %v", err)
@@ -2291,7 +2291,7 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		rawLen := int64(len(raw))
 		relRaw()
 
-		baseline, relBase, err := readSubIndex(f, env, sbRef, nil, nil, "")
+		baseline, relBase, err := readSubIndex(f, env, sbRef, nil, nil)
 		if err != nil {
 			t.Fatalf("baseline readSubIndex: %v", err)
 		}
@@ -2314,8 +2314,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 		if capAboveWire >= rawLen+wantHeap {
 			t.Fatalf("fixture sanity: capAboveWire (%d) must be < rawLen+wantHeap (%d)", capAboveWire, rawLen+wantHeap)
 		}
-		tightPool := limit.NewBytePool(capAboveWire, capAboveWire)
-		_, _, err = readSubIndex(f, env, sbRef, nil, tightPool, "s-sub")
+		tightPool := limit.NewBytePool(capAboveWire)
+		_, _, err = readSubIndex(f, env, sbRef, nil, tightPool)
 		if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
 			t.Fatalf("readSubIndex with cap=%d (< raw+parsed=%d): err = %v, want pool error", capAboveWire, rawLen+wantHeap, err)
 		}
@@ -2323,8 +2323,8 @@ func TestCSGParsedSectionHeapAccountingInBytePool(t *testing.T) {
 			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
 		}
 
-		roomyPool := limit.NewBytePool(1<<20, 1<<20)
-		_, rel, err := readSubIndex(f, env, sbRef, nil, roomyPool, "s-sub")
+		roomyPool := limit.NewBytePool(1 << 20)
+		_, rel, err := readSubIndex(f, env, sbRef, nil, roomyPool)
 		if err != nil {
 			t.Fatalf("readSubIndex(roomy): %v", err)
 		}
@@ -2360,16 +2360,16 @@ func TestZstdDecodeBoundedReservesBackingCapacity(t *testing.T) {
 		// grown backing array (or 256 KiB + 512 KiB transient peak), so decodeBounded
 		// must fail with a pool error before allocating and leak 0 bytes.
 		tightCap := int64(plainSize) + 4<<10
-		tightPool := limit.NewBytePool(tightCap, tightCap)
-		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool, "s-300k"); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+		tightPool := limit.NewBytePool(tightCap)
+		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
 			t.Fatalf("decodeBounded(300KiB, tightCap=%d): err = %v, want pool error", tightCap, err)
 		}
 		if got := tightPool.GlobalUsed(); got != 0 {
 			t.Fatalf("tightPool.GlobalUsed() after rejection = %d, want 0", got)
 		}
 
-		roomyPool := limit.NewBytePool(4<<20, 4<<20)
-		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool, "s-300k")
+		roomyPool := limit.NewBytePool(4 << 20)
+		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool)
 		if err != nil {
 			t.Fatalf("decodeBounded(300KiB, roomy): %v", err)
 		}
@@ -2400,16 +2400,16 @@ func TestZstdDecodeBoundedReservesBackingCapacity(t *testing.T) {
 		}
 
 		// Pool equal to 4 MiB cannot cover the 2 MiB + 4 MiB = 6 MiB transient copy peak.
-		tightPool := limit.NewBytePool(plainSize, plainSize)
-		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool, "s-4m"); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
+		tightPool := limit.NewBytePool(plainSize)
+		if _, _, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, tightPool); !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
 			t.Fatalf("decodeBounded(4MiB, 4MiB pool): err = %v, want pool error", err)
 		}
 		if got := tightPool.GlobalUsed(); got != 0 {
 			t.Fatalf("tightPool.GlobalUsed() after 4MiB rejection = %d, want 0", got)
 		}
 
-		roomyPool := limit.NewBytePool(16<<20, 16<<20)
-		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool, "s-4m")
+		roomyPool := limit.NewBytePool(16 << 20)
+		out, rel, err := defaultZstdPool.decodeBounded(comp, csgMaxSectionReadBytes, roomyPool)
 		if err != nil {
 			t.Fatalf("decodeBounded(4MiB, roomy): %v", err)
 		}

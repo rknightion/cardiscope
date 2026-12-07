@@ -74,14 +74,8 @@ func NewEvaluatorWithPool(source RuleSource, verdictPool *limit.BytePool) *Evalu
 	}
 }
 
-// verdictPoolKey is the one ForwardVerdictPool key the workspace charges.
-// limit.BytePool keeps a per-key sub-cap until #117-B; it equals the global
-// cap meanwhile.
-const verdictPoolKey = ""
-
 type verdictBudget struct {
 	pool          *limit.BytePool
-	sessionID     string
 	maxBatchBytes int64
 	estBytes      int64
 	reserved      int64
@@ -109,12 +103,12 @@ func (b *verdictBudget) charge(n int64) error {
 			want = needed
 		}
 	}
-	if err := b.pool.TryAcquire(b.sessionID, want); err == nil {
+	if err := b.pool.TryAcquire(want); err == nil {
 		b.reserved += want
 		return nil
 	}
 	if want != needed {
-		if err := b.pool.TryAcquire(b.sessionID, needed); err == nil {
+		if err := b.pool.TryAcquire(needed); err == nil {
 			b.reserved += needed
 			return nil
 		} else {
@@ -129,7 +123,7 @@ func (b *verdictBudget) shrinkToActual() {
 		return
 	}
 	if b.reserved > b.estBytes {
-		b.pool.ReleasePartial(b.sessionID, b.reserved-b.estBytes)
+		b.pool.ReleasePartial(b.reserved - b.estBytes)
 		b.reserved = b.estBytes
 	}
 }
@@ -138,7 +132,7 @@ func (b *verdictBudget) releaseAll() {
 	if b.pool == nil || b.reserved <= 0 {
 		return
 	}
-	b.pool.Release(b.sessionID, b.reserved)
+	b.pool.Release(b.reserved)
 	b.reserved = 0
 }
 
@@ -184,7 +178,6 @@ func (e *Evaluator) Evaluate(
 
 	budget := verdictBudget{
 		pool:          pool,
-		sessionID:     verdictPoolKey,
 		maxBatchBytes: maxBatch,
 	}
 	committed := false
@@ -274,9 +267,8 @@ func (e *Evaluator) Evaluate(
 		Stats:    stats,
 	}
 	if pool != nil && held > 0 {
-		sessionID := verdictPoolKey
 		res.SetVerdictReleaser(func() {
-			pool.Release(sessionID, held)
+			pool.Release(held)
 		})
 	}
 	committed = true

@@ -454,8 +454,8 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 		}
 		defer snap.Release()
 
-		mem := limit.NewBytePool(8<<20, 4<<20)
-		names, err := snap.MetricNames(context.Background(), nil, mem, "sess-four-states")
+		mem := limit.NewBytePool(4 << 20)
+		names, err := snap.MetricNames(context.Background(), nil, mem)
 		if err != nil {
 			t.Fatalf("%s: MetricNames: %v", label, err)
 		}
@@ -470,8 +470,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 		var gotRefs = make(map[string]ChunkRef)
 		var gotHeaders = make(map[string]SeriesHeader)
 		err = snap.ScanSeries(context.Background(), ScanRequest{
-			Mem:       mem,
-			SessionID: "sess-four-states",
+			Mem: mem,
 		}, func(hdr SeriesHeader, ref ChunkRef) error {
 			gotHeaders[hdr.Metric] = hdr
 			gotRefs[hdr.Metric] = ref
@@ -493,7 +492,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 			t.Fatalf("%s: req_total LatestExemplar = %+v, want trace_id=%s", label, fHdr.LatestExemplar, wantExTrace)
 		}
 
-		chunks, err := snap.ReadChunks(context.Background(), gotRefs["req_total"], mem, "sess-four-states")
+		chunks, err := snap.ReadChunks(context.Background(), gotRefs["req_total"], mem)
 		if err != nil {
 			t.Fatalf("%s: ReadChunks(req_total): %v", label, err)
 		}
@@ -528,7 +527,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 		}
 
 		// Verify histogram series chunks.
-		hChunks, err := snap.ReadChunks(context.Background(), gotRefs["req_duration_seconds"], mem, "sess-four-states")
+		hChunks, err := snap.ReadChunks(context.Background(), gotRefs["req_duration_seconds"], mem)
 		if err != nil {
 			t.Fatalf("%s: ReadChunks(hist): %v", label, err)
 		}
@@ -807,8 +806,8 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 	defer snap.Release()
 
-	mem := limit.NewBytePool(8<<20, 4<<20)
-	names, err := snap.MetricNames(context.Background(), nil, mem, "sess-edge")
+	mem := limit.NewBytePool(4 << 20)
+	names, err := snap.MetricNames(context.Background(), nil, mem)
 	if err != nil {
 		t.Fatalf("MetricNames: %v", err)
 	}
@@ -819,7 +818,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 
 	refs := make(map[string]ChunkRef)
 	hdrs := make(map[string]SeriesHeader)
-	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem, SessionID: "sess-edge"}, func(h SeriesHeader, r ChunkRef) error {
+	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem}, func(h SeriesHeader, r ChunkRef) error {
 		hdrs[h.Metric] = h
 		refs[h.Metric] = r
 		return nil
@@ -832,7 +831,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	if hdrs["special_floats"].LatestExemplar != nil {
 		t.Fatalf("future-skew exemplar was not dropped: %+v", hdrs["special_floats"].LatestExemplar)
 	}
-	spChunks, err := snap.ReadChunks(context.Background(), refs["special_floats"], mem, "sess-edge")
+	spChunks, err := snap.ReadChunks(context.Background(), refs["special_floats"], mem)
 	if err != nil {
 		t.Fatalf("ReadChunks(special_floats): %v", err)
 	}
@@ -860,7 +859,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 
 	// Verify native_hist schemas -4, 8, -53, and float StaleNaN histogram.
-	hChunks, err := snap.ReadChunks(context.Background(), refs["native_hist"], mem, "sess-edge")
+	hChunks, err := snap.ReadChunks(context.Background(), refs["native_hist"], mem)
 	if err != nil {
 		t.Fatalf("ReadChunks(native_hist): %v", err)
 	}
@@ -885,7 +884,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 
 	// Verify exemplar-only series has no chunks and valid exemplar at nowMs.
-	exChunks, err := snap.ReadChunks(context.Background(), refs["exemplar_only"], mem, "sess-edge")
+	exChunks, err := snap.ReadChunks(context.Background(), refs["exemplar_only"], mem)
 	if err != nil || len(exChunks) != 0 {
 		t.Fatalf("ReadChunks(exemplar_only) = (%d, %v), want (0, nil)", len(exChunks), err)
 	}
@@ -898,7 +897,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 
 	// Verify LWW mixed float-vs-histogram ties across segments and within spool.
-	lwwChunks, err := snap.ReadChunks(context.Background(), refs["lww_mixed"], mem, "sess-edge")
+	lwwChunks, err := snap.ReadChunks(context.Background(), refs["lww_mixed"], mem)
 	if err != nil {
 		t.Fatalf("ReadChunks(lww_mixed): %v", err)
 	}
@@ -1073,11 +1072,11 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	}
 	defer snap.Release()
 
-	mem := limit.NewBytePool(8<<20, 4<<20)
+	mem := limit.NewBytePool(4 << 20)
 
 	// Full scan must be strictly ordered by (__name__ asc, labels.Compare asc).
 	var got []SeriesHeader
-	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem, SessionID: "sess-order"}, func(h SeriesHeader, _ ChunkRef) error {
+	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem}, func(h SeriesHeader, _ ChunkRef) error {
 		got = append(got, h)
 		return nil
 	})
@@ -1100,7 +1099,7 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	// Cross-series conjunction must NOT return m_alpha (series 1 has job=api,env=prod; series 2 has job=web,env=staging).
 	mJobAPI, _ := NewMatcher(MatchEqual, "job", "api")
 	mEnvStaging, _ := NewMatcher(MatchEqual, "env", "staging")
-	conjNames, err := snap.MetricNames(context.Background(), []Matcher{mJobAPI, mEnvStaging}, mem, "sess-order")
+	conjNames, err := snap.MetricNames(context.Background(), []Matcher{mJobAPI, mEnvStaging}, mem)
 	if err != nil {
 		t.Fatalf("MetricNames(conjunction): %v", err)
 	}
@@ -1112,9 +1111,8 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	mEnvNotProd, _ := NewMatcher(MatchNotEqual, "env", "prod")
 	var notProdMetrics []string
 	err = snap.ScanSeries(context.Background(), ScanRequest{
-		Matchers:  []Matcher{mEnvNotProd},
-		Mem:       mem,
-		SessionID: "sess-order",
+		Matchers: []Matcher{mEnvNotProd},
+		Mem:      mem,
 	}, func(h SeriesHeader, _ ChunkRef) error {
 		notProdMetrics = append(notProdMetrics, h.Metric)
 		return nil
@@ -1132,7 +1130,7 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMatcher: %v", err)
 	}
-	utf8Names, err := snap.MetricNames(context.Background(), []Matcher{mUTF8}, mem, "sess-order")
+	utf8Names, err := snap.MetricNames(context.Background(), []Matcher{mUTF8}, mem)
 	if err != nil {
 		t.Fatalf("MetricNames(utf8): %v", err)
 	}
@@ -1141,14 +1139,14 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	}
 
 	// Verify BytePool exhaustion fails cleanly with zero leaked bytes.
-	tinyPool := limit.NewBytePool(32, 32)
-	if _, err := snap.MetricNames(context.Background(), nil, tinyPool, "sess-order"); !errors.Is(err, limit.ErrPoolLimitExceeded) && !errors.Is(err, limit.ErrPoolExhausted) {
+	tinyPool := limit.NewBytePool(32)
+	if _, err := snap.MetricNames(context.Background(), nil, tinyPool); !errors.Is(err, limit.ErrPoolLimitExceeded) && !errors.Is(err, limit.ErrPoolExhausted) {
 		t.Fatalf("MetricNames with tiny BytePool err = %v, want pool limit error", err)
 	}
 	if tinyPool.GlobalUsed() != 0 {
 		t.Fatalf("tinyPool leaked %d bytes on MetricNames error", tinyPool.GlobalUsed())
 	}
-	if err := snap.ScanSeries(context.Background(), ScanRequest{Mem: tinyPool, SessionID: "sess-order"}, func(SeriesHeader, ChunkRef) error { return nil }); !errors.Is(err, limit.ErrPoolLimitExceeded) && !errors.Is(err, limit.ErrPoolExhausted) {
+	if err := snap.ScanSeries(context.Background(), ScanRequest{Mem: tinyPool}, func(SeriesHeader, ChunkRef) error { return nil }); !errors.Is(err, limit.ErrPoolLimitExceeded) && !errors.Is(err, limit.ErrPoolExhausted) {
 		t.Fatalf("ScanSeries with tiny BytePool err = %v, want pool limit error", err)
 	}
 	if tinyPool.GlobalUsed() != 0 {
@@ -1164,7 +1162,7 @@ func TestReadSnapshotCanonicalOrderingMatchersAndBytePool(t *testing.T) {
 	if oldSnap.EffectiveRetentionStartMs() == nil {
 		t.Fatalf("oldSnap EffectiveRetentionStartMs = nil, want non-nil")
 	}
-	oldNames, err := oldSnap.MetricNames(context.Background(), nil, mem, "sess-order")
+	oldNames, err := oldSnap.MetricNames(context.Background(), nil, mem)
 	if err != nil || len(oldNames) != 0 {
 		t.Fatalf("oldSnap MetricNames = (%v, %v), want empty", oldNames, err)
 	}
@@ -1242,8 +1240,8 @@ func TestReadSnapshotCorruptCSGSkippedCleanly(t *testing.T) {
 	}
 	defer snap.Release()
 
-	mem := limit.NewBytePool(8<<20, 4<<20)
-	names, err := snap.MetricNames(context.Background(), nil, mem, "sess-corrupt")
+	mem := limit.NewBytePool(4 << 20)
+	names, err := snap.MetricNames(context.Background(), nil, mem)
 	if err != nil {
 		t.Fatalf("MetricNames with corrupt segment: %v", err)
 	}
@@ -1253,7 +1251,7 @@ func TestReadSnapshotCorruptCSGSkippedCleanly(t *testing.T) {
 
 	var gotMetrics []string
 	var goodRef ChunkRef
-	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem, SessionID: "sess-corrupt"}, func(h SeriesHeader, r ChunkRef) error {
+	err = snap.ScanSeries(context.Background(), ScanRequest{Mem: mem}, func(h SeriesHeader, r ChunkRef) error {
 		gotMetrics = append(gotMetrics, h.Metric)
 		goodRef = r
 		return nil
@@ -1374,7 +1372,7 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	}
 
 	// Pinned snapshot must still be readable cleanly after SessionStore.Close().
-	names, err := snap.MetricNames(context.Background(), nil, nil, "sess-purge-close")
+	names, err := snap.MetricNames(context.Background(), nil, nil)
 	if err != nil || !slices.Equal(names, []string{"after_purge"}) {
 		t.Fatalf("pinned snapshot MetricNames after Close = (%v, %v), want [after_purge]", names, err)
 	}
@@ -1438,7 +1436,7 @@ func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
 	}
 	sess.Close()
 
-	names, err := snap.MetricNames(context.Background(), nil, nil, "sess-forceseal-release")
+	names, err := snap.MetricNames(context.Background(), nil, nil)
 	if err != nil || !slices.Equal(names, []string{"sealed_metric"}) {
 		snap.Release()
 		t.Fatalf("pinned snapshot MetricNames = (%v, %v), want [sealed_metric]", names, err)
@@ -1569,7 +1567,7 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 
 	// Concurrent query readers across all sessions.
 	var readerWG sync.WaitGroup
-	queryPool := limit.NewBytePool(16<<20, 8<<20)
+	queryPool := limit.NewBytePool(8 << 20)
 	for _, sess := range sessions {
 		readerWG.Add(1)
 		go func(s *SessionStore) {
@@ -1589,13 +1587,13 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 					reportErr(fmt.Errorf("Snapshot(%s): %w", s.uid, err))
 					return
 				}
-				if _, err := snap.MetricNames(ctx, nil, queryPool, s.uid); err != nil {
+				if _, err := snap.MetricNames(ctx, nil, queryPool); err != nil {
 					snap.Release()
 					reportErr(fmt.Errorf("MetricNames(%s): %w", s.uid, err))
 					return
 				}
 				var sampleRef *ChunkRef
-				err = snap.ScanSeries(ctx, ScanRequest{Mem: queryPool, SessionID: s.uid}, func(_ SeriesHeader, ref ChunkRef) error {
+				err = snap.ScanSeries(ctx, ScanRequest{Mem: queryPool}, func(_ SeriesHeader, ref ChunkRef) error {
 					if sampleRef == nil {
 						r := ref
 						sampleRef = &r
@@ -1608,7 +1606,7 @@ func TestSessionStoreConcurrentStressRace(t *testing.T) {
 					return
 				}
 				if sampleRef != nil {
-					chunks, err := snap.ReadChunks(ctx, *sampleRef, queryPool, s.uid)
+					chunks, err := snap.ReadChunks(ctx, *sampleRef, queryPool)
 					if err != nil {
 						snap.Release()
 						reportErr(fmt.Errorf("ReadChunks(%s): %w", s.uid, err))
@@ -1913,7 +1911,7 @@ func TestConcurrentSessionCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T)
 		go func() {
 			defer wg.Done()
 			<-start
-			names, err := snap.MetricNames(context.Background(), nil, nil, sess.uid)
+			names, err := snap.MetricNames(context.Background(), nil, nil)
 			if err != nil {
 				readErr = err
 			} else if len(names) == 1 && names[0] == "m_close" {
@@ -2023,13 +2021,12 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 	}
 	defer snap.Release()
 
-	scanPool := limit.NewBytePool(8<<20, 4<<20)
+	scanPool := limit.NewBytePool(4 << 20)
 	var histRef ChunkRef
 	var found bool
 	err = snap.ScanSeries(context.Background(), ScanRequest{
-		Metric:    "wide_native_hist",
-		Mem:       scanPool,
-		SessionID: "sess-hist-pool",
+		Metric: "wide_native_hist",
+		Mem:    scanPool,
 	}, func(_ SeriesHeader, ref ChunkRef) error {
 		histRef = ref
 		found = true
@@ -2044,8 +2041,8 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 
 	// Tight BytePool (512 B): larger than the old flat 256 B estimate, smaller
 	// than the 200-bucket histogram's ~1.7 KiB obsPayloadHeapBytes.
-	tightPool := limit.NewBytePool(512, 512)
-	if _, err := snap.ReadChunks(context.Background(), histRef, tightPool, "sess-hist-pool"); !errors.Is(err, limit.ErrPoolLimitExceeded) {
+	tightPool := limit.NewBytePool(512)
+	if _, err := snap.ReadChunks(context.Background(), histRef, tightPool); !errors.Is(err, limit.ErrPoolLimitExceeded) {
 		t.Fatalf("ReadChunks with 512 B BytePool err = %v, want %v", err, limit.ErrPoolLimitExceeded)
 	}
 	if tightPool.GlobalUsed() != 0 {
@@ -2054,8 +2051,8 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 
 	// Sufficient BytePool: retained charge must equal exact sum of cap(c.Data),
 	// dropping to 0 once all ChunkSlice.Release callbacks run.
-	okPool := limit.NewBytePool(1<<20, 1<<20)
-	chunks, err := snap.ReadChunks(context.Background(), histRef, okPool, "sess-hist-pool")
+	okPool := limit.NewBytePool(1 << 20)
+	chunks, err := snap.ReadChunks(context.Background(), histRef, okPool)
 	if err != nil {
 		t.Fatalf("ReadChunks with okPool: %v", err)
 	}
@@ -2118,7 +2115,7 @@ func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testin
 	}
 
 	// Old snapshot must remain readable cleanly.
-	names1, err := snap1.MetricNames(context.Background(), nil, nil, uid)
+	names1, err := snap1.MetricNames(context.Background(), nil, nil)
 	if err != nil || !slices.Equal(names1, []string{"old_metric"}) {
 		snap1.Release()
 		t.Fatalf("snap1 MetricNames = (%v, %v), want [old_metric]", names1, err)
@@ -2146,7 +2143,7 @@ func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testin
 	}
 	defer snap2.Release()
 
-	names2, err := snap2.MetricNames(context.Background(), nil, nil, uid)
+	names2, err := snap2.MetricNames(context.Background(), nil, nil)
 	if err != nil || !slices.Equal(names2, []string{"new_metric"}) {
 		t.Fatalf("snap2 MetricNames = (%v, %v), want [new_metric]", names2, err)
 	}

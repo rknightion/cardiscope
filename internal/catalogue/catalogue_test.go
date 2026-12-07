@@ -349,79 +349,9 @@ func TestImmediateZeroRefcountReclamationAndStaleNaN(t *testing.T) {
 	}
 }
 
-func TestDynamicFloorFairnessAcrossSessions(t *testing.T) {
-	// 2 sessions, max_series_global=100, max_series_per_session=100 -> series_floor = min(4000, 100, 100/4) = 25.
-	// With both sessions open: reserved=50, burst=50. Noisy session can take at most 75; quiet session guaranteed 25!
-	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 2
-	cfg.MaxSeriesPerSession = 100
-	cfg.MaxSeriesGlobal = 100
-	cfg.MaxMetricsPerSession = 40
-	cfg.MaxMetricsGlobal = 40 // floor = min(500, 40, 40/4) = 10
-	cfg.MaxLabelNamesPerSession = 40
-	cfg.MaxLabelNamesGlobal = 40 // floor = 10
-	cfg.MaxSessionStringBytes = 4000
-	cfg.MaxStringBytesGlobal = 4000 // floor = 1000
-
-	budget := catalogue.NewGlobalBudget(cfg)
-	noisy := catalogue.New(catalogue.Options{Budget: budget})
-	quiet := catalogue.New(catalogue.Options{Budget: budget})
-
-	// Noisy floods 120 series on one metric (1 label "id").
-	flood := make([]pipeline.SeriesRecord, 120)
-	for i := range flood {
-		flood[i] = makeSeries("flood_metric", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
-	}
-	res, err := noisy.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, flood), acceptedFwd())
-	if err != nil {
-		t.Fatalf("noisy Record failed: %v", err)
-	}
-	noisySummary := noisy.Summary(baseTime)
-	if noisySummary.CapturedSeries != 75 {
-		t.Fatalf("noisy captured=%d, want 75 (25 floor + 50 burst)", noisySummary.CapturedSeries)
-	}
-	if res.SeriesOverflowed != 45 {
-		t.Fatalf("noisy overflowed=%d, want 45", res.SeriesOverflowed)
-	}
-	if !noisySummary.CapReached || noisySummary.CapReason != "series_limit" {
-		t.Fatalf("expected series_limit cap on noisy, got reached=%v reason=%q", noisySummary.CapReached, noisySummary.CapReason)
-	}
-
-	// Quiet session must still receive its full 25-series guaranteed floor.
-	quietBatch := make([]pipeline.SeriesRecord, 30)
-	for i := range quietBatch {
-		quietBatch[i] = makeSeries("quiet_metric", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
-	}
-	qRes, err := quiet.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, quietBatch), acceptedFwd())
-	if err != nil {
-		t.Fatalf("quiet Record failed: %v", err)
-	}
-	if quiet.Summary(baseTime).CapturedSeries != 25 || qRes.SeriesOverflowed != 5 {
-		t.Fatalf("quiet captured=%d overflowed=%d, want 25 and 5", quiet.Summary(baseTime).CapturedSeries, qRes.SeriesOverflowed)
-	}
-	if budget.Stats().SeriesUsed != 100 {
-		t.Fatalf("global SeriesUsed=%d, want 100", budget.Stats().SeriesUsed)
-	}
-
-	// Purge noisy: burst and used return to 0, noisy keeps its 25-slot floor reserved!
-	noisy.Purge()
-	if st := budget.Stats(); st.SeriesUsed != 25 || st.SeriesReserved != 50 {
-		t.Fatalf("after noisy Purge: %+v, want SeriesUsed=25 SeriesReserved=50", st)
-	}
-
-	// Close both: all global counters AND reserved floors must return to exact zero.
-	noisy.Close()
-	quiet.Close()
-	if st := budget.Stats(); st != (catalogue.BudgetStats{}) {
-		t.Fatalf("expected exact zero BudgetStats after closing all sessions, got %+v", st)
-	}
-}
-
 func TestCapEnforcementAllFiveReasons(t *testing.T) {
 	t.Run("series_limit_registers_unseen_metric_and_overflow_samples", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSeriesPerSession = 2
 		cfg.MaxSeriesGlobal = 2
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -482,16 +412,17 @@ func TestCapEnforcementAllFiveReasons(t *testing.T) {
 	})
 
 	t.Run("label_pair_limit", func(t *testing.T) {
+		// max_series=2 gives a 32-pair cap (16 * 2). Series 1 has 17 label
+		// pairs (fits). Series 2 has 17 label pairs (total 34 > 32 -> capped)
+		// while the series cap still has room.
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxLabelPairsGlobal = 5
+		cfg.MaxSeriesGlobal = 2
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
 		defer cat.Close()
 
-		// Series 1 has 3 label pairs (fits). Series 2 has 3 label pairs (total 6 > 5 -> capped).
-		s1 := makeSeries("wide_m", 1000, pipeline.LabelPair{Name: "a", Value: "1"}, pipeline.LabelPair{Name: "b", Value: "2"})
-		s2 := makeSeries("wide_m", 1000, pipeline.LabelPair{Name: "a", Value: "3"}, pipeline.LabelPair{Name: "b", Value: "4"})
+		s1 := wideSeries("wide_m", 1, 16)
+		s2 := wideSeries("wide_m", 2, 16)
 		_, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{s1}), acceptedFwd())
 		if err != nil {
 			t.Fatal(err)
@@ -516,8 +447,6 @@ func TestCapEnforcementAllFiveReasons(t *testing.T) {
 
 	t.Run("metric_limit", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxMetricsPerSession = 2
 		cfg.MaxMetricsGlobal = 2
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -542,8 +471,6 @@ func TestCapEnforcementAllFiveReasons(t *testing.T) {
 
 	t.Run("label_name_limit", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxLabelNamesPerSession = 2 // __name__ + 1 label
 		cfg.MaxLabelNamesGlobal = 2
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -576,8 +503,6 @@ func TestCapEnforcementAllFiveReasons(t *testing.T) {
 
 	t.Run("string_memory_with_mid_series_rollback", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSessionStringBytes = 120
 		cfg.MaxStringBytesGlobal = 120
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -618,8 +543,6 @@ func TestCapEnforcementAllFiveReasons(t *testing.T) {
 func TestHLLOverflowDecayCustomActiveWindow(t *testing.T) {
 	// Custom -active-window = 4m -> 4 buckets of 1m each.
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = 1
 	cfg.MaxSeriesGlobal = 1
 	budget := catalogue.NewGlobalBudget(cfg)
 	cat := catalogue.New(catalogue.Options{
@@ -794,7 +717,6 @@ func TestTimestampsAnomaliesAndForwardResultSemantics(t *testing.T) {
 
 func TestPRW1FamilyMetadataSuffixBackfillAndReaping(t *testing.T) {
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
 	cfg.MaxFamilyMetadataGlobal = 3
 	budget := catalogue.NewGlobalBudget(cfg)
 	cat := catalogue.New(catalogue.Options{
@@ -1167,142 +1089,10 @@ func TestConcurrentShardedAccessPurgeAndCloseRace(t *testing.T) {
 		t.Fatalf("expected ErrClosed after Close(), got %v", err)
 	}
 
-	// GlobalBudget must have zero leaked counters or reserved floors.
+	// GlobalBudget must have zero leaked counters.
 	if st := budget.Stats(); st != (catalogue.BudgetStats{}) {
 		t.Fatalf("leaked global budget after concurrent Purge/Close: %+v", st)
 	}
-}
-
-func TestFloorFairnessAcrossMetricsLabelNamesAndStrings(t *testing.T) {
-	t.Run("metrics_floor", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxMetricsPerSession = 20
-		cfg.MaxMetricsGlobal = 20 // floor = min(500, 20, 20/4) = 5; burst = 10; noisy max = 15, quiet guaranteed 5.
-		budget := catalogue.NewGlobalBudget(cfg)
-		noisy := catalogue.New(catalogue.Options{Budget: budget})
-		quiet := catalogue.New(catalogue.Options{Budget: budget})
-		defer noisy.Close()
-		defer quiet.Close()
-
-		batch := make([]pipeline.SeriesRecord, 20)
-		for i := range batch {
-			batch[i] = makeSeries(fmt.Sprintf("nm_%02d", i), 1000)
-		}
-		if _, err := noisy.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, batch), acceptedFwd()); err != nil {
-			t.Fatal(err)
-		}
-		if got := noisy.Summary(baseTime).MetricCount; got != 15 {
-			t.Fatalf("noisy MetricCount=%d, want 15", got)
-		}
-
-		qBatch := make([]pipeline.SeriesRecord, 6)
-		for i := range qBatch {
-			qBatch[i] = makeSeries(fmt.Sprintf("qm_%02d", i), 1000)
-		}
-		if _, err := quiet.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, qBatch), acceptedFwd()); err != nil {
-			t.Fatal(err)
-		}
-		if got := quiet.Summary(baseTime).MetricCount; got != 5 {
-			t.Fatalf("quiet MetricCount=%d, want 5 (guaranteed floor)", got)
-		}
-	})
-
-	t.Run("label_names_floor", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxLabelNamesPerSession = 20
-		cfg.MaxLabelNamesGlobal = 20 // floor = 5; burst = 10; noisy max = 15, quiet guaranteed 5.
-		budget := catalogue.NewGlobalBudget(cfg)
-		noisy := catalogue.New(catalogue.Options{Budget: budget})
-		quiet := catalogue.New(catalogue.Options{Budget: budget})
-		defer noisy.Close()
-		defer quiet.Close()
-
-		// Insert 1 series per distinct label name (__name__ + l0..l18 = 20 label names).
-		for i := range 19 {
-			rec := makeSeries("m", 1000, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", i), Value: "v"})
-			if _, err := noisy.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if budget.Stats().LabelNamesUsed != 15 {
-			t.Fatalf("noisy LabelNamesUsed=%d, want 15", budget.Stats().LabelNamesUsed)
-		}
-
-		// Quiet gets its full 5 label names (__name__ + q0..q3).
-		for i := range 6 {
-			rec := makeSeries("q", 1000, pipeline.LabelPair{Name: fmt.Sprintf("q%02d", i), Value: "v"})
-			if _, err := quiet.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if budget.Stats().LabelNamesUsed != 20 {
-			t.Fatalf("global LabelNamesUsed=%d, want 20", budget.Stats().LabelNamesUsed)
-		}
-		if got := len(quiet.LabelList()); got != 4 { // 4 non-__name__ + __name__ = 5 total
-			t.Fatalf("quiet non-__name__ labels=%d, want 4", got)
-		}
-	})
-
-	t.Run("string_bytes_floor", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxSessionStringBytes = 2000
-		cfg.MaxStringBytesGlobal = 2000 // floor = 500; burst = 1000; noisy max = 1500, quiet guaranteed 500.
-		budget := catalogue.NewGlobalBudget(cfg)
-		noisy := catalogue.New(catalogue.Options{Budget: budget})
-		quiet := catalogue.New(catalogue.Options{Budget: budget})
-		defer noisy.Close()
-		defer quiet.Close()
-
-		for i := range 30 {
-			rec := makeSeries("n", 1000, pipeline.LabelPair{Name: "k", Value: fmt.Sprintf("%02d-%s", i, strings.Repeat("a", 97))})
-			if _, err := noisy.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if !noisy.Summary(baseTime).CapReached || noisy.Summary(baseTime).CapReason != "string_memory" {
-			t.Fatalf("expected noisy string_memory cap, got %+v", noisy.Summary(baseTime))
-		}
-		if budget.Stats().StringBytesUsed > 1500 {
-			t.Fatalf("noisy breached shared burst pool: StringBytesUsed=%d > 1500", budget.Stats().StringBytesUsed)
-		}
-
-		// Quiet must still succeed storing ~400 bytes inside its 500-byte guaranteed floor.
-		qRec := makeSeries("q", 1000, pipeline.LabelPair{Name: "k", Value: strings.Repeat("b", 350)})
-		res, err := quiet.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{qRec}), acceptedFwd())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.SeriesOverflowed != 0 || quiet.Summary(baseTime).CapturedSeries != 1 {
-			t.Fatalf("quiet starved out of guaranteed string floor: res=%+v summary=%+v", res, quiet.Summary(baseTime))
-		}
-	})
-
-	t.Run("default_32_session_reserved_floors", func(t *testing.T) {
-		budget := catalogue.NewGlobalBudget(multiSessionBudgetConfig())
-		cats := make([]*catalogue.Catalogue, 32)
-		for i := range cats {
-			cats[i] = catalogue.New(catalogue.Options{Budget: budget})
-		}
-		st := budget.Stats()
-		if st.SeriesReserved != 32*3906 {
-			t.Fatalf("32-session SeriesReserved=%d, want %d", st.SeriesReserved, 32*3906)
-		}
-		if st.StringBytesReserved != 32*(1536<<10) { // 1.5 MiB * 32 = 48 MiB
-			t.Fatalf("32-session StringBytesReserved=%d, want %d", st.StringBytesReserved, 32*(1536<<10))
-		}
-		if st.MetricsReserved != 32*390 || st.LabelNamesReserved != 32*390 {
-			t.Fatalf("32-session metric/label reserved=%d/%d, want %d/%d", st.MetricsReserved, st.LabelNamesReserved, 32*390, 32*390)
-		}
-		for _, c := range cats {
-			c.Close()
-		}
-		if got := budget.Stats(); got != (catalogue.BudgetStats{}) {
-			t.Fatalf("expected zero BudgetStats after closing 32 sessions, got %+v", got)
-		}
-	})
 }
 
 func TestVisitCallbacksDoNotHoldShardOrMetaLocksAndSupportEarlyStop(t *testing.T) {
@@ -1347,8 +1137,6 @@ func TestVisitCallbacksDoNotHoldShardOrMetaLocksAndSupportEarlyStop(t *testing.T
 
 func TestDrainedMetricWaitForDPMOverflowLifetimeAndExemplarKeepalive(t *testing.T) {
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = 2
 	cfg.MaxSeriesGlobal = 2
 	budget := catalogue.NewGlobalBudget(cfg)
 	cat := catalogue.New(catalogue.Options{
@@ -1461,169 +1249,9 @@ func TestUTF8TruncationBoundariesAndExactFamilyWins(t *testing.T) {
 	}
 }
 
-func TestLateOpeningSessionStillReceivesGuaranteedFloorsAfterEarlierBurst(t *testing.T) {
-	t.Run("series_floor_after_earlier_burst", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxSeriesPerSession = 100
-		cfg.MaxSeriesGlobal = 100 // floor = 25, maxBurst = 50 -> session 1 max = 75, late session 2 guaranteed 25.
-		budget := catalogue.NewGlobalBudget(cfg)
-
-		first := catalogue.New(catalogue.Options{Budget: budget})
-		defer first.Close()
-
-		flood := make([]pipeline.SeriesRecord, 120)
-		for i := range flood {
-			flood[i] = makeSeries("early_burst", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
-		}
-		if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, flood), acceptedFwd()); err != nil {
-			t.Fatal(err)
-		}
-		if got := first.Summary(baseTime).CapturedSeries; got != 75 {
-			t.Fatalf("early session captured=%d, want 75 (25 floor + 50 shared burst)", got)
-		}
-
-		// Open second session AFTER first session already hit its burst limit.
-		late := catalogue.New(catalogue.Options{Budget: budget})
-		defer late.Close()
-
-		lateBatch := make([]pipeline.SeriesRecord, 30)
-		for i := range lateBatch {
-			lateBatch[i] = makeSeries("late_session", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%03d", i)})
-		}
-		res, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, lateBatch), acceptedFwd())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := late.Summary(baseTime).CapturedSeries; got != 25 {
-			t.Fatalf("late session captured=%d, want 25 (full guaranteed floor)", got)
-		}
-		if res.SeriesOverflowed != 5 {
-			t.Fatalf("late session overflowed=%d, want 5", res.SeriesOverflowed)
-		}
-		if st := budget.Stats(); st.SeriesUsed != 100 {
-			t.Fatalf("global SeriesUsed=%d, want 100 (must not exceed cap)", st.SeriesUsed)
-		}
-	})
-
-	t.Run("strings_floor_after_earlier_burst", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxSessionStringBytes = 2000
-		cfg.MaxStringBytesGlobal = 2000 // floor = 500, maxBurst = 1000 -> session 1 max <= 1500, late session 2 guaranteed 500.
-		budget := catalogue.NewGlobalBudget(cfg)
-
-		first := catalogue.New(catalogue.Options{Budget: budget})
-		defer first.Close()
-
-		for i := range 30 {
-			rec := makeSeries("s", 1000, pipeline.LabelPair{Name: "k", Value: fmt.Sprintf("%02d-%s", i, strings.Repeat("a", 97))})
-			if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if used := budget.Stats().StringBytesUsed; used > 1500 {
-			t.Fatalf("early session exceeded floor+maxBurst: StringBytesUsed=%d > 1500", used)
-		}
-
-		late := catalogue.New(catalogue.Options{Budget: budget})
-		defer late.Close()
-
-		rec := makeSeries("q", 1000, pipeline.LabelPair{Name: "k", Value: strings.Repeat("b", 400)})
-		res, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.SeriesOverflowed != 0 || late.Summary(baseTime).CapturedSeries != 1 {
-			t.Fatalf("late session starved of guaranteed string floor: res=%+v summary=%+v", res, late.Summary(baseTime))
-		}
-		if used := budget.Stats().StringBytesUsed; used > 2000 {
-			t.Fatalf("global StringBytesUsed=%d exceeded cap 2000", used)
-		}
-	})
-
-	t.Run("metrics_floor_after_earlier_burst", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxMetricsPerSession = 20
-		cfg.MaxMetricsGlobal = 20 // floor = 5, maxBurst = 10 -> session 1 max = 15, late session 2 guaranteed 5.
-		budget := catalogue.NewGlobalBudget(cfg)
-
-		first := catalogue.New(catalogue.Options{Budget: budget})
-		defer first.Close()
-
-		batch := make([]pipeline.SeriesRecord, 20)
-		for i := range batch {
-			batch[i] = makeSeries(fmt.Sprintf("early_m_%02d", i), 1000)
-		}
-		if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, batch), acceptedFwd()); err != nil {
-			t.Fatal(err)
-		}
-		if got := first.Summary(baseTime).MetricCount; got != 15 {
-			t.Fatalf("early session MetricCount=%d, want 15", got)
-		}
-
-		late := catalogue.New(catalogue.Options{Budget: budget})
-		defer late.Close()
-
-		lateBatch := make([]pipeline.SeriesRecord, 6)
-		for i := range lateBatch {
-			lateBatch[i] = makeSeries(fmt.Sprintf("late_m_%02d", i), 1000)
-		}
-		if _, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, lateBatch), acceptedFwd()); err != nil {
-			t.Fatal(err)
-		}
-		if got := late.Summary(baseTime).MetricCount; got != 5 {
-			t.Fatalf("late session MetricCount=%d, want 5 (guaranteed floor)", got)
-		}
-		if st := budget.Stats(); st.MetricsUsed != 20 {
-			t.Fatalf("global MetricsUsed=%d, want 20", st.MetricsUsed)
-		}
-	})
-
-	t.Run("label_names_floor_after_earlier_burst", func(t *testing.T) {
-		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 2
-		cfg.MaxLabelNamesPerSession = 20
-		cfg.MaxLabelNamesGlobal = 20 // floor = 5, maxBurst = 10 -> session 1 max = 15, late session 2 guaranteed 5.
-		budget := catalogue.NewGlobalBudget(cfg)
-
-		first := catalogue.New(catalogue.Options{Budget: budget})
-		defer first.Close()
-
-		for i := range 19 {
-			rec := makeSeries("m", 1000, pipeline.LabelPair{Name: fmt.Sprintf("el%02d", i), Value: "v"})
-			if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if got := budget.Stats().LabelNamesUsed; got != 15 {
-			t.Fatalf("early session LabelNamesUsed=%d, want 15", got)
-		}
-
-		late := catalogue.New(catalogue.Options{Budget: budget})
-		defer late.Close()
-
-		for i := range 6 {
-			rec := makeSeries("q", 1000, pipeline.LabelPair{Name: fmt.Sprintf("ll%02d", i), Value: "v"})
-			if _, err := late.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{rec}), acceptedFwd()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if got := budget.Stats().LabelNamesUsed; got != 20 {
-			t.Fatalf("global LabelNamesUsed=%d, want 20", got)
-		}
-		if got := len(late.LabelList()); got != 4 { // 4 non-__name__ + __name__ = 5 total
-			t.Fatalf("late session non-__name__ labels=%d, want 4", got)
-		}
-	})
-}
-
 func TestOverflowMetadataEvictionDoesNotLeakStringBytes(t *testing.T) {
 	t.Run("retryable_overflow_survives_immediate_sweep_and_reclaims_on_expiry", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSeriesPerSession = 1
 		cfg.MaxSeriesGlobal = 1
 		budget := catalogue.NewGlobalBudget(cfg)
 
@@ -1675,8 +1303,6 @@ func TestOverflowMetadataEvictionDoesNotLeakStringBytes(t *testing.T) {
 
 	t.Run("concurrent_overflow_metadata_and_sweep_zero_leak", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSeriesPerSession = 1
 		cfg.MaxSeriesGlobal = 1
 		budget := catalogue.NewGlobalBudget(cfg)
 
@@ -1818,8 +1444,6 @@ func TestMixedUnseenHasNonStaleAndLastIsStalePreservesMetricAndObservations(t *t
 
 	t.Run("mixed_unseen_respects_metric_cap", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxMetricsPerSession = 1
 		cfg.MaxMetricsGlobal = 1
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -2670,8 +2294,6 @@ func TestRecordWithAdmissions(t *testing.T) {
 	t.Run("overflow_caps_and_short_lived_at_cap_reached", func(t *testing.T) {
 		t.Run("series_limit", func(t *testing.T) {
 			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxSeriesPerSession = 1
 			cfg.MaxSeriesGlobal = 1
 			budget := catalogue.NewGlobalBudget(cfg)
 			cat := catalogue.New(catalogue.Options{
@@ -2736,16 +2358,18 @@ func TestRecordWithAdmissions(t *testing.T) {
 		})
 
 		t.Run("label_pair_limit", func(t *testing.T) {
+			// max_series=3 gives a 48-pair cap (16 * 3). s1 has 25 label pairs
+			// (fits); s2 takes the total to 50 > 48 and is capped while the
+			// series cap still has room.
 			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxLabelPairsGlobal = 2
+			cfg.MaxSeriesGlobal = 3
 			budget := catalogue.NewGlobalBudget(cfg)
 			cat := catalogue.New(catalogue.Options{Budget: budget})
 			defer cat.Close()
 
-			s1 := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "1"}) // 2 pairs
-			s2 := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "2"}) // exceeds 2
-			sShort := makeSeries("pair_m", 1000, pipeline.LabelPair{Name: "a", Value: "3"})
+			s1 := wideSeries("pair_m", 1, 24)
+			s2 := wideSeries("pair_m", 2, 24)
+			sShort := wideSeries("pair_m", 3, 24)
 			sShort.HasNonStale = true
 			sShort.LastIsStale = true
 
@@ -2768,8 +2392,6 @@ func TestRecordWithAdmissions(t *testing.T) {
 
 		t.Run("metric_limit", func(t *testing.T) {
 			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxMetricsPerSession = 1
 			cfg.MaxMetricsGlobal = 1
 			budget := catalogue.NewGlobalBudget(cfg)
 			cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -2811,8 +2433,6 @@ func TestRecordWithAdmissions(t *testing.T) {
 
 		t.Run("label_name_limit", func(t *testing.T) {
 			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxLabelNamesPerSession = 2
 			cfg.MaxLabelNamesGlobal = 2
 			budget := catalogue.NewGlobalBudget(cfg)
 			cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -2840,8 +2460,6 @@ func TestRecordWithAdmissions(t *testing.T) {
 
 		t.Run("string_memory", func(t *testing.T) {
 			cfg := catalogue.DefaultBudgetConfig()
-			cfg.MaxSessions = 1
-			cfg.MaxSessionStringBytes = 64
 			cfg.MaxStringBytesGlobal = 64
 			budget := catalogue.NewGlobalBudget(cfg)
 			cat := catalogue.New(catalogue.Options{Budget: budget})
@@ -2870,8 +2488,6 @@ func TestRecordWithAdmissions(t *testing.T) {
 
 	t.Run("forward_rejected_retryable_and_non_retryable", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSeriesPerSession = 1
 		cfg.MaxSeriesGlobal = 1
 		budget := catalogue.NewGlobalBudget(cfg)
 		cat := catalogue.New(catalogue.Options{MaxSeries: 1, Budget: budget})
@@ -3133,8 +2749,6 @@ func TestHasSeries(t *testing.T) {
 
 func TestRecordWithAdmissionsAndHasSeriesConcurrentRace(t *testing.T) {
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = 64
 	cfg.MaxSeriesGlobal = 64
 	budget := catalogue.NewGlobalBudget(cfg)
 	cat := catalogue.New(catalogue.Options{
@@ -3257,65 +2871,111 @@ func TestRecordWithAdmissionsAndHasSeriesConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
-// multiSessionBudgetConfig pins the pre-#117 multi-session budget shape
-// (32 sessions, per-session caps below the global ones) so the floor and
-// burst-lending tests keep exercising that budget code after config moved to
-// one workspace with per-session caps equal to the global caps (#117-A). The
-// budget code itself loses sessions in #117-B.
-func multiSessionBudgetConfig() catalogue.BudgetConfig {
-	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 32
-	cfg.MaxSeriesPerSession = 100_000
-	cfg.MaxSeriesGlobal = 250_000
-	cfg.MaxMetricsPerSession = 10_000
-	cfg.MaxLabelNamesPerSession = 10_000
-	cfg.MaxSessionStringBytes = 32 << 20
-	return cfg
+// wideSeries returns a series of metric name with __name__ plus extra labels,
+// so it carries 1+extra label pairs.
+func wideSeries(name string, id, extra int) pipeline.SeriesRecord {
+	labels := make([]pipeline.LabelPair, 0, extra)
+	labels = append(labels, pipeline.LabelPair{Name: "id", Value: fmt.Sprint(id)})
+	for j := 1; j < extra; j++ {
+		labels = append(labels, pipeline.LabelPair{Name: fmt.Sprintf("l%02d", j), Value: "v"})
+	}
+	return makeSeries(name, 1000, labels...)
 }
 
-func TestFourSessionsReachGlobalSeriesBudgetMinusSpareFloor(t *testing.T) {
-	// Defaults: max_sessions=32, max_series_global=250,000, floor=3,906. Burst
-	// lending holds back open floors plus one spare floor for the next opener,
-	// so 4 sessions can reach 250,000 - 3,906 = 246,094 series, not the ~140k
-	// that reserving 32 floors up front allowed.
-	budget := catalogue.NewGlobalBudget(multiSessionBudgetConfig())
-	const floor, want = 3906, 250000 - 3906
-	cats := make([]*catalogue.Catalogue, 4)
-	for i := range cats {
-		cats[i] = catalogue.New(catalogue.Options{Budget: budget})
-		defer cats[i].Close()
-	}
-	// Round-robin so every session fills its own floor before the shared burst runs out.
-	const chunk = 500
-	for round := 0; round < 100000/chunk; round++ {
-		for i, c := range cats {
-			recs := make([]pipeline.SeriesRecord, chunk)
-			for j := range recs {
-				recs[j] = makeSeries(fmt.Sprintf("m%d", i), 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%d", round*chunk+j)})
+// TestSeriesAdmissionStopsAtExactlyMaxSeries checks the single series cap:
+// with -max-series N the catalogue admits exactly N series and routes the
+// rest to overflow with cap_reason series_limit (#117-B).
+func TestSeriesAdmissionStopsAtExactlyMaxSeries(t *testing.T) {
+	for _, maxSeries := range []int{100, 1_000} {
+		t.Run(fmt.Sprint(maxSeries), func(t *testing.T) {
+			cat := catalogue.New(catalogue.Options{MaxSeries: maxSeries})
+			defer cat.Close()
+
+			recs := make([]pipeline.SeriesRecord, 0, maxSeries+50)
+			for i := range maxSeries + 50 {
+				recs = append(recs, makeSeries("adm_total", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprint(i)}))
 			}
-			if _, err := c.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+			res, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd())
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
+			sum := cat.Summary(baseTime)
+			if sum.CapturedSeries != int64(maxSeries) || res.SeriesOverflowed != 50 {
+				t.Fatalf("captured=%d overflowed=%d, want %d and 50", sum.CapturedSeries, res.SeriesOverflowed, maxSeries)
+			}
+			if !sum.CapReached || sum.CapReason != "series_limit" {
+				t.Fatalf("cap = %v %q, want true series_limit", sum.CapReached, sum.CapReason)
+			}
+		})
 	}
-	if got := budget.Stats().SeriesUsed; got != want {
-		t.Fatalf("4 sessions SeriesUsed=%d, want %d", got, want)
+}
+
+// TestLabelPairCapFollowsMaxSeries checks max_label_pairs = 16 * max_series
+// (#117-B): series of 33 label pairs exhaust the pair budget at
+// floor(16 * N / 33) series, before the series cap N is reached.
+func TestLabelPairCapFollowsMaxSeries(t *testing.T) {
+	const pairsPerSeries = 33
+	for _, maxSeries := range []int{100, 1_000} {
+		t.Run(fmt.Sprint(maxSeries), func(t *testing.T) {
+			cat := catalogue.New(catalogue.Options{MaxSeries: maxSeries})
+			defer cat.Close()
+
+			recs := make([]pipeline.SeriesRecord, 0, maxSeries)
+			for i := range maxSeries {
+				recs = append(recs, wideSeries("pairs_total", i, pairsPerSeries-1))
+			}
+			if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(16 * maxSeries / pairsPerSeries)
+			sum := cat.Summary(baseTime)
+			if sum.CapturedSeries != want || !sum.CapReached || sum.CapReason != "label_pair_limit" {
+				t.Fatalf("captured=%d cap=%v %q, want %d true label_pair_limit", sum.CapturedSeries, sum.CapReached, sum.CapReason, want)
+			}
+		})
+	}
+}
+
+// TestGlobalBudgetBacksOneCatalogueAtATime checks that the single-cap budget
+// cannot be shared by two open catalogues (Purge zeroes its counters) and is
+// free again after Close (#117-B).
+func TestGlobalBudgetBacksOneCatalogueAtATime(t *testing.T) {
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		fn()
 	}
 
-	// A 5th session still receives its full floor immediately, by the spare headroom.
-	fifth := catalogue.New(catalogue.Options{Budget: budget})
-	defer fifth.Close()
-	recs := make([]pipeline.SeriesRecord, floor+10)
-	for j := range recs {
-		recs[j] = makeSeries("m5", 1000, pipeline.LabelPair{Name: "id", Value: fmt.Sprintf("%d", j)})
-	}
-	if _, err := fifth.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, recs), acceptedFwd()); err != nil {
+	cfg := catalogue.DefaultBudgetConfig()
+	cfg.MaxSeriesGlobal = 10
+	budget := catalogue.NewGlobalBudget(cfg)
+	first := catalogue.New(catalogue.Options{Budget: budget})
+	mustPanic("second open catalogue", func() { catalogue.New(catalogue.Options{Budget: budget}) })
+	mustPanic("MaxSeries differs from the budget", func() {
+		catalogue.New(catalogue.Options{MaxSeries: 20, Budget: catalogue.NewGlobalBudget(cfg)})
+	})
+
+	if _, err := first.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, []pipeline.SeriesRecord{
+		makeSeries("one_total", 1000, pipeline.LabelPair{Name: "a", Value: "1"}),
+	}), acceptedFwd()); err != nil {
 		t.Fatal(err)
 	}
-	if got := fifth.Summary(baseTime).CapturedSeries; got != floor {
-		t.Fatalf("5th session captured=%d, want its floor %d", got, floor)
+	if st := budget.Stats(); st.SeriesUsed != 1 || st.LabelPairsUsed != 2 || st.MetricsUsed != 1 {
+		t.Fatalf("stats after one series = %+v", st)
 	}
-	if got := budget.Stats().SeriesUsed; got != 250000 {
-		t.Fatalf("SeriesUsed=%d, want 250000", got)
+	first.Purge()
+	if st := budget.Stats(); st != (catalogue.BudgetStats{}) {
+		t.Fatalf("stats after Purge = %+v, want zero", st)
+	}
+	first.Close()
+
+	second := catalogue.New(catalogue.Options{MaxSeries: 10, Budget: budget})
+	defer second.Close()
+	if st := budget.Stats(); st != (catalogue.BudgetStats{}) {
+		t.Fatalf("stats after reopen = %+v, want zero", st)
 	}
 }
