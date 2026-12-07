@@ -142,14 +142,14 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromNotFound(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.lookupSessionForProm(w, r); !ok {
+	if _, ok := h.lookupWorkspaceForProm(w, r); !ok {
 		return
 	}
 	writePromError(w, http.StatusNotFound, "not_found", "prometheus api endpoint not found")
 }
 
 func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -206,7 +206,7 @@ func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -271,7 +271,7 @@ func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -328,7 +328,7 @@ func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -385,7 +385,7 @@ func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -443,7 +443,7 @@ func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -500,7 +500,7 @@ func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupSessionForProm(w, r)
+	sess, ok := h.lookupWorkspaceForProm(w, r)
 	if !ok {
 		return
 	}
@@ -567,9 +567,9 @@ func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
 	writePromSuccess(w, data, nil)
 }
 
-// lookupSessionForProm enforces the cohesive /prom/ auth, CSRF, and origin
+// lookupWorkspaceForProm enforces the cohesive /prom/ auth, CSRF, and origin
 // guard and formats all rejections as Prometheus JSON envelopes.
-func (h *Handler) lookupSessionForProm(w http.ResponseWriter, r *http.Request) (*workspace.Workspace, bool) {
+func (h *Handler) lookupWorkspaceForProm(w http.ResponseWriter, r *http.Request) (*workspace.Workspace, bool) {
 	if h.ws == nil {
 		writePromError(w, http.StatusNotFound, "not_found", "workspace unavailable")
 		return nil, false

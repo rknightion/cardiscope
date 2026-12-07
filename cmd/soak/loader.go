@@ -159,7 +159,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			Type:       metricTypeHistogram,
 			Histograms: []nativeHistSample{h},
 		}
-		// Attach trace_id exemplars on 50% of edge histograms (= 10% of global 250k series).
+		// Attach trace_id exemplars on 50% of edge histograms (= 10% of all series).
 		if i%2 == 0 {
 			s.Exemplars = []exemplarSample{{
 				Labels: []labelPair{

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Command soak orchestrates cardiscope's repeatable 250,000-series single-workspace
+// Command soak orchestrates cardiscope's repeatable 1,000,000-series single-workspace
 // container soak, the supplemental fan-in run, and five fault-injection
 // checks from docs/design.md (Testing Strategy #7).
 package main
@@ -62,7 +62,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage: soak <subcommand> [flags]
 
 Subcommands:
-  main            Run 250k-series single-workspace container soak (110k/70k/55k/15k shapes)
+  main            Run 1M-series single-workspace container soak (440k/280k/220k/60k shapes)
   fanin           Run Supplemental #1: 96-block (100k series) fan-in query check
   fault-readonly  Run Fault #1: --read-only rootfs unwritable default fallback
   fault-tmpfs     Run Fault #2: Linux tmpfs automatic cap clamping
@@ -77,10 +77,10 @@ func runMainCmd(ctx context.Context, args []string) error {
 	var reqEvictStr string
 	fs.StringVar(&cfg.Image, "image", "cardiscope:soak", "cardiscope container image tag")
 	fs.StringVar(&cfg.BinaryPath, "binary", "bin/cardiscope", "path to static CGO_ENABLED=0 binary for size check")
-	fs.DurationVar(&cfg.Duration, "duration", 2*time.Hour, "total soak duration")
+	fs.DurationVar(&cfg.Duration, "duration", 3*time.Hour, "total soak duration")
 	fs.DurationVar(&cfg.QueryDuration, "query-duration", 10*time.Minute, "duration of the concurrent PromQL query mix phase")
-	fs.Float64Var(&cfg.Scale, "scale", 1.0, "series scale factor in (0, 1.0] (1.0 = full 250k)")
-	fs.Int64Var(&cfg.DiskCapBytes, "disk-cap-bytes", 536870912, "history-max-disk-bytes cap (default 512 MiB)")
+	fs.Float64Var(&cfg.Scale, "scale", 1.0, "series scale factor in (0, 1.0] (1.0 = full 1M)")
+	fs.Int64Var(&cfg.DiskCapBytes, "disk-cap-bytes", 3221225472, "history-max-disk-bytes cap (default 3 GiB)")
 	fs.DurationVar(&cfg.Retention, "retention", 24*time.Hour, "history-retention duration")
 	fs.DurationVar(&cfg.ScrapeInterval, "scrape-interval", 15*time.Second, "scrape cadence")
 	fs.StringVar(&cfg.SynthkitBin, "synthkit-bin", "", "path to synthkit binary (overrides SYNTHKIT_BIN)")

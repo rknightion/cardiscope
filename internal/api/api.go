@@ -927,7 +927,7 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 			writeValidationError(w, convertFieldErrors(valErr.Errors))
 			return
 		}
-		h.logger.Error("failed to save session rules")
+		h.logger.Error("failed to save workspace rules")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store ruleset")
 		return
 	}

@@ -19,7 +19,7 @@ import (
 const (
 	// RuleModeBefore queries raw pre-rule ingress history (default).
 	RuleModeBefore = "before"
-	// RuleModeAfter projects history through the session's compiled relabel rules.
+	// RuleModeAfter projects history through the workspace's compiled relabel rules.
 	RuleModeAfter = "after"
 
 	maxUnixSecondsAbs = 1e13 // safely within int64 Unix seconds and beyond year 9999

@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -41,6 +43,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "cardiscope: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// memLimitBytesPerMillionSeries is the GOMEMLIMIT a workspace needs per
+// 1,000,000 series: 1600 MiB in a 2 GiB container at the 1M default, as sized
+// in docs/design.md (Unified Process-Wide Memory Budget, #117).
+const memLimitBytesPerMillionSeries int64 = 1600 << 20
+
+// memoryLimitWarning returns the GOMEMLIMIT suggested for maxSeries and
+// whether limit falls below it. An unset limit (math.MaxInt64) never warns.
+// It does not read cgroup limits.
+func memoryLimitWarning(limit int64, maxSeries int) (suggested int64, warn bool) {
+	suggested = memLimitBytesPerMillionSeries * int64(maxSeries) / 1_000_000
+	return suggested, limit < suggested
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
@@ -87,6 +102,15 @@ func runServerWithOptions(
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{
 		Level: cfg.SlogLevel(),
 	}))
+
+	if limit := debug.SetMemoryLimit(-1); limit != math.MaxInt64 {
+		if suggested, warn := memoryLimitWarning(limit, cfg.MaxSeriesGlobal); warn {
+			logger.Warn("GOMEMLIMIT is below the memory the -max-series cap is sized for; raise the container limit and GOMEMLIMIT or lower -max-series",
+				"gomemlimit_bytes", limit,
+				"suggested_bytes", suggested,
+				"max_series", cfg.MaxSeriesGlobal)
+		}
+	}
 
 	// Validate active scrape allowlist and IP policy BEFORE opening scratch
 	// history files or listening sockets so invalid rules fail closed early.

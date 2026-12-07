@@ -17,6 +17,21 @@ import (
 	"time"
 )
 
+// faultMaxSeries sizes each fault run's workspace for its 512 MiB container
+// (GOMEMLIMIT=400MiB), as the README guidance does, so the 1M default's
+// GOMEMLIMIT startup warning does not appear in fault runs.
+const faultMaxSeries = "250000"
+
+// hasTmpfsWarn reports whether one structured log line is a WARN about tmpfs.
+func hasTmpfsWarn(stderr string) bool {
+	for line := range strings.Lines(stderr) {
+		if strings.Contains(line, `"level":"WARN"`) && strings.Contains(strings.ToLower(line), "tmpfs") {
+			return true
+		}
+	}
+	return false
+}
+
 // runFaultReadOnly executes Fault-Injection #1 from Testing Strategy #7:
 // --read-only rootfs with no scratch mount (-data-dir unset): verifies startup
 // succeeds in storage_mode: "disabled", /readyz returns 200,
@@ -41,7 +56,7 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 			"GOMEMLIMIT=400MiB",
 			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
-		Args: []string{"-listen", "0.0.0.0:8080"},
+		Args: []string{"-listen", "0.0.0.0:8080", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -122,7 +137,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 		Tmpfs: []string{
 			"/tmp:rw,noexec,nosuid,size=100m,uid=65532,gid=65532,mode=1777",
 		},
-		Args: []string{"-listen", "0.0.0.0:8080"},
+		Args: []string{"-listen", "0.0.0.0:8080", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -159,7 +174,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 	_, stderr, _ := rc.logs(ctx)
 	st, inspectErr := rc.inspect(ctx)
 
-	hasWarn := strings.Contains(stderr, `"level":"WARN"`) && strings.Contains(strings.ToLower(stderr), "tmpfs")
+	hasWarn := hasTmpfsWarn(stderr)
 	maxExpectedCap := min(int64(64*mib), tmpfsSizeBytes/2)
 	capClamped := sumErr == nil && sum.History.DiskCapBytes > 0 && sum.History.DiskCapBytes <= maxExpectedCap
 	metricsMatch := metricsErr == nil && snap.HistoryDiskCapBytes == sum.History.DiskCapBytes
@@ -261,6 +276,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 			"-data-dir", "/var/lib/cardiscope",
 			"-history-retention", "24h",
 			"-history-max-disk-bytes", "67108864", // 64 MiB
+			"-max-series", faultMaxSeries,
 		},
 	})
 	if err != nil {
@@ -451,7 +467,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{explicitDir + ":/var/lib/cardiscope"},
-		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -484,7 +500,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{explicitDir + ":/var/lib/cardiscope"},
-		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -510,7 +526,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken, "TMPDIR=/tmp"},
 		Volumes:    []string{tmpMount + ":/tmp"},
-		Args:       []string{"-listen", "0.0.0.0:8080"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -538,7 +554,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken, "TMPDIR=/tmp"},
 		Volumes:    []string{tmpMount + ":/tmp"},
-		Args:       []string{"-listen", "0.0.0.0:8080"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err
@@ -577,7 +593,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{foreignDir + ":/var/lib/cardiscope"},
-		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope", "-max-series", faultMaxSeries},
 	})
 	// Read back foreign file to confirm it was untouched.
 	// #nosec G204 -- reading temp file we created
@@ -637,7 +653,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{dataDir + ":/var/lib/cardiscope"},
-		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
+		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope", "-max-series", faultMaxSeries},
 	})
 	if err != nil {
 		return err

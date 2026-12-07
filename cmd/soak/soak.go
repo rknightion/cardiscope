@@ -18,12 +18,20 @@ import (
 const (
 	mib = 1024 * 1024
 
-	maxBinaryBytes    int64 = 25 * mib  // 25 MiB
-	maxCgroupMemBytes int64 = 512 * mib // 512 MiB, applied to cgroup memory.stat anon + kernel
-	maxHeapInuseBytes int64 = 320 * mib // 320 MiB
-	maxOpenFDs              = 256
-	maxPredictP95           = 250 * time.Millisecond
-	maxQueryP95             = 500 * time.Millisecond
+	// Container and pass criteria for the 1,000,000-series soak (#117,
+	// docs/design.md Testing Strategy #7): a 2 GiB container with
+	// GOMEMLIMIT=1600MiB and 4 vCPU; the post-GC heap gate is 62.5% of the
+	// limit; Predict p95 moves to 500 ms at 1M by owner ruling.
+	soakContainerMemory       = "2g"
+	soakContainerCPUs         = "4"
+	soakGOMEMLIMIT            = "1600MiB"
+	soakWorkspaceSeries       = 1_000_000
+	maxBinaryBytes      int64 = 25 * mib   // 25 MiB
+	maxCgroupMemBytes   int64 = 2048 * mib // 2 GiB, applied to cgroup memory.stat anon + kernel
+	maxHeapInuseBytes   int64 = 1280 * mib // 1,280 MiB
+	maxOpenFDs                = 256
+	maxPredictP95             = 500 * time.Millisecond
+	maxQueryP95               = 500 * time.Millisecond
 )
 
 type mainSoakConfig struct {
@@ -118,7 +126,7 @@ func (t *memTracker) observe(ms memSample) {
 
 func (t memTracker) criterion() criterionResult {
 	return criterionResult{
-		Name:   "Container cgroup memory.stat anon + kernel <= 512 MiB",
+		Name:   "Container cgroup memory.stat anon + kernel <= 2 GiB",
 		Passed: t.MaxAnonKernelBytes > 0 && t.MaxAnonKernelBytes <= maxCgroupMemBytes,
 		Detail: fmt.Sprintf("max_anon_kernel=%.2f MiB (kernel=%s) memory.current_max=%.2f MiB (informational, %s)",
 			float64(t.MaxAnonKernelBytes)/mib, t.KernelSource, float64(t.MaxCurrentBytes)/mib, t.CurrentSource),
@@ -187,7 +195,7 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 
 	checks = append(checks, m.Mem.criterion())
 
-	add("go_memstats_heap_inuse_bytes < 320 MiB",
+	add("go_memstats_heap_inuse_bytes < 1,280 MiB",
 		m.MaxHeapInuseBytes > 0 && m.MaxHeapInuseBytes < maxHeapInuseBytes,
 		fmt.Sprintf("max=%.2f MiB", float64(m.MaxHeapInuseBytes)/mib))
 
@@ -210,7 +218,7 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	if m.PredictCountMetrics > 0 && m.PredictP95Metrics >= maxPredictP95 {
 		predictOK = false
 	}
-	add("Predict p95 < 250 ms on the workspace", predictOK,
+	add("Predict p95 < 500 ms on the workspace", predictOK,
 		fmt.Sprintf("client_p95=%v (n=%d) metrics_p95=%v (n=%d)",
 			m.PredictP95Client.Round(time.Millisecond), m.PredictCountClient,
 			m.PredictP95Metrics.Round(time.Millisecond), m.PredictCountMetrics))
@@ -282,6 +290,35 @@ var soakLeakNeedles = []string{
 	"histogram_quantile",
 }
 
+type soakShapeSpec struct {
+	id     string
+	target int
+}
+
+// mainSoakShapes splits the 1,000,000-series workload into four senders into
+// the one workspace (440k / 280k / 220k / 60k, four times the former 250k
+// split), each with its own synthkit instance and edge loader, scaled by
+// scale. It returns the shapes and their total.
+func mainSoakShapes(scale float64) ([]soakShapeSpec, int) {
+	shapes := []soakShapeSpec{
+		{"440", max(500, int(float64(440_000)*scale))},
+		{"280", max(350, int(float64(280_000)*scale))},
+		{"220", max(275, int(float64(220_000)*scale))},
+		{"60", max(100, int(float64(60_000)*scale))},
+	}
+	total := 0
+	for _, sp := range shapes {
+		total += sp.target
+	}
+	return shapes, total
+}
+
+// mainSoakMaxSeries is the workspace series cap for the soak: the 1M default,
+// or the total target if a scale ever exceeds it.
+func mainSoakMaxSeries(totalTarget int) int {
+	return max(soakWorkspaceSeries, totalTarget)
+}
+
 func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	if cfg.Scale <= 0 || cfg.Scale > 1.0 {
 		return fmt.Errorf("scale must be in (0, 1.0], got %v", cfg.Scale)
@@ -311,33 +348,18 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		return err
 	}
 
-	// Scale the 110k / 70k / 55k / 15k split cleanly. The four shapes are four
-	// senders into the one workspace; each has its own synthkit instance and edge loader.
-	shapeSpecs := []struct {
-		id     string
-		target int
-	}{
-		{"110", max(500, int(float64(110_000)*cfg.Scale))},
-		{"70", max(350, int(float64(70_000)*cfg.Scale))},
-		{"55", max(275, int(float64(55_000)*cfg.Scale))},
-		{"15", max(100, int(float64(15_000)*cfg.Scale))},
-	}
-	totalTarget := 0
-	for _, sp := range shapeSpecs {
-		totalTarget += sp.target
-	}
-	// The workspace series cap is the 250k total target (or more, if scale ever exceeds it).
-	maxSeries := max(250_000, totalTarget)
+	shapeSpecs, totalTarget := mainSoakShapes(cfg.Scale)
+	maxSeries := mainSoakMaxSeries(totalTarget)
 
 	cname := fmt.Sprintf("cardiscope-soak-main-%d", time.Now().Unix())
 	rc, err := startContainer(ctx, containerOpts{
 		Image:      cfg.Image,
 		Name:       cname,
-		Memory:     "512m",
-		MemorySwap: "512m",
-		CPUs:       "2",
+		Memory:     soakContainerMemory,
+		MemorySwap: soakContainerMemory,
+		CPUs:       soakContainerCPUs,
 		Env: []string{
-			"GOMEMLIMIT=400MiB",
+			"GOMEMLIMIT=" + soakGOMEMLIMIT,
 			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Volumes: []string{
@@ -371,8 +393,8 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	}
 	defer proxy.close()
 
-	fmt.Printf("Started cardiscope container %s (%s) limits=512m/2CPU GOMEMLIMIT=400MiB cap=%d MiB duration=%s\n",
-		cname, rc.baseURL, cfg.DiskCapBytes/mib, cfg.Duration)
+	fmt.Printf("Started cardiscope container %s (%s) limits=%s/%sCPU GOMEMLIMIT=%s cap=%d MiB duration=%s\n",
+		cname, rc.baseURL, soakContainerMemory, soakContainerCPUs, soakGOMEMLIMIT, cfg.DiskCapBytes/mib, cfg.Duration)
 
 	plans := make([]edgeShapePlan, 0, len(shapeSpecs))
 	tracker := &workspaceTracker{}
@@ -659,7 +681,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	}
 
 	checks, ok := evaluateMainSoak(meas)
-	printReport("Main 250k-Series Container Soak", checks, ok)
+	printReport("Main 1M-Series Container Soak", checks, ok)
 	if !ok {
 		return errors.New("main soak failed one or more pass criteria")
 	}

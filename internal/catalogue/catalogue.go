@@ -199,7 +199,7 @@ type Options struct {
 	Budget    *GlobalBudget
 }
 
-// SummarySnapshot holds session-level ingest and cardinality summary fields.
+// SummarySnapshot holds workspace-level ingest and cardinality summary fields.
 type SummarySnapshot struct {
 	ActiveWindow              time.Duration
 	CapReached                bool
@@ -428,7 +428,7 @@ type familyMetaEntry struct {
 	lastSeenAt time.Time
 }
 
-// Catalogue is a bounded, concurrency-safe cardinality engine for one session.
+// Catalogue is a bounded, concurrency-safe cardinality engine for the workspace.
 //
 // Strict acyclic lock hierarchy:
 //
@@ -1975,7 +1975,7 @@ func (c *Catalogue) VisitMetrics(now time.Time, fn func(metricID uint32, name st
 	}
 }
 
-// Summary returns a point-in-time session ingest and cardinality summary.
+// Summary returns a point-in-time workspace ingest and cardinality summary.
 func (c *Catalogue) Summary(now time.Time) SummarySnapshot {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
