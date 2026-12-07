@@ -1119,6 +1119,8 @@ type segmentReader struct {
 	entries   []openCSGEntry // LRU at index 0, MRU at back; len <= maxOpenFDs
 	openCount int
 	peakOpen  int
+	opens     int // total file opens over the reader's lifetime (LRU misses)
+	decodes   int // total Zstd index section decodes (TOC, postings, sub-index)
 	closed    bool
 }
 
@@ -1172,6 +1174,7 @@ func (sr *segmentReader) openHandleLocked(src csgSegmentSource) (*os.File, error
 	}
 	sr.entries = append(sr.entries, openCSGEntry{id: src.id, file: f})
 	sr.openCount++
+	sr.opens++
 	if sr.openCount > sr.peakOpen {
 		sr.peakOpen = sr.openCount
 	}
@@ -1213,6 +1216,7 @@ func (sr *segmentReader) readTOC(src csgSegmentSource) (*csgTOC, func(), error) 
 }
 
 func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePool, sessionID string) (*csgTOC, func(), error) {
+	sr.countDecode()
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, sr.zstdPool, mem, sessionID)
@@ -1223,6 +1227,7 @@ func (sr *segmentReader) readPostings(src csgSegmentSource, metricCount int) (*c
 }
 
 func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool, sessionID string) (*csgPostings, func(), error) {
+	sr.countDecode()
 	return readPostingsWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, metricCount, sr.zstdPool, mem, sessionID)
@@ -1233,6 +1238,7 @@ func (sr *segmentReader) readSubIndex(src csgSegmentSource, ref csgSubBlockRef) 
 }
 
 func (sr *segmentReader) readSubIndexWithMem(src csgSegmentSource, ref csgSubBlockRef, mem *limit.BytePool, sessionID string) (*csgSubIndex, func(), error) {
+	sr.countDecode()
 	return readSubIndexWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, ref, sr.zstdPool, mem, sessionID)
@@ -1252,6 +1258,19 @@ func (sr *segmentReader) openFDCount() int {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	return sr.openCount
+}
+
+func (sr *segmentReader) countDecode() {
+	sr.mu.Lock()
+	sr.decodes++
+	sr.mu.Unlock()
+}
+
+// ioStats returns the total file opens and Zstd index section decodes so far.
+func (sr *segmentReader) ioStats() (opens, decodes int) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.opens, sr.decodes
 }
 
 func (sr *segmentReader) peakOpenFDs() int {
