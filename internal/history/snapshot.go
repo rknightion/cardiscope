@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/klauspost/compress/s2"
@@ -2098,6 +2099,23 @@ func (l *localIDSlots) get(id uint32) (int32, bool) {
 	return slot, slot != 0
 }
 
+// spoolScanDecodeHook, when set by a test, receives each filtered spool
+// scan's root and relative path and the decoded spool bytes its frame loop
+// read.
+var spoolScanDecodeHook atomic.Pointer[func(root *os.Root, relPath string, decoded int64)]
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 // scanSpoolFiltered streams an active or pending spool strictly up to
 // PublishedOffset, pruning non-matching series on SERIES_DEF via cm (skipping
 // their subsequent observation/exemplar payloads without allocating) and
@@ -2144,8 +2162,13 @@ func scanSpoolFiltered(
 	defer func() { _ = rf.Close() }()
 
 	sr := io.NewSectionReader(rf, 0, opts.PublishedOffset)
-	s2r := s2.NewReader(sr)
-	br := bufio.NewReaderSize(s2r, spoolReadBufBytes)
+	var frames io.Reader = s2.NewReader(sr)
+	if hook := spoolScanDecodeHook.Load(); hook != nil {
+		cr := &countingReader{r: frames}
+		frames = cr
+		defer func() { (*hook)(opts.Root, opts.RelPath, cr.n) }()
+	}
+	br := bufio.NewReaderSize(frames, spoolReadBufBytes)
 
 	type filteredAcc struct {
 		labels      []pipeline.LabelPair
