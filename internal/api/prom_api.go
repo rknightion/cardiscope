@@ -704,19 +704,6 @@ func isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool {
 	return origPort == rPort
 }
 
-func promErrorTypeForHTTPStatus(status int) string {
-	switch status {
-	case http.StatusUnauthorized:
-		return promErrTypeUnauthorized
-	case http.StatusForbidden:
-		return "forbidden"
-	case http.StatusNotFound:
-		return "not_found"
-	default:
-		return "bad_data"
-	}
-}
-
 func requirePromMethods(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
 	if slices.Contains(allowed, r.Method) {
 		return true

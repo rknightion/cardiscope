@@ -6756,7 +6756,7 @@ function runScenario(scrapeEnabled) {
 }
 
 func TestAppJSSingleWorkspaceUI(t *testing.T) {
-	// Static shell: no session picker, Sessions view or session dialogs; a Reset workspace dialog exists.
+	// Static shell: no session picker, Sessions view or session dialogues; a Reset workspace dialogue exists.
 	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:9099"}))
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
@@ -7065,5 +7065,200 @@ async function settle() { for (let i = 0; i < 15; i++) await flush(); }
 	}
 	if !res.HiddenAfterConfirm {
 		t.Error("dialog must close after a confirmed reset")
+	}
+}
+
+func TestAppJSServerRestartResetsStaleRulesRevision(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js restart test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+const document = {
+  readyState: "complete", hidden: false, activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300, status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+const prediction = {
+  rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0,
+  reduction_percent: 0, before_billable_series_equiv: 0, alloy_projected_dpm: null,
+  alloy_billable_series_equiv: 0, am_projected_series: null, am_projected_dpm: null,
+  am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+};
+
+let startedAt = "2026-12-07T10:00:00Z";
+let rulesRev = 5;
+let ruleset = { schema_version: 1, rules: [
+  { id: "00000000-0000-4000-8000-000000000001", kind: "drop_metric", enabled: true, metric: "old_metric", match_type: "exact" }
+] };
+const puts = [];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, enforce_forwarding: false, started_at: startedAt, last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 0, overflow_estimated_series: 0, metric_count: 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction
+    });
+  }
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  if (path === "/api/v1/rules" && method === "GET") return jsonResp(200, { ruleset, revision: rulesRev });
+  if (path === "/api/v1/rules" && method === "PUT") { puts.push(JSON.parse(opts.body)); return jsonResp(200, { ruleset, revision: rulesRev, prediction }); }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+const windowObj = {
+  document, localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }), fetch: fakeFetch,
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#rules", reload() {} }, addEventListener: () => {}
+};
+const context = vm.createContext({ window: windowObj, document, URLSearchParams, navigator: {}, Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set });
+vm.runInContext(appCode, context);
+function flush() { return new Promise((resolve) => setImmediate(resolve)); }
+async function settle() { for (let i = 0; i < 20; i++) await flush(); }
+function deepText(n) { return (n.textContent || "") + " " + (n._ownText || "") + " " + n.children.map(deepText).join(" "); }
+
+(async () => {
+  await settle();
+  const revBefore = getOrCreate("rules-rev-label").textContent;
+  const rowsBefore = deepText(getOrCreate("rules-list")).includes("old_metric") ? 1 : 0;
+
+  // Server restarts: new workspace incarnation, rules back at revision 0 and empty.
+  startedAt = "2026-12-07T11:00:00Z";
+  rulesRev = 0;
+  ruleset = { schema_version: 1, rules: [] };
+  getOrCreate("btn-refresh").dispatch("click");
+  await settle();
+
+  process.stdout.write(JSON.stringify({
+    revBefore, rowsBefore,
+    revAfter: getOrCreate("rules-rev-label").textContent,
+    rowsAfter: deepText(getOrCreate("rules-list")).includes("old_metric") ? 1 : 0,
+    puts: puts.length
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node restart harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	var res struct {
+		RevBefore  string `json:"revBefore"`
+		RowsBefore int    `json:"rowsBefore"`
+		RevAfter   string `json:"revAfter"`
+		RowsAfter  int    `json:"rowsAfter"`
+		Puts       int    `json:"puts"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	if res.RevBefore != "Revision 5" || res.RowsBefore == 0 {
+		t.Fatalf("setup: revision %q with %d rule rows, want Revision 5 with rows", res.RevBefore, res.RowsBefore)
+	}
+	if res.RevAfter != "Revision 0" || res.RowsAfter != 0 {
+		t.Errorf("after server restart UI shows %q with %d rule rows, want Revision 0 with none (stale rules kept)", res.RevAfter, res.RowsAfter)
+	}
+	if res.Puts != 0 {
+		t.Errorf("unexpected rule PUTs: %d", res.Puts)
 	}
 }
