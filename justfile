@@ -80,13 +80,13 @@ tools-check:
 [group('check')]
 [no-exit-message]
 bench-load:
-    go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace
+    go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k|TestOverflowSketchHeap' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace ./internal/catalogue
 
-# Owner-run 1M-series gates (#117): workspace memory, Predict p95 and history seal; minutes and several GiB, not a CI step
+# Owner-run 1M-series gates (#117, #19): workspace memory, Predict p95, history seal and per-metric overflow flood; minutes and several GiB, not a CI step
 [group('check')]
 [no-exit-message]
 bench-load-1m:
-    go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M' ./internal/workspace ./internal/rules ./internal/history
+    go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M|TestOverflowFlood1M' ./internal/workspace ./internal/rules ./internal/history ./internal/catalogue
 
 # Run the three ingest fuzz targets sequentially (15s each)
 [group('check')]
