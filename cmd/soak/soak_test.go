@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -181,8 +182,7 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		return soakMeasurements{
 			BinaryChecked:          true,
 			BinaryBytes:            18 * mib,
-			MaxCgroupMemBytes:      420 * mib,
-			CgroupMemSource:        "cgroupv2",
+			Mem:                    memTracker{MaxAnonKernelBytes: 420 * mib, KernelSource: "kernel", MaxCurrentBytes: 600 * mib, CurrentSource: "cgroupv2"},
 			MaxHeapInuseBytes:      210 * mib,
 			Ingest2xxTotal:         500,
 			Proxy2xxTotal:          400,
@@ -218,7 +218,8 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	}{
 		{"binary over 25 MiB", func(m *soakMeasurements) { m.BinaryBytes = 25*mib + 1 }},
 		{"oom killed", func(m *soakMeasurements) { m.OOMKilled = true }},
-		{"cgroup memory over 512 MiB", func(m *soakMeasurements) { m.MaxCgroupMemBytes = 512*mib + 1 }},
+		{"anon+kernel over 512 MiB", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 512*mib + 1 }},
+		{"anon+kernel not measured", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 0 }},
 		{"heap inuse at 320 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 320 * mib }},
 		{"server 5xx", func(m *soakMeasurements) { m.Ingest5xxTotal = 1 }},
 		{"proxy 4xx rejection", func(m *soakMeasurements) { m.Proxy4xxTotal = 1 }},
@@ -606,4 +607,212 @@ func TestResolveSynthkitReturnsAbsolutePathForRelativeBinary(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("exec %q from different cmd.Dir failed: %v: %s", res.binPath, err, string(out))
 	}
+}
+
+func TestParseMemoryStat(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    int64
+		wantSrc string
+		wantErr bool
+	}{
+		{
+			name:    "kernel field present is used and components ignored",
+			raw:     "anon 1000\nfile 99999\nkernel 300\nkernel_stack 7\nslab 9\nshmem 5\n",
+			want:    1300,
+			wantSrc: "kernel",
+		},
+		{
+			name:    "kernel absent sums components and excludes file cache",
+			raw:     "anon 1000\nfile 99999\nkernel_stack 1\npagetables 2\npercpu 3\nsock 4\nslab 5\nvmalloc 6\nshmem 77\n",
+			want:    1021,
+			wantSrc: "sum",
+		},
+		{
+			name:    "kernel absent and no components is anon alone",
+			raw:     "anon 42\nfile 10\n",
+			want:    42,
+			wantSrc: "sum",
+		},
+		{
+			name:    "kernel zero is still the kernel field",
+			raw:     "anon 10\nkernel 0\nslab 500\n",
+			want:    10,
+			wantSrc: "kernel",
+		},
+		{name: "missing anon is an error", raw: "file 1\nkernel 2\n", wantErr: true},
+		{name: "empty is an error", raw: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, src, err := parseMemoryStat(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%s: want error, got %d", tc.name, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want || src != tc.wantSrc {
+			t.Errorf("%s: got (%d, %q, %v), want (%d, %q, nil)", tc.name, got, src, err, tc.want, tc.wantSrc)
+		}
+	}
+}
+
+func TestMemTrackerCriterionUsesAnonKernelNotMemoryCurrent(t *testing.T) {
+	t.Parallel()
+
+	var tr memTracker
+	// memory.current at the limit (page cache) must not fail the run.
+	tr.observe(memSample{CurrentBytes: 512*mib + 300_000, PeakBytes: 513 * mib, AnonKernelBytes: 380 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
+	tr.observe(memSample{CurrentBytes: 400 * mib, AnonKernelBytes: 390 * mib, HasAnonKernel: true, KernelSource: "kernel", Source: "cgroupv2"})
+	c := tr.criterion()
+	if !c.Passed {
+		t.Fatalf("anon+kernel 390 MiB with memory.current 513 MiB must pass: %s", c.Detail)
+	}
+	if tr.MaxAnonKernelBytes != 390*mib || tr.MaxCurrentBytes != 513*mib {
+		t.Fatalf("tracker maxima = %d/%d", tr.MaxAnonKernelBytes, tr.MaxCurrentBytes)
+	}
+	if !strings.Contains(c.Detail, "memory.current_max=513.00 MiB") {
+		t.Fatalf("detail must report memory.current informationally: %s", c.Detail)
+	}
+
+	tr.observe(memSample{CurrentBytes: 100 * mib, AnonKernelBytes: 512*mib + 1, HasAnonKernel: true, KernelSource: "sum", Source: "cgroupv2"})
+	if tr.criterion().Passed {
+		t.Fatal("anon+kernel over 512 MiB must fail")
+	}
+
+	// A sample without memory.stat (docker stats fallback) can never pass.
+	var fb memTracker
+	fb.observe(memSample{CurrentBytes: 100 * mib, Source: "docker-stats"})
+	if fb.criterion().Passed {
+		t.Fatal("unmeasured anon+kernel must not pass")
+	}
+}
+
+func TestIsShutdownCancel(t *testing.T) {
+	t.Parallel()
+
+	wrapped := fmt.Errorf("proxy: %w", context.Canceled)
+	cases := []struct {
+		name     string
+		err      error
+		draining bool
+		want     bool
+	}{
+		{"canceled during teardown", context.Canceled, true, true},
+		{"wrapped canceled during teardown", wrapped, true, true},
+		{"canceled before teardown is a real error", context.Canceled, false, false},
+		{"deadline during teardown is a real error", context.DeadlineExceeded, true, false},
+		{"transport error during teardown is a real error", errors.New("dial tcp: connection refused"), true, false},
+	}
+	for _, tc := range cases {
+		if got := isShutdownCancel(tc.err, tc.draining); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestProxyCountsShutdownCancelSeparately(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	started := make(chan struct{}, 4)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	defer close(release)
+
+	proxy, err := startSynthkitProxy(backend.URL, t.TempDir())
+	if err != nil {
+		t.Fatalf("startSynthkitProxy: %v", err)
+	}
+	defer proxy.close()
+
+	caPEM, err := os.ReadFile(proxy.certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}}}
+
+	post := func(ctx context.Context) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, proxy.baseURL+"/api/prom/push", bytes.NewReader([]byte("x")))
+		if rerr != nil {
+			t.Error(rerr)
+			return
+		}
+		resp, derr := hc.Do(req)
+		if derr == nil {
+			_ = resp.Body.Close()
+		}
+	}
+
+	// In-flight write cancelled by the client after teardown began.
+	proxy.beginShutdown()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { post(ctx); close(done) }()
+	<-started
+	cancel()
+	<-done
+
+	deadline := time.Now().Add(5 * time.Second)
+	for proxy.promShutdownCancels.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := proxy.promShutdownCancels.Load(); got != 1 {
+		t.Fatalf("shutdown cancels = %d, want 1", got)
+	}
+	if got := proxy.promErrors.Load(); got != 0 {
+		t.Fatalf("promErrors = %d, want 0 for a shutdown-induced cancellation", got)
+	}
+}
+
+func TestCleanupScratchDir(t *testing.T) {
+	t.Parallel()
+
+	denied := errors.New("permission denied")
+	t.Run("plain removal needs no helper", func(t *testing.T) {
+		helperCalls := 0
+		err := cleanupScratchDir("/x", func(string) error { return nil }, func(string) error { helperCalls++; return nil })
+		if err != nil || helperCalls != 0 {
+			t.Fatalf("err=%v helperCalls=%d", err, helperCalls)
+		}
+	})
+	t.Run("helper empties container-owned files then removal succeeds", func(t *testing.T) {
+		removed := 0
+		helperCalls := 0
+		err := cleanupScratchDir("/x", func(string) error {
+			removed++
+			if removed == 1 {
+				return denied
+			}
+			return nil
+		}, func(string) error { helperCalls++; return nil })
+		if err != nil || helperCalls != 1 || removed != 2 {
+			t.Fatalf("err=%v helperCalls=%d removed=%d", err, helperCalls, removed)
+		}
+	})
+	t.Run("helper failure is reported", func(t *testing.T) {
+		herr := errors.New("docker unavailable")
+		err := cleanupScratchDir("/x", func(string) error { return denied }, func(string) error { return herr })
+		if err == nil || !errors.Is(err, denied) || !errors.Is(err, herr) {
+			t.Fatalf("err=%v, want both errors reported", err)
+		}
+	})
+	t.Run("removal failing after helper is reported", func(t *testing.T) {
+		err := cleanupScratchDir("/x", func(string) error { return denied }, func(string) error { return nil })
+		if err == nil || !errors.Is(err, denied) {
+			t.Fatalf("err=%v, want leftover removal error reported", err)
+		}
+	})
 }

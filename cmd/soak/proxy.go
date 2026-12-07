@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -34,17 +35,21 @@ const maxProxyNon2xxSamples = 5
 // /loki/api/v1/push, /otlp/*) to cardiscope's HTTP /api/v1/write endpoint.
 // Non-metric telemetry (/loki/*, /otlp/*) is cleanly discarded with 204.
 type synthkitProxy struct {
-	server        *http.Server
-	listener      net.Listener
-	certPath      string
-	baseURL       string
-	prom2xx       atomic.Uint64
-	prom4xx       atomic.Uint64
-	prom5xx       atomic.Uint64
-	promErrors    atomic.Uint64
-	statusMu      sync.Mutex
-	statusCounts  map[int]uint64
-	non2xxSamples []string
+	server     *http.Server
+	listener   net.Listener
+	certPath   string
+	baseURL    string
+	prom2xx    atomic.Uint64
+	prom4xx    atomic.Uint64
+	prom5xx    atomic.Uint64
+	promErrors atomic.Uint64
+	// promShutdownCancels counts upstream cancellations that arrived after
+	// teardown began (see beginShutdown); they are not transport errors.
+	promShutdownCancels atomic.Uint64
+	draining            atomic.Bool
+	statusMu            sync.Mutex
+	statusCounts        map[int]uint64
+	non2xxSamples       []string
 }
 
 type readCloser struct {
@@ -120,8 +125,12 @@ func startSynthkitProxy(targetBaseURL, scratchDir string) (*synthkitProxy, error
 			p.statusMu.Unlock()
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			p.promErrors.Add(1)
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if isShutdownCancel(err, p.draining.Load()) {
+				p.promShutdownCancels.Add(1)
+			} else {
+				p.promErrors.Add(1)
+			}
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -172,10 +181,30 @@ func startSynthkitProxy(targetBaseURL, scratchDir string) (*synthkitProxy, error
 	return p, nil
 }
 
+// isShutdownCancel reports whether err is a request cancellation caused by
+// teardown rather than a genuine transport failure. When the load generators
+// are stopped mid-request, the client aborts and ReverseProxy surfaces
+// context.Canceled. Only that error, and only once teardown has begun, is
+// excused; timeouts, resets, refused connections and any cancellation before
+// teardown still count.
+func isShutdownCancel(err error, draining bool) bool {
+	return draining && errors.Is(err, context.Canceled)
+}
+
+// beginShutdown marks teardown as started. Call it before cancelling the load
+// generators and stopping synthkit so in-flight cancellations are classified
+// as shutdown, not errors.
+func (p *synthkitProxy) beginShutdown() {
+	if p != nil {
+		p.draining.Store(true)
+	}
+}
+
 func (p *synthkitProxy) close() {
 	if p == nil || p.server == nil {
 		return
 	}
+	p.beginShutdown()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = p.server.Shutdown(ctx)

@@ -207,18 +207,28 @@ func (rc *runningContainer) remove() {
 }
 
 type memSample struct {
+	// CurrentBytes and PeakBytes are cgroup memory.current and memory.peak.
+	// They include page cache and are recorded for information only.
 	CurrentBytes int64
 	PeakBytes    int64
+	// AnonKernelBytes is memory.stat anon + kernel: the pass/fail measure.
+	// HasAnonKernel is false when memory.stat could not be read (for example
+	// the docker stats fallback), in which case the criterion cannot pass.
+	AnonKernelBytes int64
+	HasAnonKernel   bool
+	// KernelSource is "kernel" when the memory.stat kernel field was used, or
+	// "sum" when it was derived from its components.
+	KernelSource string
 	Source       string
 }
 
 func (rc *runningContainer) sampleMemory(ctx context.Context, pid int) (memSample, error) {
 	if pid > 0 {
-		if cur, peak, ok := readCgroupV2Memory(pid); ok {
-			return memSample{CurrentBytes: cur, PeakBytes: peak, Source: "cgroupv2"}, nil
+		if ms, ok := readCgroupV2Memory(pid); ok {
+			return ms, nil
 		}
 	}
-	// Fallback: docker stats --no-stream.
+	// Fallback: docker stats --no-stream (memory.current only; no anon + kernel).
 	// #nosec G204 -- controlled container name
 	cmd := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", rc.name)
 	out, err := cmd.CombinedOutput()
@@ -236,11 +246,51 @@ func (rc *runningContainer) sampleMemory(ctx context.Context, pid int) (memSampl
 	return memSample{CurrentBytes: b, Source: "docker-stats"}, nil
 }
 
-func readCgroupV2Memory(pid int) (current, peak int64, ok bool) {
+// parseMemoryStat extracts the pass/fail memory measure from a cgroup v2
+// memory.stat file: anon plus kernel.
+//
+// The cgroup v2 documentation (Documentation/admin-guide/cgroup-v2.rst) defines
+// "kernel" as the "amount of total kernel memory, including (kernel_stack,
+// pagetables, percpu, vmalloc, slab) in addition to other kernel memory use
+// cases", so the kernel field is preferred whenever the running kernel
+// provides it (it is a single authoritative total and cannot miss a category).
+// Older kernels lack it; then kernel is the sum of kernel_stack, pagetables,
+// percpu, sock, slab and vmalloc (the documented components plus the
+// network-buffer "sock" counter, which is reported separately). file, shmem and
+// other page-cache fields are deliberately excluded: that is the point of
+// the criterion. Fields use the "name value" layout, in bytes.
+func parseMemoryStat(raw string) (anonKernel int64, kernelSource string, err error) {
+	fields := map[string]int64{}
+	for _, line := range strings.Split(raw, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) != 2 {
+			continue
+		}
+		v, perr := strconv.ParseInt(parts[1], 10, 64)
+		if perr != nil {
+			continue
+		}
+		fields[parts[0]] = v
+	}
+	anon, ok := fields["anon"]
+	if !ok {
+		return 0, "", errors.New("memory.stat has no anon field")
+	}
+	if k, has := fields["kernel"]; has {
+		return anon + k, "kernel", nil
+	}
+	var sum int64
+	for _, name := range []string{"kernel_stack", "pagetables", "percpu", "sock", "slab", "vmalloc"} {
+		sum += fields[name]
+	}
+	return anon + sum, "sum", nil
+}
+
+func readCgroupV2Memory(pid int) (memSample, bool) {
 	// #nosec G304 -- reading /proc/<pid>/cgroup for our container PID
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
-		return 0, 0, false
+		return memSample{}, false
 	}
 	var relPath string
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -250,25 +300,34 @@ func readCgroupV2Memory(pid int) (current, peak int64, ok bool) {
 		}
 	}
 	if relPath == "" {
-		return 0, 0, false
+		return memSample{}, false
 	}
 	cgDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(filepath.Clean("/"+relPath), "/"))
 	// #nosec G304,G703 -- reading cgroup v2 memory.current under /sys/fs/cgroup for our container
 	curRaw, err := os.ReadFile(filepath.Join(cgDir, "memory.current"))
 	if err != nil {
-		return 0, 0, false
+		return memSample{}, false
 	}
 	cur, err := strconv.ParseInt(strings.TrimSpace(string(curRaw)), 10, 64)
 	if err != nil {
-		return 0, 0, false
+		return memSample{}, false
 	}
+	ms := memSample{CurrentBytes: cur, Source: "cgroupv2"}
 	// #nosec G304,G703 -- reading optional cgroup v2 memory.peak under /sys/fs/cgroup
 	if peakRaw, perr := os.ReadFile(filepath.Join(cgDir, "memory.peak")); perr == nil {
 		if pv, parseErr := strconv.ParseInt(strings.TrimSpace(string(peakRaw)), 10, 64); parseErr == nil {
-			peak = pv
+			ms.PeakBytes = pv
 		}
 	}
-	return cur, peak, true
+	// #nosec G304,G703 -- reading cgroup v2 memory.stat under /sys/fs/cgroup for our container
+	if statRaw, serr := os.ReadFile(filepath.Join(cgDir, "memory.stat")); serr == nil {
+		if ak, src, perr := parseMemoryStat(string(statRaw)); perr == nil {
+			ms.AnonKernelBytes = ak
+			ms.HasAnonKernel = true
+			ms.KernelSource = src
+		}
+	}
+	return ms, true
 }
 
 func sampleOpenFDs(ctx context.Context, pid int) (count int, source string, err error) {
@@ -377,4 +436,44 @@ func prepareNonRootDir(ctx context.Context, dir string) error {
 		}
 	}
 	return nil
+}
+
+// cleanupScratchDir removes a soak scratch directory. Directories handed to the
+// container are chowned to UID 65532 with mode 0700 (prepareNonRootDir), so the
+// host user's own RemoveAll fails once the container has written into them. On
+// that failure helper (a short root container) empties the directory and
+// RemoveAll runs again. Every failure is returned, none is ignored.
+func cleanupScratchDir(dir string, removeAll func(string) error, helper func(string) error) error {
+	firstErr := removeAll(dir)
+	if firstErr == nil {
+		return nil
+	}
+	if herr := helper(dir); herr != nil {
+		return fmt.Errorf("remove scratch %s: %w; root helper cleanup: %w", dir, firstErr, herr)
+	}
+	if err := removeAll(dir); err != nil {
+		return fmt.Errorf("remove scratch %s after root helper cleanup: %w", dir, err)
+	}
+	return nil
+}
+
+// rootRemoveContents empties dir using a short helper container run as root.
+func rootRemoveContents(dir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	// #nosec G204 -- controlled directory created in temp workspace
+	out, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--user", "0:0", "-v", dir+":/target", "busybox:latest",
+		"sh", "-c", "find /target -mindepth 1 -delete").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker helper: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// removeScratch is the deferred cleanup for a soak scratch directory; failures
+// are reported on stderr so leaked container-owned files are visible.
+func removeScratch(dir string) {
+	if err := cleanupScratchDir(dir, os.RemoveAll, rootRemoveContents); err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: scratch cleanup failed: %v\n", err)
+	}
 }

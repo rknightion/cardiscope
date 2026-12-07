@@ -43,7 +43,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	dataDir := filepath.Join(scratchDir, "data")
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
@@ -174,8 +174,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		empty200Queries   int
 		queryStatusCounts = make(map[int]uint64)
 		perQueryDurs      = make([][]time.Duration, len(faninQueries))
-		maxMemBytes       int64
-		memSource         string
+		memTrack          memTracker
 		maxHeapBytes      int64
 		maxFDs            int
 		fdSource          string
@@ -235,12 +234,8 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			break
 		}
 		if ms, merr := rc.sampleMemory(ctx, st.PID); merr == nil {
-			peak := max(ms.CurrentBytes, ms.PeakBytes)
 			mu.Lock()
-			if peak > maxMemBytes {
-				maxMemBytes = peak
-				memSource = ms.Source
-			}
+			memTrack.observe(ms)
 			mu.Unlock()
 		}
 		if fds, src, ferr := sampleOpenFDs(ctx, st.PID); ferr == nil {
@@ -292,11 +287,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 			Passed: !oomKilled && !containerCrashed,
 			Detail: fmt.Sprintf("oom=%v crashed=%v", oomKilled, containerCrashed),
 		},
-		{
-			Name:   "Container cgroup memory.current <= 512 MiB",
-			Passed: maxMemBytes > 0 && maxMemBytes <= maxCgroupMemBytes,
-			Detail: fmt.Sprintf("max=%.2f MiB (%s)", float64(maxMemBytes)/mib, memSource),
-		},
+		memTrack.criterion(),
 		{
 			Name:   "go_memstats_heap_inuse_bytes < 320 MiB",
 			Passed: maxHeapBytes > 0 && maxHeapBytes < maxHeapInuseBytes,
@@ -451,7 +442,7 @@ func runSupplementalSessions(ctx context.Context, cfg sessionsSoakConfig) error 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	dataDir := filepath.Join(scratchDir, "data")
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
@@ -519,8 +510,7 @@ func runSupplementalSessions(ctx context.Context, cfg sessionsSoakConfig) error 
 		wg               sync.WaitGroup
 		mu               sync.Mutex
 		write5xx         atomic.Uint64
-		maxMemBytes      int64
-		memSource        string
+		memTrack         memTracker
 		maxHeapBytes     int64
 		maxFDs           int
 		fdSource         string
@@ -592,12 +582,8 @@ func runSupplementalSessions(ctx context.Context, cfg sessionsSoakConfig) error 
 			break
 		}
 		if ms, merr := rc.sampleMemory(ctx, st.PID); merr == nil {
-			peak := max(ms.CurrentBytes, ms.PeakBytes)
 			mu.Lock()
-			if peak > maxMemBytes {
-				maxMemBytes = peak
-				memSource = ms.Source
-			}
+			memTrack.observe(ms)
 			mu.Unlock()
 		}
 		if fds, src, ferr := sampleOpenFDs(ctx, st.PID); ferr == nil {
@@ -652,11 +638,7 @@ func runSupplementalSessions(ctx context.Context, cfg sessionsSoakConfig) error 
 			Passed: !oomKilled && !containerCrashed,
 			Detail: fmt.Sprintf("oom=%v crashed=%v", oomKilled, containerCrashed),
 		},
-		{
-			Name:   "Container cgroup memory.current <= 512 MiB",
-			Passed: maxMemBytes > 0 && maxMemBytes <= maxCgroupMemBytes,
-			Detail: fmt.Sprintf("max=%.2f MiB (%s)", float64(maxMemBytes)/mib, memSource),
-		},
+		memTrack.criterion(),
 		{
 			Name:   "go_memstats_heap_inuse_bytes < 320 MiB",
 			Passed: maxHeapBytes > 0 && maxHeapBytes < maxHeapInuseBytes,
