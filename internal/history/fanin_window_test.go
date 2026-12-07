@@ -4,13 +4,17 @@ package history
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
@@ -280,5 +284,131 @@ func TestChunkWindowBytesForStaysWithinBudget(t *testing.T) {
 	}
 	if w := chunkWindowBytesFor(96); w < chunkWindowMinBytes {
 		t.Fatalf("96 segments: read-ahead disabled (%d)", w)
+	}
+}
+
+// TestReadChunksSpoolEncodingEvictsReadAhead covers a series with sealed
+// chunks and pinned spool observations: the sealed read fills a read-ahead
+// window, and the spool encode that follows must give that optional window
+// back rather than fail a query the pool can afford without it.
+func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var clockNs atomic.Int64
+	clockNs.Store(start.UnixNano())
+
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryMaxDiskBytes = 256 << 20
+	cfg.HistoryMaxDiskSet = true
+	mgr, err := NewManager(ManagerOptions{
+		Config: cfg,
+		Now:    func() time.Time { return time.Unix(0, clockNs.Load()).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	sess, err := mgr.OpenSession(faninSessionID)
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close()
+
+	// 300 series of one metric give a sealed chunk section much larger
+	// than one series' chunk, so the first series' read fills a window.
+	sets := make([][]pipeline.LabelPair, 300)
+	for i := range sets {
+		sets[i] = []pipeline.LabelPair{
+			{Name: "__name__", Value: "mixed_requests_total"},
+			{Name: "pod", Value: fmt.Sprintf("mixed-pod-%04d", i)},
+		}
+	}
+	record := func(sets [][]pipeline.LabelPair, now time.Time, epochStartMs int64) {
+		admitted := make([]bool, len(sets))
+		for i := range admitted {
+			admitted[i] = true
+		}
+		b := faninBatch(sets, now, epochStartMs, 0, 0, faninSamplesPerBlock)
+		sess.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, admitted)
+	}
+	clockNs.Store(start.Add(15 * time.Minute).UnixNano())
+	record(sets, start.Add(15*time.Minute), start.UnixMilli())
+	if err := sess.ForceSeal(context.Background()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+	// Later samples of the first series stay in the active spool.
+	now := start.Add(30 * time.Minute)
+	clockNs.Store(now.UnixNano())
+	record(sets[:1], now, start.Add(15*time.Minute).UnixMilli())
+
+	readFirst := func(mem *limit.BytePool) (*ReadSnapshot, ChunkRef, []ChunkSlice, error) {
+		snap, err := sess.Snapshot(start.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		var ref ChunkRef
+		found := false
+		err = snap.ScanSeries(context.Background(), ScanRequest{Metric: "mixed_requests_total"}, func(_ SeriesHeader, r ChunkRef) error {
+			if !found {
+				ref, found = r, true
+			}
+			return nil
+		})
+		if err != nil || !found {
+			t.Fatalf("ScanSeries: found=%v err=%v", found, err)
+		}
+		if len(ref.csgSources) == 0 || len(ref.spoolSources) == 0 {
+			t.Fatalf("fixture: first series has %d sealed and %d spool sources, want both", len(ref.csgSources), len(ref.spoolSources))
+		}
+		chunks, err := snap.ReadChunks(context.Background(), ref, mem, faninSessionID)
+		return snap, ref, chunks, err
+	}
+
+	// Calibrate with a roomy pool: retained chunk bytes and the window.
+	roomy := limit.NewBytePool(1<<30, 1<<30)
+	snap, ref, chunks, err := readFirst(roomy)
+	if err != nil {
+		t.Fatalf("roomy ReadChunks: %v", err)
+	}
+	var window int64
+	for _, w := range snap.sr.windows {
+		window += int64(len(w.buf))
+	}
+	retained := roomy.SessionUsed(faninSessionID) - window
+	var encoded int64
+	for _, c := range chunks {
+		if c.SegmentSeq == ref.spoolSources[0].segmentSeq {
+			encoded += int64(cap(c.Data))
+		}
+		c.Release()
+	}
+	snap.Release()
+	if got := roomy.SessionUsed(faninSessionID); got != 0 {
+		t.Fatalf("roomy pool leaked %d bytes", got)
+	}
+	estWork := max(int64(len(ref.spoolSources[0].obs))*32, 256)
+	// The pool fits the sealed chunk plus its window exactly, so the window
+	// is filled, leaving nothing for the spool encode; without the window
+	// the query needs only retained + estWork, which also fits.
+	poolLimit := retained - encoded + window
+	if poolLimit < retained+estWork {
+		t.Fatalf("fixture: window %d bytes too small (encoded spool %d, estWork %d)", window, encoded, estWork)
+	}
+
+	tight := limit.NewBytePool(poolLimit, poolLimit)
+	snap, _, chunks, err = readFirst(tight)
+	defer snap.Release()
+	if err != nil {
+		t.Fatalf("ReadChunks with pool %d (needs %d without read-ahead, window %d): %v", poolLimit, retained+estWork, window, err)
+	}
+	if len(chunks) == 0 {
+		t.Fatalf("ReadChunks returned no chunks")
+	}
+	for _, c := range chunks {
+		c.Release()
+	}
+	snap.Release()
+	if got := tight.SessionUsed(faninSessionID); got != 0 {
+		t.Fatalf("tight pool leaked %d bytes", got)
 	}
 }

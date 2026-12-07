@@ -694,6 +694,12 @@ func (s *ReadSnapshot) MetricNames(
 		return nil, nil
 	}
 
+	// As in ScanSeries: optional chunk read-ahead gives its pool bytes back
+	// before this call charges the pool.
+	if s.sr != nil {
+		s.sr.dropChunkWindows()
+	}
+
 	res := &poolReservation{pool: mem, sessionID: sessionID}
 	defer res.release()
 
@@ -1742,7 +1748,7 @@ func (s *ReadSnapshot) ReadChunks(
 			estWork = 256
 		}
 		if mem != nil {
-			if err := mem.TryAcquire(sessionID, estWork); err != nil {
+			if err := s.acquireEvictingReadAhead(mem, sessionID, estWork); err != nil {
 				releaseAll()
 				return nil, err
 			}
@@ -1762,7 +1768,7 @@ func (s *ReadSnapshot) ReadChunks(
 			}
 			nBytes := int64(cap(ec.data))
 			if mem != nil {
-				if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+				if err := s.acquireEvictingReadAhead(mem, sessionID, nBytes); err != nil {
 					mem.Release(sessionID, estWork)
 					releaseAll()
 					return nil, err
@@ -1790,6 +1796,17 @@ func (s *ReadSnapshot) ReadChunks(
 	})
 
 	return out, nil
+}
+
+// acquireEvictingReadAhead charges n bytes to mem. When the pool is short it
+// drops the snapshot's optional chunk read-ahead windows and retries once, so
+// read-ahead never fails a read the pool could satisfy without it.
+func (s *ReadSnapshot) acquireEvictingReadAhead(mem *limit.BytePool, sessionID string, n int64) error {
+	err := mem.TryAcquire(sessionID, n)
+	if err == nil || s.sr == nil || !s.sr.dropChunkWindows() {
+		return err
+	}
+	return mem.TryAcquire(sessionID, n)
 }
 
 // --- ReadLatestPayload ---
