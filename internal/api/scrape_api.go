@@ -67,6 +67,11 @@ func (h *Handler) routeScrapeOnce(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The recorder refuses too; this answers before any fetch (#18).
+	if sess.State() != workspace.StateLive {
+		writeError(w, http.StatusConflict, "conflict", msgReadOnly)
+		return
+	}
 	if !requireJSONContentType(w, r) {
 		return
 	}
@@ -144,7 +149,18 @@ func (h *Handler) handleCreateScrapeTarget(w http.ResponseWriter, r *http.Reques
 		interval = time.Duration(*req.IntervalSeconds) * time.Second
 	}
 
-	status, err := h.scraper.AddTarget(scrape.TargetSink{Recorder: sess.Recorder()}, req.URL, interval)
+	// WhileLive adds the target only while the workspace is live, and an
+	// import cannot pass its interval-target check meanwhile (#18).
+	var status scrape.TargetStatus
+	err := sess.WhileLive(func() error {
+		var addErr error
+		status, addErr = h.scraper.AddTarget(scrape.TargetSink{Recorder: sess.Recorder()}, req.URL, interval)
+		return addErr
+	})
+	if errors.Is(err, workspace.ErrReadOnly) {
+		writeError(w, http.StatusConflict, "conflict", msgReadOnly)
+		return
+	}
 	if err != nil {
 		h.writeScrapeError(w, r, err)
 		return
