@@ -452,3 +452,53 @@ func TestOverflowSummaryTopOrdersByEstimate(t *testing.T) {
 		}
 	}
 }
+
+// TestOverflowGaugesFollowSweepAndPurge covers the values behind the
+// cardiscope_catalogue_overflow_metrics gauge (metrics overflowing, refreshed
+// on Sweep) and cardiscope_catalogue_overflow_sketches (slots in use).
+func TestOverflowGaugesFollowSweepAndPurge(t *testing.T) {
+	const window = 20 * time.Minute
+	const span = window / 4
+	cat := catalogue.New(catalogue.Options{ActiveWindow: window, MaxSeries: 10, MaxSeriesPerMetricPercent: 50})
+	defer cat.Close()
+
+	t0 := baseTime
+	if got := ovfFlood(t, cat, t0, "a_total", "a", 8); got != 5 {
+		t.Fatalf("a_total admitted %d of 8, want 5", got)
+	}
+	if got := ovfFlood(t, cat, t0, "b_total", "b", 7); got != 5 {
+		t.Fatalf("b_total admitted %d of 7, want 5", got)
+	}
+	if got := cat.OverflowSketchesInUse(); got != 2 {
+		t.Errorf("sketches in use after two metrics overflowed = %d, want 2", got)
+	}
+	if got := cat.OverflowMetricsAtSweep(); got != 0 {
+		t.Errorf("metrics overflowing before any Sweep = %d, want 0", got)
+	}
+
+	cat.Sweep(t0)
+	if got := cat.OverflowMetricsAtSweep(); got != 2 {
+		t.Errorf("metrics overflowing after Sweep = %d, want 2", got)
+	}
+
+	// 3 spans after the last refusal neither metric is overflowing, and the
+	// Sweep releases both slots.
+	t1 := t0.Add(3 * span)
+	cat.Sweep(t1)
+	if got, sk := cat.OverflowMetricsAtSweep(), cat.OverflowSketchesInUse(); got != 0 || sk != 0 {
+		t.Errorf("3 spans after the last refusal: metrics overflowing %d, sketches %d; want 0, 0", got, sk)
+	}
+
+	if got := ovfFlood(t, cat, t1, "a_total", "again", 3); got != 0 {
+		t.Fatalf("a_total admitted %d more at its cap, want 0", got)
+	}
+	cat.Sweep(t1)
+	if got, sk := cat.OverflowMetricsAtSweep(), cat.OverflowSketchesInUse(); got != 1 || sk != 1 {
+		t.Errorf("after a new refusal and Sweep: metrics overflowing %d, sketches %d; want 1, 1", got, sk)
+	}
+
+	cat.Purge()
+	if got, sk := cat.OverflowMetricsAtSweep(), cat.OverflowSketchesInUse(); got != 0 || sk != 0 {
+		t.Errorf("after Purge: metrics overflowing %d, sketches %d; want 0, 0", got, sk)
+	}
+}

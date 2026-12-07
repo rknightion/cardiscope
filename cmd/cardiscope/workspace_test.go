@@ -583,24 +583,149 @@ func TestWorkspaceEnforceForwardingNeedsForwardURL(t *testing.T) {
 
 // TestWorkspaceAdmitsDefaultSeriesCap proves one workspace admits the full
 // 1,000,000-series default (#117); the old per-session default stopped at
-// 100,000 and the interim workspace default at 250,000.
+// 100,000 and the interim workspace default at 250,000. The series are split
+// over two metrics, because one metric holds at most half of -max-series at
+// the default -max-series-per-metric-percent (#19).
 func TestWorkspaceAdmitsDefaultSeriesCap(t *testing.T) {
 	if testing.Short() {
 		t.Skip("ingests 1,000,000 series")
 	}
 	const want = 1_000_000
 	base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s"}, nil)
-	writeSeries(t, base, "ws_cap_total", 0, want, nil)
+	writeSeries(t, base, "ws_cap_total", 0, want/2, nil)
+	writeSeries(t, base, "ws_cap_b_total", 0, want/2, nil)
 	s := getSummary(t, base, nil)
 	if s.Ingest.CapturedSeries != want || s.Ingest.CapReached {
 		t.Fatalf("captured_series=%d cap_reached=%v cap_reason=%q, want %d admitted and no cap", s.Ingest.CapturedSeries, s.Ingest.CapReached, s.Ingest.CapReason, want)
 	}
 	// One more series is refused at the cap.
-	writeSeries(t, base, "ws_cap_total", want, 1, nil)
+	writeSeries(t, base, "ws_cap_total", want/2, 1, nil)
 	s = getSummary(t, base, nil)
 	if s.Ingest.CapturedSeries != want || !s.Ingest.CapReached || s.Ingest.CapReason != "series_limit" {
 		t.Fatalf("over cap: captured_series=%d cap_reached=%v cap_reason=%q, want %d and series_limit", s.Ingest.CapturedSeries, s.Ingest.CapReached, s.Ingest.CapReason, want)
 	}
+}
+
+// TestWorkspacePerMetricCapFlag drives -max-series-per-metric-percent through
+// run (#19): the catalogue caps a flooding metric at the flag's share of
+// -max-series, the summary's limits table reports the flag value the process
+// started with, and /metrics counts the refusals under fixed reason labels
+// without naming any metric.
+func TestWorkspacePerMetricCapFlag(t *testing.T) {
+	type overflowLimit struct {
+		Flag     string `json:"flag"`
+		Env      string `json:"env"`
+		Value    int64  `json:"value"`
+		Max      int64  `json:"max"`
+		Raisable bool   `json:"raisable"`
+	}
+	type summary struct {
+		Ingest struct {
+			CapturedSeries int64  `json:"captured_series"`
+			CapReached     bool   `json:"cap_reached"`
+			CapReason      string `json:"cap_reason"`
+			Overflow       struct {
+				MaxSeriesPerMetric int64 `json:"max_series_per_metric"`
+				Top                []struct {
+					Name           string `json:"name"`
+					CapturedSeries int64  `json:"captured_series"`
+					Reason         string `json:"reason"`
+				} `json:"top"`
+				Limits map[string]overflowLimit `json:"limits"`
+			} `json:"overflow"`
+		} `json:"ingest"`
+	}
+	readSummary := func(t *testing.T, base string) summary {
+		t.Helper()
+		r := wsDo(t, http.MethodGet, base+"/api/v1/summary", nil, nil)
+		if r.status != http.StatusOK {
+			t.Fatalf("GET /api/v1/summary status=%d body=%s", r.status, r.body)
+		}
+		var s summary
+		if err := json.Unmarshal(r.body, &s); err != nil {
+			t.Fatalf("decode summary: %v (%s)", err, r.body)
+		}
+		return s
+	}
+	perMetricLimit := func(value int64) overflowLimit {
+		return overflowLimit{
+			Flag:     "-max-series-per-metric-percent",
+			Env:      "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT",
+			Value:    value,
+			Max:      100,
+			Raisable: value < 100,
+		}
+	}
+
+	t.Run("default 50 percent", func(t *testing.T) {
+		base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-max-series", "200"}, nil)
+		writeSeries(t, base, "ws_flood_total", 0, 200, nil)
+		writeSeries(t, base, "ws_later_total", 0, 50, nil)
+
+		s := readSummary(t, base)
+		if s.Ingest.CapturedSeries != 150 || s.Ingest.CapReached {
+			t.Errorf("captured_series=%d cap_reached=%v (%q), want 150 (100 flood + 50 later) and no workspace cap", s.Ingest.CapturedSeries, s.Ingest.CapReached, s.Ingest.CapReason)
+		}
+		ov := s.Ingest.Overflow
+		if ov.MaxSeriesPerMetric != 100 {
+			t.Errorf("max_series_per_metric=%d, want 100", ov.MaxSeriesPerMetric)
+		}
+		if len(ov.Top) != 1 || ov.Top[0].Name != "ws_flood_total" || ov.Top[0].CapturedSeries != 100 || ov.Top[0].Reason != "metric_series_limit" {
+			t.Errorf("overflow.top=%+v, want ws_flood_total with 100 captured, metric_series_limit", ov.Top)
+		}
+		if got, want := ov.Limits["metric_series_limit"], perMetricLimit(50); got != want {
+			t.Errorf("limits.metric_series_limit=%+v, want %+v", got, want)
+		}
+
+		r := wsDo(t, http.MethodGet, base+"/metrics", nil, nil)
+		if r.status != http.StatusOK {
+			t.Fatalf("GET /metrics status=%d", r.status)
+		}
+		metricsText := string(r.body)
+		for _, want := range []string{
+			"cardiscope_catalogue_overflow_records_total{reason=\"metric_series_limit\"} 100\n",
+			"cardiscope_catalogue_overflow_records_total{reason=\"series_limit\"} 0\n",
+			"cardiscope_catalogue_overflow_sketches 1\n",
+			"# TYPE cardiscope_catalogue_overflow_metrics gauge\n",
+		} {
+			if !strings.Contains(metricsText, want) {
+				t.Errorf("/metrics lacks %q:\n%s", want, metricsText)
+			}
+		}
+		for _, name := range []string{"ws_flood_total", "ws_later_total"} {
+			if strings.Contains(metricsText, name) {
+				t.Errorf("/metrics names the ingested metric %s", name)
+			}
+		}
+	})
+
+	t.Run("100 turns the cap off", func(t *testing.T) {
+		base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-max-series", "200", "-max-series-per-metric-percent", "100"}, nil)
+		writeSeries(t, base, "ws_flood_total", 0, 250, nil)
+		s := readSummary(t, base)
+		if s.Ingest.CapturedSeries != 200 || !s.Ingest.CapReached || s.Ingest.CapReason != "series_limit" {
+			t.Errorf("captured_series=%d cap_reached=%v (%q), want 200 and series_limit", s.Ingest.CapturedSeries, s.Ingest.CapReached, s.Ingest.CapReason)
+		}
+		if s.Ingest.Overflow.MaxSeriesPerMetric != 200 {
+			t.Errorf("max_series_per_metric=%d, want 200", s.Ingest.Overflow.MaxSeriesPerMetric)
+		}
+		if got, want := s.Ingest.Overflow.Limits["metric_series_limit"], perMetricLimit(100); got != want {
+			t.Errorf("limits.metric_series_limit=%+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("variable", func(t *testing.T) {
+		base := startWorkspaceServer(t, []string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-max-series", "200"},
+			map[string]string{"CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT": "60"})
+		writeSeries(t, base, "ws_flood_total", 0, 200, nil)
+		s := readSummary(t, base)
+		if len(s.Ingest.Overflow.Top) != 1 || s.Ingest.Overflow.Top[0].CapturedSeries != 120 || s.Ingest.Overflow.MaxSeriesPerMetric != 120 {
+			t.Errorf("overflow=%+v, want ws_flood_total capped at 120", s.Ingest.Overflow)
+		}
+		if got, want := s.Ingest.Overflow.Limits["metric_series_limit"], perMetricLimit(60); got != want {
+			t.Errorf("limits.metric_series_limit=%+v, want %+v", got, want)
+		}
+	})
 }
 
 // TestWorkspaceStartupRefusals proves fail-closed startup through run().

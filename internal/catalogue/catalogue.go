@@ -622,6 +622,9 @@ type Catalogue struct {
 	sweepSeq uint64
 	// overflowScratch is reused by Sweep's overflow ranking; guarded by metaMu.
 	overflowScratch []rankedMetric
+	// overflowMetricsAtSweep is the count of overflowing metrics at the last
+	// Sweep, for self-telemetry; reset stores 0.
+	overflowMetricsAtSweep atomic.Int64
 
 	stateMu         sync.Mutex
 	hasIngest       bool
@@ -883,6 +886,20 @@ func (c *Catalogue) OverflowRecordsByReason() map[string]uint64 {
 		out[reason] = c.overflowRecords[i].Load()
 	}
 	return out
+}
+
+// OverflowMetricsAtSweep returns how many metrics were overflowing at the
+// last Sweep, 0 after a reset until the next Sweep.
+func (c *Catalogue) OverflowMetricsAtSweep() int {
+	return int(c.overflowMetricsAtSweep.Load())
+}
+
+// OverflowSketchesInUse returns how many overflow sketch slots are in use.
+func (c *Catalogue) OverflowSketchesInUse() int {
+	t := c.overflow
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inUse
 }
 
 // isOverflowing reports whether a series refused at last is recent enough
@@ -3242,6 +3259,7 @@ func (c *Catalogue) rankOverflowLocked(now time.Time) {
 			ranked = append(ranked, rankedMetric{m: m, rank: m.rankSum()})
 		}
 	}
+	c.overflowMetricsAtSweep.Store(int64(len(ranked)))
 	defer func() {
 		clear(ranked)
 		c.overflowScratch = ranked[:0]
@@ -3321,6 +3339,7 @@ func (c *Catalogue) clearContentsLocked() {
 	}
 	c.values.clear()
 	c.overflow.reset()
+	c.overflowMetricsAtSweep.Store(0)
 	c.cappedMetrics.Clear()
 	c.cappedCount.Store(0)
 

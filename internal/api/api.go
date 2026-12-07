@@ -1729,7 +1729,7 @@ func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.Metr
 
 // maxSeriesPerMetricPercent is the upper bound of
 // -max-series-per-metric-percent; 100 turns the per-metric cap off.
-const maxSeriesPerMetricPercent = 100
+const maxSeriesPerMetricPercent = config.MaxMaxSeriesPerMetricPercent
 
 // overflowLimits is the fixed table that maps each overflow reason to the
 // setting that raises it (docs/design.md Section 14, API).

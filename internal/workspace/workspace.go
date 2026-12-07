@@ -135,6 +135,9 @@ func New(opts Options) *Workspace {
 	if cfg.MaxSeriesGlobal <= 0 {
 		cfg.MaxSeriesGlobal = config.DefaultMaxSeries
 	}
+	if cfg.MaxSeriesPerMetricPercent <= 0 {
+		cfg.MaxSeriesPerMetricPercent = config.DefaultMaxSeriesPerMetricPercent
+	}
 
 	obs := opts.Observer
 	if obs == nil {
@@ -211,6 +214,8 @@ func New(opts Options) *Workspace {
 		ActiveWindow: cfg.ActiveWindow,
 		MaxSeries:    cfg.MaxSeriesGlobal,
 		Budget:       budget,
+
+		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
 	})
 	w.History = openHistory(opts.History, obs, logger)
 	return w
