@@ -150,7 +150,8 @@ type tieredPool struct {
 	mu           sync.Mutex
 	cap          int64
 	defaultFloor int64
-	maxBurst     int64
+	maxSessions  int64
+	openCount    int64
 	reserved     int64
 	burstUsed    int64
 	globalUsed   int64
@@ -169,16 +170,10 @@ func newTieredPool(globalCap, perSessionCap, maxFloor int64, maxSessions int) *t
 	if floor < 0 {
 		floor = 0
 	}
-	// Cap shared burst lending at globalCap - maxSessions*floor so earlier
-	// bursts can never starve guaranteed floors of later-opening sessions.
-	maxBurst := globalCap - int64(maxSessions)*floor
-	if maxBurst < 0 {
-		maxBurst = 0
-	}
 	return &tieredPool{
 		cap:          globalCap,
 		defaultFloor: floor,
-		maxBurst:     maxBurst,
+		maxSessions:  int64(maxSessions),
 	}
 }
 
@@ -189,19 +184,25 @@ func (p *tieredPool) open(sessionCap int64) *sessionQuota {
 	if sessionCap <= 0 {
 		sessionCap = p.cap
 	}
+	// The floor is always granted in full. The first spare floor is held back
+	// from burst lending, so it is available immediately; later openers fill
+	// their floor as burst series expire or are released.
 	floor := min(p.defaultFloor, sessionCap)
-	availReserve := p.cap - p.reserved - p.burstUsed
-	if availReserve < 0 {
-		availReserve = 0
-	}
-	if floor > availReserve {
-		floor = availReserve
-	}
 	p.reserved += floor
+	p.openCount++
 	return &sessionQuota{
 		sessionCap: sessionCap,
 		floor:      floor,
 	}
+}
+
+// spareFloor is the one floor held back from burst lending for the next
+// session to open; zero once max sessions are open. Caller holds p.mu.
+func (p *tieredPool) spareFloor() int64 {
+	if p.openCount < p.maxSessions {
+		return p.defaultFloor
+	}
+	return 0
 }
 
 func (p *tieredPool) tryAcquire(q *sessionQuota, n int64) bool {
@@ -222,7 +223,7 @@ func (p *tieredPool) tryAcquire(q *sessionQuota, n int64) bool {
 	oldBurst := max(int64(0), oldUsed-q.floor)
 	newBurst := max(int64(0), newUsed-q.floor)
 	burstDelta := newBurst - oldBurst
-	if burstDelta > 0 && (p.burstUsed+burstDelta > p.maxBurst || p.reserved+p.burstUsed+burstDelta > p.cap) {
+	if burstDelta > 0 && p.reserved+p.burstUsed+burstDelta+p.spareFloor() > p.cap {
 		return false
 	}
 	if p.globalUsed+n > p.cap {
@@ -279,6 +280,7 @@ func (p *tieredPool) close(q *sessionQuota) {
 		q.used = 0
 	}
 	p.reserved -= q.floor
+	p.openCount--
 	q.floor = 0
 	q.closed = true
 }
