@@ -46,15 +46,19 @@ type HistorySeriesRequest struct {
 
 // HistorySeriesResponse is returned by POST /api/v1/history/series.
 type HistorySeriesResponse struct {
-	Total                   int                       `json:"total"`
-	Page                    int                       `json:"page"`
-	Limit                   int                       `json:"limit"`
-	RulesRevision           uint64                    `json:"rules_revision"`
-	CollapsedSeriesCount    int                       `json:"collapsed_series_count,omitempty"`
-	CapReached              bool                      `json:"cap_reached"`
-	OverflowEstimatedSeries int64                     `json:"overflow_estimated_series"`
-	History                 history.Status            `json:"history"`
-	Items                   []query.HistorySeriesItem `json:"items"`
+	Total                   int    `json:"total"`
+	Page                    int    `json:"page"`
+	Limit                   int    `json:"limit"`
+	RulesRevision           uint64 `json:"rules_revision"`
+	CollapsedSeriesCount    int    `json:"collapsed_series_count,omitempty"`
+	CapReached              bool   `json:"cap_reached"`
+	OverflowEstimatedSeries int64  `json:"overflow_estimated_series"`
+	// MetricsOverflowing counts metrics with a series refused within
+	// 3 * (active window / 4): their history is incomplete even when no
+	// workspace limit was reached (#19).
+	MetricsOverflowing int                       `json:"metrics_overflowing"`
+	History            history.Status            `json:"history"`
+	Items              []query.HistorySeriesItem `json:"items"`
 }
 
 type promSuccessEnvelope struct {
@@ -136,6 +140,7 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 		CollapsedSeriesCount:    res.CollapsedSeriesCount,
 		CapReached:              catSnap.CapReached,
 		OverflowEstimatedSeries: catSnap.OverflowEstimatedSeries,
+		MetricsOverflowing:      catSnap.Overflow.MetricsOverflowing,
 		History:                 h.history.Status(now),
 		Items:                   items,
 	})

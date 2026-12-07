@@ -156,6 +156,7 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 		Logger:        logger,
 		Now:           func() time.Time { return now },
 		RetainSamples: histMgr.Enabled(),
+		MaxSeries:     cfg.MaxSeriesGlobal,
 	})
 
 	t.Cleanup(func() {

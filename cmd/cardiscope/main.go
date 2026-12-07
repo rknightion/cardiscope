@@ -507,6 +507,7 @@ func buildRouter(
 		Logger:        logger,
 		RetainSamples: historyEnabled,
 		Forwarding:    fwdStatus,
+		MaxSeries:     cfg.MaxSeriesGlobal,
 	})
 	mux.Handle("/api/v1/", workspace.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{
