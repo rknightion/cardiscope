@@ -614,3 +614,39 @@ func TestEmitAdaptiveMetricsOrderOverlapAndAllTypes(t *testing.T) {
 		}
 	})
 }
+
+// TestEmitAdaptiveMetricsBaselineSplitsProjection checks that the baseline
+// splits the projection from the same snapshot: the unchanged metrics are
+// those no emitted rule drops or aggregates, and their DPM plus MatchedDPM is
+// the projected DPM.
+func TestEmitAdaptiveMetricsBaselineSplitsProjection(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	cat := buildFakeCatalogue([]struct {
+		name   string
+		mtype  pipeline.MetricType
+		series [][]pipeline.LabelPair
+		dpm    *float64
+	}{
+		{name: "req_total", mtype: pipeline.MetricTypeCounter, series: [][]pipeline.LabelPair{{{Name: "pod", Value: "a"}}, {{Name: "pod", Value: "b"}}}, dpm: floatPtr(8.0)},
+		{name: "debug_total", mtype: pipeline.MetricTypeCounter, series: [][]pipeline.LabelPair{{{Name: "pod", Value: "a"}}}, dpm: floatPtr(3.0)},
+		{name: "up", mtype: pipeline.MetricTypeGauge, series: [][]pipeline.LabelPair{{{Name: "job", Value: "a"}}}, dpm: floatPtr(2.0)},
+	})
+	rs := rules.RuleSet{SchemaVersion: 1, Rules: []rules.Rule{
+		{ID: "dml", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "req_total", MatchType: rules.MatchExact, Label: "pod"},
+		{ID: "dm", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_total", MatchType: rules.MatchExact},
+	}}
+
+	_, _, proj, baseline := emit.EmitAdaptiveMetricsWithBaseline(rs, cat, 1.0, now)
+	if proj.ProjectedSeries != 2 || proj.ProjectedDPM == nil || *proj.ProjectedDPM != 3.0 {
+		t.Fatalf("projection = %d series, want 2 series and 3 DPM (req_total aggregated to 1, debug_total dropped, up 2 DPM)", proj.ProjectedSeries)
+	}
+	if len(baseline.UnchangedIDs) != 1 {
+		t.Fatalf("unchanged metrics = %v, want only up", baseline.UnchangedIDs)
+	}
+	if _, ok := baseline.UnchangedIDs[3]; !ok {
+		t.Fatalf("unchanged metrics = %v, want up (ID 3)", baseline.UnchangedIDs)
+	}
+	if baseline.MatchedDPM != 1.0 {
+		t.Fatalf("MatchedDPM = %v, want 1 (one aggregated series, debug_total dropped)", baseline.MatchedDPM)
+	}
+}

@@ -663,6 +663,84 @@ func TestAMCacheDoesNotPoisonOnConcurrentMetadataBackfill(t *testing.T) {
 	})
 }
 
+// churnAMCatalogue holds an aggregated counter and an unaggregated gauge. Its
+// first VisitSeries (the Adaptive Metrics pass streaming the counter's series)
+// also grows the gauge from 100 to 200 series and moves the generation, so the
+// gauge changes between the pass's metric snapshot and anything read after it.
+type churnAMCatalogue struct {
+	gen         uint64
+	gaugeSeries int64
+	grown       bool
+}
+
+func (c *churnAMCatalogue) Generation() uint64 { return c.gen }
+
+func (c *churnAMCatalogue) IngestDPM(_ time.Time) (int64, *float64) {
+	dpm := 54.0
+	return 2 + c.gaugeSeries, &dpm
+}
+
+func (c *churnAMCatalogue) VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	for _, pod := range []string{"p1", "p2"} {
+		if !fn(1, "agg_total", []pipeline.LabelPair{{Name: "__name__", Value: "agg_total"}, {Name: "pod", Value: pod}}, nil) {
+			return
+		}
+	}
+	if !c.grown {
+		c.grown = true
+		c.gaugeSeries = 200
+		c.gen++
+	}
+}
+
+func (c *churnAMCatalogue) VisitMetrics(_ time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool) {
+	aggDPM, gaugeDPM := 4.0, 50.0
+	if !fn(1, "agg_total", pipeline.MetricTypeCounter, 2, &aggDPM) {
+		return
+	}
+	fn(2, "plain_gauge", pipeline.MetricTypeGauge, c.gaugeSeries, &gaugeDPM)
+}
+
+// TestAMCacheBaselineMatchesProjectionSnapshotUnderChurn checks that a result
+// cached while an unaggregated metric gained series during the pass serves the
+// projected DPM of its own snapshot: the aggregated counter's 1 stored series
+// (1 DPM) plus the gauge's live 50 DPM, not a baseline mixing the pass's 100
+// gauge series with the 200 counted after it.
+func TestAMCacheBaselineMatchesProjectionSnapshotUnderChurn(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	rs := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{{
+			ID: "r-dml", Kind: rules.KindDropMetricLabel, Enabled: true,
+			Metric: "agg_total", MatchType: rules.MatchExact, Label: "pod",
+		}},
+	}
+	var cache amCache
+	cat := &churnAMCatalogue{gen: 1, gaugeSeries: 100}
+
+	_, _, cold := cache.getFromReader(cat, rs, 1, 1.0, now)
+	if cold.ProjectedSeries != 101 || cold.ProjectedDPM == nil || *cold.ProjectedDPM != 51 {
+		t.Fatalf("cold projection = %d series, want 101 series and 51 DPM from the pass's snapshot", cold.ProjectedSeries)
+	}
+	if !cat.grown || cat.Generation() == 1 {
+		t.Fatal("the gauge did not grow during the pass")
+	}
+
+	// Inside the churn interval the cached projection is served with live
+	// DPM for the unaggregated gauge.
+	_, _, hit := cache.getFromReader(cat, rs, 1, 1.0, now.Add(time.Second))
+	if hit.ProjectedDPM == nil || *hit.ProjectedDPM != 51 {
+		got := "nil"
+		if hit.ProjectedDPM != nil {
+			got = fmt.Sprint(*hit.ProjectedDPM)
+		}
+		t.Fatalf("cached projection DPM = %s, want 51 (1 aggregated + 50 live gauge)", got)
+	}
+	if hit.ProjectedSeries != 101 {
+		t.Fatalf("cached projection series = %d, want the cached 101", hit.ProjectedSeries)
+	}
+}
+
 func makeRetainedBatch(now time.Time, tsMs int64, metricName, pod string, val float64) *pipeline.Batch {
 	return &pipeline.Batch{
 		Protocol:   pipeline.ProtocolPRW2,

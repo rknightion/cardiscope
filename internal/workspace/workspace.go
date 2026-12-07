@@ -13,7 +13,6 @@ import (
 	"math"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -714,8 +713,11 @@ func (c *amCache) getFromReader(
 		preTypeFP = computeMetricTypeFP(cat, seed, now)
 	}
 
-	amRules, report, proj := emit.EmitAdaptiveMetrics(rs, cat, incDPM, now)
-	unchangedIDs, unchangedSeries, postTypeFP := collectUnchangedAndTypeFP(cat, seed, amRules, now)
+	// The baseline (unchanged metrics and the matched metrics' DPM) comes from
+	// the projection's own metric snapshot, so series churn during the pass
+	// cannot make a cached result mix two snapshots.
+	amRules, report, proj, baseline := emit.EmitAdaptiveMetricsWithBaseline(rs, cat, incDPM, now)
+	postTypeFP := computeMetricTypeFP(cat, seed, now)
 
 	if !c.valid || rulesRev >= c.rulesRev {
 		// Cache under the generation read before the pass, as
@@ -732,8 +734,8 @@ func (c *amCache) getFromReader(
 			c.rules = amRules
 			c.report = report
 			c.projectedSeries = proj.ProjectedSeries
-			c.matchedDPM = float64(proj.ProjectedSeries - unchangedSeries)
-			c.unchangedIDs = unchangedIDs
+			c.matchedDPM = baseline.MatchedDPM
+			c.unchangedIDs = baseline.UnchangedIDs
 		} else {
 			c.valid = false
 			c.typeFP = 0
@@ -791,26 +793,6 @@ func scanMetricsForAMCache(
 	return typeFP, metricCount, hasAnyDPM, unchangedDPM
 }
 
-func collectUnchangedAndTypeFP(
-	cat rules.CatalogueReader,
-	seed maphash.Seed,
-	amRules []emit.AggregationRule,
-	now time.Time,
-) (map[uint32]struct{}, int64, uint64) {
-	unchanged := make(map[uint32]struct{})
-	var unchangedSeries int64
-	var entries []metricTypeEntry
-	cat.VisitMetrics(now, func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, _ *float64) bool {
-		entries = append(entries, metricTypeEntry{id: metricID, mtype: mtype})
-		if !hasMatchingAMRule(name, amRules) {
-			unchanged[metricID] = struct{}{}
-			unchangedSeries += activeSeries
-		}
-		return true
-	})
-	return unchanged, unchangedSeries, hashMetricTypes(seed, entries)
-}
-
 func hashMetricTypes(seed maphash.Seed, entries []metricTypeEntry) uint64 {
 	slices.SortFunc(entries, func(a, b metricTypeEntry) int {
 		return cmp.Compare(a.id, b.id)
@@ -826,27 +808,6 @@ func hashMetricTypes(seed maphash.Seed, entries []metricTypeEntry) uint64 {
 		_, _ = h.Write(buf[:5])
 	}
 	return h.Sum64()
-}
-
-func hasMatchingAMRule(metricName string, amRules []emit.AggregationRule) bool {
-	for i := range amRules {
-		r := &amRules[i]
-		switch r.MatchType {
-		case "":
-			if metricName == r.Metric {
-				return true
-			}
-		case rules.MatchPrefix:
-			if strings.HasPrefix(metricName, r.Metric) {
-				return true
-			}
-		case rules.MatchSuffix:
-			if strings.HasSuffix(metricName, r.Metric) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func buildRecomputedAMProjection(
