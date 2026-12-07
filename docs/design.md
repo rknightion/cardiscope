@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Author:** Rob Knight (`rknightion`)
-- **Date:** 2026-12-04 (amended for [#15](https://github.com/rknightion/cardiscope/issues/15): metric sample history, charts, and querying; [#49](https://github.com/rknightion/cardiscope/issues/49) / [#17](https://github.com/rknightion/cardiscope/issues/17): approved `M12` frontend redesign, metrics outcome filter API, and self-hosted fonts; [#117](https://github.com/rknightion/cardiscope/issues/117): single workspace replacing multi-session tenancy, 2026-12-07; and [#18](https://github.com/rknightion/cardiscope/issues/18): offline catalogue snapshots for the single workspace, 2026-12-07)
+- **Date:** 2026-12-04 (amended for [#15](https://github.com/rknightion/cardiscope/issues/15): metric sample history, charts, and querying; [#49](https://github.com/rknightion/cardiscope/issues/49) / [#17](https://github.com/rknightion/cardiscope/issues/17): approved `M12` frontend redesign, metrics outcome filter API, and self-hosted fonts; [#117](https://github.com/rknightion/cardiscope/issues/117): single workspace replacing multi-session tenancy, 2026-12-07; [#19](https://github.com/rknightion/cardiscope/issues/19): per-metric overflow sampling for the single workspace, 2026-12-07; and [#18](https://github.com/rknightion/cardiscope/issues/18): offline catalogue snapshots for the single workspace, 2026-12-07)
 - **Licence:** Apache-2.0
 - **Target Milestone:** v1.0.0 (ephemeral preview receiver, cardinality workbench, scratch-disk metric history, PromQL querying, and rule emitter)
 
@@ -99,10 +99,10 @@ A fixed architectural constraint governs v1: a later release (v2) will evaluate 
 - **Active scraper ([Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape)):** one target list capped at `64`; the shared token (or loopback) authorises scraping; the lifecycle hook shrinks to `CancelInflight()` on reset and `Close()` at shutdown; interval targets survive reset. The SSRF policy is unchanged.
 - **Web UI ([Section 8](#8-embedded-web-ui-internalweb)):** no picker or Sessions view; a **Reset workspace** button; the forwarding toggle shows for any authenticated user.
 
-**Paused designs (on branches, not on `main`):**
+**Designs redone for one workspace (paused during #117):**
 
 - *Offline snapshots ([#18](https://github.com/rknightion/cardiscope/issues/18)):* redone for one workspace in [Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot): an import replaces the workspace's data (reset first) and leaves it read-only until the next reset.
-- *Per-metric overflow ([#19](https://github.com/rknightion/cardiscope/issues/19), branch `run-20261207-1/d19`):* the per-metric cap is computed from `-max-series` alone, so `tieredPool` lending, per-session refusal kinds, and the per-session sketch budget go; the redo sets the numbers.
+- *Per-metric overflow ([#19](https://github.com/rknightion/cardiscope/issues/19)):* no longer paused; redone for one workspace in [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue). The per-metric cap is computed from `-max-series` alone, so `tieredPool` lending, per-session refusal kinds, and the per-session sketch budget are gone.
 
 The ordered build plan is in [#117 Build Plan](#117-build-plan-single-workspace-before-v100).
 
@@ -498,7 +498,7 @@ Exposition text ingest supports CUJ 3 and offline testing without running Alloy.
    - **Series budget:** one cap, `-max-series` (default `1,000,000`, range `100..1,000,000`), checked with an atomic counter before a new series is admitted. The former two-tier `tieredPool` (per-session cap, guaranteed floors, burst lending, and spare floor) is removed by [#117](https://github.com/rknightion/cardiscope/issues/117): with one workspace there is nothing to share between, so a floor or a lending rule can only strand capacity.
    - **Label-pair budget:** Internal cap `max_label_pairs = 16 * max_series` (`atomic.Int64`; `16,000,000` at the default, `~128 MiB` at `8 bytes/pair`; `4,000,000` at `250,000` as before) so normal workloads (`<= 16` labels per series) stay within it and a smaller `-max-series` lowers the wide-label worst case with it; adversarial `128`-label series cap at `125,000` captured series and route excess series to HLL overflow rather than allocating `~1 GiB`.
    - **Unified string-byte budget (covers label values, label names, metric names, `help`, `unit`, and `familyMetadata`):** `max_string_bytes = 128 MiB` (from the `96 MiB` global cap; at `1,000,000` series one unique `~40`-byte value per series is `~40 MiB`, which leaves room for shared values, names, and metadata; `TestBudget1M`'s `1M` standard shape stays inside it, the need of wider real label sets is unmeasured, and reaching it reports `cap_reason: "string_memory"`). Enforced on actual allocated live bytes across every string category.
-   - **Cap-reached behaviour:** When any series, label-pair, label-name, string-byte, or metric cap is hit, unseen series route to the workspace's HLL overflow ring, HTTP returns `204 No Content`, and `cap_reached` flips `true` with `cap_reason` (`"series_limit"`, `"label_pair_limit"`, `"label_name_limit"`, `"string_memory"`, or `"metric_limit"`). When `series_limit` is hit, unseen `metricEntry` names still register up to `max_metrics` and increment `metricEntry.overflow_samples_total` so operators can identify overflowing metrics even during a single-metric flood.
+   - **Cap-reached behaviour:** When any series, label-pair, label-name, string-byte, or metric cap is hit, unseen series route to the workspace's HLL overflow ring, HTTP returns `204 No Content`, and `cap_reached` flips `true` with `cap_reason` (`"series_limit"`, `"label_pair_limit"`, `"label_name_limit"`, `"string_memory"`, or `"metric_limit"`). When `series_limit` is hit, unseen `metricEntry` names still register up to `max_metrics` and increment `metricEntry.overflow_samples_total` so operators can identify overflowing metrics even during a single-metric flood. A per-metric series cap and per-metric overflow estimates are designed in [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue) ([#19](https://github.com/rknightion/cardiscope/issues/19)).
 6. **Decaying HLL overflow ring (`16 KiB`):**
    - Pure-Go dense 12-bit HyperLogLog with linear counting (`m = 4096` `uint8` registers = `4 KiB` per bucket, ~100 LoC, zero dependencies).
    - Four rotating buckets (`4 * 4 KiB = 16 KiB`), each spanning `activeWindow / 4` (`5m` at the default `20m` `-active-window`), rotate and clear expired buckets on the 30-second reaper. Register-wise maximum merges active buckets on read to report `overflow_estimated_series` (estimated relative standard error ~1.6%).
@@ -2243,6 +2243,146 @@ Add `ScrapeObserver` (`ObserveScrape(mode, outcome string, dur time.Duration)`) 
 - **Interval targets are ephemeral:** Targets live only in memory and are deleted on process restart (preserved across workspace reset).
 - **Target cap and backoff:** Up to `64` targets; failing targets back off up to `max(interval, 5m)` (never shorter than `interval`) until a scrape succeeds.
 
+### 14. Per-Metric Overflow Sampling (#19) (`internal/catalogue`)
+
+#### Problem and Goals
+
+One workspace holds up to `-max-series` series (default `1,000,000`). Today one flooding metric can fill that cap alone. Every later unseen series of every other metric then routes to the workspace HLL ring ([Section 3](#3-cardinality-engine-and-active-series-estimation-internalcatalogue) items 5-6), so smaller metrics are registered by name but never catalogued, and the UI can say only that the cap was hit and by roughly how many series in total. It cannot say which metrics overflowed or by how much.
+
+Goals, from the owner's rulings on [#19](https://github.com/rknightion/cardiscope/issues/19) (2026-12-07), restated for the single workspace of [#117](https://github.com/rknightion/cardiscope/issues/117):
+
+- A per-metric series cap, set by a flag with a `CARDISCOPE_*` variable, so one metric cannot starve the rest of the workspace.
+- A per-metric estimate of series not captured, for every overflow reason, bounded in memory and decaying over `-active-window`.
+- Loud overflow in the UI: which metrics overflowed, roughly by how much, and the flag and variable to raise, or a plain statement that the limit cannot be raised.
+
+Non-goals: no change to `ModeEnforce` forwarding (it runs before `Catalogue.Record` and ignores catalogue admission); no change to history admission beyond the existing `admitted` contract (a refused series is `admitted = false`, as for any overflow today); no flags for the fixed internal caps (label names, strings, metrics); no eviction of captured series to make room; no scaling of rule predictions by an assumed sample fraction; no runtime change of either cap (both are startup flags).
+
+#### Per-Metric Series Cap
+
+- **The cap:** `metric_cap = max(1, floor(max_series * pct / 100))`, where `pct` is `-max-series-per-metric-percent` (default `50`). It is fixed at startup: `500,000` at the defaults and `50,000` at `-max-series=100000`. `pct = 100` turns the check off. With one workspace there is no burst lending between tenants, so the cap needs none of the runtime "reachable quota" term the per-session design needed.
+- **What is guaranteed:** no metric ever holds more than `metric_cap` captured series. With one flooding metric, every other metric keeps at least `max_series - metric_cap` series of room (`500,000` at the defaults). Two or more flooding metrics can still fill the workspace together; `series_limit` then applies as today, and the estimates below show each of them.
+- **Admission order** for an unseen, non-stale series (the slow path in `recordSeries`):
+  1. *Refusal pre-checks, no write lock.* If the series counter is at `-max-series` (atomic load), overflow with `series_limit`, as today. Otherwise, under the `metaMu.RLock()` that `handleOverflow` already takes, if the metric exists and its `activeSeriesCount >= metric_cap`, overflow with `metric_series_limit`. The pre-checks only refuse; they never admit. So a flood of refused series costs what the cap-reached overflow path costs today (the shard write lock, `metaMu.RLock()`, and the overflow table lock), and no refused series takes `metaMu.Lock()`.
+  2. *Exact check under `metaMu.Lock()`* in `acquireStructuralForSeries`: re-check the metric cap, then acquire series and label-pair quota, then the metric, label-name and string quotas, rolling back in reverse. The series and label-pair acquires move into this function from `recordSeries`. `activeSeriesCount` is incremented here and decremented only under `metaMu.Lock()` (`cleanupRemovedSeries`, `rollbackStructuralForSeries`), so check and increment are one step and the cap is exact.
+  3. Because the metric cap is checked before any quota is taken, a series refused by its metric cap never holds series or label-pair quota, even briefly. It cannot make a concurrent series of another metric see a transient `series_limit` and set the sticky `cap_reached`.
+- **Cost:** two atomic compare-and-swaps move inside a `metaMu.Lock()` hold that the unseen-series path already takes, and every unseen series, admitted or not, now also takes one `metaMu.RLock()` for the metric pre-check (skipped when `pct = 100`). At `1M` that is one extra read lock per new series: about `1,000,000` during the first fill and about `10,000` a minute at `1%` churn. The fast path for existing series (estimated `> 99%` of steady-state traffic) is unchanged. This cost is gated, not assumed: `TestOverflowFlood1M` measures first-fill admission throughput on the base and the head on the same machine, and PR 1 does not merge if the head is more than `10%` slower ([#19 Build Plan](#19-build-plan-per-metric-overflow-sampling)).
+- **Stale pre-check reads:** a series removed after the pre-check read, or a count raised for a moment by a rollback, can refuse a series that had room. The sender presents that series again with its next sample, and admission within the cap is first-come in any case, so this delays capture by one scrape at most.
+- **Reason `metric_series_limit`:** routes through `handleOverflow` like the other reasons (workspace HLL ring, per-metric sketch below, `overflow_samples` counted as for `series_limit`, `admitted = false`, `cardiscope_history_samples_dropped_total{reason="overflow"}`). It does **not** set the sticky `cap_reached` / `cap_reason`, which keep their meaning "a workspace limit refused a series at some point since the last reset" (they are historical: admission never reads them, so once `cleanupRemovedSeries` frees quota through expiry or `StaleNaN`, new series are admitted again while `cap_reached` stays true, and a `label_pair_limit` or `string_memory` refusal stops only series that need more of that resource). So the mixed unseen `[sample, StaleNaN]` admission rule, which reads `cap_reached`, is unchanged for metrics under their cap. A mixed unseen stale series of a metric at its cap is routed to `metric_series_limit` overflow, so history never holds a series of a capped metric that the catalogue refused.
+- **Live workspace-limit state:** `noteCapReached`, which every workspace-limit refusal already calls under `stateMu`, also records `lastCapOverflowAt` and `lastCapOverflowReason`. `cap_overflowing` is `now - lastCapOverflowAt < 3 * (activeWindow / 4)`, the same recent-window test as a metric's `overflowing` flag. It says whether a workspace limit is refusing series now; `cap_reached` only says one did since the last reset. Reset clears both.
+- **Precedence:** when the workspace is already full as a series arrives, the pre-check reports `series_limit`, because with the workspace full, raising `-max-series-per-metric-percent` alone would admit nothing. When the workspace fills between the pre-check and the locked check, the locked check, which tests the metric cap first so that no quota is taken for a refused series, reports `metric_series_limit`. Both are correct refusals; only the reason differs, and only in that race. The deterministic precedence test covers the first case only.
+- **Capture order:** first-come within the cap (see Alternatives). The captured series of a capped metric are a prefix of its series, often from the first targets to report, not a uniform sample. The UI says that its label statistics, predictions, exports and history cover captured series only.
+
+#### Per-Metric Overflow Estimates
+
+- **Sketch:** each tracked metric gets an `hllRing` exactly as the workspace uses now (dense `p = 12`, four buckets of `activeWindow / 4`, `16 KiB` of registers, relative standard error `1.04 / sqrt(4096) = 1.6%`), fed the existing 64-bit series hash, so there is no new hashing and no precision parameter to add.
+- **Slot table:** the `Catalogue` owns an `overflowTable` holding the workspace ring and at most `overflow_sketch_slots = 64` slots, each `{metricID, ring, assignedAt, partialUntil}`, under one `overflowTable.mu`. That mutex takes the place `hllRing.mu` has in the lock hierarchy today (`metaMu -> overflowTable.mu -> hllRing.mu`, all below `metaMu`), so an overflow event still waits on one contended lock. A slot's ring is allocated on first use and kept; reset zeroes rings and owners.
+- **Per-metric fields:** `metricEntry` gains `overflowRecords atomic.Uint64` (hot path), `rank [4]uint32` (`Sweep` only), `slot int32` (guarded by `overflowTable.mu`, `-1` when untracked) and `lastOverflowReason uint8`.
+- **Hot path (`handleOverflow`):** increment `overflowRecords`; then, under `overflowTable.mu`, add the hash to the workspace ring and, when the metric owns a slot whose `metricID` still matches, to that slot's ring. An untracked metric takes a free slot first-come, so a pasted exposition snapshot is estimated at once. Series of metrics that have no `metricEntry` (refused by `metric_limit` or `string_memory` before registration) feed only the workspace ring, as now.
+- **Ranking and replacement** run in the 30-second `Sweep`, under the `metaMu.Lock()` it already holds to walk at most `max_metrics = 25,000` entries. Each metric's `overflowRecords` is swapped into its `rank` window, and its rank is the sum over the last four sweeps (`2m`, which covers scrape intervals up to `2m` without aliasing). Free slots go to the highest-ranked untracked metrics. When none are free, an untracked metric replaces the lowest-ranked tracked metric only if its rank is more than `1.25x` the victim's, with at most `8` swaps per sweep; ties break on the lower metric ID. A reassigned ring is cleared. A slot that `Sweep` assigns starts with an empty ring: until its first overflow after assignment its `estimated_series` is `null` (shown as "not estimated yet") and it is flagged `estimate_partial`.
+- **Decay, the `overflowing` flag, and release:** the bucket holding a metric's last overflow survives more than `3` and at most `4` spans (`activeWindow`) after that overflow. So `overflowing` is defined as `now - lastOverflowAt < 3 * (activeWindow / 4)` (`15m` at the default `20m`). A tracked metric that is `overflowing` and whose slot has received at least one hash since assignment always has a positive estimate; a slot assigned by `Sweep` before its first hash reports `null`, as above. Every estimate reaches `0` no later than `activeWindow` after the last overflow. `Sweep` releases a slot only when its metric is no longer `overflowing` (or its `metricEntry` is deleted), never because the ring is empty. So a slot assigned to a metric scraped less often than every 30 seconds is not freed before its first hash arrives, and with more than `64` overflowing metrics slots change hands only through the `1.25x` replacement rule, not through release and reassignment on every sweep. A metric with no captured series stays listed while its last overflow is inside the active window (the existing eviction rule).
+- **Partial estimates:** a slot given to a metric that had already overflowed untracked inside the active window sets `partialUntil = assignedAt + activeWindow`. Until then its estimate is a lower bound and is flagged `estimate_partial`.
+- **Read cost:** the summary is computed on read: one `metaMu.RLock()` walk of at most `25,000` metrics (as `GET /metrics` already does) and at most `64` ring estimates. Each estimate holds `overflowTable.mu` for one `16 KiB` merge only, so the overflow hot path never waits behind the whole table.
+
+#### Memory Bound at `1M` Series
+
+| Item | Per Unit | Hard Bound |
+| :--- | :--- | :--- |
+| Overflow sketch slot (`hllRing`, about `16.1 KiB` by `unsafe.Sizeof`, plus a slot header under `64 B`) | `<= 20 KiB` allocated, including size-class rounding | `64` slots, `<= 1.25 MiB` |
+| `metricEntry` growth (`29 B` of new fields) | `<= 64 B`, including size-class rounding | `25,000` metrics, `<= 1.53 MiB` |
+| **Total added** | | **`<= 2.8 MiB`**, independent of `-max-series` |
+
+Against the [Unified Process-Wide Memory Budget](#unified-process-wide-memory-budget) this is under `1%` of the measured `1M` post-GC heap (`340-346 MiB`, `TestBudget1M`) and leaves the `1,280 MiB` post-GC and `1,536 MiB` peak gates, `GOMEMLIMIT=1600MiB` and the `2 GiB` container unchanged. A refused series holds no series, label-pair or string budget, so the per-metric cap lowers `Catalogue` memory in a flood rather than raising it. A larger sketch (one per metric) is rejected below on memory.
+
+#### Configuration
+
+| CLI Flag | Environment Variable | Go Type | Default | Constraint |
+| :--- | :--- | :--- | :--- | :--- |
+| `-max-series-per-metric-percent` | `CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT` | `int` | `50` | `1..100`; `100` turns the per-metric cap off. |
+
+The default of `50`, and WARN for per-metric overflow with FAIL for the workspace cap, are owner rulings (2026-12-07). A percentage rather than a series count, so it follows `-max-series` without cross-flag validation and never fails startup when an operator lowers `-max-series`. The API also reports the effective cap in series, so the UI can show both. The new name was never shipped in any form, so there is nothing to migrate. Fixed constants in `internal/config` (they bound memory and churn, not admission, so no operator needs to raise them to see data): `overflow_sketch_slots = 64`, `overflow_rank_sweeps = 4`, `overflow_replace_ratio = 1.25`, `overflow_max_swaps_per_sweep = 8`, and `overflow_top_metrics = 5`.
+
+#### API (extending [Section 7](#7-versioned-json-api-apiv1-internalapi))
+
+- `IngestSummary` gains `overflow` (`OverflowSummary`). Existing fields keep their meaning; `overflow_estimated_series` still counts every series not captured, now including `metric_series_limit` overflow.
+
+```go
+type OverflowSummary struct {
+    MetricsOverflowing int                      `json:"metrics_overflowing"`   // metrics with overflowing == true
+    MetricsEstimated   int                      `json:"metrics_estimated"`     // of those, metrics holding a sketch slot
+    CapOverflowing     bool                     `json:"cap_overflowing"`       // a workspace limit refused a series within 3 * (activeWindow / 4)
+    CapOverflowReason  string                   `json:"cap_overflow_reason"`   // reason of the latest workspace-limit refusal; "" when none since reset
+    MaxSeriesPerMetric int64                    `json:"max_series_per_metric"` // effective cap; equals -max-series when the percentage is 100
+    Top                []OverflowMetric         `json:"top"`                   // at most 5; always a non-nil array
+    Limits             map[string]OverflowLimit `json:"limits"`                // one entry for every overflow reason
+}
+
+type OverflowMetric struct {
+    MetricID        uint64 `json:"metric_id"`
+    Name            string `json:"name"`
+    CapturedSeries  int64  `json:"captured_series"`
+    EstimatedSeries *int64 `json:"estimated_series"` // series not captured; null when the metric holds no slot
+    EstimatePartial bool   `json:"estimate_partial"`
+    Reason          string `json:"reason"` // last overflow reason for this metric
+}
+
+type OverflowLimit struct {
+    Flag     string `json:"flag"`     // "" for fixed internal limits
+    Env      string `json:"env"`
+    Value    int64  `json:"value"`    // current setting (percent or series); 0 for fixed limits
+    Max      int64  `json:"max"`      // the flag's upper bound
+    Raisable bool   `json:"raisable"` // Flag != "" and Value < Max
+}
+```
+
+- `top` orders tracked metrics by `estimated_series` descending, then untracked metrics by rank (with `estimated_series: null`).
+- `limits` comes from one fixed server-side table: `metric_series_limit` maps to `-max-series-per-metric-percent` (max `100`); `series_limit` and `label_pair_limit` map to `-max-series` / `CARDISCOPE_MAX_SERIES` (max `1,000,000`; the label-pair cap is `16 * max_series`); `label_name_limit`, `string_memory` and `metric_limit` are fixed and map to `""` with `raisable: false`. At the defaults `-max-series` is already at its maximum, so `series_limit` reports `raisable: false`.
+- `MetricRow` gains `overflowing` (`bool`), `overflow_estimated_series` (`*int64`, `null` when untracked), `overflow_estimate_partial` (`bool`) and `overflow_reason` (`string`, `""` when not overflowing). `overflow_samples` is unchanged.
+- `GET /api/v1/metrics` gains `overflow=all` or `overflow=only` (default `all`) and `sort=overflow_desc` (estimate descending with `null` last, then `overflow_samples` descending, then name). Any other value returns `400` `invalid_request`.
+- The Markdown summary (`internal/emit/summary.go`) lists up to five overflowing metrics with their reason and estimate, instead of the single `cap_reason` line it prints today.
+
+#### Embedded Web UI (extending [Section 8](#8-embedded-web-ui-internalweb))
+
+- **Overflow banner, top of every view.** Current-failure wording is used only for a live admission state; the sticky flag gets historical wording. In order of precedence:
+  - `● FAIL` when `cap_overflowing`: a workspace limit is refusing new series now. For `series_limit` it reads "Series cap reached: new series of every metric are being refused"; for the other workspace limits it names the limit and says that only new series needing more of it are refused. It clears by itself `3 * (activeWindow / 4)` (`15m` at the default) after the last refusal.
+  - Otherwise `◆ WARN N metrics over the per-metric cap` when `metrics_overflowing > 0`, clearing the same way.
+  - Otherwise `◆ WARN` when only `cap_reached` is true: "A workspace limit (`<cap_reason>`) was reached earlier; data captured around then may be incomplete. No series has been refused for 15 minutes." It says no reset is needed for capture to continue, and that **Reset workspace** clears this notice together with all captured data; it does not present reset as the fix.
+  - It lists the `top` metrics, for example `example_request_duration_seconds_bucket: about 48,120 series not captured (500,000 captured)`, with "at least" for partial estimates and "count not estimated" for untracked metrics. It says that predictions, exports and history cover captured series only.
+  - It names the fix from `limits`: "Restart with `-max-series-per-metric-percent` (`CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT`) above 50; a restart clears captured data and rules, so export rules first." When `raisable` is false it says the limit is already at its maximum (or fixed) and suggests splitting the stream across two instances or dropping series in Alloy before they reach `cardiscope`.
+  - A **Show overflowing metrics** button opens Overview with `overflow=only&sort=overflow_desc`.
+- **Sidebar footer:** a one-line status under the live status (`● FAIL Series cap`, `◆ WARN Overflow: 3 metrics`, or `◆ WARN Limit reached earlier`), visible from every view, linking to the same filter, and following the banner's states.
+- **Overview table:** the `OVF:<samples>` mini-badge becomes `◆ OVERFLOW ~48k` (`◆ OVERFLOW` with "not estimated" when untracked); the toolbar gains an **Overflowing only (N)** toggle and the `overflow_desc` sort.
+- **Metric Detail:** the `Active series` card adds `◆ WARN about 48,120 more not captured` and the flag to raise.
+- Metric names render through `textContent` only. Desktop only; status colour is always paired with shape and word, as elsewhere in the design system.
+
+#### Self-Observability and Privacy
+
+- `cardiscope_catalogue_overflow_records_total{reason}` (counter; `reason` in `{"series_limit","metric_series_limit","label_pair_limit","label_name_limit","string_memory","metric_limit"}`), kept on the `Catalogue` outside the state that reset clears, so it stays monotonic across reset.
+- `cardiscope_catalogue_overflow_metrics` (gauge: metrics overflowing within the active window, refreshed on `Sweep`).
+- `cardiscope_catalogue_overflow_sketches` (gauge: slots in use, at most `64`).
+- No metric names or label values in any family, and no new log lines. Metric names appear only in the authorised workbench API and UI, as for every other catalogue field.
+
+#### Alternatives Considered
+
+1. **One full sketch per metric:** a `16 KiB` ring for each of `25,000` metrics is about `400 MiB` (`100 MiB` even at `p = 10`), more than the measured `1M` post-GC heap. Rejected; the slot table covers the offenders that matter in a bounded `1.25 MiB`.
+2. **Uniform per-metric sampling (bottom-k hash or reservoir replacement):** a true uniform sample would make a capped metric's label statistics representative, but replacing captured series moves `seriesSetGeneration`, forcing `Predict` and `LabelList` recomputes at `1M`, and breaks the `admitted` contract for series already in history (guarded `internal/history`). Rejected for first-come capture plus an estimate, which meets the goals.
+3. **Absolute per-metric flag:** needs validation against `-max-series` and is silently wrong after `-max-series` is lowered. Rejected for a percentage.
+4. **Soft cap with reserved headroom** (a metric may pass its share while the workspace is below, say, `90%` full): captures more of a lone large metric, but needs two settings and makes "which flag do I raise" a two-part answer in the UI. Rejected for one share; operators who need a lone metric captured whole set `100`.
+5. **The per-session design's cap from reachable quota:** with lending removed by [#117](https://github.com/rknightion/cardiscope/issues/117), the reachable quota is `-max-series`, so the cap is a constant.
+6. **Lower sketch precision (`p = 10`, `4 KiB` per ring):** saves about `0.8 MiB` at `64` slots but needs a precision parameter on `hllRing` and doubles the error to `3.25%`. Rejected for reusing the workspace ring as is.
+7. **Rank by sketch estimate alone:** untracked metrics have no estimate to compare; overflow records are comparable across tracked and untracked metrics and cost one atomic add.
+
+#### Risks and Limits
+
+- A capped metric's distinct label counts and top-K values reflect its first-captured series (often the first targets to report); the UI says so.
+- Ranking by records favours high sample-rate metrics over equally wide low-rate ones; the `1.25x` margin and at most `8` swaps per sweep limit churn.
+- More than `64` overflowing metrics leaves the rest counted in `metrics_overflowing` but not estimated.
+- The default `50` captures fewer series than before for one metric above half of `-max-series` (above `500,000` at the defaults, where it used to capture up to `1,000,000`). The banner names the flag. The release note is generated by release-please from PR 3's squash commit, whose subject is the pull request title, so that title names the change (for example `feat(config): cap series per metric at half of -max-series by default`).
+- Both caps are startup flags, and a restart clears captured data and the in-memory rule set; the banner says to export rules first.
+- At the defaults `-max-series` is at its maximum, so a full workspace cannot be fixed by a flag; the UI says so and points to splitting the stream or dropping series upstream.
+- An estimate counts series refused within the window, including series captured later once room freed up, so it can overstate for up to `-active-window` after a flood ends.
+
+The build steps and their test gates are in [#19 Build Plan](#19-build-plan-per-metric-overflow-sampling).
+
 ### 15. Offline Catalogue Snapshots (#18) (`internal/snapshot`)
 
 #### Problem Statement
@@ -2667,10 +2807,11 @@ Post-v1 backlog items (distinct from the pre-v1.0.0 `M12` frontend redesign, whi
 2. **Active `/metrics` URL Scraper (SSRF-Hardened, [#16](https://github.com/rknightion/cardiscope/issues/16)):** Designed in [Section 13](#13-ssrf-hardened-active-metrics-url-scraper-16-internalscrape) and [Post-v1 Plan: #16](#post-v1-plan-16-ssrf-hardened-active-metrics-url-scraper). Pull-mode one-shot and interval scraping reusing `internal/ingest/exposition.go`, guarded by private-CIDR / link-local egress policy, DNS-rebind protection, and opt-in host allowlists.
 3. **Logarithmic 2D Native Histogram Canvas Heatmaps:** Add full time-by-bucket logarithmic 2D heatmaps for native histograms beyond the v1 scalar trend + per-series bucket bar/table view. (Self-hosted Hanken Grotesk and JetBrains Mono `.woff2` fonts and `font-src 'self'` CSP, tracked in [#17](https://github.com/rknightion/cardiscope/issues/17), are now delivered in `M12`.)
 4. **Offline Catalogue Snapshots ([#18](https://github.com/rknightion/cardiscope/issues/18)):** Designed in [Section 15](#15-offline-catalogue-snapshots-18-internalsnapshot) with its [#18 Build Plan](#18-build-plan-offline-catalogue-snapshots). Exact export of the workspace's captured series set to a versioned file the operator keeps, and import into any `cardiscope` as a read-only workspace, for offline rule review beyond exposition paste and Markdown summaries.
-5. **Per-Metric Stratified Overflow Sampling:** Add bounded per-metric overflow HLL sketches or soft per-metric caps if operators encounter single-metric floods starving discovery of smaller metrics inside the workspace ([#19](https://github.com/rknightion/cardiscope/issues/19), paused; see [Single Workspace (#117)](#single-workspace-117)).
+5. **Per-Metric Overflow Sampling ([#19](https://github.com/rknightion/cardiscope/issues/19)):** Designed in [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue) and [#19 Build Plan](#19-build-plan-per-metric-overflow-sampling): a per-metric series cap (`-max-series-per-metric-percent`), bounded decaying overflow sketches for the top offending metrics, and loud UI overflow that names the flag to raise.
 6. **Optional YAML Config File and OTLP/HTTP Self-Telemetry:** Add `-config` YAML loading or OTLP/HTTP metric push if operator feedback requests them beyond CLI flags, env vars, and `/metrics` scraping.
 7. **Additional Emitters ([#21](https://github.com/rknightion/cardiscope/issues/21), designed in [Section 10](#10-opentelemetry-collector-and-terraform-emitters-21-internalemit)):** OpenTelemetry Collector `filter`/`transform` processor YAML emitter and Terraform `grafana-adaptive-metrics_rule` HCL emitter.
 8. **Kubernetes Deployment Manifests / Helm Chart:** Deferred per [#13](https://github.com/rknightion/cardiscope/issues/13) (Kubernetes/Helm priority question) until real container deployments identify concrete requirements. Native TLS listener support (`-tls-cert`, `-tls-key`, [#22](https://github.com/rknightion/cardiscope/issues/22)) is specified in [Section 11](#11-native-tls-listener-support-22-cmdcardiscope-internalconfig).
+9. **Runtime Per-Metric Cap Change:** Let `PATCH /api/v1/workspace` raise the per-metric share of [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue) without a restart, which today clears captured data and rules. Not built: the owner ruled on 2026-12-07 that the cap is a flag and environment variable only.
 
 ---
 
@@ -3390,6 +3531,30 @@ Implements [Single Workspace (#117)](#single-workspace-117) in five pull request
 #### Verification Commands (#117)
 
 Every pull request runs the four CI steps, with stdin from `/dev/null`: `just check`, `just tools-check`, `just bench-load`, and `CGO_ENABLED=1 go test -tags=e2e -race -count=1 ./test/e2e/...` (with Alloy available). PRs 3-5 also report `just bench-load-1m` output from the author's machine, naming its CPU and `GOMAXPROCS`; it is not a CI step.
+
+### #19 Build Plan (Per-Metric Overflow Sampling)
+
+Three pull requests in order, designed in [Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue). Each runs the four CI steps listed in [Verification Commands (#117)](#verification-commands-117). Each new test is committed on its own first, so CI shows it red before the change that makes it pass. PRs 1 and 2 say `Refs #19`; PR 3 says `Closes #19`.
+
+1. **PR 1 (`#19-A`, `feat(catalogue):`) - per-metric cap and estimates in the catalogue, off by default.**
+   - `internal/catalogue`: `Options.MaxSeriesPerMetricPercent` (`0` or `100` turns the cap off, so behaviour is unchanged until PR 3); the admission order and `metric_series_limit`; the mixed unseen stale rule; `overflowTable`, slots, and ranking and release in `Sweep`; overflow fields on `SummarySnapshot` and `MetricSnapshot`; overflow record counters that survive reset. `internal/config`: the fixed constants.
+   - Red first: `TestPerMetricCapPreservesSmallMetricDiscovery` (`-max-series` `1,000`, `pct = 50`, a `5,000`-series flood of one metric, then `100` series of a second, all of which must be captured), committed with the option present but not enforced, so it fails on `0` of `100` captured rather than on a compile error.
+   - Test seams (unexported, test-only): a hook `testHookAfterPreCheck` called between the pre-checks and the locked check, and a count of successful series-quota acquires on the series `capCounter`. They make the two concurrency properties deterministic, so a broken implementation fails every run rather than only when a race window happens to open.
+   - Tests under `-race`: the cap formula including `pct = 100` and `max(1, ...)`; **exact cap:** with the metric at `metric_cap - 1`, `16` writers of new series of that metric are all held at `testHookAfterPreCheck` (so all `16` passed the pre-check) and then released together, and exactly `1` is admitted (a check made only outside the lock admits `16`), followed by a stress run of `16` writers x `10,000` series that ends at exactly `metric_cap`; **a refused series holds no quota:** `10,000` new series of a metric at its cap leave the successful series-acquire count unchanged (an implementation that acquires and then releases moves it `10,000` times), and a series of another metric then takes the last free series slot with `cap_reached` still false; `metric_series_limit` never sets `cap_reached`, and a mixed unseen stale series of a capped metric returns `admitted = false`; `series_limit` is reported when the workspace is already full as a series of a metric at its cap arrives; **live versus sticky state:** on a fake clock, a `series_limit` refusal sets `cap_reached` and `cap_overflowing`; after the captured series expire, a new series of another metric is admitted while `cap_reached` stays true; at `3 spans` after the last refusal `cap_overflowing` is false, and a new refusal sets it again; a `string_memory` refusal does not stop a later series that needs no new strings; `metric_series_limit` never sets either flag; sketch accuracy within `4 x 1.6%` at `1k`, `50k` and `700k` distinct deterministic hashes; decay on a fake clock (at `lastOverflowAt + 3 spans - 1ns` the metric is `overflowing` with a positive estimate; at `+ 3 spans` the flag is false and the next `Sweep` releases the slot; at `+ 4 spans` the estimate is `0`); **Sweep-assigned slots:** a metric that overflows untracked once every `60s` gets a slot from `Sweep`, reports `estimated_series: null` with `estimate_partial` until its next overflow and a positive estimate after it, and keeps the slot across the sweeps in between; with `65` metrics overflowing at equal rank, slots in use stay at `64` and no slot changes hands over ten sweeps; a `1.3x` candidate replaces the lowest slot within two sweeps, a `1.2x` one never does, and swaps stay at most `8` per sweep; reset clears slots while the record counters stay monotonic.
+   - Memory gates: `TestOverflowSketchBudget` (CI) asserts at most `64` slots under a `200`-metric overflow and per-slot size at most `20 KiB` counting pointees. `TestMetricEntrySize` (CI) is the separate entry-growth gate: it asserts `unsafe.Sizeof(metricEntry{})` is at most the size measured on `main` before PR 1 (a constant recorded in the test) plus `32 B`, which with size-class rounding keeps the `25,000`-metric growth within the `1.53 MiB` row above. `TestOverflowSketchHeap` (`-tags=loadbudget`, added to `just bench-load`, so in CI) measures the slots alone: its baseline is a post-GC `HeapInuse` reading taken after the catalogue already holds `25,000` registered metrics and no overflow; it then overflows `64` of them into slots and asserts a post-GC delta of at most `1.25 MiB`. `TestOverflowFlood1M` (added to `just bench-load-1m` with `./internal/catalogue`, owner-run) sends `1,200,000` series of one metric and `100` series each of `1,000` others at the `1M` defaults with `pct = 50`, and asserts the flooding metric holds exactly `500,000`, every small series is captured, `cap_reached` stays false, and the flood's estimate is within `6.5%` of `700,000`. It also records first-fill admission throughput (series admitted per second while the `1,000,000` unseen series arrive) and is run on the base commit and the head on the same machine; PR 1 does not merge if the head is more than `10%` slower. It reports overflow-path ingest throughput against the cap-reached path in the same run, without a gate.
+   - Not a guarded path.
+2. **PR 2 (`#19-B`, `feat(api,web):`) - overflow in the API, UI and Markdown summary.**
+   - `internal/api`: `OverflowSummary`, the limits table, the `MetricRow` fields, and the `/metrics` filter and sort, with [Section 7](#7-versioned-json-api-apiv1-internalapi) updated. `internal/web`: banner, sidebar line, row badge, toggle, sort and detail card, with [Section 8](#8-embedded-web-ui-internalweb) updated. `internal/emit/summary.go`: the overflowing metrics list. `HistorySeriesResponse` (`internal/api/prom_api.go`, which today carries only `cap_reached` and `overflow_estimated_series`) gains `metrics_overflowing`, so `POST /history/series` and the Series table warn when per-metric overflow, not only the workspace cap, leaves history incomplete. Docs: [Section 3](#3-cardinality-engine-and-active-series-estimation-internalcatalogue) item 9 (the `admitted` contract: a short-lived `[sample, StaleNaN]` series is also `false` when its metric is at its cap) and the captured-series ceiling in [Scalability, Accuracy, and Operational Limits](#scalability-accuracy-and-operational-limits) (warnings also on per-metric overflow).
+   - This is useful before PR 3: when the workspace cap is hit, the UI already names the overflowing metrics and their estimates.
+   - Red first: an API test that floods a `-max-series` `100` workspace and expects `overflow.top[0]` to name the flooding metric with an estimate (fails: the field is absent).
+   - Tests: the new fields; `overflow=only` and `sort=overflow_desc`; `400` on other values; the limits table for each reason, including `raisable: false` at `-max-series=1000000` and at `pct = 100`; `web_test.go` banner states: live FAIL (`cap_overflowing`, with "being refused" wording), per-metric WARN, and the historical notice (`cap_reached` with `cap_overflowing` false), whose text says the limit was reached earlier, never says series are being refused, and offers no reset as the fix; the "cannot be raised" text and `textContent` rendering of names; `summary_test.go`; a headless browser render of both themes with zero `securitypolicyviolation` events, as in `M12`.
+3. **PR 3 (`#19-C`, `feat(config):`) - the flag, workspace wiring and self-telemetry; closes #19.**
+   - `internal/config`: `-max-series-per-metric-percent` and `CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT`, default `50`, range `1..100`. `internal/workspace` passes it to `catalogue.Options`. `internal/selfobs` and `cmd/cardiscope`: the three metric families.
+   - Red first: a workspace test where `-max-series=150` at the default percentage caps a flooding metric at `75` series (fails while unwired).
+   - Tests: flag, variable and precedence, with `0` and `101` rejected; the families render and a flooded metric's name is absent from `/metrics`.
+   - Docs: [Section 3](#3-cardinality-engine-and-active-series-estimation-internalcatalogue) item 5, the [Section 9](#9-self-observability-configuration-and-packaging-internalselfobs-internalconfig) configuration table and `/metrics` list, and `README.md`. The release note comes from this pull request's title, because release-please reads the squash commit subject, so the title names the behaviour change (one metric above half of `-max-series` is now capped), and the body repeats it.
+   - Evidence: `just bench-load` (with `TestBudget100k` and `TestCombinedBudget100k` at their existing gates) in CI, and owner-run `just bench-load-1m` output with `TestBudget1M` and `TestOverflowFlood1M`, naming CPU and `GOMAXPROCS`.
+   - Guarded path: `internal/workspace/`, so it needs a real Codex or owner verdict.
 
 ### #18 Build Plan (Offline Catalogue Snapshots)
 
