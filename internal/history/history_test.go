@@ -203,7 +203,7 @@ func TestExplicitDataDirForeignFilesFailClosedUntouched(t *testing.T) {
 
 	t.Run("non-empty sessions without sentinel fails closed", func(t *testing.T) {
 		dir := t.TempDir()
-		sessDir := filepath.Join(dir, sessionsDirname)
+		sessDir := filepath.Join(dir, workspaceDirname)
 		foreign := filepath.Join(sessDir, "user-file.txt")
 		if err := os.Mkdir(sessDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -295,7 +295,7 @@ func TestExplicitDataDirValidSentinelWipesSessionsWithoutFollowingSymlinks(t *te
 		if err := os.WriteFile(filepath.Join(dataDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		sessDir := filepath.Join(dataDir, sessionsDirname)
+		sessDir := filepath.Join(dataDir, workspaceDirname)
 		if err := os.Mkdir(sessDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -363,7 +363,7 @@ func TestExplicitDataDirValidSentinelWipesSessionsWithoutFollowingSymlinks(t *te
 		if err := os.WriteFile(filepath.Join(dataDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(outside, filepath.Join(dataDir, sessionsDirname)); err != nil {
+		if err := os.Symlink(outside, filepath.Join(dataDir, workspaceDirname)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -373,7 +373,7 @@ func TestExplicitDataDirValidSentinelWipesSessionsWithoutFollowingSymlinks(t *te
 		}
 		defer func() { _ = m.Close() }()
 
-		fi, err := os.Lstat(filepath.Join(dataDir, sessionsDirname))
+		fi, err := os.Lstat(filepath.Join(dataDir, workspaceDirname))
 		if err != nil {
 			t.Fatalf("Lstat(sessions): %v", err)
 		}
@@ -399,7 +399,7 @@ func TestExplicitDataDirLockContentionFailsFast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lstat(%s): %v", lockPath, err)
 	}
-	marker := filepath.Join(dir, sessionsDirname, "active.marker")
+	marker := filepath.Join(dir, workspaceDirname, "active.marker")
 	if err := os.WriteFile(marker, []byte("m1-alive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +568,7 @@ func TestConcurrentDefaultManagersInSameProcess(t *testing.T) {
 	if !uuidRe.MatchString(m1.runDirName) {
 		t.Fatalf("runDirName %q does not match RFC 9562 UUIDv4 format", m1.runDirName)
 	}
-	m1Marker := filepath.Join(m1.rootDir, sessionsDirname, "m1.dat")
+	m1Marker := filepath.Join(m1.rootDir, workspaceDirname, "m1.dat")
 	if err := os.WriteFile(m1Marker, []byte("m1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +581,7 @@ func TestConcurrentDefaultManagersInSameProcess(t *testing.T) {
 	if m1.runDirName == m2.runDirName {
 		t.Fatalf("concurrent managers collided on runDirName %q", m1.runDirName)
 	}
-	m2Marker := filepath.Join(m2.rootDir, sessionsDirname, "m2.dat")
+	m2Marker := filepath.Join(m2.rootDir, workspaceDirname, "m2.dat")
 	if err := os.WriteFile(m2Marker, []byte("m2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestHelperLiveManagerProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("child NewManager: %v", err)
 	}
-	marker := filepath.Join(m.rootDir, sessionsDirname, "alive.marker")
+	marker := filepath.Join(m.rootDir, workspaceDirname, "alive.marker")
 	if err := os.WriteFile(marker, []byte("child-alive"), 0o600); err != nil {
 		_ = m.Close()
 		t.Fatalf("child write marker: %v", err)
@@ -706,7 +706,7 @@ func TestTwoProcessLiveManagerAndDeadSiblingSweep(t *testing.T) {
 	// 1. Simulated crashed dead sibling: unlocked .cardiscope.lock + valid sentinel + sessions/seg.csg + escape symlink.
 	deadRunName := "run-dead0000-0000-4000-8000-000000000001"
 	deadRunDir := filepath.Join(parentDir, deadRunName)
-	if err := os.MkdirAll(filepath.Join(deadRunDir, sessionsDirname), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(deadRunDir, workspaceDirname), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(deadRunDir, lockFilename), nil, 0o600); err != nil {
@@ -716,10 +716,10 @@ func TestTwoProcessLiveManagerAndDeadSiblingSweep(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(deadRunDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(deadRunDir, sessionsDirname, "seg.csg"), []byte("dead-segment"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(deadRunDir, workspaceDirname, "seg.csg"), []byte("dead-segment"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(deadRunDir, sessionsDirname, "escape")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(deadRunDir, workspaceDirname, "escape")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -774,7 +774,7 @@ func TestTwoProcessLiveManagerAndDeadSiblingSweep(t *testing.T) {
 		t.Fatalf("dead sibling sweep followed symlink outside root: err=%v content=%q", err, got)
 	}
 
-	childMarker := filepath.Join(parentDir, childRunName, sessionsDirname, "alive.marker")
+	childMarker := filepath.Join(parentDir, childRunName, workspaceDirname, "alive.marker")
 	if got, err := os.ReadFile(childMarker); err != nil || string(got) != "child-alive" {
 		t.Fatalf("live process A directory was harmed: err=%v content=%q", err, got)
 	}
@@ -988,7 +988,7 @@ func TestDeadRunsReclaimedBeforeFreeSpaceDecision(t *testing.T) {
 		}
 
 		deadDir := filepath.Join(parentDir, "run-dead-filled-disk")
-		if err := os.MkdirAll(filepath.Join(deadDir, sessionsDirname), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(deadDir, workspaceDirname), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(deadDir, lockFilename), nil, 0o600); err != nil {
@@ -998,7 +998,7 @@ func TestDeadRunsReclaimedBeforeFreeSpaceDecision(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(deadDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(deadDir, sessionsDirname, "huge.csg"), []byte("stale"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(deadDir, workspaceDirname, "huge.csg"), []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1038,7 +1038,7 @@ func TestDeadRunsReclaimedBeforeFreeSpaceDecision(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dataDir, sentinelFilename), sentinelBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		staleSeg := filepath.Join(dataDir, sessionsDirname, "huge.csg")
+		staleSeg := filepath.Join(dataDir, workspaceDirname, "huge.csg")
 		if err := os.MkdirAll(filepath.Dir(staleSeg), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1137,14 +1137,14 @@ func TestFileRefLifecycleAndLiveRefs(t *testing.T) {
 	}
 	defer func() { _ = m.Close() }()
 
-	relPath := filepath.Join(sessionsDirname, "seg-0001.csg")
+	relPath := filepath.Join(workspaceDirname, "seg-0001.csg")
 	if err := m.root.WriteFile(relPath, []byte("segment-bytes"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	var liveRefs atomic.Int64
 	var zeroLiveCalls atomic.Int32
-	ref := m.newScratchFileRef(relPath, "sess-1", &liveRefs, func() {
+	ref := m.newScratchFileRef(relPath, &liveRefs, func() {
 		zeroLiveCalls.Add(1)
 	})
 	if liveRefs.Load() != 1 {
@@ -1161,8 +1161,8 @@ func TestFileRefLifecycleAndLiveRefs(t *testing.T) {
 	if got := m.budget.GlobalReserved(); got != 12288 {
 		t.Fatalf("GlobalReserved() = %d, want 12288", got)
 	}
-	if got := m.budget.SessionTotal("sess-1"); got != 12288 {
-		t.Fatalf("SessionTotal() = %d, want 12288", got)
+	if got := m.budget.GlobalTotal(); got != 12288 {
+		t.Fatalf("GlobalTotal() = %d, want 12288", got)
 	}
 
 	// Reconcile converts reservation into actual on-disk bytes.
@@ -1228,7 +1228,7 @@ func TestFileRefLifecycleAndLiveRefs(t *testing.T) {
 
 // Regression test for Finding 3: over-decrementing reserved or used bytes on
 // one fileRef must clamp to that fileRef's own balance and never steal another
-// fileRef's bytes from the shared session or global diskBudget.
+// fileRef's bytes from the shared diskBudget.
 func TestFileRefOverDecrementDoesNotStealSiblingBudget(t *testing.T) {
 	dataDir := t.TempDir()
 	m, err := NewManager(ManagerOptions{Config: enabledConfig(dataDir)})
@@ -1237,8 +1237,8 @@ func TestFileRefOverDecrementDoesNotStealSiblingBudget(t *testing.T) {
 	}
 	defer func() { _ = m.Close() }()
 
-	relA := filepath.Join(sessionsDirname, "file-a.csg")
-	relB := filepath.Join(sessionsDirname, "file-b.csg")
+	relA := filepath.Join(workspaceDirname, "file-a.csg")
+	relB := filepath.Join(workspaceDirname, "file-b.csg")
 	if err := m.root.WriteFile(relA, []byte("aaaa"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1246,9 +1246,8 @@ func TestFileRefOverDecrementDoesNotStealSiblingBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const sid = "sess-shared"
-	fileA := m.newScratchFileRef(relA, sid, nil, nil)
-	fileB := m.newScratchFileRef(relB, sid, nil, nil)
+	fileA := m.newScratchFileRef(relA, nil, nil)
+	fileB := m.newScratchFileRef(relB, nil, nil)
 
 	if got := fileA.Reserve(4096); got != 4096 {
 		t.Fatalf("fileA.Reserve(4096) = %d, want 4096", got)
@@ -1275,9 +1274,9 @@ func TestFileRefOverDecrementDoesNotStealSiblingBudget(t *testing.T) {
 	if m.budget.GlobalUsed() != 2000 {
 		t.Fatalf("GlobalUsed() after over-decrement = %d, want 2000 (fileB stolen!)", m.budget.GlobalUsed())
 	}
-	if m.budget.SessionUsed(sid) != 2000 || m.budget.SessionTotal(sid) != 6096 {
-		t.Fatalf("session totals after over-decrement = used:%d total:%d, want 2000/6096",
-			m.budget.SessionUsed(sid), m.budget.SessionTotal(sid))
+	if m.budget.GlobalTotal() != 6096 || m.budget.GlobalLiveTotal() != 6096 {
+		t.Fatalf("totals after over-decrement = total:%d live:%d, want 6096/6096",
+			m.budget.GlobalTotal(), m.budget.GlobalLiveTotal())
 	}
 
 	// Cleanly mark and release both files; final balance must be exact 0.
@@ -1310,60 +1309,57 @@ func TestDiskBudgetConcurrentAccountingRace(t *testing.T) {
 	if align4K(-10) != 0 || align4K(0) != 0 || align4K(1) != 4096 || align4K(4096) != 4096 || align4K(4097) != 8192 {
 		t.Fatalf("unexpected align4K results")
 	}
-	b.Reconcile("edge", 0, 89_999)
+	b.Reconcile(0, 89_999)
 	if b.NearCap() || b.OverCap() {
 		t.Fatalf("expected 89_999/100_000 not NearCap and not OverCap")
 	}
-	b.Reconcile("edge", 0, 1) // 90_000 == 90%
+	b.Reconcile(0, 1) // 90_000 == 90%
 	if !b.NearCap() || b.OverCap() {
 		t.Fatalf("expected 90_000/100_000 NearCap=true OverCap=false")
 	}
-	b.Reconcile("edge", 0, 10_000) // 100_000 == 100%
+	b.Reconcile(0, 10_000) // 100_000 == 100%
 	if !b.NearCap() || b.OverCap() {
 		t.Fatalf("expected 100_000/100_000 OverCap=false")
 	}
-	b.Reconcile("edge", 0, 1) // 100_001 > 100%
+	b.Reconcile(0, 1) // 100_001 > 100%
 	if !b.OverCap() {
 		t.Fatalf("expected 100_001/100_000 OverCap=true")
 	}
 	// Over-releasing clamps safely at 0.
-	b.ReleaseUsed("edge", 500_000)
-	if b.GlobalUsed() != 0 || b.SessionUsed("edge") != 0 {
-		t.Fatalf("expected clamp at zero, got global=%d session=%d", b.GlobalUsed(), b.SessionUsed("edge"))
+	b.ReleaseUsed(500_000)
+	if b.GlobalUsed() != 0 || b.GlobalLiveTotal() != 0 {
+		t.Fatalf("expected clamp at zero, got used=%d live=%d", b.GlobalUsed(), b.GlobalLiveTotal())
 	}
 
-	// Concurrent stress test across 16 goroutines and 4 sessions under -race.
-	sessions := []string{"sess-a", "sess-b", "sess-c", "sess-d"}
+	// Concurrent stress test across 16 goroutines under -race.
 	const workers = 16
 	const iters = 500
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := range workers {
-		sid := sessions[w%len(sessions)]
-		go func(sessionID string, id int) {
+		go func(id int) {
 			defer wg.Done()
 			for i := range iters {
 				req := int64((i%7)+1) * 1000
-				res := b.Reserve(sessionID, req)
+				res := b.Reserve(req)
 				if i%3 == 0 {
 					// Simulate discarded temp allocation.
-					b.ReleaseReserved(sessionID, res)
+					b.ReleaseReserved(res)
 				} else {
 					actual := int64((i%5)+1) * 777
-					b.Reconcile(sessionID, -res, actual)
+					b.Reconcile(-res, actual)
 					_ = b.GlobalUsed()
 					_ = b.GlobalReserved()
 					_ = b.GlobalTotal()
-					_ = b.SessionUsed(sessionID)
-					_ = b.SessionTotal(sessionID)
+					_ = b.GlobalLiveTotal()
 					_ = b.NearCap()
 					_ = b.OverCap()
-					b.ReleaseUsed(sessionID, actual)
+					b.ReleaseUsed(actual)
 				}
 			}
 			_ = id
-		}(sid, w)
+		}(w)
 	}
 	wg.Wait()
 
@@ -1371,10 +1367,7 @@ func TestDiskBudgetConcurrentAccountingRace(t *testing.T) {
 		t.Fatalf("expected exact 0 final global balance, got used=%d reserved=%d total=%d",
 			b.GlobalUsed(), b.GlobalReserved(), b.GlobalTotal())
 	}
-	for _, sid := range sessions {
-		if b.SessionUsed(sid) != 0 || b.SessionTotal(sid) != 0 {
-			t.Fatalf("expected exact 0 final balance for %s, got used=%d total=%d",
-				sid, b.SessionUsed(sid), b.SessionTotal(sid))
-		}
+	if b.GlobalLiveTotal() != 0 {
+		t.Fatalf("expected exact 0 final live balance, got %d", b.GlobalLiveTotal())
 	}
 }

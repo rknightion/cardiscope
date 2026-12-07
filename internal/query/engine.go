@@ -35,7 +35,7 @@ const (
 
 // Engine executes bounded PromQL instant/range queries, Prometheus discovery
 // queries, exemplar lookups, and paginated POST /history/series scans over
-// per-session history.SessionStore instances.
+// the workspace's history.Store.
 type Engine struct {
 	prom   *promql.Engine
 	parser parser.Parser
@@ -179,7 +179,7 @@ func (e *Engine) admit(ctx context.Context, reqTimeout time.Duration) (context.C
 
 // InstantQueryRequest configures an Engine.InstantQuery call.
 type InstantQueryRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string // "" | "before" | "after"
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -192,7 +192,7 @@ type InstantQueryRequest struct {
 
 // RangeQueryRequest configures an Engine.RangeQuery call.
 type RangeQueryRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string // "" | "before" | "after"
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -207,7 +207,7 @@ type RangeQueryRequest struct {
 
 // SeriesRequest configures an Engine.Series call.
 type SeriesRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -221,7 +221,7 @@ type SeriesRequest struct {
 
 // LabelNamesRequest configures an Engine.LabelNames call.
 type LabelNamesRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -235,7 +235,7 @@ type LabelNamesRequest struct {
 
 // LabelValuesRequest configures an Engine.LabelValues call.
 type LabelValuesRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -250,7 +250,7 @@ type LabelValuesRequest struct {
 
 // ExemplarsRequest configures an Engine.Exemplars call.
 type ExemplarsRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	RuleMode      string
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
@@ -264,7 +264,7 @@ type ExemplarsRequest struct {
 
 // HistorySeriesRequest configures an Engine.HistorySeries call.
 type HistorySeriesRequest struct {
-	Store         *history.SessionStore
+	Store         *history.Store
 	CompiledRules *rules.CompiledRuleSet
 	RulesRevision uint64
 	HasSeries     func([]pipeline.LabelPair) bool

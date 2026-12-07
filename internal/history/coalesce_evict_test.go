@@ -90,7 +90,6 @@ func writeTestL0Segment(
 	t *testing.T,
 	root *os.Root,
 	relPath string,
-	sessionUID string,
 	budget *diskBudget,
 	liveRefs *atomic.Int64,
 	seq uint64,
@@ -128,7 +127,7 @@ func writeTestL0Segment(
 	if err != nil {
 		t.Fatalf("finish(%s): %v", relPath, err)
 	}
-	ref := newFileRef(root, relPath, sessionUID, budget, liveRefs, nil)
+	ref := newFileRef(root, relPath, budget, liveRefs, nil)
 	ref.Reconcile(0, env.fileSize)
 	return &sealedSegment{
 		relPath:        relPath,
@@ -261,7 +260,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 	subBlockOpt := func(o *csgWriterOptions) { o.subBlockMaxSeries = 2 }
 
 	l0s := []*sealedSegment{
-		writeTestL0Segment(t, root, path.Join("sessions", sessUID, "seg-10.csg"), sessUID, budget, &liveRefs,
+		writeTestL0Segment(t, root, path.Join("scratch", sessUID, "seg-10.csg"), budget, &liveRefs,
 			10, epochID, baseTS+120_000, []csgSeriesInput{
 				{
 					Labels: lblFloat,
@@ -295,7 +294,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 				{Labels: multiSeries[2], Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 20}}},
 				{Labels: multiSeries[4], Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 40}}},
 			}, subBlockOpt),
-		writeTestL0Segment(t, root, path.Join("sessions", sessUID, "seg-11.csg"), sessUID, budget, &liveRefs,
+		writeTestL0Segment(t, root, path.Join("scratch", sessUID, "seg-11.csg"), budget, &liveRefs,
 			11, epochID, baseTS+240_000, []csgSeriesInput{
 				{
 					Labels: lblFloat,
@@ -322,7 +321,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 				{Labels: multiSeries[3], Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 31}}},
 				{Labels: multiSeries[5], Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 51}}},
 			}, subBlockOpt),
-		writeTestL0Segment(t, root, path.Join("sessions", sessUID, "seg-12.csg"), sessUID, budget, &liveRefs,
+		writeTestL0Segment(t, root, path.Join("scratch", sessUID, "seg-12.csg"), budget, &liveRefs,
 			12, epochID, baseTS+360_000, []csgSeriesInput{
 				{
 					Labels: lblFloat,
@@ -340,7 +339,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 				},
 				{Labels: multiSeries[0], Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 100}}},
 			}, subBlockOpt),
-		writeTestL0Segment(t, root, path.Join("sessions", sessUID, "seg-13.csg"), sessUID, budget, &liveRefs,
+		writeTestL0Segment(t, root, path.Join("scratch", sessUID, "seg-13.csg"), budget, &liveRefs,
 			13, epochID, baseTS+480_000, []csgSeriesInput{
 				{
 					Labels: lblHistInt,
@@ -361,7 +360,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 					Exemplar: exOnly,
 				},
 			}, subBlockOpt),
-		writeTestL0Segment(t, root, path.Join("sessions", sessUID, "seg-14.csg"), sessUID, budget, &liveRefs,
+		writeTestL0Segment(t, root, path.Join("scratch", sessUID, "seg-14.csg"), budget, &liveRefs,
 			14, epochID, baseTS+600_000, []csgSeriesInput{
 				{
 					Labels: lblHistFloat,
@@ -396,7 +395,6 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 		Root:              root,
 		Inputs:            l0s,
 		DiskBudget:        budget,
-		SessionUID:        sessUID,
 		LiveRefs:          &liveRefs,
 		Now:               func() time.Time { return coalesceNow },
 		SubBlockMaxSeries: 2,
@@ -421,7 +419,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 	if l1.ingestEpochID != epochID {
 		t.Fatalf("l1 ingestEpochID = %d, want %d", l1.ingestEpochID, epochID)
 	}
-	wantRelPath := path.Join("sessions", sessUID, "seg-14-l1-0.csg")
+	wantRelPath := path.Join("scratch", sessUID, "seg-14-l1-0.csg")
 	if l1.relPath != wantRelPath {
 		t.Fatalf("l1.relPath = %q, want %q", l1.relPath, wantRelPath)
 	}
@@ -529,7 +527,7 @@ func TestCoalesceSegmentsLosslessAndLWWOrder(t *testing.T) {
 	}
 
 	// No .tmp files left behind in sessions/<uid>/.
-	for _, name := range listRootSubdirFiles(t, root, path.Join("sessions", sessUID)) {
+	for _, name := range listRootSubdirFiles(t, root, path.Join("scratch", sessUID)) {
 		if strings.HasSuffix(name, ".tmp") {
 			t.Fatalf("unexpected leftover temp file %q", name)
 		}
@@ -685,7 +683,7 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 		root := openTestRoot(t)
 		budget := newDiskBudget(16 << 20)
 		var liveRefs atomic.Int64
-		seg := writeTestL0Segment(t, root, "sessions/m/seg-1.csg", "s", budget, &liveRefs, 1, 10, 1000, []csgSeriesInput{
+		seg := writeTestL0Segment(t, root, "scratch/m/seg-1.csg", budget, &liveRefs, 1, 10, 1000, []csgSeriesInput{
 			{
 				Labels:       makeCanonicalLabels("__name__", "slab_metric", "env", "prod", "region", "eu-west-1"),
 				Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: 1000, Value: 1}},
@@ -745,7 +743,7 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 		root := openTestRoot(t)
 		budget := newDiskBudget(16 << 20)
 		var liveRefs atomic.Int64
-		seg := writeTestL0Segment(t, root, "sessions/p/seg-1.csg", "s", budget, &liveRefs, 1, 10, 1000, []csgSeriesInput{
+		seg := writeTestL0Segment(t, root, "scratch/p/seg-1.csg", budget, &liveRefs, 1, 10, 1000, []csgSeriesInput{
 			{
 				Labels: makeCanonicalLabels("__name__", "pool_metric", "k", "v"),
 				Observations: []csgObservation{
@@ -816,15 +814,14 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 		budget := newDiskBudget(16 << 20)
 		var liveRefs atomic.Int64
 
-		l0a := writeTestL0Segment(t, root, "sessions/empty/seg-1.csg", "s", budget, &liveRefs, 1, 50, 1000, nil)
-		l0b := writeTestL0Segment(t, root, "sessions/empty/seg-2.csg", "s", budget, &liveRefs, 2, 50, 2000, nil)
+		l0a := writeTestL0Segment(t, root, "scratch/empty/seg-1.csg", budget, &liveRefs, 1, 50, 1000, nil)
+		l0b := writeTestL0Segment(t, root, "scratch/empty/seg-2.csg", budget, &liveRefs, 2, 50, 2000, nil)
 		l0Bytes := l0a.envelope.fileSize + l0b.envelope.fileSize
 
 		l1s, err := coalesceSegments(context.Background(), coalesceOptions{
 			Root:       root,
 			Inputs:     []*sealedSegment{l0a, l0b},
 			DiskBudget: budget,
-			SessionUID: "s",
 			LiveRefs:   &liveRefs,
 		})
 		if err != nil {
@@ -836,7 +833,7 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 		if got := budget.GlobalTotal(); got != l0Bytes {
 			t.Fatalf("budget.GlobalTotal() = %d, want exact L0 bytes %d", got, l0Bytes)
 		}
-		if files := listRootSubdirFiles(t, root, "sessions/empty"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
+		if files := listRootSubdirFiles(t, root, "scratch/empty"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
 			t.Fatalf("unexpected files after empty coalesce: %v", files)
 		}
 	})
@@ -870,14 +867,13 @@ func TestCoalesceSegmentsSpillOnMaxSeriesAndTOCCap(t *testing.T) {
 			}
 		}
 
-		l0a := writeTestL0Segment(t, root, "sessions/s/seg-1.csg", sessUID, budget, &liveRefs, 1, epochID, baseTS+60_000, s1)
-		l0b := writeTestL0Segment(t, root, "sessions/s/seg-2.csg", sessUID, budget, &liveRefs, 2, epochID, baseTS+120_000, s2)
+		l0a := writeTestL0Segment(t, root, "scratch/s/seg-1.csg", budget, &liveRefs, 1, epochID, baseTS+60_000, s1)
+		l0b := writeTestL0Segment(t, root, "scratch/s/seg-2.csg", budget, &liveRefs, 2, epochID, baseTS+120_000, s2)
 
 		l1s, err := coalesceSegments(context.Background(), coalesceOptions{
 			Root:             root,
 			Inputs:           []*sealedSegment{l0a, l0b},
 			DiskBudget:       budget,
-			SessionUID:       sessUID,
 			LiveRefs:         &liveRefs,
 			MaxSegmentSeries: 2,
 		})
@@ -888,7 +884,7 @@ func TestCoalesceSegmentsSpillOnMaxSeriesAndTOCCap(t *testing.T) {
 			t.Fatalf("len(l1s) = %d, want 3 spilled parts", len(l1s))
 		}
 		for i, seg := range l1s {
-			wantPath := fmt.Sprintf("sessions/s/seg-2-l1-%d.csg", i)
+			wantPath := fmt.Sprintf("scratch/s/seg-2-l1-%d.csg", i)
 			if seg.relPath != wantPath {
 				t.Fatalf("l1s[%d].relPath = %q, want %q", i, seg.relPath, wantPath)
 			}
@@ -938,15 +934,14 @@ func TestCoalesceSegmentsSpillOnMaxSeriesAndTOCCap(t *testing.T) {
 			}
 		}
 
-		l0a := writeTestL0Segment(t, root, "sessions/t/seg-5.csg", sessUID, budget, &liveRefs, 5, epochID, baseTS+60_000, s1)
-		l0b := writeTestL0Segment(t, root, "sessions/t/seg-9.csg", sessUID, budget, &liveRefs, 9, epochID, baseTS+120_000, s2)
+		l0a := writeTestL0Segment(t, root, "scratch/t/seg-5.csg", budget, &liveRefs, 5, epochID, baseTS+60_000, s1)
+		l0b := writeTestL0Segment(t, root, "scratch/t/seg-9.csg", budget, &liveRefs, 9, epochID, baseTS+120_000, s2)
 
 		// Each metric TOC entry is ~92 B; a 240 B cap fits ~2 metrics per L1 part.
 		l1s, err := coalesceSegments(context.Background(), coalesceOptions{
 			Root:        root,
 			Inputs:      []*sealedSegment{l0a, l0b},
 			DiskBudget:  budget,
-			SessionUID:  sessUID,
 			LiveRefs:    &liveRefs,
 			TOCWriteCap: 240,
 		})
@@ -980,11 +975,11 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 
 	makeTwoL0s := func(t *testing.T, root *os.Root, budget *diskBudget, liveRefs *atomic.Int64) ([]*sealedSegment, int64) {
 		t.Helper()
-		l0a := writeTestL0Segment(t, root, "sessions/e/seg-1.csg", sessUID, budget, liveRefs, 1, epochID, baseTS+60_000, []csgSeriesInput{
+		l0a := writeTestL0Segment(t, root, "scratch/e/seg-1.csg", budget, liveRefs, 1, epochID, baseTS+60_000, []csgSeriesInput{
 			{Labels: makeCanonicalLabels("__name__", "m_a", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 1}}},
 			{Labels: makeCanonicalLabels("__name__", "m_b", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 2}}},
 		})
-		l0b := writeTestL0Segment(t, root, "sessions/e/seg-2.csg", sessUID, budget, liveRefs, 2, epochID, baseTS+120_000, []csgSeriesInput{
+		l0b := writeTestL0Segment(t, root, "scratch/e/seg-2.csg", budget, liveRefs, 2, epochID, baseTS+120_000, []csgSeriesInput{
 			{Labels: makeCanonicalLabels("__name__", "m_c", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 3}}},
 			{Labels: makeCanonicalLabels("__name__", "m_d", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 4}}},
 		})
@@ -1004,7 +999,6 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 			Root:       root,
 			Inputs:     l0s,
 			DiskBudget: budget,
-			SessionUID: sessUID,
 			LiveRefs:   &liveRefs,
 		})
 		if !errors.Is(err, context.Canceled) {
@@ -1016,7 +1010,7 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 		if got := budget.GlobalTotal(); got != l0Bytes {
 			t.Fatalf("budget.GlobalTotal() = %d, want exact L0 bytes %d", got, l0Bytes)
 		}
-		if files := listRootSubdirFiles(t, root, "sessions/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
+		if files := listRootSubdirFiles(t, root, "scratch/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
 			t.Fatalf("unexpected files after cancel: %v", files)
 		}
 	})
@@ -1042,7 +1036,6 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 			Root:             root,
 			Inputs:           l0s,
 			DiskBudget:       budget,
-			SessionUID:       sessUID,
 			LiveRefs:         &liveRefs,
 			MaxSegmentSeries: 2, // forces 2 parts so part 0 succeeds and part 1 hits ENOSPC
 		})
@@ -1058,7 +1051,7 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 		if got := liveRefs.Load(); got != 2 {
 			t.Fatalf("liveRefs = %d, want 2 (only untouched L0s)", got)
 		}
-		if files := listRootSubdirFiles(t, root, "sessions/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
+		if files := listRootSubdirFiles(t, root, "scratch/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
 			t.Fatalf("unexpected files after ENOSPC abort: %v", files)
 		}
 	})
@@ -1091,7 +1084,6 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 			Root:       root,
 			Inputs:     l0s,
 			DiskBudget: budget,
-			SessionUID: sessUID,
 			LiveRefs:   &liveRefs,
 		})
 		if !errors.Is(err, errCorruptSegment) {
@@ -1107,7 +1099,7 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 		if got := budget.GlobalTotal(); got != l0Bytes {
 			t.Fatalf("budget.GlobalTotal() = %d, want exact L0 bytes %d", got, l0Bytes)
 		}
-		if files := listRootSubdirFiles(t, root, "sessions/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
+		if files := listRootSubdirFiles(t, root, "scratch/e"); !slices.Equal(files, []string{"seg-1.csg", "seg-2.csg"}) {
 			t.Fatalf("unexpected files after corrupt input: %v", files)
 		}
 	})
@@ -1115,48 +1107,36 @@ func TestCoalesceSegmentsErrorCleanupAndCorruptTagging(t *testing.T) {
 
 // --- 2. Retention Reaping & Largest-Excess Eviction Tests ---
 
-// testEvictSession is a minimal concrete implementation of evictableSession
-// mirroring SessionStore's metaMu lock hierarchy for P6b unit and race tests.
-type testEvictSession struct {
-	uid                   string
+// testEvictStore is a minimal concrete implementation of evictableStore
+// mirroring Store's metaMu lock hierarchy for P6b unit and race tests.
+type testEvictStore struct {
 	metaMu                sync.RWMutex
 	segments              []*sealedSegment
 	diskEvictedUntilMs    int64
 	diskCapEvictionsTotal uint64
 }
 
-var _ evictableSession = (*testEvictSession)(nil)
+var _ evictableStore = (*testEvictStore)(nil)
 
-func (s *testEvictSession) sessionUID() string {
-	return s.uid
-}
-
-func (s *testEvictSession) peekOldestEvictable() (int64, bool) {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	_, maxTS, ok := peekOldestEvictableLocked(s.segments)
-	return maxTS, ok
-}
-
-func (s *testEvictSession) detachOldestEvictable(nowMs int64) (*sealedSegment, bool) {
+func (s *testEvictStore) detachOldestEvictable(nowMs int64) (*sealedSegment, bool) {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	return detachOldestEvictableLocked(&s.segments, &s.diskEvictedUntilMs, &s.diskCapEvictionsTotal, nowMs)
 }
 
-func (s *testEvictSession) detachExpiredSegments(cutoffMs int64) []*sealedSegment {
+func (s *testEvictStore) detachExpiredSegments(cutoffMs int64) []*sealedSegment {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	return detachExpiredSegmentsLocked(&s.segments, cutoffMs)
 }
 
-func (s *testEvictSession) addSegment(seg *sealedSegment) {
+func (s *testEvictStore) addSegment(seg *sealedSegment) {
 	s.metaMu.Lock()
 	s.segments = append(s.segments, seg)
 	s.metaMu.Unlock()
 }
 
-func (s *testEvictSession) segmentSeqs() []uint64 {
+func (s *testEvictStore) segmentSeqs() []uint64 {
 	s.metaMu.RLock()
 	defer s.metaMu.RUnlock()
 	out := make([]uint64, len(s.segments))
@@ -1166,7 +1146,7 @@ func (s *testEvictSession) segmentSeqs() []uint64 {
 	return out
 }
 
-func (s *testEvictSession) watermarkAndCount() (int64, uint64) {
+func (s *testEvictStore) watermarkAndCount() (int64, uint64) {
 	s.metaMu.RLock()
 	defer s.metaMu.RUnlock()
 	return s.diskEvictedUntilMs, s.diskCapEvictionsTotal
@@ -1178,7 +1158,6 @@ func makeSizedSegment(
 	t *testing.T,
 	root *os.Root,
 	relPath string,
-	sessionUID string,
 	budget *diskBudget,
 	liveRefs *atomic.Int64,
 	seq uint64,
@@ -1199,7 +1178,7 @@ func makeSizedSegment(
 	_, _ = f.Write([]byte("CSG1"))
 	_ = f.Close()
 
-	ref := newFileRef(root, relPath, sessionUID, budget, liveRefs, nil)
+	ref := newFileRef(root, relPath, budget, liveRefs, nil)
 	ref.Reconcile(0, accountedSize)
 	return &sealedSegment{
 		relPath:        relPath,
@@ -1219,7 +1198,7 @@ func makeSizedSegment(
 	}
 }
 
-func TestReapSessionRetentionAndPinnedQuerySafety(t *testing.T) {
+func TestReapRetentionAndPinnedQuerySafety(t *testing.T) {
 	root := openTestRoot(t)
 	budget := newDiskBudget(100 << 20)
 	obs := newRecordingHistoryObserver()
@@ -1229,12 +1208,12 @@ func TestReapSessionRetentionAndPinnedQuerySafety(t *testing.T) {
 	const retentionMs int64 = 3_600_000 // 1h
 	cutoffMs := nowMs - retentionMs     // 6,400,000
 
-	sess := &testEvictSession{uid: "sess-ret"}
-	segExpiredUnpinned := makeSizedSegment(t, root, "sessions/r/seg-1.csg", sess.uid, budget, &liveRefs, 1, cutoffMs-1000, cutoffMs-500, 10<<20)
-	segExpiredPinned := makeSizedSegment(t, root, "sessions/r/seg-2.csg", sess.uid, budget, &liveRefs, 2, cutoffMs-500, cutoffMs-200, 15<<20)
-	segExpiredCoalescing := makeSizedSegment(t, root, "sessions/r/seg-3.csg", sess.uid, budget, &liveRefs, 3, cutoffMs-100, cutoffMs-50, 5<<20)
+	sess := &testEvictStore{}
+	segExpiredUnpinned := makeSizedSegment(t, root, "scratch/r/seg-1.csg", budget, &liveRefs, 1, cutoffMs-1000, cutoffMs-500, 10<<20)
+	segExpiredPinned := makeSizedSegment(t, root, "scratch/r/seg-2.csg", budget, &liveRefs, 2, cutoffMs-500, cutoffMs-200, 15<<20)
+	segExpiredCoalescing := makeSizedSegment(t, root, "scratch/r/seg-3.csg", budget, &liveRefs, 3, cutoffMs-100, cutoffMs-50, 5<<20)
 	segExpiredCoalescing.coalescing = true
-	segFresh := makeSizedSegment(t, root, "sessions/r/seg-4.csg", sess.uid, budget, &liveRefs, 4, cutoffMs, nowMs-1000, 20<<20)
+	segFresh := makeSizedSegment(t, root, "scratch/r/seg-4.csg", budget, &liveRefs, 4, cutoffMs, nowMs-1000, 20<<20)
 
 	sess.addSegment(segExpiredUnpinned)
 	sess.addSegment(segExpiredPinned)
@@ -1246,7 +1225,7 @@ func TestReapSessionRetentionAndPinnedQuerySafety(t *testing.T) {
 		t.Fatalf("failed to acquire query ref on seg-2")
 	}
 
-	reaped := reapSessionRetention(sess, cutoffMs, nil, obs)
+	reaped := reapRetention(sess, cutoffMs, nil, obs)
 	if reaped != 2 {
 		t.Fatalf("reaped = %d, want 2 (seg-1 and seg-2)", reaped)
 	}
@@ -1300,74 +1279,64 @@ func TestReapSessionRetentionAndPinnedQuerySafety(t *testing.T) {
 	}
 }
 
-func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
+func TestEvictForDiskCapOldestFirstPinnedAndFutureSkewClamp(t *testing.T) {
 	const MiB = 1 << 20
 	const nowMs int64 = 50_000_000
 
-	t.Run("largest-excess fairness evicts strictly from Session A and handles pinned query without over-evicting", func(t *testing.T) {
+	t.Run("evicts oldest maxTS first, skips coalescing, and handles a pinned query without over-evicting", func(t *testing.T) {
 		root := openTestRoot(t)
 		budget := newDiskBudget(60 * MiB)
 		obs := newRecordingHistoryObserver()
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
 
-		sessA := &testEvictSession{uid: "sess-a"}
-		sessB := &testEvictSession{uid: "sess-b"}
-
-		// Session A: 80 MiB across 4 x 20 MiB segments (oldest seg-1 pinned by query, seg-2 coalescing).
-		a1 := makeSizedSegment(t, root, "sessions/a/seg-1.csg", sessA.uid, budget, &liveRefs, 1, nowMs-400_000, nowMs-390_000, 20*MiB)
-		a2 := makeSizedSegment(t, root, "sessions/a/seg-2.csg", sessA.uid, budget, &liveRefs, 2, nowMs-300_000, nowMs-290_000, 20*MiB)
-		a2.coalescing = true // pinned by active L0 -> L1 merge; MUST be skipped!
-		a3 := makeSizedSegment(t, root, "sessions/a/seg-3.csg", sessA.uid, budget, &liveRefs, 3, nowMs-200_000, nowMs-190_000, 20*MiB)
-		a4 := makeSizedSegment(t, root, "sessions/a/seg-4.csg", sessA.uid, budget, &liveRefs, 4, nowMs-100_000, nowMs-90_000, 20*MiB)
-		for _, seg := range []*sealedSegment{a1, a2, a3, a4} {
-			sessA.addSegment(seg)
+		store := &testEvictStore{}
+		// 90 MiB: two old 5 MiB segments, then 4 x 20 MiB (the oldest of
+		// those pinned by a query, the second coalescing).
+		s1 := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs, 1, nowMs-900_000, nowMs-890_000, 5*MiB)
+		s2 := makeSizedSegment(t, root, "workspace/seg-2.csg", budget, &liveRefs, 2, nowMs-800_000, nowMs-790_000, 5*MiB)
+		s3 := makeSizedSegment(t, root, "workspace/seg-3.csg", budget, &liveRefs, 3, nowMs-400_000, nowMs-390_000, 20*MiB)
+		s4 := makeSizedSegment(t, root, "workspace/seg-4.csg", budget, &liveRefs, 4, nowMs-300_000, nowMs-290_000, 20*MiB)
+		s4.coalescing = true // pinned by an active L0 -> L1 merge; MUST be skipped
+		s5 := makeSizedSegment(t, root, "workspace/seg-5.csg", budget, &liveRefs, 5, nowMs-200_000, nowMs-190_000, 20*MiB)
+		s6 := makeSizedSegment(t, root, "workspace/seg-6.csg", budget, &liveRefs, 6, nowMs-100_000, nowMs-90_000, 20*MiB)
+		// Insert out of age order: eviction picks by maxTS, not slice position.
+		for _, seg := range []*sealedSegment{s5, s3, s6, s1, s4, s2} {
+			store.addSegment(seg)
 		}
 
-		// Session B: 10 MiB across 2 x 5 MiB segments (older timestamps than A, yet far below fairShare=30 MiB).
-		b1 := makeSizedSegment(t, root, "sessions/b/seg-1.csg", sessB.uid, budget, &liveRefs, 1, nowMs-900_000, nowMs-890_000, 5*MiB)
-		b2 := makeSizedSegment(t, root, "sessions/b/seg-2.csg", sessB.uid, budget, &liveRefs, 2, nowMs-800_000, nowMs-790_000, 5*MiB)
-		sessB.addSegment(b1)
-		sessB.addSegment(b2)
-
-		// Active query pins a1 (20 MiB).
-		if !a1.file.Acquire() {
-			t.Fatalf("acquire query ref on a1 failed")
+		// Active query pins s3 (20 MiB).
+		if !s3.file.Acquire() {
+			t.Fatalf("acquire query ref on s3 failed")
 		}
 
-		// Global is 90 MiB vs 60 MiB cap -> needs 30 MiB reclaimed -> evict a1 (20 MiB, pinned) + a3 (20 MiB, unpinned; skipping coalescing a2) => effective global = 50 MiB <= 60 MiB.
-		res := evictor.evictForDiskCap([]evictableSession{sessA, sessB}, budget, budget.Cap(), nowMs, obs)
-		if res.evictedSegments != 2 {
-			t.Fatalf("evictedSegments = %d, want 2 (a1 and a3)", res.evictedSegments)
+		// 90 MiB vs a 60 MiB cap: oldest first evicts s1, s2, then s3 (pinned,
+		// bytes leave the live total at once) => 60 MiB live.
+		res := evictor.evictForDiskCap(store, budget, budget.Cap(), nowMs, obs)
+		if res.evictedSegments != 3 {
+			t.Fatalf("evictedSegments = %d, want 3 (s1, s2, s3)", res.evictedSegments)
 		}
-		if obs.evictionCount("disk_cap") != 2 {
-			t.Fatalf("ObserveEviction(disk_cap) = %d, want 2", obs.evictionCount("disk_cap"))
+		if obs.evictionCount("disk_cap") != 3 {
+			t.Fatalf("ObserveEviction(disk_cap) = %d, want 3", obs.evictionCount("disk_cap"))
 		}
-
-		// Session A keeps coalescing a2 and newer a4 (NO over-eviction of a4!).
-		if got := sessA.segmentSeqs(); !slices.Equal(got, []uint64{2, 4}) {
-			t.Fatalf("sessA remaining = %v, want [2, 4]", got)
-		}
-		// Session B is completely untouched!
-		if got := sessB.segmentSeqs(); !slices.Equal(got, []uint64{1, 2}) {
-			t.Fatalf("sessB remaining = %v, want [1, 2] (untouched)", got)
-		}
-		if got := budget.SessionTotal(sessB.uid); got != 10*MiB {
-			t.Fatalf("sessB disk usage = %d, want %d", got, 10*MiB)
+		got := store.segmentSeqs()
+		slices.Sort(got)
+		if !slices.Equal(got, []uint64{4, 5, 6}) {
+			t.Fatalf("remaining = %v, want [4, 5, 6]", got)
 		}
 
-		// Calling evictForDiskCap again while a1 is STILL pinned must evict 0 more segments (no over-eviction / no infinite loop).
-		res2 := evictor.evictForDiskCap([]evictableSession{sessA, sessB}, budget, budget.Cap(), nowMs, obs)
+		// A second pass while s3 is STILL pinned evicts nothing more.
+		res2 := evictor.evictForDiskCap(store, budget, budget.Cap(), nowMs, obs)
 		if res2.evictedSegments != 0 {
-			t.Fatalf("second eviction pass while a1 pinned evicted %d segments, want 0", res2.evictedSegments)
+			t.Fatalf("second eviction pass while s3 pinned evicted %d segments, want 0", res2.evictedSegments)
 		}
 
-		// Once query finishes and releases a1, budget drops to exact 50 MiB.
-		if err := a1.file.Release(); err != nil {
-			t.Fatalf("release query ref a1: %v", err)
+		// Once the query releases s3, physical usage drops to exactly 60 MiB.
+		if err := s3.file.Release(); err != nil {
+			t.Fatalf("release query ref s3: %v", err)
 		}
-		if got := budget.GlobalUsed(); got != 50*MiB {
-			t.Fatalf("budget.GlobalUsed() after query release = %d, want %d", got, 50*MiB)
+		if got := budget.GlobalUsed(); got != 60*MiB {
+			t.Fatalf("budget.GlobalUsed() after query release = %d, want %d", got, 60*MiB)
 		}
 	})
 
@@ -1377,23 +1346,23 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
 
-		sess := &testEvictSession{uid: "sess-skew"}
+		store := &testEvictStore{}
 		// Segment with +10m future-skewed maxTS but wallSealedAtMs = now - 1m.
-		skewSeg := makeSizedSegment(t, root, "sessions/sk/seg-1.csg", sess.uid, budget, &liveRefs,
+		skewSeg := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs,
 			1, nowMs+10*60_000, nowMs-60_000, 15*MiB)
 		// Second segment sealed slightly after clock step backwards (wallSealedAtMs = now + 30s, maxTS = now + 10m).
-		clockStepSeg := makeSizedSegment(t, root, "sessions/sk/seg-2.csg", sess.uid, budget, &liveRefs,
+		clockStepSeg := makeSizedSegment(t, root, "workspace/seg-2.csg", budget, &liveRefs,
 			2, nowMs+10*60_000, nowMs+30_000, 15*MiB)
 		// Older segment evicted later must not move watermark backwards.
-		olderSeg := makeSizedSegment(t, root, "sessions/sk/seg-3.csg", sess.uid, budget, &liveRefs,
+		olderSeg := makeSizedSegment(t, root, "workspace/seg-3.csg", budget, &liveRefs,
 			3, nowMs-5*60_000, nowMs-4*60_000, 15*MiB)
 
-		sess.addSegment(skewSeg)
-		res := evictor.evictForDiskCap([]evictableSession{sess}, budget, 0, nowMs, nil)
+		store.addSegment(skewSeg)
+		res := evictor.evictForDiskCap(store, budget, 0, nowMs, nil)
 		if res.evictedSegments != 1 {
 			t.Fatalf("evictedSegments = %d, want 1", res.evictedSegments)
 		}
-		wm, cnt := sess.watermarkAndCount()
+		wm, cnt := store.watermarkAndCount()
 		if wm != nowMs-60_000 {
 			t.Fatalf("watermark after +10m future-skew eviction = %d, want %d (clamped to wallSealedAtMs = now-1m)", wm, nowMs-60_000)
 		}
@@ -1402,9 +1371,9 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		}
 
 		// Evict clock-step segment: watermark clamps to nowMs (never future).
-		sess.addSegment(clockStepSeg)
-		evictor.evictForDiskCap([]evictableSession{sess}, budget, 0, nowMs, nil)
-		wm, cnt = sess.watermarkAndCount()
+		store.addSegment(clockStepSeg)
+		evictor.evictForDiskCap(store, budget, 0, nowMs, nil)
+		wm, cnt = store.watermarkAndCount()
 		if wm != nowMs {
 			t.Fatalf("watermark after clock-step eviction = %d, want %d (clamped to nowMs)", wm, nowMs)
 		}
@@ -1413,72 +1382,68 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		}
 
 		// Evict older segment: watermark stays monotonic at nowMs.
-		sess.addSegment(olderSeg)
-		evictor.evictForDiskCap([]evictableSession{sess}, budget, 0, nowMs, nil)
-		wm, cnt = sess.watermarkAndCount()
+		store.addSegment(olderSeg)
+		evictor.evictForDiskCap(store, budget, 0, nowMs, nil)
+		wm, cnt = store.watermarkAndCount()
 		if wm != nowMs || cnt != 3 {
 			t.Fatalf("watermark regressed or count wrong: wm=%d cnt=%d, want wm=%d cnt=3", wm, cnt, nowMs)
 		}
 	})
 
-	t.Run("tie-breaks by oldest maxTS then sessionUID, and terminates with zero evictable segments", func(t *testing.T) {
+	t.Run("tie-breaks equal maxTS by segmentSeq, and terminates with zero evictable segments", func(t *testing.T) {
 		root := openTestRoot(t)
 		budget := newDiskBudget(20 * MiB)
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
 
-		sessZ := &testEvictSession{uid: "sess-z"}
-		sessA := &testEvictSession{uid: "sess-a"}
+		store := &testEvictStore{}
+		later := makeSizedSegment(t, root, "workspace/seg-2.csg", budget, &liveRefs, 2, nowMs-100_000, nowMs-90_000, 15*MiB)
+		earlier := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs, 1, nowMs-100_000, nowMs-90_000, 15*MiB)
+		store.addSegment(later)
+		store.addSegment(earlier)
 
-		// Equal usage (15 MiB each) and equal oldest maxTS -> lexicographically smaller UID ("sess-a") evicted first.
-		makeA := makeSizedSegment(t, root, "sessions/a/seg-1.csg", sessA.uid, budget, &liveRefs, 1, nowMs-100_000, nowMs-90_000, 15*MiB)
-		makeZ := makeSizedSegment(t, root, "sessions/z/seg-1.csg", sessZ.uid, budget, &liveRefs, 1, nowMs-100_000, nowMs-90_000, 15*MiB)
-		sessA.addSegment(makeA)
-		sessZ.addSegment(makeZ)
-
-		res := evictor.evictForDiskCap([]evictableSession{sessZ, sessA}, budget, budget.Cap(), nowMs, nil)
+		res := evictor.evictForDiskCap(store, budget, budget.Cap(), nowMs, nil)
 		if res.evictedSegments != 1 {
 			t.Fatalf("evictedSegments = %d, want 1", res.evictedSegments)
 		}
-		if len(sessA.segmentSeqs()) != 0 || len(sessZ.segmentSeqs()) != 1 {
-			t.Fatalf("expected sess-a evicted on UID tie-break: a=%v z=%v", sessA.segmentSeqs(), sessZ.segmentSeqs())
+		if got := store.segmentSeqs(); !slices.Equal(got, []uint64{2}) {
+			t.Fatalf("remaining = %v, want [2] (seq 1 evicted on the maxTS tie)", got)
 		}
 
 		// Unsealed spool bytes alone above cap -> terminates immediately without spinning.
-		budget.Reserve("sess-spool-only", 50*MiB)
-		sessZ.segments[0].coalescing = true
-		resNone := evictor.evictForDiskCap([]evictableSession{sessZ, sessA}, budget, budget.Cap(), nowMs, nil)
+		budget.Reserve(50 * MiB)
+		store.segments[0].coalescing = true
+		resNone := evictor.evictForDiskCap(store, budget, budget.Cap(), nowMs, nil)
 		if resNone.evictedSegments != 0 {
 			t.Fatalf("expected 0 evictions when no evictable sealed segments exist, got %d", resNone.evictedSegments)
 		}
 	})
 
-	t.Run("ENOSPC reclaim target below budget cap evicts largest negative-excess session", func(t *testing.T) {
+	t.Run("reclaim target below the cap evicts oldest until under target", func(t *testing.T) {
 		root := openTestRoot(t)
-		budget := newDiskBudget(100 * MiB) // fairShare = 50 MiB across 2 sessions
+		budget := newDiskBudget(100 * MiB)
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
 
-		sessA := &testEvictSession{uid: "sess-a"}
-		sessB := &testEvictSession{uid: "sess-b"}
-		// Both sessions are below fairShare=50 MiB (A=30 MiB -> excess -20 MiB; B=10 MiB -> excess -40 MiB).
-		a1 := makeSizedSegment(t, root, "sessions/a/seg-1.csg", sessA.uid, budget, &liveRefs, 1, nowMs-200_000, nowMs-190_000, 15*MiB)
-		a2 := makeSizedSegment(t, root, "sessions/a/seg-2.csg", sessA.uid, budget, &liveRefs, 2, nowMs-100_000, nowMs-90_000, 15*MiB)
-		b1 := makeSizedSegment(t, root, "sessions/b/seg-1.csg", sessB.uid, budget, &liveRefs, 1, nowMs-500_000, nowMs-490_000, 10*MiB)
-		sessA.addSegment(a1)
-		sessA.addSegment(a2)
-		sessB.addSegment(b1)
+		store := &testEvictStore{}
+		oldest := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs, 1, nowMs-500_000, nowMs-490_000, 10*MiB)
+		middle := makeSizedSegment(t, root, "workspace/seg-2.csg", budget, &liveRefs, 2, nowMs-200_000, nowMs-190_000, 15*MiB)
+		newest := makeSizedSegment(t, root, "workspace/seg-3.csg", budget, &liveRefs, 3, nowMs-100_000, nowMs-90_000, 15*MiB)
+		store.addSegment(newest)
+		store.addSegment(oldest)
+		store.addSegment(middle)
 
-		// Target 25 MiB (e.g. ENOSPC 2x reclaim): must evict from Session A (-20 > -40), leaving Session B untouched.
-		res := evictor.evictForDiskCap([]evictableSession{sessA, sessB}, budget, 25*MiB, nowMs, nil)
-		if res.evictedSegments != 1 {
-			t.Fatalf("evictedSegments = %d, want 1", res.evictedSegments)
+		// Target 25 MiB (e.g. an ENOSPC 2x reclaim) from 40 MiB: evict the
+		// 10 MiB oldest (30 MiB left), then the middle one (15 MiB left).
+		res := evictor.evictForDiskCap(store, budget, 25*MiB, nowMs, nil)
+		if res.evictedSegments != 2 {
+			t.Fatalf("evictedSegments = %d, want 2", res.evictedSegments)
 		}
-		if got := sessA.segmentSeqs(); !slices.Equal(got, []uint64{2}) {
-			t.Fatalf("sessA remaining = %v, want [2]", got)
+		if got := store.segmentSeqs(); !slices.Equal(got, []uint64{3}) {
+			t.Fatalf("remaining = %v, want [3]", got)
 		}
-		if got := sessB.segmentSeqs(); !slices.Equal(got, []uint64{1}) {
-			t.Fatalf("sessB remaining = %v, want [1] (untouched)", got)
+		if got := budget.GlobalLiveTotal(); got != 15*MiB {
+			t.Fatalf("GlobalLiveTotal = %d, want %d", got, 15*MiB)
 		}
 	})
 
@@ -1489,24 +1454,23 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
 
-		sessA := &testEvictSession{uid: "sess-a"}
-		sessB := &testEvictSession{uid: "sess-b"}
+		store := &testEvictStore{}
 
-		// Session A: 80 MiB (30 MiB expired + pinned by query, 50 MiB fresh). Session B: 10 MiB.
+		// 90 MiB: 30 MiB expired and pinned by a query, 50 + 10 MiB fresh.
 		cutoffMs := nowMs - 3_600_000
-		aExpired := makeSizedSegment(t, root, "sessions/a/seg-1.csg", sessA.uid, budget, &liveRefs, 1, cutoffMs-1000, cutoffMs-500, 30*MiB)
-		aFresh := makeSizedSegment(t, root, "sessions/a/seg-2.csg", sessA.uid, budget, &liveRefs, 2, nowMs-60_000, nowMs-30_000, 50*MiB)
-		bFresh := makeSizedSegment(t, root, "sessions/b/seg-1.csg", sessB.uid, budget, &liveRefs, 1, nowMs-60_000, nowMs-30_000, 10*MiB)
-		sessA.addSegment(aExpired)
-		sessA.addSegment(aFresh)
-		sessB.addSegment(bFresh)
+		expired := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs, 1, cutoffMs-1000, cutoffMs-500, 30*MiB)
+		freshA := makeSizedSegment(t, root, "workspace/seg-2.csg", budget, &liveRefs, 2, nowMs-60_000, nowMs-30_000, 50*MiB)
+		freshB := makeSizedSegment(t, root, "workspace/seg-3.csg", budget, &liveRefs, 3, nowMs-50_000, nowMs-20_000, 10*MiB)
+		store.addSegment(expired)
+		store.addSegment(freshA)
+		store.addSegment(freshB)
 
-		if !aExpired.file.Acquire() {
+		if !expired.file.Acquire() {
 			t.Fatalf("acquire query ref failed")
 		}
 
 		// Reap expired segment -> GlobalUsed stays 90 MiB while pinned, but GlobalLiveTotal drops to 60 MiB == Cap.
-		if reaped := reapSessionRetention(sessA, cutoffMs, &evictor, obs); reaped != 1 {
+		if reaped := reapRetention(store, cutoffMs, &evictor, obs); reaped != 1 {
 			t.Fatalf("reaped = %d, want 1", reaped)
 		}
 		if budget.GlobalUsed() != 90*MiB || budget.GlobalPendingUnlink() != 30*MiB || budget.GlobalLiveTotal() != 60*MiB {
@@ -1515,16 +1479,16 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		}
 
 		// Disk-cap eviction must see GlobalLiveTotal == 60 MiB <= Cap and evict 0 segments!
-		res := evictor.evictForDiskCap([]evictableSession{sessA, sessB}, budget, budget.Cap(), nowMs, obs)
+		res := evictor.evictForDiskCap(store, budget, budget.Cap(), nowMs, obs)
 		if res.evictedSegments != 0 {
 			t.Fatalf("evictForDiskCap over-evicted %d segments despite retention-reaped pinned file", res.evictedSegments)
 		}
-		if !slices.Equal(sessA.segmentSeqs(), []uint64{2}) || !slices.Equal(sessB.segmentSeqs(), []uint64{1}) {
-			t.Fatalf("fresh segments unexpectedly evicted: a=%v b=%v", sessA.segmentSeqs(), sessB.segmentSeqs())
+		if !slices.Equal(store.segmentSeqs(), []uint64{2, 3}) {
+			t.Fatalf("fresh segments unexpectedly evicted: %v", store.segmentSeqs())
 		}
 
 		// Query releases pinned segment -> physical GlobalUsed drops to 60 MiB, PendingUnlink drops to 0.
-		if err := aExpired.file.Release(); err != nil {
+		if err := expired.file.Release(); err != nil {
 			t.Fatalf("query release: %v", err)
 		}
 		if budget.GlobalUsed() != 60*MiB || budget.GlobalPendingUnlink() != 0 || budget.GlobalLiveTotal() != 60*MiB {
@@ -1533,27 +1497,27 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 		}
 	})
 
-	t.Run("transient unlink failure is retried cleanly and Release runs outside evictor and session locks", func(t *testing.T) {
+	t.Run("transient unlink failure is retried cleanly and Release runs outside evictor and store locks", func(t *testing.T) {
 		root := openTestRoot(t)
 		budget := newDiskBudget(10 * MiB)
 		var liveRefs atomic.Int64
 		var evictor diskEvictor
-		sess := &testEvictSession{uid: "sess-retry"}
+		store := &testEvictStore{}
 
 		var zeroLiveCalled atomic.Bool
-		seg := makeSizedSegment(t, root, "sessions/retry/seg-1.csg", sess.uid, budget, &liveRefs, 1, nowMs-100_000, nowMs-90_000, 15*MiB)
-		// Register onZeroLive callback that acquires both evictor.mu and sess.metaMu;
+		seg := makeSizedSegment(t, root, "workspace/seg-1.csg", budget, &liveRefs, 1, nowMs-100_000, nowMs-90_000, 15*MiB)
+		// Register onZeroLive callback that acquires both evictor.mu and store.metaMu;
 		// if evictForDiskCap or retryFailedUnlinks held either lock during Release, this would deadlock.
 		seg.file.onZeroLive = func() {
 			evictor.mu.Lock()
 			_ = len(evictor.failedUnlinks)
 			evictor.mu.Unlock()
-			sess.metaMu.Lock()
-			_ = len(sess.segments)
-			sess.metaMu.Unlock()
+			store.metaMu.Lock()
+			_ = len(store.segments)
+			store.metaMu.Unlock()
 			zeroLiveCalled.Store(true)
 		}
-		sess.addSegment(seg)
+		store.addSegment(seg)
 
 		prevRemove := removeFileInRootFn
 		var failRemove atomic.Bool
@@ -1568,7 +1532,7 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 
 		// First eviction pass detaches seg, deducts GlobalLiveTotal to 0, hits transient remove error,
 		// and queues seg.file for retry without leaking permanently.
-		res := evictor.evictForDiskCap([]evictableSession{sess}, budget, 0, nowMs, nil)
+		res := evictor.evictForDiskCap(store, budget, 0, nowMs, nil)
 		if res.evictedSegments != 1 {
 			t.Fatalf("evictedSegments = %d, want 1", res.evictedSegments)
 		}
@@ -1582,7 +1546,7 @@ func TestEvictForDiskCapFairnessPinnedAndFutureSkewClamp(t *testing.T) {
 
 		// Clear transient error and invoke next eviction pass -> retries failed unlink outside locks and reclaims everything.
 		failRemove.Store(false)
-		evictor.evictForDiskCap([]evictableSession{sess}, budget, 0, nowMs, nil)
+		evictor.evictForDiskCap(store, budget, 0, nowMs, nil)
 		if _, err := root.Stat(seg.relPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected seg unlinked after retry, stat err = %v", err)
 		}
@@ -1686,7 +1650,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 	// Cap sized so >= 2 L0 segments per session accumulate for coalescing while
 	// 36 sealed segments + active spools reliably exceed cap and trigger eviction.
 	budget := newDiskBudget(20 << 10)
-	spoolBudget := newSpoolSeriesBudget(10_000, 2_000, 4)
+	spoolBudget := newSpoolSeriesBudget(10_000)
 	obs := newRecordingHistoryObserver()
 	var (
 		liveRefs      atomic.Int64
@@ -1696,11 +1660,11 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 	)
 
 	type liveSession struct {
-		testEvictSession
-		spoolQuota *spoolSessionQuota
-		hasher     seriesHasher
-		active     *activeSpool
-		nextSeq    uint64
+		testEvictStore
+		uid     string
+		hasher  seriesHasher
+		active  *activeSpool
+		nextSeq uint64
 	}
 
 	const epochID int64 = 100
@@ -1708,31 +1672,27 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 	coalesceNow := time.UnixMilli(epochCloseTimeMs(epochID) + 60_000)
 
 	sessions := make([]*liveSession, 3)
-	evictList := make([]evictableSession, 3)
+	evictList := make([]evictableStore, 3)
 	for i := range sessions {
 		uid := fmt.Sprintf("conc-sess-%d", i)
-		dir := path.Join("sessions", uid)
+		dir := path.Join("scratch", uid)
 		if err := root.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("MkdirAll(%s): %v", dir, err)
 		}
-		q := spoolBudget.openSession()
 		s := &liveSession{
-			testEvictSession: testEvictSession{uid: uid},
-			spoolQuota:       q,
-			hasher:           newSeriesHasher(),
-			nextSeq:          1,
+			uid:     uid,
+			hasher:  newSeriesHasher(),
+			nextSeq: 1,
 		}
 		sp, err := newActiveSpool(activeSpoolOptions{
 			Root:           root,
 			RelPath:        path.Join(dir, "spool-1.s2"),
-			SessionUID:     uid,
 			SegmentSeq:     1,
 			CreatedAt:      time.UnixMilli(baseTS),
 			RotateInterval: time.Hour,
 			Hasher:         s.hasher,
 			DiskBudget:     budget,
 			SeriesBudget:   spoolBudget,
-			SeriesQuota:    q,
 			LiveRefs:       &liveRefs,
 		})
 		if err != nil {
@@ -1740,7 +1700,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 		}
 		s.active = sp
 		sessions[i] = s
-		evictList[i] = &s.testEvictSession
+		evictList[i] = &s.testEvictStore
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1766,7 +1726,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, s *liveSession) {
 			defer wg.Done()
-			dir := path.Join("sessions", s.uid)
+			dir := path.Join("scratch", s.uid)
 			for round := range 12 {
 				// Append batches under session.metaMu.Lock().
 				for b := range 3 {
@@ -1803,14 +1763,12 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 				nextSpool, err := newActiveSpool(activeSpoolOptions{
 					Root:           root,
 					RelPath:        path.Join(dir, fmt.Sprintf("spool-%d.s2", newSeq)),
-					SessionUID:     s.uid,
 					SegmentSeq:     newSeq,
 					CreatedAt:      time.UnixMilli(baseTS),
 					RotateInterval: time.Hour,
 					Hasher:         s.hasher,
 					DiskBudget:     budget,
 					SeriesBudget:   spoolBudget,
-					SeriesQuota:    s.spoolQuota,
 					LiveRefs:       &liveRefs,
 				})
 				if err != nil {
@@ -1834,7 +1792,6 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 					IngestEpochID:   closedSpool.ingestEpochID,
 					MetricCounts:    closedSpool.metricCounts,
 					DiskBudget:      budget,
-					SessionUID:      s.uid,
 					LiveRefs:        &liveRefs,
 					Now:             func() time.Time { return time.UnixMilli(baseTS + int64(round+1)*30_000) },
 				})
@@ -1871,7 +1828,9 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 				return
 			case <-ticker.C:
 			}
-			evictor.evictForDiskCap(evictList, budget, budget.Cap(), coalesceNow.UnixMilli(), obs)
+			for _, st := range evictList {
+				evictor.evictForDiskCap(st, budget, budget.Cap(), coalesceNow.UnixMilli(), obs)
+			}
 		}
 	}()
 
@@ -1884,7 +1843,7 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 			default:
 			}
 			for _, s := range sessions {
-				reapSessionRetention(&s.testEvictSession, baseTS+15_000, &evictor, obs)
+				reapRetention(&s.testEvictStore, baseTS+15_000, &evictor, obs)
 			}
 		}
 	}()
@@ -1943,7 +1902,6 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 					Root:       root,
 					Inputs:     run,
 					DiskBudget: budget,
-					SessionUID: s.uid,
 					LiveRefs:   &liveRefs,
 					Now:        func() time.Time { return coalesceNow },
 				})
@@ -2014,7 +1972,6 @@ func TestConcurrentSpoolSealCoalesceEvictReapRace(t *testing.T) {
 				_ = seg.file.Release()
 			}
 		}
-		spoolBudget.closeSession(s.spoolQuota)
 	}
 
 	select {

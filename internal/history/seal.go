@@ -25,10 +25,18 @@ import (
 
 const (
 	defaultSealPartitionThreshold = 8_192
-	defaultSealMaxPartitions      = 8
-	sealSkewedMetricSampleCap     = 64
-	sealPartWriteBufBytes         = 32 << 10 // 32 KiB per partition writer (<= 8 files => <= 256 KiB bufio)
-	sealLocalPartSliceCap         = 1 << 20
+	defaultSealMaxPartitions      = 64
+	// sealSharedSlotMaxPartitions is the most partitions a seal may plan while
+	// holding one history_max_concurrent_seals slot; a larger seal holds both.
+	sealSharedSlotMaxPartitions = 8
+	// sealSkewedReservoirEntries bounds the canonical label sets one seal keeps
+	// to pick split points inside metrics above the partition threshold
+	// (<= ~2 MiB), shared across those metrics by their cut counts with at
+	// least sealSkewedMinReservoir each.
+	sealSkewedReservoirEntries = 4_096
+	sealSkewedMinReservoir     = 64
+	sealPartWriteBufBytes      = 32 << 10 // 32 KiB per partition writer (<= 64 files => <= 2 MiB bufio)
+	sealLocalPartSliceCap      = 1 << 20
 )
 
 // sealOptions configures sealing a closed ActiveSpool into one or more
@@ -41,7 +49,6 @@ type sealOptions struct {
 	IngestEpochID      int64
 	MetricCounts       map[string]uint32
 	DiskBudget         *diskBudget
-	SessionUID         string
 	LiveRefs           *atomic.Int64
 	OnZeroLive         func()
 	ZstdPool           *zstdCodecPool
@@ -72,10 +79,11 @@ type sealedSegmentMeta struct {
 // segments ordered strictly by (__name__ asc, labels.Compare asc).
 //
 // Spools with <= PartitionThreshold (default 8,192) series seal directly in
-// memory in a single pass. Larger spools stream into <= MaxPartitions (default
-// 8) contiguous ascending range-partition temp files (splitting any skewed
-// metric exceeding the threshold by deterministic sampled canonical label keys)
-// and process partitions one at a time to bound peak transient RAM.
+// memory in a single pass. Larger spools stream into
+// min(MaxPartitions, ceil(series / PartitionThreshold)) contiguous ascending
+// range-partition temp files (MaxPartitions defaults to and is capped at 64;
+// any metric exceeding the threshold is split at reservoir-sampled canonical
+// label keys) and process partitions one at a time to bound peak transient RAM.
 func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, error) {
 	if opts.PublishedOffset <= 0 {
 		return nil, nil
@@ -100,7 +108,7 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 	}
 	maxSegSeries := opts.MaxSegmentSeries
 	if maxSegSeries <= 0 {
-		maxSegSeries = 2 * config.DefaultMaxSeriesPerSession
+		maxSegSeries = 2 * config.DefaultMaxSeries
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -295,7 +303,7 @@ func (e *sealedSegmentEmitter) openNext(ctx context.Context) error {
 		return err
 	}
 
-	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.SessionUID, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
 	if cw.written > 0 {
 		tmpRef.Reconcile(0, cw.written)
 	}
@@ -366,7 +374,7 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 		return fmt.Errorf("history: rename sealed csg segment: %w", err)
 	}
 
-	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.SessionUID, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
 	finalRef.Reconcile(0, env.fileSize)
 
 	if e.curTmpRef != nil {
@@ -506,6 +514,19 @@ func (p *partitionPlan) partitionFor(metricName string, ls []pipeline.LabelPair)
 
 func (p *partitionPlan) numPartitions() int {
 	return len(p.boundaries) + 1
+}
+
+// sealPartitionCount returns min(defaultSealMaxPartitions,
+// ceil(totalSeries / threshold)): the partitions a spool of totalSeries plans
+// at the given threshold (1 seals directly in memory).
+func sealPartitionCount(totalSeries, threshold int) int {
+	if threshold <= 0 {
+		threshold = defaultSealPartitionThreshold
+	}
+	if totalSeries <= threshold {
+		return 1
+	}
+	return min(defaultSealMaxPartitions, (totalSeries+threshold-1)/threshold)
 }
 
 func buildPartitionPlan(
@@ -765,8 +786,9 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8, buf *[8]byte) error {
 
 // sampleSkewedMetricSplitters makes one lightweight streaming pass over the
 // spool's SERIES_DEF frames (skipping all sample/histogram/exemplar payloads),
-// retaining at most sealSkewedMetricSampleCap (64) reservoir-sampled canonical
-// label keys per skewed metric and picking exact ascending labels.Compare
+// retaining a reservoir sample of each skewed metric's canonical label keys
+// (sealSkewedReservoirEntries shared across the metrics by cut count, at least
+// sealSkewedMinReservoir each) and picking exact ascending labels.Compare
 // splitter boundaries for each requested quantile.
 func sampleSkewedMetricSplitters(
 	ctx context.Context,
@@ -784,13 +806,20 @@ func sampleSkewedMetricSplitters(
 	br := bufio.NewReaderSize(s2r, spoolReadBufBytes)
 
 	type reservoir struct {
-		seen uint64
-		keys [][]pipeline.LabelPair
+		seen     uint64
+		capacity uint64
+		keys     [][]pipeline.LabelPair
+	}
+	totalCuts := 0
+	for _, quantiles := range skewedCuts {
+		totalCuts += len(quantiles)
 	}
 	reservoirs := make(map[string]*reservoir, len(skewedCuts))
-	for name := range skewedCuts {
+	for name, quantiles := range skewedCuts {
+		capacity := max(sealSkewedMinReservoir, sealSkewedReservoirEntries*len(quantiles)/max(1, totalCuts))
 		reservoirs[name] = &reservoir{
-			keys: make([][]pipeline.LabelPair, 0, sealSkewedMetricSampleCap),
+			capacity: uint64(capacity), //nolint:gosec // capacity > 0
+			keys:     make([][]pipeline.LabelPair, 0, min(capacity, 1024)),
 		}
 	}
 
@@ -849,11 +878,11 @@ func sampleSkewedMetricSplitters(
 		}
 
 		res.seen++
-		if len(res.keys) < sealSkewedMetricSampleCap {
+		if uint64(len(res.keys)) < res.capacity {
 			res.keys = append(res.keys, ls)
 		} else {
 			slot := rng.next() % res.seen
-			if slot < sealSkewedMetricSampleCap {
+			if slot < res.capacity {
 				res.keys[slot] = ls
 			}
 		}
@@ -920,7 +949,7 @@ func openSealPartitionFile(opts sealOptions, outDir string, partIdx int) (*sealP
 		s2.WriterBlockSize(spoolS2BlockSize),
 		s2.WriterConcurrency(1),
 	)
-	fref := newFileRef(opts.Root, relPath, opts.SessionUID, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
+	fref := newFileRef(opts.Root, relPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
 	return &sealPartitionFile{
 		relPath: relPath,
 		fileRef: fref,

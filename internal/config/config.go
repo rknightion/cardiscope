@@ -170,13 +170,6 @@ const (
 	DefaultMaxSeries    = 250_000
 	DefaultActiveWindow = 20 * time.Minute
 
-	// Interim (#117-A): history still sizes its per-session spool series
-	// budget from these, so one workspace gets the whole -max-series budget.
-	// #117-C deletes them.
-	DefaultMaxSeriesPerSession = DefaultMaxSeries
-	DefaultMaxSeriesGlobal     = DefaultMaxSeries
-	DefaultMaxSessions         = 1
-
 	MinShutdownDrainDelay = 0 * time.Second
 	MaxShutdownDrainDelay = 60 * time.Second
 	MinMaxSeries          = 100
@@ -200,14 +193,9 @@ type Config struct {
 	AllowedHosts         []string
 	ShutdownDrainDelay   time.Duration
 	LogLevel             string
-	// MaxSeriesGlobal is -max-series. MaxSeriesPerSession and MaxSessions
-	// are internal interim fields (#117-A) that Parse sets to
-	// MaxSeriesGlobal and 1 so the catalogue and history give the one
-	// workspace the whole budget.
-	MaxSeriesGlobal     int
-	MaxSeriesPerSession int
-	MaxSessions         int
-	ActiveWindow        time.Duration
+	// MaxSeriesGlobal is -max-series: the workspace's active series budget.
+	MaxSeriesGlobal int
+	ActiveWindow    time.Duration
 	// The four mutually exclusive shared-token sources.
 	AuthToken                    string // -auth-token
 	AuthTokenFile                string // -auth-token-file
@@ -245,8 +233,6 @@ func Defaults() Config {
 		Listen:              DefaultListen,
 		LogLevel:            DefaultLogLevel,
 		MaxSeriesGlobal:     DefaultMaxSeries,
-		MaxSeriesPerSession: DefaultMaxSeries,
-		MaxSessions:         1,
 		ActiveWindow:        DefaultActiveWindow,
 		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
@@ -623,9 +609,6 @@ func (c *Config) validateAndResolve() error {
 	if c.MaxSeriesGlobal < MinMaxSeries || c.MaxSeriesGlobal > MaxMaxSeries {
 		return fmt.Errorf("invalid -max-series %d: must be between %d and %d", c.MaxSeriesGlobal, MinMaxSeries, MaxMaxSeries)
 	}
-	// Interim (#117-A): one workspace holds the whole series budget.
-	c.MaxSeriesPerSession = c.MaxSeriesGlobal
-	c.MaxSessions = 1
 	if c.ActiveWindow < MinActiveWindow || c.ActiveWindow > MaxActiveWindow {
 		return fmt.Errorf("invalid -active-window %v: must be between %v and %v", c.ActiveWindow, MinActiveWindow, MaxActiveWindow)
 	}

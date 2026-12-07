@@ -316,10 +316,10 @@ func hasExactMetricMatcher(matchers []*labels.Matcher) bool {
 	return false
 }
 
-// ruleOverlayQueryable implements storage.Queryable over a single session's
-// history.SessionStore with optional before/after relabel rule projection.
+// ruleOverlayQueryable implements storage.Queryable over the workspace's
+// history.Store with optional before/after relabel rule projection.
 type ruleOverlayQueryable struct {
-	store            *history.SessionStore
+	store            *history.Store
 	ruleMode         string
 	compiled         *rules.CompiledRuleSet
 	mem              *limit.BytePool

@@ -22,16 +22,9 @@ var removeFileInRootFn = func(root *os.Root, relPath string) error {
 	return root.Remove(relPath)
 }
 
-type sessionDiskCounter struct {
-	used          atomic.Int64
-	reserved      atomic.Int64
-	pendingUnlink atomic.Int64
-	live          atomic.Int64
-}
-
-// diskBudget provides lock-free atomic global and per-session disk accounting
-// for scratch files. Record and fileRef.Release never take a budget mutex while
-// holding session.metaMu, keeping cross-session eviction deadlock-free.
+// diskBudget provides lock-free atomic disk accounting for the workspace's
+// scratch files. Record and fileRef.Release never take a budget mutex while
+// holding Store.metaMu, keeping background eviction deadlock-free.
 //
 // In addition to physical on-disk used+reserved totals, diskBudget maintains
 // atomic pendingUnlink and live (non-deleted used+reserved) counters so
@@ -44,7 +37,6 @@ type diskBudget struct {
 	globalReserved      atomic.Int64
 	globalPendingUnlink atomic.Int64
 	globalLive          atomic.Int64
-	perSession          sync.Map // sessionUID string -> *sessionDiskCounter
 }
 
 func newDiskBudget(capBytes int64) *diskBudget {
@@ -81,34 +73,15 @@ func subClampZero(a *atomic.Int64, delta int64) {
 	}
 }
 
-func (b *diskBudget) counterFor(sessionUID string) *sessionDiskCounter {
-	if v, ok := b.perSession.Load(sessionUID); ok {
-		return v.(*sessionDiskCounter)
-	}
-	c := &sessionDiskCounter{}
-	actual, _ := b.perSession.LoadOrStore(sessionUID, c)
-	return actual.(*sessionDiskCounter)
-}
-
-func (b *diskBudget) loadCounter(sessionUID string) *sessionDiskCounter {
-	if v, ok := b.perSession.Load(sessionUID); ok {
-		return v.(*sessionDiskCounter)
-	}
-	return nil
-}
-
-// Reserve atomically reserves bytes (rounded up to 4 KiB blocks) against both
-// global and per-session reserved and live counters and returns the rounded reservation.
-func (b *diskBudget) Reserve(sessionUID string, bytes int64) int64 {
+// Reserve atomically reserves bytes (rounded up to 4 KiB blocks) against the
+// reserved and live counters and returns the rounded reservation.
+func (b *diskBudget) Reserve(bytes int64) int64 {
 	aligned := align4K(bytes)
 	if aligned == 0 {
 		return 0
 	}
-	sc := b.counterFor(sessionUID)
 	b.globalReserved.Add(aligned)
-	sc.reserved.Add(aligned)
 	b.globalLive.Add(aligned)
-	sc.live.Add(aligned)
 	return aligned
 }
 
@@ -122,97 +95,64 @@ func adjustAtomic(a *atomic.Int64, delta int64) {
 
 // Reconcile atomically adjusts reserved bytes by reservedDelta (negative to
 // settle prior reservations, positive to add), adds actualBytes to used bytes
-// (negative deducts, clamped at zero), and updates live counters in lockstep.
-func (b *diskBudget) Reconcile(sessionUID string, reservedDelta, actualBytes int64) {
-	sc := b.counterFor(sessionUID)
+// (negative deducts, clamped at zero), and updates the live counter in lockstep.
+func (b *diskBudget) Reconcile(reservedDelta, actualBytes int64) {
 	adjustAtomic(&b.globalReserved, reservedDelta)
-	adjustAtomic(&sc.reserved, reservedDelta)
 	adjustAtomic(&b.globalUsed, actualBytes)
-	adjustAtomic(&sc.used, actualBytes)
-
-	liveDelta := reservedDelta + actualBytes
-	adjustAtomic(&b.globalLive, liveDelta)
-	adjustAtomic(&sc.live, liveDelta)
+	adjustAtomic(&b.globalLive, reservedDelta+actualBytes)
 }
 
 // reconcilePending adjusts used, reserved, and pendingUnlink counters for an
-// already-deleted fileRef without modifying live counters.
-func (b *diskBudget) reconcilePending(sessionUID string, reservedDelta, actualBytes int64) {
-	sc := b.counterFor(sessionUID)
+// already-deleted fileRef without modifying the live counter.
+func (b *diskBudget) reconcilePending(reservedDelta, actualBytes int64) {
 	adjustAtomic(&b.globalReserved, reservedDelta)
-	adjustAtomic(&sc.reserved, reservedDelta)
 	adjustAtomic(&b.globalUsed, actualBytes)
-	adjustAtomic(&sc.used, actualBytes)
-
-	pendingDelta := reservedDelta + actualBytes
-	adjustAtomic(&b.globalPendingUnlink, pendingDelta)
-	adjustAtomic(&sc.pendingUnlink, pendingDelta)
+	adjustAtomic(&b.globalPendingUnlink, reservedDelta+actualBytes)
 }
 
 // markPendingUnlink moves bytes from live to pendingUnlink when a fileRef is
 // first marked deleted, leaving physical used/reserved intact until unlink.
-func (b *diskBudget) markPendingUnlink(sessionUID string, bytes int64) {
+func (b *diskBudget) markPendingUnlink(bytes int64) {
 	if bytes <= 0 {
 		return
 	}
-	sc := b.counterFor(sessionUID)
 	b.globalPendingUnlink.Add(bytes)
-	sc.pendingUnlink.Add(bytes)
 	subClampZero(&b.globalLive, bytes)
-	subClampZero(&sc.live, bytes)
 }
 
 // releaseUnlinked deducts physical used, reserved, and pendingUnlink counters
-// after a deleted fileRef's root.Remove succeeds. Live counters were already
-// decremented when the file was marked deleted and are untouched here.
-func (b *diskBudget) releaseUnlinked(sessionUID string, used, reserved, pending int64) {
-	sc := b.loadCounter(sessionUID)
+// after a deleted fileRef's root.Remove succeeds. The live counter was already
+// decremented when the file was marked deleted and is untouched here.
+func (b *diskBudget) releaseUnlinked(used, reserved, pending int64) {
 	if reserved > 0 {
 		subClampZero(&b.globalReserved, reserved)
-		if sc != nil {
-			subClampZero(&sc.reserved, reserved)
-		}
 	}
 	if used > 0 {
 		subClampZero(&b.globalUsed, used)
-		if sc != nil {
-			subClampZero(&sc.used, used)
-		}
 	}
 	if pending > 0 {
 		subClampZero(&b.globalPendingUnlink, pending)
-		if sc != nil {
-			subClampZero(&sc.pendingUnlink, pending)
-		}
 	}
 }
 
-// ReleaseUsed atomically deducts actualBytes from global and per-session used
-// and live counters after a direct (non-fileRef) unlink, clamping safely at zero.
-func (b *diskBudget) ReleaseUsed(sessionUID string, actualBytes int64) {
+// ReleaseUsed atomically deducts actualBytes from the used and live counters
+// after a direct (non-fileRef) unlink, clamping safely at zero.
+func (b *diskBudget) ReleaseUsed(actualBytes int64) {
 	if actualBytes <= 0 {
 		return
 	}
 	subClampZero(&b.globalUsed, actualBytes)
 	subClampZero(&b.globalLive, actualBytes)
-	if sc := b.loadCounter(sessionUID); sc != nil {
-		subClampZero(&sc.used, actualBytes)
-		subClampZero(&sc.live, actualBytes)
-	}
 }
 
-// ReleaseReserved atomically deducts reservedBytes from global and per-session
-// reserved and live counters when a direct (non-fileRef) allocation is discarded.
-func (b *diskBudget) ReleaseReserved(sessionUID string, reservedBytes int64) {
+// ReleaseReserved atomically deducts reservedBytes from the reserved and live
+// counters when a direct (non-fileRef) allocation is discarded.
+func (b *diskBudget) ReleaseReserved(reservedBytes int64) {
 	if reservedBytes <= 0 {
 		return
 	}
 	subClampZero(&b.globalReserved, reservedBytes)
 	subClampZero(&b.globalLive, reservedBytes)
-	if sc := b.loadCounter(sessionUID); sc != nil {
-		subClampZero(&sc.reserved, reservedBytes)
-		subClampZero(&sc.live, reservedBytes)
-	}
 }
 
 func (b *diskBudget) GlobalUsed() int64 {
@@ -232,36 +172,13 @@ func (b *diskBudget) GlobalPendingUnlink() int64 {
 }
 
 // GlobalLiveTotal returns the single atomic count of non-deleted used+reserved
-// bytes across all sessions, excluding files marked deleted and awaiting unlink.
+// bytes, excluding files marked deleted and awaiting unlink.
 func (b *diskBudget) GlobalLiveTotal() int64 {
 	return b.globalLive.Load()
 }
 
 func (b *diskBudget) Cap() int64 {
 	return b.capBytes
-}
-
-func (b *diskBudget) SessionUsed(sessionUID string) int64 {
-	if sc := b.loadCounter(sessionUID); sc != nil {
-		return sc.used.Load()
-	}
-	return 0
-}
-
-func (b *diskBudget) SessionTotal(sessionUID string) int64 {
-	if sc := b.loadCounter(sessionUID); sc != nil {
-		return sc.used.Load() + sc.reserved.Load()
-	}
-	return 0
-}
-
-// SessionLiveTotal returns the single atomic count of non-deleted used+reserved
-// bytes for sessionUID, excluding files marked deleted and awaiting unlink.
-func (b *diskBudget) SessionLiveTotal(sessionUID string) int64 {
-	if sc := b.loadCounter(sessionUID); sc != nil {
-		return sc.live.Load()
-	}
-	return 0
 }
 
 func (b *diskBudget) OverCap() bool {
@@ -283,7 +200,6 @@ func (b *diskBudget) NearCap() bool {
 type fileRef struct {
 	root       *os.Root
 	relPath    string
-	sessionUID string
 	budget     *diskBudget
 	liveRefs   *atomic.Int64
 	onZeroLive func()
@@ -297,14 +213,13 @@ type fileRef struct {
 	pendingUnlink int64
 }
 
-func newFileRef(root *os.Root, relPath, sessionUID string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
+func newFileRef(root *os.Root, relPath string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
 	if liveRefs != nil {
 		liveRefs.Add(1)
 	}
 	return &fileRef{
 		root:       root,
 		relPath:    relPath,
-		sessionUID: sessionUID,
 		budget:     budget,
 		liveRefs:   liveRefs,
 		onZeroLive: onZeroLive,
@@ -335,7 +250,7 @@ func (f *fileRef) Reserve(bytes int64) int64 {
 	if f.deleted || f.unlinked {
 		return 0
 	}
-	aligned := f.budget.Reserve(f.sessionUID, bytes)
+	aligned := f.budget.Reserve(bytes)
 	if aligned == 0 {
 		return 0
 	}
@@ -346,7 +261,7 @@ func (f *fileRef) Reserve(bytes int64) int64 {
 // Reconcile adjusts this file's reserved and actual on-disk bytes in lockstep
 // with the atomic disk budget under f.mu. Only the clamped applied deltas are
 // forwarded to diskBudget so an over-decrement on one file can never steal
-// bytes accounted to another file in the same session.
+// bytes accounted to another file.
 func (f *fileRef) Reconcile(reservedDelta, actualDelta int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -372,9 +287,9 @@ func (f *fileRef) Reconcile(reservedDelta, actualDelta int64) {
 	if f.budget != nil && (appliedRes != 0 || appliedUsed != 0) {
 		if f.deleted {
 			f.pendingUnlink = f.usedBytes + f.reserved
-			f.budget.reconcilePending(f.sessionUID, appliedRes, appliedUsed)
+			f.budget.reconcilePending(appliedRes, appliedUsed)
 		} else {
-			f.budget.Reconcile(f.sessionUID, appliedRes, appliedUsed)
+			f.budget.Reconcile(appliedRes, appliedUsed)
 		}
 	}
 }
@@ -393,7 +308,7 @@ func (f *fileRef) accountedBytes() int64 {
 // MarkDeleted marks the file for unlinking once its reference count reaches
 // zero and atomically transitions its bytes from live to pendingUnlink inside
 // diskBudget. When refs is still positive this performs zero disk I/O so it is
-// safe to call under session.metaMu or diskEvictor.mu.
+// safe to call under Store.metaMu or diskEvictor.mu.
 func (f *fileRef) MarkDeleted() error {
 	f.mu.Lock()
 	if !f.deleted {
@@ -402,7 +317,7 @@ func (f *fileRef) MarkDeleted() error {
 			pending := f.usedBytes + f.reserved
 			f.pendingUnlink = pending
 			if f.budget != nil && pending > 0 {
-				f.budget.markPendingUnlink(f.sessionUID, pending)
+				f.budget.markPendingUnlink(pending)
 			}
 		}
 	}
@@ -477,7 +392,7 @@ func (f *fileRef) unlinkAndDeduct(used, res int64) error {
 	f.mu.Lock()
 	pending := f.pendingUnlink
 	if f.budget != nil {
-		f.budget.releaseUnlinked(f.sessionUID, used, res, pending)
+		f.budget.releaseUnlinked(used, res, pending)
 	}
 	f.reserved = 0
 	f.usedBytes = 0

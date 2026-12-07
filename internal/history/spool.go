@@ -9,13 +9,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"hash/maphash"
 	"io"
 	"math"
 	"os"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -33,7 +31,7 @@ const (
 	spoolS2BlockSize          = 64 << 10 // 64 KiB s2 block size
 	spoolReadBufBytes         = 64 << 10 // 64 KiB reader buffer
 	spoolMinEffectiveMaxBytes = 1 << 20  // 1 MiB lower clamp for effectiveSpoolMaxBytes
-	spoolMaxSeriesFloor       = 8_000    // 2x catalogue's 4,000 per-session guaranteed floor
+	spoolBytesPerSeries       = 256      // spool size trigger scale per -max-series slot
 
 	spoolTagSeriesDef uint8 = 1
 	spoolTagFloat     uint8 = 2
@@ -57,7 +55,7 @@ var (
 	errSpoolClosed  = errors.New("history: active spool closed")
 )
 
-// seriesHasher computes session-seeded 128-bit SeriesKeys over length-prefixed
+// seriesHasher computes process-seeded 128-bit SeriesKeys over length-prefixed
 // canonical label pairs so valid UTF-8 values containing NUL bytes never alias.
 type seriesHasher struct {
 	s1 maphash.Seed
@@ -137,40 +135,19 @@ func ingestEpochForTime(t time.Time) int64 {
 	return (sec - spanSec + 1) / spanSec
 }
 
-// computeEffectiveSpoolMaxBytes scales the compressed spool rotation cap across
-// active sessions: clamp(effectiveDiskCap / (4 * max(1, activeSessions)), 1 MiB, 16 MiB).
-func computeEffectiveSpoolMaxBytes(effectiveDiskCap int64, activeSessions int) int64 {
-	if activeSessions < 1 {
-		activeSessions = 1
-	}
+// computeEffectiveSpoolMaxBytes returns the compressed spool rotation cap,
+// clamp(effectiveDiskCap / 4, 1 MiB, max(16 MiB, 256 B * maxSeries)), so one
+// workspace spool rotates on age rather than size up to -max-series
+// (16 MiB up to 65,536 series; ~244 MiB at 1M when the disk cap allows).
+func computeEffectiveSpoolMaxBytes(effectiveDiskCap int64, maxSeries int) int64 {
 	if effectiveDiskCap <= 0 {
 		return spoolMinEffectiveMaxBytes
 	}
-	scaled := effectiveDiskCap / (4 * int64(activeSessions))
-	if scaled < spoolMinEffectiveMaxBytes {
-		return spoolMinEffectiveMaxBytes
+	if maxSeries < 0 {
+		maxSeries = 0
 	}
-	if scaled > config.HistorySpoolMaxBytes {
-		return config.HistorySpoolMaxBytes
-	}
-	return scaled
-}
-
-// staggeredInitialSpoolInterval computes a deterministic per-session initial
-// rotation interval in (0, baseInterval] using hash(sessionUID) % baseInterval
-// so sessions do not rotate and seal in lockstep.
-func staggeredInitialSpoolInterval(sessionUID string, baseInterval time.Duration) time.Duration {
-	if baseInterval <= 0 {
-		baseInterval = config.HistorySpoolInterval
-	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(sessionUID))
-	span := uint64(baseInterval) //nolint:gosec // baseInterval > 0 verified above
-	rem := h.Sum64() % span
-	if rem == 0 {
-		return baseInterval
-	}
-	return time.Duration(rem) //nolint:gosec // rem < span <= math.MaxInt64
+	upper := max(config.HistorySpoolMaxBytes, spoolBytesPerSeries*int64(maxSeries))
+	return min(max(effectiveDiskCap/4, spoolMinEffectiveMaxBytes), upper)
 }
 
 // resolveSpoolTimestamp substitutes receivedAtMs when a wire timestamp is zero.
@@ -181,165 +158,43 @@ func resolveSpoolTimestamp(ts, receivedAtMs int64) int64 {
 	return ts
 }
 
-// spoolSeriesBudget enforces global max_spool_series_global (2 * max_series_global)
-// across all active spools with a dynamic per-session guaranteed floor
-// min(8000, max_spool_series_per_session, max_spool_series_global / (2 * max_sessions)),
-// a shared global burst pool, and a per-session ceiling of 2 * max_series_per_session.
-//
-// spoolSeriesBudget.mu is strictly a leaf lock; it is only taken on unseen
-// series admission and on spool/session release.
+// spoolSeriesBudget enforces max_spool_series = 2 * max_series across the
+// active spool with one atomic counter. A spool reserves one slot per unseen
+// series and releases its reservation when it closes.
 type spoolSeriesBudget struct {
-	mu            sync.Mutex
-	globalCap     int64
-	perSessionCap int64
-	defaultFloor  int64
-	maxBurst      int64
-	reserved      int64
-	burstUsed     int64
-	used          int64
+	capSeries int64
+	used      atomic.Int64
 }
 
-type spoolSessionQuota struct {
-	sessionCap int64
-	floor      int64
-	used       int64
-	closed     bool
+func newSpoolSeriesBudget(maxSeries int) *spoolSeriesBudget {
+	if maxSeries <= 0 {
+		maxSeries = config.DefaultMaxSeries
+	}
+	return &spoolSeriesBudget{capSeries: 2 * int64(maxSeries)}
 }
 
-func newSpoolSeriesBudget(maxSeriesGlobal, maxSeriesPerSession, maxSessions int) *spoolSeriesBudget {
-	if maxSeriesGlobal <= 0 {
-		maxSeriesGlobal = config.DefaultMaxSeriesGlobal
-	}
-	if maxSeriesPerSession <= 0 {
-		maxSeriesPerSession = config.DefaultMaxSeriesPerSession
-	}
-	if maxSessions <= 0 {
-		maxSessions = config.DefaultMaxSessions
-	}
-
-	globalCap := 2 * int64(maxSeriesGlobal)
-	perSessionCap := 2 * int64(maxSeriesPerSession)
-	if perSessionCap > globalCap {
-		perSessionCap = globalCap
-	}
-	halfPerSession := globalCap / (2 * int64(maxSessions))
-	floor := min(int64(spoolMaxSeriesFloor), perSessionCap, halfPerSession)
-	if floor < 0 {
-		floor = 0
-	}
-	maxBurst := globalCap - int64(maxSessions)*floor
-	if maxBurst < 0 {
-		maxBurst = 0
-	}
-	return &spoolSeriesBudget{
-		globalCap:     globalCap,
-		perSessionCap: perSessionCap,
-		defaultFloor:  floor,
-		maxBurst:      maxBurst,
-	}
-}
-
-func (b *spoolSeriesBudget) openSession() *spoolSessionQuota {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	floor := min(b.defaultFloor, b.perSessionCap)
-	availReserve := b.globalCap - b.reserved - b.burstUsed
-	if availReserve < 0 {
-		availReserve = 0
-	}
-	if floor > availReserve {
-		floor = availReserve
-	}
-	b.reserved += floor
-	return &spoolSessionQuota{
-		sessionCap: b.perSessionCap,
-		floor:      floor,
-	}
-}
-
-func (b *spoolSeriesBudget) tryAcquire(q *spoolSessionQuota, n int64) bool {
+// tryAcquire reserves n series slots, or none when that would pass the cap.
+func (b *spoolSeriesBudget) tryAcquire(n int64) bool {
 	if n <= 0 {
 		return true
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if q == nil || q.closed {
-		return false
+	for {
+		cur := b.used.Load()
+		if cur+n > b.capSeries {
+			return false
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
 	}
-	oldUsed := q.used
-	newUsed := oldUsed + n
-	if newUsed > q.sessionCap {
-		return false
-	}
-	oldBurst := max(int64(0), oldUsed-q.floor)
-	newBurst := max(int64(0), newUsed-q.floor)
-	burstDelta := newBurst - oldBurst
-	if burstDelta > 0 && (b.burstUsed+burstDelta > b.maxBurst || b.reserved+b.burstUsed+burstDelta > b.globalCap) {
-		return false
-	}
-	if b.used+n > b.globalCap {
-		return false
-	}
-
-	q.used = newUsed
-	b.used += n
-	b.burstUsed += burstDelta
-	return true
 }
 
-func (b *spoolSeriesBudget) release(q *spoolSessionQuota, n int64) {
-	if n <= 0 || q == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if n > q.used {
-		n = q.used
-	}
-	oldBurst := max(int64(0), q.used-q.floor)
-	q.used -= n
-	newBurst := max(int64(0), q.used-q.floor)
-	b.used -= n
-	b.burstUsed -= oldBurst - newBurst
+func (b *spoolSeriesBudget) release(n int64) {
+	subClampZero(&b.used, n)
 }
 
-func (b *spoolSeriesBudget) closeSession(q *spoolSessionQuota) {
-	if q == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if q.closed {
-		return
-	}
-	if q.used > 0 {
-		oldBurst := max(int64(0), q.used-q.floor)
-		b.used -= q.used
-		b.burstUsed -= oldBurst
-		q.used = 0
-	}
-	b.reserved -= q.floor
-	q.floor = 0
-	q.closed = true
-}
-
-func (b *spoolSeriesBudget) globalUsed() int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.used
-}
-
-func (b *spoolSeriesBudget) sessionUsed(q *spoolSessionQuota) int64 {
-	if q == nil {
-		return 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return q.used
+func (b *spoolSeriesBudget) usedSeries() int64 {
+	return b.used.Load()
 }
 
 type countingFileWriter struct {
@@ -392,14 +247,12 @@ type spoolAppendResult struct {
 type activeSpoolOptions struct {
 	Root           *os.Root
 	RelPath        string
-	SessionUID     string
 	SegmentSeq     uint64
 	CreatedAt      time.Time
 	RotateInterval time.Duration
 	Hasher         seriesHasher
 	DiskBudget     *diskBudget
 	SeriesBudget   *spoolSeriesBudget
-	SeriesQuota    *spoolSessionQuota
 	LiveRefs       *atomic.Int64
 	OnZeroLive     func()
 }
@@ -408,10 +261,9 @@ type activeSpoolOptions struct {
 // scratch file backed by a ref-counted fileRef while keeping only seen
 // SeriesKey -> localSeriesID, metricCounts, and a 64 KiB write buffer in RAM.
 type activeSpool struct {
-	root       *os.Root
-	relPath    string
-	fileRef    *fileRef
-	sessionUID string
+	root    *os.Root
+	relPath string
+	fileRef *fileRef
 
 	segmentSeq     uint64
 	ingestEpochID  int64
@@ -420,7 +272,6 @@ type activeSpool struct {
 
 	hasher seriesHasher
 	budget *spoolSeriesBudget
-	quota  *spoolSessionQuota
 
 	file   *os.File
 	cfw    *countingFileWriter
@@ -475,20 +326,18 @@ func newActiveSpool(opts activeSpoolOptions) (*activeSpool, error) {
 		s2.WriterConcurrency(1),
 	)
 
-	fref := newFileRef(opts.Root, opts.RelPath, opts.SessionUID, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
+	fref := newFileRef(opts.Root, opts.RelPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
 
 	return &activeSpool{
 		root:           opts.Root,
 		relPath:        opts.RelPath,
 		fileRef:        fref,
-		sessionUID:     opts.SessionUID,
 		segmentSeq:     opts.SegmentSeq,
 		ingestEpochID:  ingestEpochForTime(opts.CreatedAt),
 		createdAt:      opts.CreatedAt,
 		rotateInterval: opts.RotateInterval,
 		hasher:         opts.Hasher,
 		budget:         opts.SeriesBudget,
-		quota:          opts.SeriesQuota,
 		file:           f,
 		cfw:            cfw,
 		bw:             bw,
@@ -648,7 +497,7 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 			if err != nil {
 				return failWrite(err)
 			}
-			if s.budget != nil && !s.budget.tryAcquire(s.quota, 1) {
+			if s.budget != nil && !s.budget.tryAcquire(1) {
 				// Still tally any out-of-window drops; surviving observations
 				// drop with reason="series_cap" without triggering rotation.
 				for _, fl := range sw.Floats {
@@ -871,7 +720,7 @@ func (s *activeSpool) closeForSeal() error {
 	s.seen = nil
 
 	if s.budget != nil && s.reservedSeries > 0 {
-		s.budget.release(s.quota, s.reservedSeries)
+		s.budget.release(s.reservedSeries)
 		s.reservedSeries = 0
 	}
 

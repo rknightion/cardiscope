@@ -8,23 +8,21 @@ import (
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
 
-// evictableSession exposes the minimal per-session operations required by
+// evictableStore exposes the minimal Store operations required by
 // time-window retention reaping and background disk-cap eviction.
 //
-// Lock ordering invariant: diskEvictor.mu -> session.metaMu -> fileRef.mu.
+// Lock ordering invariant: diskEvictor.mu -> Store.metaMu -> fileRef.mu.
 // Implementations acquire and release only their own metaMu inside these
 // methods and perform zero disk I/O; fileRef.Release always runs outside both
-// diskEvictor.mu and session.metaMu.
-type evictableSession interface {
-	sessionUID() string
-	peekOldestEvictable() (maxTS int64, ok bool)
+// diskEvictor.mu and Store.metaMu.
+type evictableStore interface {
 	detachOldestEvictable(nowMs int64) (*sealedSegment, bool)
 	detachExpiredSegments(cutoffMs int64) []*sealedSegment
 }
 
 // peekOldestEvictableLocked finds the oldest non-deleted, non-coalescing
 // sealed segment (smallest maxTS, tie-breaking by smallest segmentSeq).
-// Caller must hold session.metaMu.
+// Caller must hold Store.metaMu.
 func peekOldestEvictableLocked(segments []*sealedSegment) (idx int, maxTS int64, ok bool) {
 	idx = -1
 	var bestSeq uint64
@@ -43,10 +41,10 @@ func peekOldestEvictableLocked(segments []*sealedSegment) (idx int, maxTS int64,
 }
 
 // detachOldestEvictableLocked removes the oldest evictable sealed segment from
-// segments, updates the session's monotonic diskEvictedUntilMs watermark
+// segments, updates the store's monotonic diskEvictedUntilMs watermark
 // clamped by both wallSealedAtMs and nowMs, and increments diskCapEvictionsTotal.
-// Caller must hold session.metaMu and invoke fileRef.Release strictly outside
-// session.metaMu.
+// Caller must hold Store.metaMu and invoke fileRef.Release strictly outside
+// Store.metaMu.
 func detachOldestEvictableLocked(
 	segments *[]*sealedSegment,
 	diskEvictedUntilMs *int64,
@@ -82,7 +80,7 @@ func detachOldestEvictableLocked(
 
 // detachExpiredSegmentsLocked removes every non-deleted, non-coalescing sealed
 // segment whose maxTS is strictly less than cutoffMs. Caller must hold
-// session.metaMu and release each returned segment's fileRef outside metaMu.
+// Store.metaMu and release each returned segment's fileRef outside metaMu.
 func detachExpiredSegmentsLocked(segments *[]*sealedSegment, cutoffMs int64) []*sealedSegment {
 	if segments == nil || len(*segments) == 0 {
 		return nil
@@ -109,23 +107,23 @@ func detachExpiredSegmentsLocked(segments *[]*sealedSegment, cutoffMs int64) []*
 	return detached
 }
 
-// reapSessionRetention removes expired sealed segments (maxTS < cutoffMs,
-// skipping segments pinned by active coalescing), transitions their bytes out
-// of diskBudget live totals via MarkDeleted, unlinks their files via Release
-// strictly outside session.metaMu, and records retention evictions.
+// reapRetention removes expired sealed segments (maxTS < cutoffMs, skipping
+// segments pinned by active coalescing), transitions their bytes out of
+// diskBudget live totals via MarkDeleted, unlinks their files via Release
+// strictly outside Store.metaMu, and records retention evictions.
 //
 // If evictor is non-nil, any fileRef whose unlink fails transiently is queued
 // on evictor for subsequent retryFailedUnlinks recovery.
-func reapSessionRetention(
-	sess evictableSession,
+func reapRetention(
+	store evictableStore,
 	cutoffMs int64,
 	evictor *diskEvictor,
 	obs selfobs.HistoryObserver,
 ) int {
-	if sess == nil {
+	if store == nil {
 		return 0
 	}
-	detached := sess.detachExpiredSegments(cutoffMs)
+	detached := store.detachExpiredSegments(cutoffMs)
 	if len(detached) == 0 {
 		return 0
 	}
@@ -157,11 +155,11 @@ type evictResult struct {
 	evictedBytes    int64
 }
 
-// diskEvictor serialises cross-session background disk-cap eviction selection
-// strictly in the acyclic lock order diskEvictor.mu -> session.metaMu -> fileRef.mu.
+// diskEvictor serialises background disk-cap eviction selection strictly in
+// the acyclic lock order diskEvictor.mu -> Store.metaMu -> fileRef.mu.
 //
 // All fileRef.Release unlinks (os.Remove and onZeroLive callbacks) execute
-// strictly outside diskEvictor.mu and session.metaMu; atomic live/pendingUnlink
+// strictly outside diskEvictor.mu and Store.metaMu; atomic live/pendingUnlink
 // counters inside diskBudget ensure each iteration observes deleted segments
 // immediately without holding locks across disk I/O. Any transient unlink
 // failure is retained in failedUnlinks and retried on subsequent passes.
@@ -215,22 +213,22 @@ func (e *diskEvictor) retryFailedUnlinks() int {
 	return reclaimed
 }
 
-// evictForDiskCap evicts oldest non-coalescing sealed segments from whichever
-// session has the largest excess over its fair share until live non-deleted
-// global disk usage (budget.GlobalLiveTotal) is at or below targetBytes, or no
-// evictable sealed segments remain.
+// evictForDiskCap evicts the store's oldest non-coalescing sealed segments
+// (oldest maxTS first) until live non-deleted disk usage
+// (budget.GlobalLiveTotal) is at or below targetBytes, or no evictable sealed
+// segments remain.
 //
 // File unlinks (fileRef.Release) execute strictly outside diskEvictor.mu and
-// session.metaMu so slow removes or onZeroLive callbacks never block eviction
+// Store.metaMu so slow removes or onZeroLive callbacks never block eviction
 // state or ingest.
 func (e *diskEvictor) evictForDiskCap(
-	sessions []evictableSession,
+	store evictableStore,
 	budget *diskBudget,
 	targetBytes int64,
 	nowMs int64,
 	obs selfobs.HistoryObserver,
 ) evictResult {
-	if budget == nil || len(sessions) == 0 {
+	if budget == nil || store == nil {
 		return evictResult{}
 	}
 	if targetBytes < 0 {
@@ -241,74 +239,24 @@ func (e *diskEvictor) evictForDiskCap(
 	e.retryFailedUnlinks()
 
 	var (
-		res        evictResult
-		toRelease  []*fileRef
-		failed     []*fileRef
-		noProgress int
+		res       evictResult
+		toRelease []*fileRef
+		failed    []*fileRef
 	)
 
 	e.mu.Lock()
 	for budget.GlobalLiveTotal() > targetBytes {
-		activeSessionsWithData := 0
-		for _, s := range sessions {
-			if s == nil {
-				continue
-			}
-			if budget.SessionLiveTotal(s.sessionUID()) > 0 {
-				activeSessionsWithData++
-			}
-		}
-		if activeSessionsWithData < 1 {
-			activeSessionsWithData = 1
-		}
-		fairShare := budget.Cap() / int64(activeSessionsWithData)
-
-		var (
-			bestSess     evictableSession
-			bestExcess   int64
-			bestOldestTS int64
-			bestUID      string
-		)
-		for _, s := range sessions {
-			if s == nil {
-				continue
-			}
-			oldestTS, ok := s.peekOldestEvictable()
-			if !ok {
-				continue
-			}
-			uid := s.sessionUID()
-			excess := budget.SessionLiveTotal(uid) - fairShare
-			if bestSess == nil ||
-				excess > bestExcess ||
-				(excess == bestExcess && oldestTS < bestOldestTS) ||
-				(excess == bestExcess && oldestTS == bestOldestTS && uid < bestUID) {
-				bestSess = s
-				bestExcess = excess
-				bestOldestTS = oldestTS
-				bestUID = uid
-			}
-		}
-		if bestSess == nil {
+		seg, ok := store.detachOldestEvictable(nowMs)
+		if !ok || seg == nil {
 			break
 		}
-
-		seg, ok := bestSess.detachOldestEvictable(nowMs)
-		if !ok || seg == nil {
-			noProgress++
-			if noProgress >= len(sessions) {
-				break
-			}
-			continue
-		}
-		noProgress = 0
 
 		segBytes := seg.envelope.fileSize
 		if seg.file != nil {
 			if acct := seg.file.accountedBytes(); acct > 0 {
 				segBytes = acct
 			}
-			// seg.file still carries the session's reference (refs >= 1), so
+			// seg.file still carries the store's reference (refs >= 1), so
 			// MarkDeleted performs zero disk I/O and atomically deducts its
 			// bytes from budget live totals for subsequent loop iterations.
 			if err := seg.file.MarkDeleted(); err != nil {
@@ -327,7 +275,7 @@ func (e *diskEvictor) evictForDiskCap(
 	e.mu.Unlock()
 
 	// Unlink and run onZeroLive callbacks strictly outside diskEvictor.mu and
-	// session.metaMu.
+	// Store.metaMu.
 	for _, f := range toRelease {
 		if err := f.Release(); err != nil {
 			failed = append(failed, f)
@@ -341,7 +289,7 @@ func (e *diskEvictor) evictForDiskCap(
 }
 
 // retentionStatus holds the computed effective retention window and truncation
-// indicator for a session's Status response.
+// indicator for the store's Status response.
 type retentionStatus struct {
 	effectiveRetentionStartMs *int64
 	effectiveRetentionSeconds int64
@@ -349,7 +297,7 @@ type retentionStatus struct {
 }
 
 // computeRetentionStatus calculates effective_retention_start_ms,
-// effective_retention_seconds, and truncated_by_disk_cap from the session's
+// effective_retention_seconds, and truncated_by_disk_cap from the store's
 // retention window, monotonic diskEvictedUntilMs watermark, and oldest
 // retained sample timestamp.
 func computeRetentionStatus(

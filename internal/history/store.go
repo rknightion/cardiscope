@@ -22,7 +22,7 @@ const spoolSeqStride uint64 = 1024
 
 var (
 	errSealBackpressure = errors.New("history: pending spools full")
-	errSessionClosed    = errors.New("history: session closed")
+	errStoreClosed      = errors.New("history: store closed")
 )
 
 type pendingSpoolEntry struct {
@@ -31,21 +31,19 @@ type pendingSpoolEntry struct {
 	sealing bool
 }
 
-// SessionStore owns one session's rolling scratch-disk metric history:
-// one sequential s2-framed ActiveSpool, bounded pending closed spools awaiting
-// background sealing, and O(1) RAM envelopes for immutable L0/L1 .csg segments.
+// Store owns the workspace's rolling scratch-disk metric history under
+// <scratch-root>/workspace/: one sequential s2-framed ActiveSpool, bounded
+// pending closed spools awaiting background sealing, and O(1) RAM envelopes for
+// immutable L0/L1 .csg segments.
 //
-// Lock ordering invariant: diskEvictor.mu -> SessionStore.metaMu -> fileRef.mu.
+// Lock ordering invariant: diskEvictor.mu -> Store.metaMu -> fileRef.mu.
 // fileRef.Release is never called while holding metaMu, diskEvictor.mu, or
-// Manager.sessionsMu.
-type SessionStore struct {
-	mgr             *Manager
-	root            *os.Root
-	uid             string
-	dirRelPath      string
-	hasher          seriesHasher
-	staggerInterval time.Duration
-	seriesQuota     *spoolSessionQuota
+// Manager.storeMu.
+type Store struct {
+	mgr        *Manager
+	root       *os.Root
+	dirRelPath string
+	hasher     seriesHasher
 
 	liveRefs      atomic.Int64
 	closedAtomic  atomic.Bool
@@ -58,10 +56,9 @@ type SessionStore struct {
 	metaMu                 sync.RWMutex
 	closed                 bool
 	purgeGen               uint64
-	sessionCtx             context.Context
-	sessionCancel          context.CancelFunc
+	storeCtx               context.Context
+	storeCancel            context.CancelFunc
 	nextSpoolBaseSeq       uint64
-	firstSpool             bool
 	activeSpool            *activeSpool
 	activeSpoolRAMBytes    int64
 	pendingSpools          []*pendingSpoolEntry
@@ -74,9 +71,9 @@ type SessionStore struct {
 	sealWaitCh             chan struct{}
 }
 
-var _ evictableSession = (*SessionStore)(nil)
+var _ evictableStore = (*Store)(nil)
 
-func (s *SessionStore) signalZeroLive() {
+func (s *Store) signalZeroLive() {
 	s.zeroLiveOnce.Do(func() {
 		if s.zeroLiveCh != nil {
 			close(s.zeroLiveCh)
@@ -84,25 +81,11 @@ func (s *SessionStore) signalZeroLive() {
 	})
 }
 
-func (s *SessionStore) isDraining() bool {
+func (s *Store) isDraining() bool {
 	return s != nil && (s.liveRefs.Load() > 0 || !s.dirRemoved.Load())
 }
 
-func (s *SessionStore) sessionUID() string {
-	return s.uid
-}
-
-func (s *SessionStore) peekOldestEvictable() (int64, bool) {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	if s.closed {
-		return 0, false
-	}
-	_, maxTS, ok := peekOldestEvictableLocked(s.sealedSegments)
-	return maxTS, ok
-}
-
-func (s *SessionStore) detachOldestEvictable(nowMs int64) (*sealedSegment, bool) {
+func (s *Store) detachOldestEvictable(nowMs int64) (*sealedSegment, bool) {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if s.closed {
@@ -115,7 +98,7 @@ func (s *SessionStore) detachOldestEvictable(nowMs int64) (*sealedSegment, bool)
 	return seg, ok
 }
 
-func (s *SessionStore) detachExpiredSegments(cutoffMs int64) []*sealedSegment {
+func (s *Store) detachExpiredSegments(cutoffMs int64) []*sealedSegment {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if s.closed {
@@ -128,12 +111,12 @@ func (s *SessionStore) detachExpiredSegments(cutoffMs int64) []*sealedSegment {
 	return detached
 }
 
-func (s *SessionStore) allocSpoolBaseSeqLocked() uint64 {
+func (s *Store) allocSpoolBaseSeqLocked() uint64 {
 	s.nextSpoolBaseSeq += spoolSeqStride
 	return s.nextSpoolBaseSeq
 }
 
-func (s *SessionStore) recomputeRetainedLocked() {
+func (s *Store) recomputeRetainedLocked() {
 	var (
 		has    bool
 		oldest int64
@@ -165,7 +148,7 @@ func (s *SessionStore) recomputeRetainedLocked() {
 	}
 }
 
-func (s *SessionStore) updateActiveRAMLocked() {
+func (s *Store) updateActiveRAMLocked() {
 	var cur int64
 	if s.activeSpool != nil {
 		cur += s.activeSpool.estRAMBytes()
@@ -182,18 +165,18 @@ func (s *SessionStore) updateActiveRAMLocked() {
 	}
 }
 
-func (s *SessionStore) broadcastSealWaitLocked() {
+func (s *Store) broadcastSealWaitLocked() {
 	if s.sealWaitCh != nil {
 		close(s.sealWaitCh)
 	}
 	s.sealWaitCh = make(chan struct{})
 }
 
-func (s *SessionStore) addFinishingSealSeqLocked(seq uint64) {
+func (s *Store) addFinishingSealSeqLocked(seq uint64) {
 	s.finishingSealSeqs = append(s.finishingSealSeqs, seq)
 }
 
-func (s *SessionStore) removeFinishingSealSeqLocked(seq uint64) {
+func (s *Store) removeFinishingSealSeqLocked(seq uint64) {
 	for i, cur := range s.finishingSealSeqs {
 		if cur == seq {
 			copy(s.finishingSealSeqs[i:], s.finishingSealSeqs[i+1:])
@@ -203,7 +186,7 @@ func (s *SessionStore) removeFinishingSealSeqLocked(seq uint64) {
 	}
 }
 
-func (s *SessionStore) removePendingSpoolLocked(target *pendingSpoolEntry) bool {
+func (s *Store) removePendingSpoolLocked(target *pendingSpoolEntry) bool {
 	for i, pe := range s.pendingSpools {
 		if pe == target {
 			copy(s.pendingSpools[i:], s.pendingSpools[i+1:])
@@ -215,7 +198,7 @@ func (s *SessionStore) removePendingSpoolLocked(target *pendingSpoolEntry) bool 
 	return false
 }
 
-func (s *SessionStore) removeSealedSegmentLocked(target *sealedSegment) bool {
+func (s *Store) removeSealedSegmentLocked(target *sealedSegment) bool {
 	for i, seg := range s.sealedSegments {
 		if seg == target {
 			copy(s.sealedSegments[i:], s.sealedSegments[i+1:])
@@ -227,13 +210,12 @@ func (s *SessionStore) removeSealedSegmentLocked(target *sealedSegment) bool {
 	return false
 }
 
-func (s *SessionStore) rotateActiveSpoolLocked(reason string) (*fileRef, error) {
+func (s *Store) rotateActiveSpoolLocked(reason string) (*fileRef, error) {
 	sp := s.activeSpool
 	if sp == nil {
 		return nil, nil
 	}
 	s.activeSpool = nil
-	s.firstSpool = false
 
 	closeErr := sp.closeForSeal()
 	if !sp.hasTS || sp.publishedOffsetBytes() <= 0 {
@@ -250,7 +232,7 @@ func (s *SessionStore) rotateActiveSpoolLocked(reason string) (*fileRef, error) 
 	return nil, closeErr
 }
 
-func (s *SessionStore) rotateIfAged(now time.Time, effMax int64, maxPending int) bool {
+func (s *Store) rotateIfAged(now time.Time, effMax int64, maxPending int) bool {
 	var discardRef *fileRef
 	rotated := false
 
@@ -374,13 +356,13 @@ func extractBatchObservations(batch *pipeline.Batch, sr *pipeline.SeriesRecord) 
 }
 
 // Record appends admitted float samples, native histograms, and exemplars from
-// eval into the session's ActiveSpool and returns the total number of samples
+// eval into the store's ActiveSpool and returns the total number of samples
 // and exemplars dropped due to out-of-window or future-skew timestamps.
 //
-// Record never blocks waiting on background sealing or cross-session eviction,
+// Record never blocks waiting on background sealing or eviction,
 // and returns 0 immediately when s is nil, closed, disabled, or when fwd
 // represents a retryable downstream rejection.
-func (s *SessionStore) Record(
+func (s *Store) Record(
 	_ context.Context,
 	eval pipeline.EvaluatedBatch,
 	fwd pipeline.ForwardResult,
@@ -458,7 +440,7 @@ func (s *SessionStore) Record(
 			return 0
 		}
 
-		effSpoolMax := computeEffectiveSpoolMaxBytes(s.mgr.budget.Cap(), s.mgr.activeSessionCount())
+		effSpoolMax := s.mgr.effectiveSpoolMaxBytes()
 		var (
 			probeOOW   uint64
 			probeErr   error
@@ -492,7 +474,7 @@ func (s *SessionStore) Record(
 	return oow
 }
 
-func (s *SessionStore) recordToSpool(
+func (s *Store) recordToSpool(
 	writes []spoolSeriesWrite,
 	totalAdmittedObs uint64,
 	now time.Time,
@@ -501,10 +483,8 @@ func (s *SessionStore) recordToSpool(
 	futureCeil int64,
 	inProbe bool,
 ) (uint64, error) {
-	// Compute scaling parameters before taking s.metaMu so Manager.sessionsMu
-	// is never acquired inside SessionStore.metaMu.
 	capBytes := s.mgr.budget.Cap()
-	effSpoolMax := computeEffectiveSpoolMaxBytes(capBytes, s.mgr.activeSessionCount())
+	effSpoolMax := s.mgr.effectiveSpoolMaxBytes()
 	maxPending := config.HistoryMaxPendingSpools
 	if capBytes <= 128<<20 {
 		maxPending = 1
@@ -520,7 +500,7 @@ func (s *SessionStore) recordToSpool(
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
-		return 0, errSessionClosed
+		return 0, errStoreClosed
 	}
 
 	if s.activeSpool != nil {
@@ -574,21 +554,15 @@ func (s *SessionStore) recordToSpool(
 	if s.activeSpool == nil {
 		seq := s.allocSpoolBaseSeqLocked()
 		relPath := path.Join(s.dirRelPath, fmt.Sprintf("spool-%d.s2", seq))
-		rotInterval := config.HistorySpoolInterval
-		if s.firstSpool {
-			rotInterval = s.staggerInterval
-		}
 		sp, err := newActiveSpool(activeSpoolOptions{
 			Root:           s.root,
 			RelPath:        relPath,
-			SessionUID:     s.uid,
 			SegmentSeq:     seq,
 			CreatedAt:      now,
-			RotateInterval: rotInterval,
+			RotateInterval: config.HistorySpoolInterval,
 			Hasher:         s.hasher,
 			DiskBudget:     s.mgr.budget,
 			SeriesBudget:   s.mgr.seriesBudget,
-			SeriesQuota:    s.seriesQuota,
 			LiveRefs:       &s.liveRefs,
 			OnZeroLive:     s.onZeroLive,
 		})
@@ -697,7 +671,7 @@ func (s *SessionStore) recordToSpool(
 	return res.DroppedOutOfWin + res.DroppedFutureSkew, nil
 }
 
-func (s *SessionStore) handleSpoolWriteError(err error, now time.Time, dropped uint64, inProbe bool) {
+func (s *Store) handleSpoolWriteError(err error, now time.Time, dropped uint64, inProbe bool) {
 	reason := classifyDiskError(err)
 	if reason != "" {
 		if !inProbe {
@@ -716,9 +690,9 @@ func (s *SessionStore) handleSpoolWriteError(err error, now time.Time, dropped u
 
 // ForceSeal rotates any non-empty ActiveSpool into pendingSpools, triggers the
 // background seal workers, and waits until all pending spools up to that point
-// have sealed into immutable L0 .csg segments (or until the session is purged,
+// have sealed into immutable L0 .csg segments (or until the store is purged,
 // closed, or ctx expires).
-func (s *SessionStore) ForceSeal(ctx context.Context) error {
+func (s *Store) ForceSeal(ctx context.Context) error {
 	if s == nil || s.mgr == nil || !s.mgr.enabled {
 		return nil
 	}
@@ -736,7 +710,7 @@ func (s *SessionStore) ForceSeal(ctx context.Context) error {
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
-		return errSessionClosed
+		return errStoreClosed
 	}
 	startPurgeGen = s.purgeGen
 	if s.activeSpool != nil && s.activeSpool.hasTS && s.activeSpool.publishedOffsetBytes() > 0 {
@@ -769,7 +743,7 @@ func (s *SessionStore) ForceSeal(ctx context.Context) error {
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
-			return errSessionClosed
+			return errStoreClosed
 		}
 		if s.purgeGen != startPurgeGen {
 			s.metaMu.Unlock()
@@ -815,7 +789,7 @@ func (s *SessionStore) ForceSeal(ctx context.Context) error {
 // zero disk I/O or buffer mutation.
 //
 // Callers must invoke Release() on the returned ReadSnapshot when finished.
-func (s *SessionStore) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
+func (s *Store) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 	if s == nil || s.mgr == nil || !s.mgr.enabled {
 		return newEmptySnapshot(mint, maxt, nil, nil, nil), nil
 	}
@@ -825,7 +799,7 @@ func (s *SessionStore) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 	s.metaMu.RLock()
 	if s.closed {
 		s.metaMu.RUnlock()
-		return nil, errSessionClosed
+		return nil, errStoreClosed
 	}
 
 	rs := computeRetentionStatus(
@@ -932,11 +906,11 @@ func (s *SessionStore) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 	}, nil
 }
 
-// Purge clears all active, pending, and sealed history for this session,
+// Purge clears all active, pending, and sealed history for the workspace,
 // cancels in-flight seals and coalesces, resets eviction watermarks and
 // degradation backoff, and unlinks detached files once all pinned query
 // snapshots release.
-func (s *SessionStore) Purge() {
+func (s *Store) Purge() {
 	if s == nil || s.mgr == nil {
 		return
 	}
@@ -949,10 +923,10 @@ func (s *SessionStore) Purge() {
 		return
 	}
 	s.purgeGen++
-	if s.sessionCancel != nil {
-		s.sessionCancel()
+	if s.storeCancel != nil {
+		s.storeCancel()
 	}
-	s.sessionCtx, s.sessionCancel = context.WithCancel(s.mgr.workerCtx)
+	s.storeCtx, s.storeCancel = context.WithCancel(s.mgr.workerCtx)
 
 	if s.activeSpool != nil {
 		sp := s.activeSpool
@@ -987,7 +961,6 @@ func (s *SessionStore) Purge() {
 	s.diskEvictedUntilMs = 0
 	s.hasRetainedSamples = false
 	s.oldestRetainedSampleMs = 0
-	s.firstSpool = true
 	s.updateActiveRAMLocked()
 	s.broadcastSealWaitLocked()
 	s.metaMu.Unlock()
@@ -998,11 +971,11 @@ func (s *SessionStore) Purge() {
 	}
 }
 
-// Close detaches and marks deleted all scratch files belonging to this session,
-// unregisters the session from Manager, releases spool series quota, and removes
-// sessions/<uid> once all pinned ReadSnapshots have released (liveRefs == 0).
-// Close is idempotent.
-func (s *SessionStore) Close() {
+// Close detaches and marks deleted all of the store's scratch files,
+// unregisters the store from Manager, and removes workspace/ once all pinned
+// ReadSnapshots have released (liveRefs == 0). Spool series reservations are
+// released as each spool closes. Close is idempotent.
+func (s *Store) Close() {
 	if s == nil || s.mgr == nil {
 		return
 	}
@@ -1017,8 +990,8 @@ func (s *SessionStore) Close() {
 	s.closed = true
 	s.closedAtomic.Store(true)
 	s.purgeGen++
-	if s.sessionCancel != nil {
-		s.sessionCancel()
+	if s.storeCancel != nil {
+		s.storeCancel()
 	}
 
 	if s.activeSpool != nil {
@@ -1057,19 +1030,15 @@ func (s *SessionStore) Close() {
 	s.broadcastSealWaitLocked()
 	s.metaMu.Unlock()
 
-	if s.mgr.seriesBudget != nil {
-		s.mgr.seriesBudget.closeSession(s.seriesQuota)
-	}
-
-	// Release session-owned refs and remove the session directory immediately
-	// if no external snapshots remain before unregistering, so immediate
-	// OpenSession(uid) calls see a clean state while pinned sessions stay in
-	// Manager.draining until liveRefs == 0 && dirRemoved == true.
+	// Release store-owned refs and remove workspace/ immediately if no external
+	// snapshots remain before unregistering, so an immediate Open() sees a
+	// clean state while a pinned store stays in Manager.draining until
+	// liveRefs == 0 && dirRemoved == true.
 	s.mgr.releaseFileRefs(toRelease...)
 	if s.liveRefs.Load() == 0 && s.onZeroLive != nil {
 		s.onZeroLive()
 	}
-	s.mgr.unregisterSession(s)
+	s.mgr.unregisterStore(s)
 	if s.liveRefs.Load() == 0 && !s.dirRemoved.Load() && s.onZeroLive != nil {
 		s.onZeroLive()
 	}

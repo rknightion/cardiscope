@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 var errSpoolSeqStrideExhausted = errors.New("history: spool sequence stride exhausted")
 
 type claimedSealJob struct {
-	sess     *SessionStore
+	store    *Store
 	entry    *pendingSpoolEntry
 	spool    *activeSpool
 	reason   string
@@ -26,7 +25,7 @@ type claimedSealJob struct {
 }
 
 type claimedCoalesceJob struct {
-	sess     *SessionStore
+	store    *Store
 	run      []*sealedSegment
 	refs     []*fileRef
 	purgeGen uint64
@@ -88,13 +87,25 @@ func (m *Manager) runWorker() {
 			// Wake peer worker immediately in case additional spools or
 			// coalescing runs are ready.
 			m.notifyWorkers()
-			m.sealPendingSpool(job)
+			slots := m.sealSlotsFor(job.spool)
+			if !m.acquireSealSlots(slots) {
+				m.unclaimPendingSpool(job)
+				return
+			}
+			m.sealPendingSpool(job, slots)
+			m.releaseSealSlots(slots)
 			didWork = true
 			continue
 		}
 
 		if job, ok := m.claimCoalesceRun(); ok {
-			if m.coalesceSessionRun(job) {
+			if !m.acquireSealSlots(1) {
+				m.unclaimCoalesceRun(job)
+				return
+			}
+			coalesced := m.coalesceRun(job)
+			m.releaseSealSlots(1)
+			if coalesced {
 				m.notifyWorkers()
 				didWork = true
 				continue
@@ -136,62 +147,35 @@ func (m *Manager) runMaintenancePass() {
 		return
 	}
 	now := m.now()
-	sessions := m.snapshotSessions()
+	store := m.openStore()
 
-	// Rotate idle aged-out non-empty spools so inactive sessions still seal,
-	// coalesce, and expire cleanly under retention.
-	effMax := computeEffectiveSpoolMaxBytes(m.budget.Cap(), len(sessions))
-	maxPending := config.HistoryMaxPendingSpools
-	if m.budget.Cap() <= 128<<20 {
-		maxPending = 1
-	}
-	rotatedAny := false
-	for _, sess := range sessions {
-		if sess.rotateIfAged(now, effMax, maxPending) {
-			rotatedAny = true
+	// Rotate an idle aged-out non-empty spool so an inactive workspace still
+	// seals, coalesces, and expires cleanly under retention.
+	rotated := false
+	if store != nil {
+		maxPending := config.HistoryMaxPendingSpools
+		if m.budget.Cap() <= 128<<20 {
+			maxPending = 1
 		}
-	}
+		rotated = store.rotateIfAged(now, m.effectiveSpoolMaxBytes(), maxPending)
 
-	cutoffMs := now.UnixMilli() - m.cfg.HistoryRetention.Milliseconds()
-	for _, sess := range sessions {
-		if m.workerCtx.Err() != nil {
-			return
-		}
-		reapSessionRetention(sess, cutoffMs, m.evictor, m.obs)
+		cutoffMs := now.UnixMilli() - m.cfg.HistoryRetention.Milliseconds()
+		reapRetention(store, cutoffMs, m.evictor, m.obs)
 	}
 
 	if m.evictor != nil {
 		m.evictor.retryFailedUnlinks()
 	}
 
-	m.pruneDrainingSessions()
+	m.pruneDraining()
 
 	if m.budget != nil && m.budget.Cap() > 0 && m.budget.GlobalLiveTotal() > m.budget.Cap() {
 		m.runEviction(m.budget.Cap())
 	}
 
-	if rotatedAny || len(sessions) > 0 {
+	if rotated || store != nil {
 		m.notifyWorkers()
 	}
-}
-
-func (m *Manager) snapshotSessions() []*SessionStore {
-	if m == nil {
-		return nil
-	}
-	m.sessionsMu.RLock()
-	out := make([]*SessionStore, 0, len(m.sessions))
-	for _, sess := range m.sessions {
-		if sess != nil {
-			out = append(out, sess)
-		}
-	}
-	m.sessionsMu.RUnlock()
-
-	slices.SortFunc(out, func(a, b *SessionStore) int {
-		return strings.Compare(a.uid, b.uid)
-	})
-	return out
 }
 
 func (m *Manager) runEviction(targetBytes int64) bool {
@@ -199,69 +183,99 @@ func (m *Manager) runEviction(targetBytes int64) bool {
 		return false
 	}
 	m.evictionPasses.Add(1)
-	sessions := m.snapshotSessions()
-	if len(sessions) == 0 {
-		return m.evictor.retryFailedUnlinks() > 0
-	}
 	reclaimed := m.evictor.retryFailedUnlinks()
-	evictList := make([]evictableSession, len(sessions))
-	for i, s := range sessions {
-		evictList[i] = s
+	store := m.openStore()
+	if store == nil {
+		return reclaimed > 0
 	}
-	res := m.evictor.evictForDiskCap(evictList, m.budget, targetBytes, m.now().UnixMilli(), m.obs)
+	res := m.evictor.evictForDiskCap(store, m.budget, targetBytes, m.now().UnixMilli(), m.obs)
 	return res.evictedSegments > 0 || reclaimed > 0
 }
 
-func (m *Manager) nextRoundRobinStart(n int) int {
-	if n <= 1 {
-		return 0
+// sealSlotsFor returns the seal slots a closed spool's seal holds: all of them
+// when it plans more than sealSharedSlotMaxPartitions partitions, else one.
+func (m *Manager) sealSlotsFor(sp *activeSpool) int {
+	var series int
+	for _, n := range sp.metricCounts {
+		series += int(n)
 	}
-	m.sessionsMu.Lock()
-	start := m.rrCursor % n
-	m.rrCursor = (m.rrCursor + 1) % n
-	m.sessionsMu.Unlock()
-	return start
+	if sealPartitionCount(series, m.sealThreshold()) > sealSharedSlotMaxPartitions {
+		return config.HistoryMaxConcurrentSeals
+	}
+	return 1
+}
+
+func (m *Manager) sealThreshold() int {
+	if m.sealPartitionThreshold > 0 {
+		return m.sealPartitionThreshold
+	}
+	return defaultSealPartitionThreshold
+}
+
+// acquireSealSlots takes n seal slots, waiting for them to free up. It returns
+// false, holding none, when the workers are stopping. An all-slot request
+// holds sealSlotsAllMu while it gathers tokens; a released token passes
+// straight to the waiting receiver, so single-slot jobs cannot starve it.
+func (m *Manager) acquireSealSlots(n int) bool {
+	if n > 1 {
+		m.sealSlotsAllMu.Lock()
+		defer m.sealSlotsAllMu.Unlock()
+	}
+	for taken := range n {
+		select {
+		case <-m.sealSlots:
+		case <-m.workerCtx.Done():
+			m.releaseSealSlots(taken)
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) releaseSealSlots(n int) {
+	for range n {
+		m.sealSlots <- struct{}{}
+	}
 }
 
 func (m *Manager) claimPendingSpool() (claimedSealJob, bool) {
-	sessions := m.snapshotSessions()
-	if len(sessions) == 0 {
+	store := m.openStore()
+	if store == nil {
 		return claimedSealJob{}, false
 	}
-	start := m.nextRoundRobinStart(len(sessions))
-	for offset := range len(sessions) {
-		sess := sessions[(start+offset)%len(sessions)]
-		sess.metaMu.Lock()
-		if sess.closed || len(sess.pendingSpools) == 0 {
-			sess.metaMu.Unlock()
-			continue
-		}
-		var picked *pendingSpoolEntry
-		for _, pe := range sess.pendingSpools {
-			if pe != nil && !pe.sealing && pe.spool != nil && pe.spool.fileRef != nil {
-				if pe.spool.fileRef.Acquire() {
-					pe.sealing = true
-					picked = pe
-					break
-				}
+	store.metaMu.Lock()
+	defer store.metaMu.Unlock()
+	if store.closed || len(store.pendingSpools) == 0 {
+		return claimedSealJob{}, false
+	}
+	for _, pe := range store.pendingSpools {
+		if pe != nil && !pe.sealing && pe.spool != nil && pe.spool.fileRef != nil {
+			if pe.spool.fileRef.Acquire() {
+				pe.sealing = true
+				return claimedSealJob{
+					store:    store,
+					entry:    pe,
+					spool:    pe.spool,
+					reason:   pe.reason,
+					purgeGen: store.purgeGen,
+					ctx:      store.storeCtx,
+				}, true
 			}
 		}
-		if picked == nil {
-			sess.metaMu.Unlock()
-			continue
-		}
-		job := claimedSealJob{
-			sess:     sess,
-			entry:    picked,
-			spool:    picked.spool,
-			reason:   picked.reason,
-			purgeGen: sess.purgeGen,
-			ctx:      sess.sessionCtx,
-		}
-		sess.metaMu.Unlock()
-		return job, true
 	}
 	return claimedSealJob{}, false
+}
+
+// unclaimPendingSpool hands back a claimed spool that was never sealed.
+func (m *Manager) unclaimPendingSpool(job claimedSealJob) {
+	store := job.store
+	store.metaMu.Lock()
+	if !store.closed && store.purgeGen == job.purgeGen {
+		job.entry.sealing = false
+		store.broadcastSealWaitLocked()
+	}
+	store.metaMu.Unlock()
+	m.releaseFileRefs(job.spool.fileRef)
 }
 
 func (m *Manager) releaseFileRefs(refs ...*fileRef) {
@@ -279,16 +293,19 @@ func (m *Manager) releaseFileRefs(refs ...*fileRef) {
 	}
 }
 
-func (m *Manager) finishSealAndRelease(sess *SessionStore, segSeq uint64, refs ...*fileRef) {
+func (m *Manager) finishSealAndRelease(store *Store, segSeq uint64, refs ...*fileRef) {
 	m.releaseFileRefs(refs...)
-	sess.metaMu.Lock()
-	sess.removeFinishingSealSeqLocked(segSeq)
-	sess.broadcastSealWaitLocked()
-	sess.metaMu.Unlock()
+	store.metaMu.Lock()
+	store.removeFinishingSealSeqLocked(segSeq)
+	store.broadcastSealWaitLocked()
+	store.metaMu.Unlock()
 }
 
-func (m *Manager) sealPendingSpool(job claimedSealJob) {
-	sess := job.sess
+// sealPendingSpool seals a claimed spool while holding slots seal slots. A
+// seal holding fewer than all of them plans at most
+// sealSharedSlotMaxPartitions partitions.
+func (m *Manager) sealPendingSpool(job claimedSealJob, slots int) {
+	store := job.store
 	sp := job.spool
 	workerRefReleased := false
 	defer func() {
@@ -297,9 +314,13 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 		}
 	}()
 
-	maxSegSeries := 2 * m.cfg.MaxSeriesPerSession
-	if maxSegSeries <= 0 {
-		maxSegSeries = 2 * config.DefaultMaxSeriesPerSession
+	maxSegSeries := m.maxSegmentSeries()
+	maxParts := sealSharedSlotMaxPartitions
+	if slots >= config.HistoryMaxConcurrentSeals {
+		maxParts = defaultSealMaxPartitions
+	}
+	if m.sealHook != nil {
+		m.sealHook(slots, len(m.sealSlots))
 	}
 
 	neededBytes := max(sp.compressedBytes, sp.uncompressedBytes/2, 64<<10)
@@ -330,20 +351,21 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 			}
 
 			res, sealErr := sealSpool(attemptCtx, sealOptions{
-				Root:             sess.root,
-				SpoolRelPath:     sp.relPath,
-				PublishedOffset:  sp.publishedOffsetBytes(),
-				SegmentSeq:       sp.segmentSeq,
-				IngestEpochID:    sp.ingestEpochID,
-				MetricCounts:     sp.metricCounts,
-				DiskBudget:       m.budget,
-				SessionUID:       sess.uid,
-				LiveRefs:         &sess.liveRefs,
-				OnZeroLive:       sess.onZeroLive,
-				ZstdPool:         m.zstdPool,
-				MaxSegmentSeries: maxSegSeries,
-				AllocSeq:         allocSeq,
-				Now:              m.now,
+				Root:               store.root,
+				SpoolRelPath:       sp.relPath,
+				PublishedOffset:    sp.publishedOffsetBytes(),
+				SegmentSeq:         sp.segmentSeq,
+				IngestEpochID:      sp.ingestEpochID,
+				MetricCounts:       sp.metricCounts,
+				DiskBudget:         m.budget,
+				LiveRefs:           &store.liveRefs,
+				OnZeroLive:         store.onZeroLive,
+				ZstdPool:           m.zstdPool,
+				MaxSegmentSeries:   maxSegSeries,
+				PartitionThreshold: m.sealThreshold(),
+				MaxPartitions:      maxParts,
+				AllocSeq:           allocSeq,
+				Now:                m.now,
 			})
 			if strideExceeded.Load() {
 				return nil, errSpoolSeqStrideExhausted
@@ -365,17 +387,17 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			sess.metaMu.Lock()
-			if !sess.closed && sess.purgeGen == job.purgeGen {
-				for _, pe := range sess.pendingSpools {
+			store.metaMu.Lock()
+			if !store.closed && store.purgeGen == job.purgeGen {
+				for _, pe := range store.pendingSpools {
 					if pe == job.entry {
 						pe.sealing = false
 						break
 					}
 				}
-				sess.broadcastSealWaitLocked()
+				store.broadcastSealWaitLocked()
 			}
-			sess.metaMu.Unlock()
+			store.metaMu.Unlock()
 			return
 		}
 
@@ -388,23 +410,23 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 
 		var detachRefs []*fileRef
 		addedFinishing := false
-		sess.metaMu.Lock()
-		if !sess.closed && sess.purgeGen == job.purgeGen {
-			if sess.removePendingSpoolLocked(job.entry) {
+		store.metaMu.Lock()
+		if !store.closed && store.purgeGen == job.purgeGen {
+			if store.removePendingSpoolLocked(job.entry) {
 				_ = sp.fileRef.MarkDeleted()
 				detachRefs = append(detachRefs, sp.fileRef)
-				sess.addFinishingSealSeqLocked(sp.segmentSeq)
+				store.addFinishingSealSeqLocked(sp.segmentSeq)
 				addedFinishing = true
 			}
-			sess.recomputeRetainedLocked()
-			sess.updateActiveRAMLocked()
+			store.recomputeRetainedLocked()
+			store.updateActiveRAMLocked()
 		}
-		sess.metaMu.Unlock()
+		store.metaMu.Unlock()
 
 		if addedFinishing {
 			detachRefs = append(detachRefs, sp.fileRef)
 			workerRefReleased = true
-			m.finishSealAndRelease(sess, sp.segmentSeq, detachRefs...)
+			m.finishSealAndRelease(store, sp.segmentSeq, detachRefs...)
 		} else {
 			m.releaseFileRefs(detachRefs...)
 		}
@@ -420,8 +442,8 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 	committed := false
 	addedFinishing := false
 
-	sess.metaMu.Lock()
-	if sess.closed || sess.purgeGen != job.purgeGen {
+	store.metaMu.Lock()
+	if store.closed || store.purgeGen != job.purgeGen {
 		for _, seg := range newSegs {
 			seg.markDeleted()
 			if seg.file != nil {
@@ -431,25 +453,25 @@ func (m *Manager) sealPendingSpool(job claimedSealJob) {
 		}
 	} else {
 		committed = true
-		sess.sealedSegments = append(sess.sealedSegments, newSegs...)
-		slices.SortFunc(sess.sealedSegments, func(a, b *sealedSegment) int {
+		store.sealedSegments = append(store.sealedSegments, newSegs...)
+		slices.SortFunc(store.sealedSegments, func(a, b *sealedSegment) int {
 			return cmp.Compare(a.segmentSeq, b.segmentSeq)
 		})
-		if sess.removePendingSpoolLocked(job.entry) {
+		if store.removePendingSpoolLocked(job.entry) {
 			_ = sp.fileRef.MarkDeleted()
 			toRelease = append(toRelease, sp.fileRef)
-			sess.addFinishingSealSeqLocked(sp.segmentSeq)
+			store.addFinishingSealSeqLocked(sp.segmentSeq)
 			addedFinishing = true
 		}
-		sess.recomputeRetainedLocked()
-		sess.updateActiveRAMLocked()
+		store.recomputeRetainedLocked()
+		store.updateActiveRAMLocked()
 	}
-	sess.metaMu.Unlock()
+	store.metaMu.Unlock()
 
 	if addedFinishing {
 		toRelease = append(toRelease, sp.fileRef)
 		workerRefReleased = true
-		m.finishSealAndRelease(sess, sp.segmentSeq, toRelease...)
+		m.finishSealAndRelease(store, sp.segmentSeq, toRelease...)
 	} else {
 		m.releaseFileRefs(toRelease...)
 	}
@@ -471,109 +493,110 @@ func (m *Manager) claimCoalesceRun() (claimedCoalesceJob, bool) {
 	if reason, _ := m.degrade.isDegraded(m.now()); reason != "" {
 		return claimedCoalesceJob{}, false
 	}
-	sessions := m.snapshotSessions()
-	if len(sessions) == 0 {
+	store := m.openStore()
+	if store == nil {
 		return claimedCoalesceJob{}, false
 	}
 
 	now := m.now()
-	start := m.nextRoundRobinStart(len(sessions))
-	for offset := range len(sessions) {
-		sess := sessions[(start+offset)%len(sessions)]
+	var (
+		run       []*sealedSegment
+		refs      []*fileRef
+		abortRefs []*fileRef
+		purgeGen  uint64
+		storeCtx  context.Context
+	)
 
-		var (
-			run       []*sealedSegment
-			refs      []*fileRef
-			abortRefs []*fileRef
-			purgeGen  uint64
-			sessCtx   context.Context
-		)
-
-		sess.metaMu.Lock()
-		if !sess.closed && len(sess.sealedSegments) >= coalesceMinFanIn {
-			hasOpenEpoch := func(epochID int64) bool {
-				if sess.activeSpool != nil && sess.activeSpool.hasTS && sess.activeSpool.ingestEpochID <= epochID {
+	store.metaMu.Lock()
+	if !store.closed && len(store.sealedSegments) >= coalesceMinFanIn {
+		hasOpenEpoch := func(epochID int64) bool {
+			if store.activeSpool != nil && store.activeSpool.hasTS && store.activeSpool.ingestEpochID <= epochID {
+				return true
+			}
+			for _, pe := range store.pendingSpools {
+				if pe != nil && pe.spool != nil && pe.spool.ingestEpochID <= epochID {
 					return true
 				}
-				for _, pe := range sess.pendingSpools {
-					if pe != nil && pe.spool != nil && pe.spool.ingestEpochID <= epochID {
-						return true
-					}
-				}
-				return false
 			}
-			hasOpenSpoolBetween := func(minSeq, maxSeq uint64) bool {
-				if sess.activeSpool != nil && sess.activeSpool.hasTS &&
-					sess.activeSpool.segmentSeq > minSeq && sess.activeSpool.segmentSeq < maxSeq {
+			return false
+		}
+		hasOpenSpoolBetween := func(minSeq, maxSeq uint64) bool {
+			if store.activeSpool != nil && store.activeSpool.hasTS &&
+				store.activeSpool.segmentSeq > minSeq && store.activeSpool.segmentSeq < maxSeq {
+				return true
+			}
+			for _, pe := range store.pendingSpools {
+				if pe != nil && pe.spool != nil &&
+					pe.spool.segmentSeq > minSeq && pe.spool.segmentSeq < maxSeq {
 					return true
 				}
-				for _, pe := range sess.pendingSpools {
-					if pe != nil && pe.spool != nil &&
-						pe.spool.segmentSeq > minSeq && pe.spool.segmentSeq < maxSeq {
-						return true
-					}
-				}
-				return false
 			}
+			return false
+		}
 
-			cand := selectCoalesceRun(sess.sealedSegments, now, hasOpenEpoch, hasOpenSpoolBetween)
-			if len(cand) >= coalesceMinFanIn {
-				okAll := true
-				refs = make([]*fileRef, 0, len(cand))
+		cand := selectCoalesceRun(store.sealedSegments, now, hasOpenEpoch, hasOpenSpoolBetween)
+		if len(cand) >= coalesceMinFanIn {
+			okAll := true
+			refs = make([]*fileRef, 0, len(cand))
+			for _, seg := range cand {
+				if seg.file == nil || !seg.file.Acquire() {
+					okAll = false
+					break
+				}
+				refs = append(refs, seg.file)
+			}
+			if okAll {
 				for _, seg := range cand {
-					if seg.file == nil || !seg.file.Acquire() {
-						okAll = false
-						break
-					}
-					refs = append(refs, seg.file)
+					seg.coalescing = true
 				}
-				if okAll {
-					for _, seg := range cand {
-						seg.coalescing = true
-					}
-					run = cand
-					purgeGen = sess.purgeGen
-					sessCtx = sess.sessionCtx
-				} else {
-					abortRefs = refs
-					refs = nil
-				}
+				run = cand
+				purgeGen = store.purgeGen
+				storeCtx = store.storeCtx
+			} else {
+				abortRefs = refs
+				refs = nil
 			}
-		}
-		sess.metaMu.Unlock()
-
-		if len(abortRefs) > 0 {
-			m.releaseFileRefs(abortRefs...)
-		}
-		if len(run) >= coalesceMinFanIn {
-			return claimedCoalesceJob{
-				sess:     sess,
-				run:      run,
-				refs:     refs,
-				purgeGen: purgeGen,
-				ctx:      sessCtx,
-			}, true
 		}
 	}
-	return claimedCoalesceJob{}, false
+	store.metaMu.Unlock()
+
+	if len(abortRefs) > 0 {
+		m.releaseFileRefs(abortRefs...)
+	}
+	if len(run) < coalesceMinFanIn {
+		return claimedCoalesceJob{}, false
+	}
+	return claimedCoalesceJob{
+		store:    store,
+		run:      run,
+		refs:     refs,
+		purgeGen: purgeGen,
+		ctx:      storeCtx,
+	}, true
 }
 
-func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
-	sess := job.sess
+// unclaimCoalesceRun hands back a claimed run that was never coalesced.
+func (m *Manager) unclaimCoalesceRun(job claimedCoalesceJob) {
+	job.store.metaMu.Lock()
+	for _, seg := range job.run {
+		seg.coalescing = false
+	}
+	job.store.metaMu.Unlock()
+	m.releaseFileRefs(job.refs...)
+}
+
+func (m *Manager) coalesceRun(job claimedCoalesceJob) bool {
+	store := job.store
 	defer m.releaseFileRefs(job.refs...)
 
-	maxSegSeries := 2 * m.cfg.MaxSeriesPerSession
-	if maxSegSeries <= 0 {
-		maxSegSeries = 2 * config.DefaultMaxSeriesPerSession
-	}
+	maxSegSeries := m.maxSegmentSeries()
 
 	l1Segs, err := coalesceSegments(job.ctx, coalesceOptions{
-		Root:             sess.root,
+		Root:             store.root,
 		Inputs:           job.run,
 		DiskBudget:       m.budget,
-		SessionUID:       sess.uid,
-		LiveRefs:         &sess.liveRefs,
-		OnZeroLive:       sess.onZeroLive,
+		LiveRefs:         &store.liveRefs,
+		OnZeroLive:       store.onZeroLive,
 		ZstdPool:         m.zstdPool,
 		MaxSegmentSeries: maxSegSeries,
 		Now:              m.now,
@@ -586,11 +609,11 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 			m.logger.Warn("quarantining corrupt L0 history segment during coalescing")
 
 			var corruptRef *fileRef
-			sess.metaMu.Lock()
+			store.metaMu.Lock()
 			for i, seg := range job.run {
 				seg.coalescing = false
-				if i == corruptErr.inputIndex && !sess.closed && sess.purgeGen == job.purgeGen {
-					if sess.removeSealedSegmentLocked(seg) {
+				if i == corruptErr.inputIndex && !store.closed && store.purgeGen == job.purgeGen {
+					if store.removeSealedSegmentLocked(seg) {
 						seg.markDeleted()
 						if seg.file != nil {
 							_ = seg.file.MarkDeleted()
@@ -599,10 +622,10 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 					}
 				}
 			}
-			if !sess.closed && sess.purgeGen == job.purgeGen {
-				sess.recomputeRetainedLocked()
+			if !store.closed && store.purgeGen == job.purgeGen {
+				store.recomputeRetainedLocked()
 			}
-			sess.metaMu.Unlock()
+			store.metaMu.Unlock()
 
 			m.releaseFileRefs(corruptRef)
 			return true
@@ -611,11 +634,11 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 		// Preserve all L0 inputs intact on ENOSPC, EIO, cancellation, or
 		// unexpected errors; return false on non-cancel failures so runWorker
 		// waits for the next trigger instead of tight-spinning.
-		sess.metaMu.Lock()
+		store.metaMu.Lock()
 		for _, seg := range job.run {
 			seg.coalescing = false
 		}
-		sess.metaMu.Unlock()
+		store.metaMu.Unlock()
 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return false
@@ -636,8 +659,8 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 	var toRelease []*fileRef
 	committed := false
 
-	sess.metaMu.Lock()
-	if sess.closed || sess.purgeGen != job.purgeGen {
+	store.metaMu.Lock()
+	if store.closed || store.purgeGen != job.purgeGen {
 		for _, seg := range job.run {
 			seg.coalescing = false
 		}
@@ -660,20 +683,20 @@ func (m *Manager) coalesceSessionRun(job claimedCoalesceJob) bool {
 				toRelease = append(toRelease, seg.file)
 			}
 		}
-		kept := sess.sealedSegments[:0]
-		for _, seg := range sess.sealedSegments {
+		kept := store.sealedSegments[:0]
+		for _, seg := range store.sealedSegments {
 			if _, replaced := runSet[seg]; !replaced {
 				kept = append(kept, seg)
 			}
 		}
-		clear(sess.sealedSegments[len(kept):])
-		sess.sealedSegments = append(kept, l1Segs...)
-		slices.SortFunc(sess.sealedSegments, func(a, b *sealedSegment) int {
+		clear(store.sealedSegments[len(kept):])
+		store.sealedSegments = append(kept, l1Segs...)
+		slices.SortFunc(store.sealedSegments, func(a, b *sealedSegment) int {
 			return cmp.Compare(a.segmentSeq, b.segmentSeq)
 		})
-		sess.recomputeRetainedLocked()
+		store.recomputeRetainedLocked()
 	}
-	sess.metaMu.Unlock()
+	store.metaMu.Unlock()
 
 	m.releaseFileRefs(toRelease...)
 

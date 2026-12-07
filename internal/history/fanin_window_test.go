@@ -308,7 +308,7 @@ func TestReadChunksSpoolEncodingEvictsReadAhead(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 	defer func() { _ = mgr.Close() }()
-	sess, err := mgr.OpenSession(faninSessionID)
+	sess, err := mgr.Open()
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}

@@ -277,7 +277,6 @@ func TestActiveSpoolAndSealLosslessRoundTrip(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-1.s2",
-		SessionUID: "sess-a",
 		SegmentSeq: 7,
 		CreatedAt:  baseTime,
 		DiskBudget: diskB,
@@ -532,7 +531,6 @@ func TestActiveSpoolAndSealLosslessRoundTrip(t *testing.T) {
 		IngestEpochID:   spool.ingestEpochID,
 		MetricCounts:    spool.metricCounts,
 		DiskBudget:      diskB,
-		SessionUID:      spool.sessionUID,
 	})
 	if err != nil {
 		t.Fatalf("sealSpool: %v", err)
@@ -635,7 +633,6 @@ func TestActiveSpoolAndSealLosslessRoundTrip(t *testing.T) {
 	spoolEx, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-ex-only.s2",
-		SessionUID: "sess-a",
 		SegmentSeq: 8,
 		CreatedAt:  baseTime,
 	})
@@ -686,17 +683,13 @@ func TestActiveSpoolWindowFilteringAndBytePoolLimit(t *testing.T) {
 	t.Parallel()
 
 	root := openTestRoot(t)
-	sb := newSpoolSeriesBudget(100, 100, 2)
-	quota := sb.openSession()
-	defer sb.closeSession(quota)
+	sb := newSpoolSeriesBudget(100)
 
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:         root,
 		RelPath:      "spool-win.s2",
-		SessionUID:   "sess-w",
 		SegmentSeq:   1,
 		SeriesBudget: sb,
-		SeriesQuota:  quota,
 	})
 	if err != nil {
 		t.Fatalf("newActiveSpool: %v", err)
@@ -735,8 +728,8 @@ func TestActiveSpoolWindowFilteringAndBytePoolLimit(t *testing.T) {
 	if res.SeriesWritten != 1 || res.FloatsWritten != 1 || res.DroppedOutOfWin != 3 || res.DroppedFutureSkew != 2 {
 		t.Fatalf("unexpected window result: %+v", res)
 	}
-	if spool.seriesCount != 1 || sb.globalUsed() != 1 {
-		t.Fatalf("seriesCount=%d budgetUsed=%d, want 1 and 1", spool.seriesCount, sb.globalUsed())
+	if spool.seriesCount != 1 || sb.usedSeries() != 1 {
+		t.Fatalf("seriesCount=%d budgetUsed=%d, want 1 and 1", spool.seriesCount, sb.usedSeries())
 	}
 
 	// Verify scanSpool rejects cleanly and leaks 0 bytes when BytePool is too small.
@@ -771,7 +764,6 @@ func TestSealSpoolRangePartitionedMultiMetric9000(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-9k-multi.s2",
-		SessionUID: "sess-multi",
 		SegmentSeq: 10,
 		CreatedAt:  baseTime,
 		DiskBudget: diskB,
@@ -864,7 +856,6 @@ func TestSealSpoolRangePartitionedMultiMetric9000(t *testing.T) {
 		IngestEpochID:   spool.ingestEpochID,
 		MetricCounts:    spool.metricCounts,
 		DiskBudget:      diskB,
-		SessionUID:      spool.sessionUID,
 	})
 	if err != nil {
 		t.Fatalf("sealSpool: %v", err)
@@ -922,7 +913,6 @@ func TestSealSpoolSkewedSingleMetric9000(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-9k-skewed.s2",
-		SessionUID: "sess-skewed",
 		SegmentSeq: 20,
 		CreatedAt:  baseTime,
 		DiskBudget: diskB,
@@ -1025,7 +1015,6 @@ func TestSealSpoolSkewedSingleMetric9000(t *testing.T) {
 		IngestEpochID:   spool.ingestEpochID,
 		MetricCounts:    spool.metricCounts,
 		DiskBudget:      diskB,
-		SessionUID:      spool.sessionUID,
 	})
 	if err != nil {
 		t.Fatalf("sealSpool skewed: %v", err)
@@ -1081,7 +1070,6 @@ func TestSealSpoolSkewedSingleMetric9000(t *testing.T) {
 	spoolMix, err := newActiveSpool(activeSpoolOptions{
 		Root:       rootMix,
 		RelPath:    "spool-mixed-skewed.s2",
-		SessionUID: "sess-mix",
 		SegmentSeq: 21,
 		CreatedAt:  baseTime,
 	})
@@ -1141,7 +1129,6 @@ func TestSealSpoolSpillsOnMaxSegmentSeriesAndTOCCap(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-spill.s2",
-		SessionUID: "sess-spill",
 		SegmentSeq: 100,
 		CreatedAt:  baseTime,
 		DiskBudget: diskB,
@@ -1183,7 +1170,6 @@ func TestSealSpoolSpillsOnMaxSegmentSeriesAndTOCCap(t *testing.T) {
 		IngestEpochID:      spool.ingestEpochID,
 		MetricCounts:       spool.metricCounts,
 		DiskBudget:         diskB,
-		SessionUID:         spool.sessionUID,
 		PartitionThreshold: 20,
 		MaxSegmentSeries:   25,
 		AllocSeq:           allocSeq,
@@ -1220,7 +1206,6 @@ func TestSealSpoolSpillsOnMaxSegmentSeriesAndTOCCap(t *testing.T) {
 	spool2, err := newActiveSpool(activeSpoolOptions{
 		Root:       root2,
 		RelPath:    "spool-toc-spill.s2",
-		SessionUID: "sess-toc",
 		SegmentSeq: 200,
 		CreatedAt:  baseTime,
 	})
@@ -1268,7 +1253,6 @@ func TestActiveSpoolConcurrentLiveWriteAndScanRace(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-concurrent.s2",
-		SessionUID: "sess-race",
 		SegmentSeq: 5,
 		CreatedAt:  baseTime,
 		DiskBudget: diskB,
@@ -1408,38 +1392,16 @@ func TestActiveSpoolConcurrentLiveWriteAndScanRace(t *testing.T) {
 func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 	t.Parallel()
 
-	// 1. Verify computeEffectiveSpoolMaxBytes clamping.
-	if got := computeEffectiveSpoolMaxBytes(10<<30, 1); got != config.HistorySpoolMaxBytes {
-		t.Fatalf("10 GiB / 1 session = %d, want 16 MiB", got)
-	}
-	if got := computeEffectiveSpoolMaxBytes(64<<20, 4); got != 4<<20 {
-		t.Fatalf("64 MiB / 4 sessions = %d, want 4 MiB", got)
-	}
-	if got := computeEffectiveSpoolMaxBytes(64<<20, 32); got != 1<<20 {
-		t.Fatalf("64 MiB / 32 sessions = %d, want 1 MiB clamp", got)
-	}
-	if got := computeEffectiveSpoolMaxBytes(64<<20, 0); got != 16<<20 {
-		t.Fatalf("64 MiB / 0 sessions = %d, want 16 MiB", got)
-	}
+	// The size trigger formula is covered by
+	// TestEffectiveSpoolMaxBytesScalesWithMaxSeries.
 
-	// 2. Verify staggeredInitialSpoolInterval is deterministic and in (0, 2m].
-	staggerA := staggeredInitialSpoolInterval("11111111-1111-4111-8111-111111111111", config.HistorySpoolInterval)
-	staggerB := staggeredInitialSpoolInterval("22222222-2222-4222-8222-222222222222", config.HistorySpoolInterval)
-	if staggerA <= 0 || staggerA > config.HistorySpoolInterval {
-		t.Fatalf("staggerA = %v out of (0, %v]", staggerA, config.HistorySpoolInterval)
-	}
-	if staggerA == staggerB {
-		t.Fatalf("expected distinct session UIDs to stagger differently, both got %v", staggerA)
-	}
-
-	// 3. Age trigger + compressed size trigger + 4x uncompressed size trigger (repetitive labels!).
+	// 1. Age trigger + compressed size trigger + 4x uncompressed size trigger (repetitive labels!).
 	root := openTestRoot(t)
 	created := time.Date(2026, 6, 1, 18, 0, 0, 0, time.UTC)
 
 	spoolAge, err := newActiveSpool(activeSpoolOptions{
 		Root:           root,
 		RelPath:        "spool-age.s2",
-		SessionUID:     "sess-rot",
 		SegmentSeq:     1,
 		CreatedAt:      created,
 		RotateInterval: config.HistorySpoolInterval,
@@ -1458,7 +1420,6 @@ func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 	spoolRep, err := newActiveSpool(activeSpoolOptions{
 		Root:           root,
 		RelPath:        "spool-uncomp.s2",
-		SessionUID:     "sess-rot",
 		SegmentSeq:     2,
 		CreatedAt:      created,
 		RotateInterval: config.HistorySpoolInterval,
@@ -1520,25 +1481,16 @@ func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 		t.Fatalf("closeForSeal lost metadata required for queries/sealing")
 	}
 
-	// 4. [sample, StaleNaN] flood hitting spoolSeriesBudget + multi-session floor protection!
-	// maxSeriesGlobal=50 -> globalCap=100; maxSeriesPerSession=40 -> perSessionCap=80; maxSessions=4
-	// floor = min(8000, 80, 100/(2*4)=12) = 12 per session; maxBurst = 100 - 4*12 = 52.
-	// So session A can acquire at most floor(12) + maxBurst(52) = 64 series, preserving
-	// floor(12) for each of the other 3 sessions!
-	sb := newSpoolSeriesBudget(50, 40, 4)
-	qA := sb.openSession()
-	defer sb.closeSession(qA)
-	qB := sb.openSession()
-	defer sb.closeSession(qB)
+	// 2. [sample, StaleNaN] flood hitting spoolSeriesBudget:
+	// max_series=32 -> max_spool_series = 2 * 32 = 64.
+	sb := newSpoolSeriesBudget(32)
 
 	spoolFlood, err := newActiveSpool(activeSpoolOptions{
 		Root:         root,
 		RelPath:      "spool-flood.s2",
-		SessionUID:   "sess-flood-a",
 		SegmentSeq:   3,
 		CreatedAt:    created,
 		SeriesBudget: sb,
-		SeriesQuota:  qA,
 	})
 	if err != nil {
 		t.Fatalf("newActiveSpool flood: %v", err)
@@ -1564,7 +1516,7 @@ func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 		droppedCapObs += res.DroppedSeriesCap
 	}
 	if admittedSeries != 64 {
-		t.Fatalf("session A admitted = %d, want 64 (floor 12 + burst 52)", admittedSeries)
+		t.Fatalf("admitted = %d, want 64 (2 * max_series)", admittedSeries)
 	}
 	if droppedCapObs != uint64((90-64)*2) {
 		t.Fatalf("droppedCapObs = %d, want %d", droppedCapObs, (90-64)*2)
@@ -1574,7 +1526,7 @@ func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 		t.Fatalf("series_cap flood triggered early rotation (%q)", reason)
 	}
 
-	// Existing seen series in session A MUST keep writing even at cap!
+	// Existing seen series MUST keep writing even at cap!
 	existingRes, err := spoolFlood.appendBatch([]spoolSeriesWrite{
 		{
 			Labels: makeCanonicalLabels("__name__", "flood_metric", "ephemeral", "id-0000"),
@@ -1588,33 +1540,28 @@ func TestActiveSpoolRotationTriggersAndSeriesBudgetFlood(t *testing.T) {
 		t.Fatalf("existing series at cap result = %+v, want 1 float written, 0 dropped", existingRes)
 	}
 
-	// Session B's guaranteed floor (12) MUST remain completely unstarved!
-	for i := range 12 {
-		if !sb.tryAcquire(qB, 1) {
-			t.Fatalf("session B guaranteed floor starved at series %d", i)
-		}
-	}
-	if sb.tryAcquire(qB, 1) {
-		t.Fatalf("session B exceeded floor when burst pool was exhausted by session A")
+	// The cap is exhausted: no further series slot is free.
+	if sb.usedSeries() != 64 || sb.tryAcquire(1) {
+		t.Fatalf("budget at cap: used=%d, and a further slot must be refused", sb.usedSeries())
 	}
 
-	// Closing spoolFlood releases 100% of session A's 64 series back to the budget!
+	// Closing spoolFlood releases all 64 series back to the budget.
 	if err := spoolFlood.closeForSeal(); err != nil {
 		t.Fatalf("closeForSeal flood: %v", err)
 	}
-	if sb.sessionUsed(qA) != 0 {
-		t.Fatalf("session A used after closeForSeal = %d, want 0", sb.sessionUsed(qA))
+	if sb.usedSeries() != 0 {
+		t.Fatalf("used after closeForSeal = %d, want 0", sb.usedSeries())
 	}
-	if sb.globalUsed() != 12 {
-		t.Fatalf("global used after closing session A spool = %d, want 12 (session B only)", sb.globalUsed())
+	// The next spool gets the whole cap again, and no more.
+	if !sb.tryAcquire(64) {
+		t.Fatalf("could not reacquire the full cap after the spool released it")
 	}
-	// Now session B can burst cleanly into the freed global burst pool!
-	if !sb.tryAcquire(qB, 10) {
-		t.Fatalf("session B could not burst after session A released spool budget")
+	if sb.tryAcquire(1) {
+		t.Fatalf("acquired past the cap")
 	}
-	sb.release(qB, 22)
-	if sb.globalUsed() != 0 {
-		t.Fatalf("globalUsed = %d, want 0", sb.globalUsed())
+	sb.release(64)
+	if sb.usedSeries() != 0 {
+		t.Fatalf("usedSeries = %d, want 0", sb.usedSeries())
 	}
 }
 
@@ -1628,7 +1575,6 @@ func TestSealSpoolCancellationLeavesZeroTempFilesAndZeroDiskBudget(t *testing.T)
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-cancel.s2",
-		SessionUID: "sess-cancel",
 		SegmentSeq: 50,
 		CreatedAt:  baseTime,
 	})
@@ -1662,7 +1608,6 @@ func TestSealSpoolCancellationLeavesZeroTempFilesAndZeroDiskBudget(t *testing.T)
 		IngestEpochID:      spool.ingestEpochID,
 		MetricCounts:       spool.metricCounts,
 		DiskBudget:         sealBudget1,
-		SessionUID:         spool.sessionUID,
 		PartitionThreshold: 100,
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1686,7 +1631,6 @@ func TestSealSpoolCancellationLeavesZeroTempFilesAndZeroDiskBudget(t *testing.T)
 		IngestEpochID:      spool.ingestEpochID,
 		MetricCounts:       spool.metricCounts,
 		DiskBudget:         sealBudget2,
-		SessionUID:         spool.sessionUID,
 		PartitionThreshold: 100, // forces partitioned temp files
 		MaxSegmentSeries:   150, // forces spill mid-way through partitions
 		AllocSeq: func() uint64 {
@@ -1719,7 +1663,6 @@ func TestScanSpoolBytePoolPreAllocAndExactRetainedFootprint(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-mem.s2",
-		SessionUID: "sess-mem",
 		SegmentSeq: 30,
 		CreatedAt:  baseTime,
 	})
@@ -1856,7 +1799,6 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 		spool, err := newActiveSpool(activeSpoolOptions{
 			Root:       root,
 			RelPath:    "valid-for-trunc.s2",
-			SessionUID: "sess-corrupt",
 			SegmentSeq: 1,
 			CreatedAt:  baseTime,
 		})
@@ -2017,7 +1959,6 @@ func TestSealSpoolPreservesSessionSubdirectoryOnSharedRoot(t *testing.T) {
 		spool, err := newActiveSpool(activeSpoolOptions{
 			Root:       root,
 			RelPath:    spoolPath,
-			SessionUID: uid,
 			SegmentSeq: 1, // identical SegmentSeq across both sessions!
 			CreatedAt:  baseTime,
 			DiskBudget: diskB,
@@ -2048,7 +1989,6 @@ func TestSealSpoolPreservesSessionSubdirectoryOnSharedRoot(t *testing.T) {
 			IngestEpochID:      spool.ingestEpochID,
 			MetricCounts:       spool.metricCounts,
 			DiskBudget:         diskB,
-			SessionUID:         uid,
 			PartitionThreshold: 10, // exercises partitioned temp files inside session subdir!
 		})
 		if err != nil {
@@ -2105,7 +2045,6 @@ func TestSealSpoolMaxPartitionsUpperBoundClamp(t *testing.T) {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-clamp.s2",
-		SessionUID: "sess-clamp",
 		SegmentSeq: 77,
 		CreatedAt:  baseTime,
 	})
@@ -2114,9 +2053,9 @@ func TestSealSpoolMaxPartitionsUpperBoundClamp(t *testing.T) {
 	}
 
 	const (
-		numMetrics      = 20
-		seriesPerMetric = 5
-		totalSeries     = numMetrics * seriesPerMetric
+		numMetrics      = 40
+		seriesPerMetric = 10
+		totalSeries     = numMetrics * seriesPerMetric // 400 / threshold 5 = 80 > 64
 	)
 	batch := make([]spoolSeriesWrite, 0, totalSeries)
 	for m := range numMetrics {

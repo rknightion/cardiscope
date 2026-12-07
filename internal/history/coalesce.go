@@ -37,15 +37,15 @@ var renameCoalescedSegmentFn = func(root *os.Root, oldPath, newPath string) erro
 }
 
 // sealedSegment holds the fixed O(1) resident RAM metadata envelope for a
-// single immutable L0 or L1 .csg segment owned by a session.
+// single immutable L0 or L1 .csg segment owned by the workspace Store.
 //
 // All fields except coalescing and deleted are immutable once constructed and
-// published under SessionStore.metaMu:
-//   - coalescing is read and written strictly while holding SessionStore.metaMu.
-//   - deleted is written under SessionStore.metaMu and uses atomic.Bool so
+// published under Store.metaMu:
+//   - coalescing is read and written strictly while holding Store.metaMu.
+//   - deleted is written under Store.metaMu and uses atomic.Bool so
 //     background workers holding a pinned *fileRef (e.g. coalesceSegments) can
-//     safely observe concurrent deletion by SessionStore.Purge or
-//     SessionStore.Close without holding metaMu.
+//     safely observe concurrent deletion by Store.Purge or
+//     Store.Close without holding metaMu.
 type sealedSegment struct {
 	relPath        string
 	segmentSeq     uint64
@@ -209,7 +209,6 @@ type coalesceOptions struct {
 	Root             *os.Root
 	Inputs           []*sealedSegment
 	DiskBudget       *diskBudget
-	SessionUID       string
 	LiveRefs         *atomic.Int64
 	OnZeroLive       func()
 	ZstdPool         *zstdCodecPool
@@ -265,7 +264,7 @@ func coalesceSegments(ctx context.Context, opts coalesceOptions) ([]*sealedSegme
 	}
 	maxSegSeries := opts.MaxSegmentSeries
 	if maxSegSeries <= 0 {
-		maxSegSeries = 2 * config.DefaultMaxSeriesPerSession
+		maxSegSeries = 2 * config.DefaultMaxSeries
 	}
 
 	inputs := make([]coalesceInput, len(opts.Inputs))
@@ -844,7 +843,7 @@ func (e *l1SegmentEmitter) openNext(ctx context.Context) error {
 		return err
 	}
 
-	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.SessionUID, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
 	if cw.written > 0 {
 		tmpRef.Reconcile(0, cw.written)
 	}
@@ -910,7 +909,7 @@ func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
 		return fmt.Errorf("history: rename coalesced l1 segment: %w", err)
 	}
 
-	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.SessionUID, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
 	finalRef.Reconcile(0, actualSize)
 
 	// curTmpPath has already been renamed to curFinalPath, so MarkDeleted +

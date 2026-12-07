@@ -172,7 +172,6 @@ func writeScanFixtureSpool(t *testing.T, fillerPerSide int) scanFixture {
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-filtered.s2",
-		SessionUID: "sess-f",
 		SegmentSeq: 3,
 		CreatedAt:  baseTime,
 	})
@@ -516,7 +515,6 @@ func writeSelectiveSpool(tb testing.TB, root *os.Root, total, every int) *active
 	spool, err := newActiveSpool(activeSpoolOptions{
 		Root:       root,
 		RelPath:    "spool-selective.s2",
-		SessionUID: "sess-sel",
 		SegmentSeq: 1,
 		CreatedAt:  baseTime,
 	})

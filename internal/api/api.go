@@ -614,7 +614,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			DownstreamRejectedBatches: catSnap.DownstreamRejectedBatches,
 		},
 		Prediction: toPredictionSummary(pred, &amProj),
-		History:    h.history.SessionStatus(ws.History, now),
+		History:    h.history.Status(now),
 		Forwarding: fwdStatus,
 	})
 }

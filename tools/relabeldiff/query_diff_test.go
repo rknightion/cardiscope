@@ -78,7 +78,7 @@ func newReferencePromEngine(t *testing.T) *promql.Engine {
 	return pe
 }
 
-func openCardiscopeStore(t *testing.T, now time.Time) *history.SessionStore {
+func openCardiscopeStore(t *testing.T, now time.Time) *history.Store {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
@@ -91,10 +91,10 @@ func openCardiscopeStore(t *testing.T, now time.Time) *history.SessionStore {
 	if err != nil {
 		t.Fatalf("history.NewManager: %v", err)
 	}
-	store, err := mgr.OpenSession("diff-sess")
+	store, err := mgr.Open()
 	if err != nil {
 		_ = mgr.Close()
-		t.Fatalf("OpenSession: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() {
 		store.Close()
@@ -114,7 +114,7 @@ func toPromLabels(pairs []pipeline.LabelPair) labels.Labels {
 	return sb.Labels()
 }
 
-func ingestIntoCardiscope(store *history.SessionStore, now time.Time, dataset []queryDiffSeries) {
+func ingestIntoCardiscope(store *history.Store, now time.Time, dataset []queryDiffSeries) {
 	for _, ds := range dataset {
 		var floats []pipeline.FloatSample
 		var hists []pipeline.HistogramSample

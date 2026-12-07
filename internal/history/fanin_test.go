@@ -37,7 +37,7 @@ const (
 
 type faninFixture struct {
 	mgr       *Manager
-	sess      *SessionStore
+	sess      *Store
 	startMs   int64
 	endMs     int64
 	pairs     int
@@ -143,7 +143,6 @@ func buildFaninFixture(tb testing.TB) *faninFixture {
 	cfg.HistoryRetention = config.MaxHistoryRetention
 	cfg.HistoryMaxDiskBytes = 4 << 30
 	cfg.HistoryMaxDiskSet = true
-	cfg.MaxSeriesPerSession = max(cfg.MaxSeriesPerSession, len(sets))
 	cfg.MaxSeriesGlobal = max(cfg.MaxSeriesGlobal, len(sets))
 
 	mgr, err := NewManager(ManagerOptions{
@@ -154,7 +153,7 @@ func buildFaninFixture(tb testing.TB) *faninFixture {
 		tb.Fatalf("NewManager: %v", err)
 	}
 	tb.Cleanup(func() { _ = mgr.Close() })
-	sess, err := mgr.OpenSession(faninSessionID)
+	sess, err := mgr.Open()
 	if err != nil {
 		tb.Fatalf("OpenSession: %v", err)
 	}

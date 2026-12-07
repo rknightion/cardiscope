@@ -1338,7 +1338,7 @@ func TestWorkspaceHistoryRecorderResetAndClose(t *testing.T) {
 	if recRes.SamplesRecorded != 2 || recRes.HistorySamplesDroppedOutOfWindow != 1 {
 		t.Errorf("record result = %+v, want 2 recorded and 1 dropped out of window", recRes)
 	}
-	st := mgr.SessionStatus(ws.History, now)
+	st := mgr.Status(now)
 	if !st.Enabled || st.StorageMode != "disk" || st.DiskUsedBytes <= 0 || st.EffectiveRetentionStartMs == nil {
 		t.Fatalf("unexpected history status after ingest: %+v", st)
 	}
@@ -1347,7 +1347,7 @@ func TestWorkspaceHistoryRecorderResetAndClose(t *testing.T) {
 	if got := ws.Catalogue.Summary(now).CapturedSeries; got != 0 {
 		t.Errorf("CapturedSeries after Reset = %d, want 0", got)
 	}
-	if st := mgr.SessionStatus(ws.History, now); st.DiskUsedBytes != 0 || st.EffectiveRetentionStartMs != nil {
+	if st := mgr.Status(now); st.DiskUsedBytes != 0 || st.EffectiveRetentionStartMs != nil {
 		t.Errorf("history status after Reset = %+v, want 0 bytes and nil effective_retention_start_ms", st)
 	}
 
@@ -1360,9 +1360,9 @@ func TestWorkspaceHistoryRecorderResetAndClose(t *testing.T) {
 	if stats := mgr.Stats(); stats.DiskUsedBytes != 0 || stats.ActiveBufferBytes != 0 {
 		t.Errorf("mgr.Stats() after Close = %+v, want 0 used and 0 buffer bytes", stats)
 	}
-	entries, err := os.ReadDir(filepath.Join(dataDir, "sessions"))
+	entries, err := os.ReadDir(filepath.Join(dataDir, "workspace"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("ReadDir(sessions): %v", err)
+		t.Fatalf("ReadDir(workspace): %v", err)
 	}
 	if len(entries) != 0 {
 		t.Errorf("scratch directory still holds %d entries after Close", len(entries))
@@ -1379,7 +1379,7 @@ func TestWorkspaceOpenHistoryDegradesGracefullyOnError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history.NewManager error = %v", err)
 	}
-	// Closing the manager first makes OpenSession fail while Enabled() stays true.
+	// Closing the manager first makes Open fail while Enabled() stays true.
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("mgr.Close error = %v", err)
 	}
@@ -1418,7 +1418,7 @@ func TestWorkspaceHistoryConcurrentRecordResetCloseRace(t *testing.T) {
 		defer wg.Done()
 		for range 15 {
 			ws.Reset()
-			_ = mgr.SessionStatus(ws.History, time.Now().UTC())
+			_ = mgr.Status(time.Now().UTC())
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -1434,9 +1434,9 @@ func TestWorkspaceHistoryConcurrentRecordResetCloseRace(t *testing.T) {
 	if stats := mgr.Stats(); stats.DiskUsedBytes != 0 || stats.ActiveBufferBytes != 0 {
 		t.Errorf("leaked history bytes after concurrent close: %+v", stats)
 	}
-	entries, err := os.ReadDir(filepath.Join(dataDir, "sessions"))
+	entries, err := os.ReadDir(filepath.Join(dataDir, "workspace"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("ReadDir(sessions): %v", err)
+		t.Fatalf("ReadDir(workspace): %v", err)
 	}
 	if len(entries) != 0 {
 		t.Errorf("leaked %d scratch entries after concurrent close", len(entries))
