@@ -43,7 +43,9 @@ image. Particularly in scope:
   not accept it;
 - SSRF, DNS-rebinding, redirect, or allowlist bypasses on the opt-in active `/metrics` scraper;
 - raw incoming label values or credentials leaking into `cardiscope`'s own logs, self-telemetry, or
-  error responses.
+  error responses;
+- a crafted snapshot file that escapes the import's size, line, and catalogue limits, or makes
+  `cardiscope` echo file content in an error.
 
 Out of scope: vulnerabilities in Grafana Alloy, Prometheus, Grafana Cloud, or reverse proxies
 deployed in front of `cardiscope`.
@@ -65,6 +67,16 @@ running workbench and any files you explicitly export accordingly.
 - **Content-free self-logs and errors**: `cardiscope`'s own structured logs, self-telemetry, and
   error responses never include raw incoming label values, sample values, filesystem scratch
   paths, or credentials.
+- **Snapshot files**: an exported snapshot (`cardiscope-snapshot.v1.ndjson.gz`) holds every
+  captured metric name, label name, label value, help and unit text, and the rule set, raw. Handle
+  it like the metric data it came from: share it only with people who may see that data, and delete
+  it when the review is done. It never holds the auth token, cookies, this instance's address,
+  forwarding or scrape settings, sample values, exemplars, or sample history. `cardiscope` streams
+  export and import through memory and never writes the file to its own disk. Import treats every
+  record as untrusted (bounded compressed and decompressed size, line length, label checks, and the
+  normal catalogue caps), reports failures by fixed reason code and line number only, and needs the
+  shared token (or loopback) with the CSRF header; export applies the same-origin browser guard.
+  Importing replaces the workspace's data, so anyone holding the token can empty it, as a reset can.
 - **Safe network defaults**: binds to loopback (`127.0.0.1:8080`) with `Host` header validation
   when authentication is disabled, and refuses non-loopback listeners unless authentication or an
   explicit opt-in is configured.

@@ -536,6 +536,11 @@ a:hover {
   color: var(--t2o-fail);
 }
 
+/* Neutral state (an imported snapshot, #18): not good, not a problem. */
+.status-neutral {
+  color: var(--t2o-fg-soft);
+}
+
 .badge-group {
   display: inline-flex;
   flex-wrap: wrap;
@@ -591,6 +596,25 @@ a:hover {
 
 .banner-info {
   border-left: 3px solid var(--t2o-accent);
+}
+
+.banner-neutral {
+  border-left: 3px solid var(--t2o-fg-muted);
+}
+
+/* A banner inside a dialog. */
+.banner-inset {
+  padding: 8px 12px;
+  border: 1px solid var(--t2o-line);
+  border-radius: var(--t2o-radius-control);
+}
+
+.banner-inset.banner-warn {
+  border-left: 3px solid var(--t2o-warn);
+}
+
+.banner-inset.banner-fail {
+  border-left: 3px solid var(--t2o-fail);
 }
 
 .banner-compact {
@@ -1226,10 +1250,50 @@ tr.series-row-dimmed {
   margin-top: 12px;
 }
 
-#exposition-form {
+#exposition-form,
+#snapshot-import-form {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* Snapshot dialogues (#18) */
+.modal-text {
+  margin: 0;
+  font-size: var(--t2o-fs-md);
+  color: var(--t2o-fg);
+}
+
+.snapshot-rules-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.snapshot-rules-choice legend {
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.snapshot-dpm-input {
+  max-width: 220px;
+}
+
+.snapshot-import-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t2o-fs-sm);
+  color: var(--t2o-fg);
+}
+
+.snapshot-import-progress progress {
+  width: 140px;
+  accent-color: var(--t2o-accent);
 }
 
 .field-check {
