@@ -2060,6 +2060,9 @@ func scanSpoolFiltered(
 		readerScratchBytes    = int64(spoolReadBufBytes + spoolS2BlockSize)
 		localMapEntryBytes    = int64(unsafe.Sizeof(uint32(0)) + unsafe.Sizeof((*scannedSeriesAcc)(nil)))
 		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
+		// localMap entries are reserved in chunks so a non-matching
+		// SERIES_DEF does not touch the BytePool (#102).
+		localMapReserveChunk = 1024 * localMapEntryBytes
 	)
 
 	transient := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
@@ -2097,10 +2100,12 @@ func scanSpoolFiltered(
 	byCanonical := make(map[string]*filteredAcc)
 
 	var (
-		buf        [8]byte
-		scratch    []byte
-		appendOrd  uint64
-		frameCount int
+		buf              [8]byte
+		scratch          []byte
+		defView          spoolLabelView
+		localMapReserved int64
+		appendOrd        uint64
+		frameCount       int
 	)
 
 	for {
@@ -2132,40 +2137,47 @@ func scanSpoolFiltered(
 			if count == 0 || int(count) > config.MaxLabelsPerSeries {
 				return nil, nil, fmt.Errorf("%w: series label count %d outside [1, %d]", errCorruptSpool, count, config.MaxLabelsPerSeries)
 			}
-			ls, err := readStreamLabels(br, count, config.MaxLabelsPerSeries, &buf, &scratch, transient, retained)
-			if err != nil {
+			// view aliases defView's buffers: validate and match it in
+			// place, and copy it into retained memory only on a match.
+			if err := defView.read(br, count, &buf, transient); err != nil {
 				return nil, nil, err
 			}
-			if _, err := validateCanonicalLabels(ls); err != nil {
+			view := defView.labels
+			if _, err := validateCanonicalLabels(view); err != nil {
 				return nil, nil, fmt.Errorf("%w: %w", errCorruptSpool, err)
 			}
 
 			if _, hadLocal := localMap[localID]; !hadLocal {
-				if err := transient.reserve(localMapEntryBytes); err != nil {
-					return nil, nil, err
+				if int64(len(localMap)+1)*localMapEntryBytes > localMapReserved {
+					if err := transient.reserve(localMapReserveChunk); err != nil {
+						return nil, nil, err
+					}
+					localMapReserved += localMapReserveChunk
 				}
 			}
 
-			if cm != nil && !cm.matchesLabels(ls) {
-				retained.releasePartial(labelsHeapBytes(ls))
+			if cm != nil && !cm.matchesLabels(view) {
 				localMap[localID] = nil
 				continue
 			}
 
-			keyLen := canonicalLabelsKeyLen(ls)
+			keyLen := canonicalLabelsKeyLen(view)
 			if err := transient.reserve(keyLen); err != nil {
 				return nil, nil, err
 			}
-			key := canonicalLabelsKey(ls)
+			key := canonicalLabelsKey(view)
 			acc, exists := byCanonical[key]
 			if !exists {
+				ls, err := defView.clone(retained)
+				if err != nil {
+					return nil, nil, err
+				}
 				if err := transient.reserve(byCanonicalEntryBytes); err != nil {
 					return nil, nil, err
 				}
 				acc = &filteredAcc{labels: ls}
 				byCanonical[key] = acc
 			} else {
-				retained.releasePartial(labelsHeapBytes(ls))
 				transient.releasePartial(keyLen)
 			}
 			localMap[localID] = acc
@@ -2177,7 +2189,7 @@ func scanSpoolFiltered(
 			return nil, nil, fmt.Errorf("%w: frame references unknown localID %d", errCorruptSpool, localID)
 		}
 		if acc == nil {
-			if err := skipSpoolFramePayload(br, tag); err != nil {
+			if err := skipSpoolFramePayload(br, tag, &buf); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -2319,8 +2331,9 @@ func scanSpoolFiltered(
 		return nil, nil, err
 	}
 
-	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + int64(len(localMap))*localMapEntryBytes)
+	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + localMapReserved + defView.reserved)
 	scratch = nil
+	defView = spoolLabelView{}
 
 	nonEmptyCount := 0
 	for _, acc := range byCanonical {

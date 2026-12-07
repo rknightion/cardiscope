@@ -205,7 +205,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	imgPath := filepath.Join(scratchDir, "loop.ext4")
 	mntDir := filepath.Join(scratchDir, "mnt")
@@ -441,7 +441,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	adminToken, err := randomHexToken(24)
 	if err != nil {
@@ -631,7 +631,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(scratchDir) }()
+	defer removeScratch(scratchDir)
 
 	dataDir := filepath.Join(scratchDir, "data")
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
