@@ -9,6 +9,7 @@
 
   var state = {
     workspaceEpoch: 0,
+    workspaceStartedAt: "",
     authEnabled: false,
     scrapeEnabled: false,
     scrapeTargets: [],
@@ -4467,6 +4468,18 @@
     var data = await apiFetch("/api/v1/summary");
     if (!isCurrentWorkspace(reqEpoch)) {
       return;
+    }
+    // A different started_at means the server restarted: its rules revision
+    // counts from 0 again, so drop everything held for the old workspace.
+    var startedAt = data && data.workspace ? String(data.workspace.started_at || "") : "";
+    if (startedAt && state.workspaceStartedAt && startedAt !== state.workspaceStartedAt) {
+      state.workspaceStartedAt = startedAt;
+      resetWorkspaceContext();
+      await refreshAll();
+      return;
+    }
+    if (startedAt) {
+      state.workspaceStartedAt = startedAt;
     }
     renderSummary(data);
   }
