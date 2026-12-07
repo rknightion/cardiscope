@@ -28,8 +28,13 @@ COPY --from=build /src/internal/web/assets/fonts/JetBrainsMono.OFL.txt /licenses
 LABEL org.opencontainers.image.licenses="Apache-2.0 AND MIT AND OFL-1.1"
 USER 65532:65532
 EXPOSE 8080
-# For 512 MiB containers, set GOMEMLIMIT=400MiB so the Go runtime stays within
-# the container memory budget under sustained remote-write bursts.
+# At the default 1,000,000-series cap (-max-series), run in a 2 GiB container
+# with 4 vCPU and set GOMEMLIMIT=1600MiB so the Go runtime stays within the
+# container memory budget under sustained remote-write bursts. For a smaller
+# cap, size the container at about 2 GiB * max_series / 1,000,000 (512 MiB at
+# least) with GOMEMLIMIT at 78% of it: -max-series=250000 fits 512 MiB with
+# GOMEMLIMIT=400MiB. Startup logs a WARN when GOMEMLIMIT is below 1600 MiB per
+# 1,000,000 series.
 #
 # Binding 0.0.0.0:8080 fails closed unless authentication is configured via
 # CARDISCOPE_AUTH_TOKEN (>= 32 bytes, e.g. -e CARDISCOPE_AUTH_TOKEN=...) or

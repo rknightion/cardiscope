@@ -38,12 +38,25 @@ curl -fsS http://127.0.0.1:8080/readyz
 
 ### Docker local preview
 
-Run the distroless container image with the recommended `512 MiB` memory envelope:
+Run the distroless container image with the recommended `2 GiB` memory envelope for the default
+`1,000,000`-series workspace:
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 --memory=2g --cpus=4 -e GOMEMLIMIT=1600MiB \
+  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated
+```
+
+For a smaller host, lower `-max-series` and size the container at about
+`2 GiB * max_series / 1,000,000` (`512 MiB` at least), with `GOMEMLIMIT` at `78%` of it. A
+`250,000`-series workspace fits a `512 MiB` container:
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated
+  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
 ```
+
+When `GOMEMLIMIT` is set below `1600 MiB` per `1,000,000` series of `-max-series`, `cardiscope`
+logs one startup `WARN` naming both values. It does not read the container's own memory limit.
 
 `-allow-unauthenticated` is only for trusted local or private-network testing. See
 [Shared staging mode](#shared-staging-mode) before exposing `cardiscope` to a shared
@@ -250,7 +263,7 @@ for the full parser and validation rules.
 | `-tls-key` | `CARDISCOPE_TLS_KEY` | empty | Path to unencrypted PEM-encoded TLS private key matching `-tls-cert` (must be paired with `-tls-cert`) |
 | `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with every token source) |
 | `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when auth is disabled |
-| `-max-series` | `CARDISCOPE_MAX_SERIES` | `250000` | Maximum active series in the workspace (`100` to `1000000`) |
+| `-max-series` | `CARDISCOPE_MAX_SERIES` | `1000000` | Maximum active series in the workspace (`100` to `1000000`) |
 | `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `20m` | Rolling active series window (`1m` to `2h`) |
 | `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Ephemeral scratch directory for rolling sample history (empty uses a per-run directory under the OS temp dir) |
 | `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history retention: `0s` (disabled, zero disk I/O) or `5m` to `24h` |
@@ -296,9 +309,10 @@ scraped exposition snapshots remain preview-only and are never forwarded.
 - **Loopback `Host` header guard:** when authentication is disabled, requests carrying a `Host`
   header outside loopback (`127.0.0.1`, `::1`, `localhost`) or `-allowed-hosts` are rejected with
   `403` (except `GET /healthz` and `GET /readyz`).
-- **Bounded memory:** `cardiscope` targets a `512 MiB` container with `GOMEMLIMIT=400MiB`
-  ([`Dockerfile`](./Dockerfile)) using fixed per-request, Snappy-decompressed, symbol, and pool
-  caps defined in [`internal/config/config.go`](./internal/config/config.go).
+- **Bounded memory:** at the default `1,000,000`-series cap `cardiscope` targets a `2 GiB` container
+  with `GOMEMLIMIT=1600MiB` (`512 MiB` with `GOMEMLIMIT=400MiB` at `-max-series=250000`; see
+  [`Dockerfile`](./Dockerfile)), using fixed per-request, Snappy-decompressed, symbol, and pool caps
+  defined in [`internal/config/config.go`](./internal/config/config.go).
 
 See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting and security boundaries, and
 [`docs/design.md`](./docs/design.md) for the architecture, pipeline contracts, and internal limits.
@@ -315,6 +329,7 @@ just check-fast </dev/null       # forbidden-words, format check, vet, race test
 just check </dev/null            # full local and CI gate (adds golangci-lint, tidy-check, govulncheck)
 just tools-check </dev/null      # differential relabel and wire-decode tests in tools/relabeldiff
 just bench-load </dev/null       # 100k load-budget tests and throughput benchmarks
+just bench-load-1m </dev/null    # owner-run 1M memory, Predict and history gates (minutes, several GiB)
 just fuzz </dev/null             # run the three ingest fuzz targets (15s each)
 ```
 

@@ -82,6 +82,12 @@ tools-check:
 bench-load:
     go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace
 
+# Owner-run 1M-series gates (#117): workspace memory, Predict p95 and history seal; minutes and several GiB, not a CI step
+[group('check')]
+[no-exit-message]
+bench-load-1m:
+    go test -tags=loadbudget -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M' ./internal/workspace ./internal/rules ./internal/history
+
 # Run the three ingest fuzz targets sequentially (15s each)
 [group('check')]
 [no-exit-message]
@@ -212,13 +218,13 @@ run addr="127.0.0.1:8080": build
 image tag="cardiscope:dev":
     docker build --build-arg 'VERSION={{ version }}' --build-arg 'COMMIT={{ commit }}' --build-arg 'BUILD_DATE={{ build_date }}' -t '{{ tag }}' .
 
-# Run the 250k-series single-workspace container soak (override DURATION/SCALE/DISK_CAP_BYTES/SYNTHKIT_*)
+# Run the 1M-series single-workspace container soak: 2 GiB, GOMEMLIMIT=1600MiB, 4 vCPU (override DURATION/SCALE/DISK_CAP_BYTES/SYNTHKIT_*)
 [group('soak')]
-soak duration=env('DURATION', '2h') scale=env('SCALE', '1.0') disk_cap=env('DISK_CAP_BYTES', '536870912') image=env('SOAK_IMAGE', 'cardiscope:soak'): build
+soak duration=env('DURATION', '3h') scale=env('SCALE', '1.0') disk_cap=env('DISK_CAP_BYTES', '3221225472') image=env('SOAK_IMAGE', 'cardiscope:soak'): build
     just image '{{ image }}'
     go run ./cmd/soak main -image '{{ image }}' -binary 'bin/{{ binary }}' -duration '{{ duration }}' -scale '{{ scale }}' -disk-cap-bytes '{{ disk_cap }}'
 
-# Run a fast 1m 10%-scale main soak smoke check
+# Run a fast 1m 10%-scale (100k-series) main soak smoke check
 [group('soak')]
 soak-smoke image=env('SOAK_IMAGE', 'cardiscope:soak'):
     just soak 1m 0.10 536870912 '{{ image }}'

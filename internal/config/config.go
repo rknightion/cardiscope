@@ -60,7 +60,7 @@ const (
 	MaxMetricsGlobal        = 25_000
 	MaxLabelNamesGlobal     = 25_000
 	MaxFamilyMetadataGlobal = 25_000
-	MaxStringBytesGlobal    = 96 << 20 // 96 MiB
+	MaxStringBytesGlobal    = 128 << 20 // 128 MiB
 	// LabelPairsPerSeries sizes the catalogue label-pair cap at
 	// LabelPairsPerSeries * -max-series.
 	LabelPairsPerSeries = 16
@@ -177,7 +177,7 @@ const (
 const (
 	DefaultListen       = "127.0.0.1:8080"
 	DefaultLogLevel     = "info"
-	DefaultMaxSeries    = 250_000
+	DefaultMaxSeries    = 1_000_000
 	DefaultActiveWindow = 20 * time.Minute
 
 	MinShutdownDrainDelay = 0 * time.Second
