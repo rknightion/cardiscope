@@ -2141,6 +2141,13 @@ func (c *Catalogue) Generation() uint64 {
 	return c.seriesSetGen.Load()
 }
 
+// CapturedSeries returns the number of captured series without the per-metric
+// pass IngestDPM and Summary make. The snapshot loader reads it after each
+// admission batch to catch a repeated series (#18).
+func (c *Catalogue) CapturedSeries() int64 {
+	return c.capturedSeries.Load()
+}
+
 func (c *Catalogue) dpmWindow(now time.Time) (elapsedMinutes float64, available bool) {
 	c.stateMu.Lock()
 	hasIngest := c.hasIngest
