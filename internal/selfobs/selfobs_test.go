@@ -5,6 +5,7 @@ package selfobs
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -604,5 +605,52 @@ func TestCatalogueOverflowFamilies(t *testing.T) {
 		if !strings.Contains(body, line+"\n") {
 			t.Errorf("exposition without callbacks lacks %q", line)
 		}
+	}
+}
+
+// TestSnapshotOperationsFamily checks cardiscope_snapshot_operations_total
+// (#18): every op and outcome renders from the start, an outcome outside the
+// fixed set counts as "error", and an unknown op is never rendered.
+func TestSnapshotOperationsFamily(t *testing.T) {
+	m := NewMetrics(MetricsOptions{})
+	obs, ok := any(m).(interface{ ObserveSnapshotOperation(op, outcome string) })
+	if !ok {
+		t.Fatal("*Metrics does not implement ObserveSnapshotOperation")
+	}
+	render := func() string {
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		return buf.String()
+	}
+	block := func(counts map[string]int) string {
+		lines := []string{
+			"# HELP cardiscope_snapshot_operations_total Total number of catalogue snapshot exports and imports by operation and outcome.",
+			"# TYPE cardiscope_snapshot_operations_total counter",
+		}
+		for _, op := range []string{"export", "import"} {
+			for _, out := range []string{"canceled", "conflict", "error", "invalid", "limit", "ok", "too_large"} { //nolint:misspell // selfobs outcome contract
+				lines = append(lines, fmt.Sprintf("cardiscope_snapshot_operations_total{op=%q,outcome=%q} %d", op, out, counts[op+"/"+out]))
+			}
+		}
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	if body := render(); !strings.Contains(body, block(nil)) {
+		t.Errorf("fresh exposition lacks the zeroed snapshot family:\n%s\ngot:\n%s", block(nil), body)
+	}
+
+	obs.ObserveSnapshotOperation("export", "ok")
+	obs.ObserveSnapshotOperation("export", "ok")
+	obs.ObserveSnapshotOperation("import", "invalid")
+	obs.ObserveSnapshotOperation("import", "canceled") //nolint:misspell // selfobs outcome contract
+	obs.ObserveSnapshotOperation("import", "secret_metric_name_total")
+	obs.ObserveSnapshotOperation("secret_label_value", "ok")
+	body := render()
+	want := block(map[string]int{"export/ok": 2, "import/invalid": 1, "import/canceled": 1, "import/error": 1})
+	if !strings.Contains(body, want) {
+		t.Errorf("exposition lacks the counted snapshot family:\n%s\ngot:\n%s", want, body)
+	}
+	if strings.Contains(body, "secret_") {
+		t.Error("an op or outcome outside the fixed sets was rendered")
 	}
 }
