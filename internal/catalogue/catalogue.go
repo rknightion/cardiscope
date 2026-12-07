@@ -2244,6 +2244,8 @@ type seriesVisitItem struct {
 
 type visitSeriesScratch struct {
 	entries  []*seriesEntry // one shard's entry pointers, in entry order
+	live     []*seriesEntry // the chunk's entries still in the shard
+	touch    uint32         // sink for copyChunk's prefetch loads
 	batch    []seriesVisitItem
 	pairsBuf []pipeline.LabelPair
 	idsBuf   []uint32
@@ -2304,10 +2306,12 @@ func putVisitScratch(s *visitSeriesScratch) {
 	// Zero string-bearing buffers before returning to sync.Pool so
 	// evicted or purged strings are never retained across calls.
 	clear(s.entries[:cap(s.entries)])
+	clear(s.live[:cap(s.live)])
 	clear(s.batch[:cap(s.batch)])
 	clear(s.pairsBuf[:cap(s.pairsBuf)])
 	if cap(s.batch) <= maxPooledVisitBatchCap && cap(s.pairsBuf) <= maxPooledVisitPairsCap && cap(s.entries) <= maxPooledVisitEntriesCap {
 		s.entries = s.entries[:0]
+		s.live = s.live[:0]
 		s.batch = s.batch[:0]
 		s.pairsBuf = s.pairsBuf[:0]
 		s.idsBuf = s.idsBuf[:0]
@@ -2375,19 +2379,34 @@ func (c *Catalogue) copyChunk(i int, entries []*seriesEntry, s *visitSeriesScrat
 		idsBuf = make([]uint32, 0, initPairsCap)
 	}
 
+	// Keep the entries still in the shard, loading each entry and the start
+	// of its label array in a short loop of independent loads first: the
+	// entries are scattered over the heap, and this lets their cache misses
+	// overlap instead of stalling the copy below one series at a time.
+	inShard := shard.entries
+	live := s.live[:0]
+	var touch uint32
+	for _, entry := range entries {
+		if idx := entry.shardIdx; idx < 0 || idx >= len(inShard) || inShard[idx] != entry {
+			continue
+		}
+		live = append(live, entry)
+		if n := len(entry.labels); n > 0 {
+			touch += entry.labels[0].valueID + entry.labels[n-1].valueID
+		}
+	}
+	s.live = live
+	s.touch = touch
+
 	labelNamesFlat := names.flat
 	labelNamesMap := names.sparse
 	flatLen := uint32(len(labelNamesFlat)) //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
-	live := shard.entries
 
 	// Acquire all 16 value shard read locks once in ascending index order
 	// instead of locking/unlocking per label pair.
 	vt := c.values
 	vt.rlockAll()
-	for _, entry := range entries {
-		if idx := entry.shardIdx; idx < 0 || idx >= len(live) || live[idx] != entry {
-			continue
-		}
+	for _, entry := range live {
 		lbls := entry.labels
 		n := len(lbls)
 		start := len(pairsBuf)
