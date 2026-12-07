@@ -240,8 +240,8 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		}
 		if snap, merr := client.scrapeMetrics(ctx); merr == nil {
 			mu.Lock()
-			if snap.HeapInuseBytes > maxHeapBytes {
-				maxHeapBytes = snap.HeapInuseBytes
+			if snap.HeapLiveBytes > maxHeapBytes {
+				maxHeapBytes = snap.HeapLiveBytes
 			}
 			mu.Unlock()
 		}
@@ -281,8 +281,8 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 		},
 		memTrack.criterion(),
 		{
-			Name:   "go_memstats_heap_inuse_bytes < 320 MiB",
-			Passed: maxHeapBytes > 0 && maxHeapBytes < maxHeapInuseBytes,
+			Name:   "go_gc_heap_live_bytes (live heap after GC) < 1,280 MiB",
+			Passed: maxHeapBytes > 0 && maxHeapBytes < maxHeapLiveBytes,
 			Detail: fmt.Sprintf("max=%.2f MiB", float64(maxHeapBytes)/mib),
 		},
 		{

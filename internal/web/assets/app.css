@@ -602,6 +602,59 @@ a:hover {
   color: var(--t2o-fg);
 }
 
+/* Overflow banner (#19): headline, metric list, note, fix */
+.banner-body {
+  flex: 1 1 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--t2o-fg);
+}
+
+.banner-line {
+  margin: 0;
+}
+
+.banner-note {
+  margin: 0;
+  color: var(--t2o-fg-muted);
+}
+
+.banner-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.banner-list code {
+  font-family: var(--t2o-mono);
+  overflow-wrap: anywhere;
+}
+
+.sidebar-overflow-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--t2o-fg);
+  text-decoration: none;
+}
+
+.sidebar-overflow-link:hover,
+.sidebar-overflow-link:focus-visible {
+  text-decoration: underline;
+}
+
+.stat-warn-line {
+  margin-top: 4px;
+  font-size: var(--t2o-fs-xs);
+  color: var(--t2o-fg);
+}
+
+.toggle-btn[aria-pressed="true"] {
+  color: var(--t2o-accent);
+  border-color: var(--t2o-accent);
+  background: var(--t2o-accent-soft);
+}
+
 /* Buttons, inputs, segmented controls */
 .btn {
   display: inline-flex;

@@ -189,6 +189,24 @@ func runServerWithOptions(
 			}
 			return scrapeMgr.Inflight()
 		},
+		CatalogueOverflowRecords: func() map[string]uint64 {
+			if ws == nil {
+				return nil
+			}
+			return ws.Catalogue.OverflowRecordsByReason()
+		},
+		CatalogueOverflowMetrics: func() int {
+			if ws == nil {
+				return 0
+			}
+			return ws.Catalogue.OverflowMetricsAtSweep()
+		},
+		CatalogueOverflowSketches: func() int {
+			if ws == nil {
+				return 0
+			}
+			return ws.Catalogue.OverflowSketchesInUse()
+		},
 	})
 
 	// Validate and load native TLS certificate and private key BEFORE touching
@@ -507,6 +525,9 @@ func buildRouter(
 		Logger:        logger,
 		RetainSamples: historyEnabled,
 		Forwarding:    fwdStatus,
+		MaxSeries:     cfg.MaxSeriesGlobal,
+
+		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
 	})
 	mux.Handle("/api/v1/", workspace.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

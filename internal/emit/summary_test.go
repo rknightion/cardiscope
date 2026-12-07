@@ -165,3 +165,42 @@ func TestEmitSummaryGoldenAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestEmitSummaryOverflowingMetrics(t *testing.T) {
+	est := func(v int64) *int64 { return &v }
+	in := emit.SummaryInput{
+		ActiveWindow:            20 * time.Minute,
+		CapturedSeries:          1000,
+		OverflowEstimatedSeries: 700,
+		MetricCount:             9,
+		BaselineSeries:          1000,
+		MetricsOverflowing:      7,
+		OverflowMetrics: []emit.SummaryOverflowMetric{
+			{Name: "example_flood_bucket", Reason: "metric_series_limit", CapturedSeries: 500, EstimatedSeries: est(480)},
+			{Name: "example_late_total", Reason: "metric_series_limit", CapturedSeries: 500, EstimatedSeries: est(120), EstimatePartial: true},
+			{Name: "example|pipe`tick", Reason: "metric_series_limit", CapturedSeries: 3},
+		},
+	}
+	got := emit.EmitSummary(in, rules.RuleSet{SchemaVersion: 1}, "", nil)
+	for _, want := range []string{
+		"## Overflowing Metrics\n\nThese metrics had new series refused within the last `15m0s`. Predictions, exports and history cover captured series only.\n",
+		"| `example_flood_bucket` | `metric_series_limit` | about 480 | 500 |\n",
+		"| `example_late_total` | `metric_series_limit` | at least 120 | 500 |\n",
+		"| `` example\\|pipe`tick `` | `metric_series_limit` | not estimated | 3 |\n",
+		"_4 more overflowing metrics are not listed._",
+		"- **Overflow estimated series:** `700`\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("summary lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "reached since the last reset") {
+		t.Errorf("summary names a workspace limit although cap_reached is false:\n%s", got)
+	}
+
+	// No overflowing metrics: no section.
+	in.OverflowMetrics, in.MetricsOverflowing = nil, 0
+	if got := emit.EmitSummary(in, rules.RuleSet{SchemaVersion: 1}, "", nil); strings.Contains(got, "Overflowing Metrics") {
+		t.Errorf("summary has an Overflowing Metrics section with nothing overflowing:\n%s", got)
+	}
+}

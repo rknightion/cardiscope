@@ -27,6 +27,7 @@
       q: "",
       type: "",
       outcome: "all",
+      overflow: "all",
       sort: "series_desc",
       page: 1,
       limit: 50,
@@ -919,6 +920,283 @@
     renderRulesList();
   }
 
+  /* Overflow (#19): banner, sidebar line, Overview toggle */
+  var OVERFLOW_LIMIT_LABELS = {
+    series_limit: "Series cap",
+    metric_series_limit: "Per-metric cap",
+    label_pair_limit: "Label-pair limit",
+    label_name_limit: "Label-name limit",
+    string_memory: "String memory limit",
+    metric_limit: "Metric limit"
+  };
+  var OVERFLOW_LIMIT_NEEDS = {
+    label_pair_limit: "new label pairs",
+    label_name_limit: "new label names",
+    string_memory: "new label strings",
+    metric_limit: "a new metric"
+  };
+
+  function overflowLimitLabel(reason) {
+    return OVERFLOW_LIMIT_LABELS[reason] || String(reason || "Limit");
+  }
+
+  // formatLiveWindow returns 3 * (active window / 4): how long after the last
+  // refusal a live overflow state clears by itself.
+  function formatLiveWindow(activeWindowSeconds) {
+    var sec = Math.floor((3 * (Number(activeWindowSeconds) || 0)) / 4);
+    if (sec > 0 && sec % 60 === 0) {
+      var mins = sec / 60;
+      return mins + (mins === 1 ? " minute" : " minutes");
+    }
+    return formatDurationSeconds(sec);
+  }
+
+  function formatCompactCount(n) {
+    var v = Math.max(0, Number(n) || 0);
+    if (v < 1000) {
+      return String(Math.round(v));
+    }
+    if (v < 10000) {
+      return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+    }
+    if (v < 999500) {
+      return Math.round(v / 1000) + "k";
+    }
+    return (v / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+  }
+
+  function hasEstimate(est) {
+    return est !== null && est !== undefined;
+  }
+
+  // overflowFixText names the flag that raises the limit behind reason, or
+  // says plainly that it cannot be raised.
+  function overflowFixText(reason, limits) {
+    var lim = limits && limits[reason];
+    if (!lim) {
+      return "";
+    }
+    if (lim.flag && lim.raisable) {
+      return (
+        "Restart with " +
+        lim.flag +
+        " (" +
+        lim.env +
+        ") above " +
+        formatInt(lim.value) +
+        "; a restart clears captured data and rules, so export rules first."
+      );
+    }
+    var why = lim.flag
+      ? lim.flag + " is already at its maximum (" + formatInt(lim.max) + "), so this limit cannot be raised."
+      : reason + " is a fixed limit and cannot be raised.";
+    return (
+      why +
+      " Split the stream across two cardiscope instances, or drop series in Alloy before they reach cardiscope."
+    );
+  }
+
+  function overflowState(ingest) {
+    var ov = (ingest && ingest.overflow) || {};
+    if (ov.cap_overflowing) {
+      return "fail";
+    }
+    if (Number(ov.metrics_overflowing || 0) > 0) {
+      return "warn";
+    }
+    if (ingest && ingest.cap_reached) {
+      return "earlier";
+    }
+    return "";
+  }
+
+  function renderOverflow(ingest) {
+    var ov = (ingest && ingest.overflow) || {};
+    var kind = overflowState(ingest);
+    var count = Number(ov.metrics_overflowing || 0);
+    var live = formatLiveWindow(ingest && ingest.active_window_seconds);
+    var limits = ov.limits || {};
+
+    var banner = byId("banner-overflow");
+    if (banner) {
+      if (!kind) {
+        banner.hidden = true;
+        banner.className = "banner banner-warn";
+        banner.setAttribute("role", "status");
+        banner.replaceChildren();
+      } else {
+        var badge;
+        var body = el("div", "banner-body");
+        if (kind === "fail") {
+          banner.className = "banner banner-fail";
+          banner.setAttribute("role", "alert");
+          badge = statusBadge("fail", "\u25CF", "FAIL");
+          var reason = ov.cap_overflow_reason || "series_limit";
+          var headline =
+            reason === "series_limit"
+              ? "Series cap reached: new series of every metric are being refused."
+              : overflowLimitLabel(reason) +
+                " reached (" +
+                reason +
+                "): only new series that need " +
+                (OVERFLOW_LIMIT_NEEDS[reason] || "more of it") +
+                " are being refused; other new series are still captured.";
+          body.append(el("p", "banner-line", headline + " This clears by itself " + live + " after the last refusal."));
+        } else if (kind === "warn") {
+          banner.className = "banner banner-warn";
+          banner.setAttribute("role", "status");
+          badge = statusBadge("warn", "\u25C6", "WARN");
+          body.append(
+            el(
+              "p",
+              "banner-line",
+              count +
+                (count === 1 ? " metric" : " metrics") +
+                " over the per-metric cap: new series of " +
+                (count === 1 ? "this metric are" : "these metrics are") +
+                " being refused while other metrics are still captured. This clears by itself " +
+                live +
+                " after the last refusal."
+            )
+          );
+        } else {
+          banner.className = "banner banner-warn";
+          banner.setAttribute("role", "status");
+          badge = statusBadge("warn", "\u25C6", "WARN");
+          body.append(
+            el(
+              "p",
+              "banner-line",
+              "A workspace limit (" +
+                (ingest.cap_reason || "limit") +
+                ") was reached earlier; data captured around then may be incomplete. No series has been refused for " +
+                live +
+                ". No reset is needed for capture to continue; Reset workspace clears this notice together with all captured data."
+            )
+          );
+        }
+
+        if (kind !== "earlier") {
+          var top = Array.isArray(ov.top) ? ov.top : [];
+          if (top.length > 0) {
+            var list = el("ul", "banner-list");
+            top.forEach(function (m) {
+              var li = el("li");
+              var detail = hasEstimate(m.estimated_series)
+                ? (m.estimate_partial ? "at least " : "about ") +
+                  formatInt(m.estimated_series) +
+                  " series not captured (" +
+                  formatInt(m.captured_series) +
+                  " captured)"
+                : "count not estimated (" + formatInt(m.captured_series) + " captured)";
+              li.append(el("code", "mono", m.name), ": " + detail);
+              list.append(li);
+            });
+            if (count > top.length) {
+              var more = count - top.length;
+              list.append(el("li", "", "and " + more + (more === 1 ? " more overflowing metric" : " more overflowing metrics")));
+            }
+            body.append(list);
+          }
+          body.append(
+            el(
+              "p",
+              "banner-note",
+              "Label statistics, predictions, exports and history cover captured series only; a capped metric keeps the series that arrived first."
+            )
+          );
+          var fix = overflowFixText(kind === "fail" ? ov.cap_overflow_reason || "series_limit" : "metric_series_limit", limits);
+          if (fix) {
+            body.append(el("p", "banner-line", fix));
+          }
+        }
+        banner.replaceChildren(badge, body);
+        if (kind !== "earlier" && count > 0) {
+          var showBtn = el("button", "btn btn-sm", "Show overflowing metrics");
+          showBtn.type = "button";
+          showBtn.addEventListener("click", showOverflowingMetrics);
+          banner.append(showBtn);
+        }
+        banner.hidden = false;
+      }
+    }
+
+    var line = byId("sidebar-overflow-line");
+    if (line) {
+      if (!kind) {
+        line.hidden = true;
+        line.replaceChildren();
+      } else {
+        var link = el("a", "sidebar-overflow-link");
+        link.setAttribute("href", "#overview");
+        if (kind === "fail") {
+          link.append(statusBadge("fail", "\u25CF", "FAIL"), " " + overflowLimitLabel(ov.cap_overflow_reason || "series_limit"));
+        } else if (kind === "warn") {
+          link.append(
+            statusBadge("warn", "\u25C6", "WARN"),
+            " Overflow: " + count + (count === 1 ? " metric" : " metrics")
+          );
+        } else {
+          link.append(statusBadge("warn", "\u25C6", "WARN"), " Limit reached earlier");
+        }
+        link.addEventListener("click", function (ev) {
+          if (ev && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+          if (count > 0) {
+            showOverflowingMetrics();
+          } else {
+            switchTab("overview", true);
+          }
+        });
+        line.replaceChildren(link);
+        line.hidden = false;
+      }
+    }
+
+    renderOverflowToggle(count);
+  }
+
+  function renderOverflowToggle(count) {
+    var toggle = byId("btn-metrics-overflow-only");
+    if (!toggle) {
+      return;
+    }
+    var only = state.metrics.overflow === "only";
+    toggle.textContent = "Overflowing only (" + formatInt(count) + ")";
+    toggle.setAttribute("aria-pressed", only ? "true" : "false");
+    toggle.hidden = count === 0 && !only;
+  }
+
+  function currentOverflowCount() {
+    var ov = state.summary && state.summary.ingest && state.summary.ingest.overflow;
+    return Number((ov && ov.metrics_overflowing) || 0);
+  }
+
+  function setOverflowFilter(only) {
+    state.metrics.overflow = only ? "only" : "all";
+    state.metrics.page = 1;
+    renderOverflowToggle(currentOverflowCount());
+  }
+
+  // showOverflowingMetrics opens Overview filtered to overflowing metrics,
+  // largest overflow first.
+  function showOverflowingMetrics() {
+    setOverflowFilter(true);
+    state.metrics.sort = "overflow_desc";
+    var sortSel = byId("metrics-sort");
+    if (sortSel) {
+      sortSel.value = "overflow_desc";
+    }
+    if (state.activeTab === "overview") {
+      loadMetrics().catch(function (err) {
+        setErrorBanner("Failed to load metrics: " + err.message);
+      });
+    } else {
+      switchTab("overview", true);
+    }
+  }
+
   /* Summary rendering */
   function renderSummary(data) {
     state.summary = data;
@@ -1037,20 +1315,7 @@
       rAfterSub.textContent = Number(pred.reduction_percent || 0).toFixed(1) + "% fewer";
     }
 
-    var overflowBanner = byId("banner-overflow");
-    if (overflowBanner) {
-      if (ingest.cap_reached) {
-        byId("banner-overflow-text").textContent =
-          "Cardinality cap reached (" +
-          (ingest.cap_reason || "limit") +
-          "): +" +
-          formatInt(ingest.overflow_estimated_series) +
-          " estimated overflow series (not stored in history). Predictions cover captured series only.";
-        overflowBanner.hidden = false;
-      } else {
-        overflowBanner.hidden = true;
-      }
-    }
+    renderOverflow(ingest);
 
     renderHistoryStatus(data.history);
     renderForwardingStatus(data.forwarding, ingest);
@@ -1207,7 +1472,9 @@
 
     var empty = byId("metrics-empty");
     var wrap = byId("metrics-table-wrap");
-    var hasFilters = Boolean(state.metrics.q || state.metrics.type || state.metrics.outcome !== "all");
+    var hasFilters = Boolean(
+      state.metrics.q || state.metrics.type || state.metrics.outcome !== "all" || state.metrics.overflow === "only"
+    );
     var totalCaptured = state.summary ? state.summary.ingest.metric_count : resp.total;
     if (totalCaptured === 0 && !hasFilters) {
       if (empty) {
@@ -1298,7 +1565,21 @@
           );
           hasAnom = true;
         }
-        if (m.overflow_samples > 0) {
+        if (m.overflowing) {
+          var ovfText = hasEstimate(m.overflow_estimated_series)
+            ? (m.overflow_estimate_partial ? "\u2265" : "~") + formatCompactCount(m.overflow_estimated_series)
+            : "not estimated";
+          var ovfBadge = el("span", "mini-badge mini-badge-warn", "\u25C6 OVERFLOW " + ovfText);
+          ovfBadge.title = hasEstimate(m.overflow_estimated_series)
+            ? (m.overflow_estimate_partial ? "At least " : "About ") +
+              formatInt(m.overflow_estimated_series) +
+              " series not captured (" +
+              (m.overflow_reason || "overflow") +
+              ")"
+            : "Series not captured; count not estimated (" + (m.overflow_reason || "overflow") + ")";
+          anomalies.append(ovfBadge);
+          hasAnom = true;
+        } else if (m.overflow_samples > 0) {
           anomalies.append(el("span", "mini-badge mini-badge-warn", "OVF:" + m.overflow_samples));
           hasAnom = true;
         }
@@ -1864,6 +2145,7 @@
         return;
       }
       var items = (resp && resp.items) || [];
+      renderSeriesOverflowNote(resp);
       state.metricDetail.seriesTotal = Number(resp.total || 0);
       state.metricDetail.seriesItems = items;
 
@@ -1977,6 +2259,7 @@
         return;
       }
       infoEl.textContent = "Unavailable";
+      renderSeriesOverflowNote(null);
       tbody.replaceChildren();
       var trErr = el("tr");
       var tdErr = el("td", "meta", err.message || "History series unavailable.");
@@ -2202,7 +2485,9 @@
       "metric-chart-stats-wrap",
       "metric-histogram-section",
       "metric-exemplar-section",
-      "btn-metric-drop-top-label"
+      "btn-metric-drop-top-label",
+      "md-stat-active-overflow",
+      "metric-series-overflow-note"
     ].forEach(function (id) {
       var node = byId(id);
       if (node) {
@@ -2226,6 +2511,62 @@
     setMetricDetailActionsEnabled(false);
   }
 
+  // renderMetricOverflowLine adds the overflow warning and the flag to raise
+  // to Metric Detail's Active series card.
+  function renderMetricOverflowLine(m) {
+    var line = byId("md-stat-active-overflow");
+    if (!line) {
+      return;
+    }
+    if (!m || !m.overflowing) {
+      line.hidden = true;
+      line.replaceChildren();
+      return;
+    }
+    var what = hasEstimate(m.overflow_estimated_series)
+      ? (m.overflow_estimate_partial ? "at least " : "about ") + formatInt(m.overflow_estimated_series) + " more not captured"
+      : "more series not captured (count not estimated)";
+    var ov = state.summary && state.summary.ingest && state.summary.ingest.overflow;
+    var lim = ov && ov.limits ? ov.limits[m.overflow_reason] : null;
+    var fix = "";
+    if (lim && lim.flag && lim.raisable) {
+      fix = " Raise " + lim.flag + " (" + lim.env + ") above " + formatInt(lim.value) + " and restart.";
+    } else if (lim && lim.flag) {
+      fix = " " + lim.flag + " is at its maximum and cannot be raised.";
+    } else if (lim) {
+      fix = " This limit is fixed and cannot be raised.";
+    }
+    line.replaceChildren(statusBadge("warn", "\u25C6", "WARN"), " " + what + " (" + (m.overflow_reason || "overflow") + ")." + fix);
+    line.hidden = false;
+  }
+
+  function renderSeriesOverflowNote(resp) {
+    var note = byId("metric-series-overflow-note");
+    if (!note) {
+      return;
+    }
+    var n = Number((resp && resp.metrics_overflowing) || 0);
+    var text = "";
+    if (n > 0) {
+      text =
+        " History is incomplete: " +
+        n +
+        (n === 1 ? " metric is" : " metrics are") +
+        " over a series limit, so " +
+        (n === 1 ? "its" : "their") +
+        " refused series are not stored in history.";
+    } else if (resp && resp.cap_reached) {
+      text = " A workspace limit was reached earlier; series it refused are not stored in history.";
+    }
+    if (!text) {
+      note.hidden = true;
+      note.replaceChildren();
+      return;
+    }
+    note.replaceChildren(statusBadge("warn", "\u25C6", "WARN"), el("span", "banner-text", text.trim()));
+    note.hidden = false;
+  }
+
   function renderMetricDetail(detail) {
     var m = detail.metric;
     byId("metric-detail-title").textContent = m.name;
@@ -2236,6 +2577,7 @@
     byId("md-stat-active").textContent = formatInt(m.active_series);
     byId("md-stat-active-sub").textContent =
       Number(m.percent_of_total || 0).toFixed(1) + "% of all series";
+    renderMetricOverflowLine(m);
 
     byId("md-stat-after").textContent = formatInt(m.after_series);
     var affText = formatAffectingRulesText(m.affecting_rules);
@@ -4515,6 +4857,9 @@
     if (state.metrics.outcome && state.metrics.outcome !== "all") {
       p.set("outcome", state.metrics.outcome);
     }
+    if (state.metrics.overflow === "only") {
+      p.set("overflow", "only");
+    }
     p.set("sort", state.metrics.sort);
     p.set("page", String(state.metrics.page));
     p.set("limit", String(state.metrics.limit));
@@ -4739,6 +5084,10 @@
     byId("metrics-sort").addEventListener("change", function (ev) {
       state.metrics.sort = ev.target.value;
       state.metrics.page = 1;
+      safeLoadMetrics();
+    });
+    byId("btn-metrics-overflow-only").addEventListener("click", function () {
+      setOverflowFilter(state.metrics.overflow !== "only");
       safeLoadMetrics();
     });
     byId("metrics-prev").addEventListener("click", function () {

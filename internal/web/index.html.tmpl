@@ -56,6 +56,7 @@
         <span class="status-badge status-ok" id="poll-status"><span aria-hidden="true">&#9632;</span> OK Live</span>
       </div>
       <div class="sidebar-muted" id="poll-interval-note">Refreshes every 5s</div>
+      <div class="sidebar-status-line" id="sidebar-overflow-line" hidden></div>
 
       <div class="sidebar-status-line" id="sidebar-history-line">
         <span class="status-badge status-ok" id="sidebar-history-badge"><span aria-hidden="true">&#9632;</span> OK</span>
@@ -97,10 +98,7 @@
       <span class="banner-text" id="banner-downstream-rejected-text"></span>
     </div>
 
-    <div class="banner banner-warn" id="banner-overflow" role="status" hidden>
-      <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
-      <span class="banner-text" id="banner-overflow-text"></span>
-    </div>
+    <div class="banner banner-warn" id="banner-overflow" role="status" hidden></div>
 
     <div class="banner banner-info" id="banner-allowlist" role="status" hidden>
       <span class="status-badge status-ok"><span aria-hidden="true">&#9632;</span> ALLOWLIST</span>
@@ -157,6 +155,7 @@
           <button class="seg-btn" type="button" id="outcome-btn-collapsed" data-outcome="collapsed" aria-pressed="false">Collapsed</button>
           <button class="seg-btn" type="button" id="outcome-btn-dropped" data-outcome="dropped" aria-pressed="false">Dropped</button>
         </div>
+        <button class="btn btn-sm toggle-btn" type="button" id="btn-metrics-overflow-only" aria-pressed="false" hidden>Overflowing only (0)</button>
         <select id="metrics-type" aria-label="Metric type filter">
           <option value="">All types</option>
           <option value="counter">counter</option>
@@ -173,6 +172,7 @@
           <option value="series_asc">Fewest series first</option>
           <option value="dpm_desc">Highest DPM first</option>
           <option value="name_asc">Name (A-Z)</option>
+          <option value="overflow_desc">Most overflow first</option>
         </select>
         <span class="spacer"></span>
         <span class="meta" id="metrics-toolbar-hint">Click a row for detail</span>
@@ -249,6 +249,7 @@
           <div class="stat-label">Active series</div>
           <div class="stat-value" id="md-stat-active">0</div>
           <div class="stat-sub" id="md-stat-active-sub">0.0% of all series</div>
+          <div class="stat-warn-line" id="md-stat-active-overflow" hidden></div>
         </div>
         <div class="stat-cell">
           <div class="stat-label">After rules</div>
@@ -369,6 +370,7 @@
           </div>
           <button class="btn" type="submit">Filter</button>
         </form>
+        <div class="banner banner-warn banner-compact" id="metric-series-overflow-note" role="status" hidden></div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
