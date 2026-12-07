@@ -150,6 +150,7 @@ type seenTable struct {
 	maxLoad   int
 	hasZero   bool
 	zeroEntry seenSeriesEntry
+	sink      uint64 // sink for prefetch loads
 }
 
 var seenTablePool sync.Pool
@@ -212,6 +213,26 @@ func (t *seenTable) grow() {
 	t.slots = next
 	t.mask = mask
 	t.maxLoad = newCap * 3 / 4
+}
+
+// seenPrefetchBlock is how many records the fold looks ahead in the seen
+// table at a time.
+const seenPrefetchBlock = 64
+
+// prefetch loads the home slot of every kept record in recs in a short loop of
+// independent loads. At 1M series the table is tens of MiB, so each lookup is
+// a cache miss; touching a block of slots first lets those misses overlap
+// instead of stalling the fold one record at a time. It changes no state.
+func (t *seenTable) prefetch(recs []predictRecord) {
+	slots := t.slots
+	mask := t.mask
+	var sink uint64
+	for i := range recs {
+		if recs[i].flags&recordKeep != 0 {
+			sink += slots[recs[i].fp&mask].fp
+		}
+	}
+	t.sink = sink
 }
 
 func (t *seenTable) lookupOrInsert(fp uint64, entry seenSeriesEntry) (*seenSeriesEntry, bool) {
@@ -388,9 +409,12 @@ func materialiseAffectingRules(steps []CompiledStep, dropped, collapsed, mutated
 // parallel on up to config.PredictMaxWorkers goroutines (bounded by
 // GOMAXPROCS), one shard per task, each worker with its own pass memo and eval
 // workspace; any other reader is evaluated as one task over VisitSeries. Each
-// task writes one compact record per series. Phase 2 folds the records on one
-// goroutine in shard order through the serial accounting, so the result
-// equals that of a serial pass over VisitSeries.
+// task writes one compact record per series, with its own tables of local IDs.
+// Phase 2 folds the records on the calling goroutine in shard order through
+// the serial accounting, so the result equals that of a serial pass over
+// VisitSeries. The fold takes each shard as soon as its worker finishes it
+// (#110), overlapping phase 1, and hands the shard's record buffer back for a
+// later shard.
 func PredictCompiled(
 	cat CatalogueReader,
 	compiled *CompiledRuleSet,
@@ -431,7 +455,8 @@ func PredictCompiled(
 	}
 
 	hashSeed := maphash.MakeSeed()
-	tasks := evaluatePredictTasks(cat, steps, hashSeed, totalSeriesHint)
+	tasks, waitTasks := startPredictTasks(cat, steps, hashSeed, totalSeriesHint)
+	defer waitTasks()
 
 	seen := acquireSeenTable(seenCap)
 	defer releaseSeenTable(seen)
@@ -445,13 +470,18 @@ func PredictCompiled(
 	)
 
 	// Phase 2: fold the per-shard records in shard order, and each shard's
-	// records in visit order, on this goroutine. The fold sees the series in
-	// the order a serial VisitSeries pass would, so the order-dependent
-	// collapse accounting below gives the serial result.
+	// records in visit order, on this goroutine, starting on each shard as
+	// soon as its worker has finished it. The fold sees the series in the
+	// order a serial VisitSeries pass would, so the order-dependent collapse
+	// accounting below gives the serial result.
 	for ti := range tasks {
 		task := &tasks[ti]
-		pw := task.worker
+		<-task.done
+		tab := task.tab
 		for ri := range task.records {
+			if ri%seenPrefetchBlock == 0 {
+				seen.prefetch(task.records[ri:min(ri+seenPrefetchBlock, len(task.records))])
+			}
 			rec := &task.records[ri]
 			metricID := rec.metricID
 			pred.BeforeSeries++
@@ -468,7 +498,7 @@ func PredictCompiled(
 				acc = &metricFlat[idx]
 				if acc.pred.ActiveSeries == 0 {
 					acc.pred.MetricID = metricID
-					acc.pred.MetricName = pw.metricNames[metricID]
+					acc.pred.MetricName = tab.metricNames[metricID]
 					metricFlatIDs = append(metricFlatIDs, metricID)
 				}
 			} else {
@@ -480,7 +510,7 @@ func PredictCompiled(
 					acc = &metricAccum{
 						pred: MetricPrediction{
 							MetricID:   metricID,
-							MetricName: pw.metricNames[metricID],
+							MetricName: tab.metricNames[metricID],
 						},
 					}
 					metricOverflow[metricID] = acc
@@ -515,14 +545,14 @@ func PredictCompiled(
 
 			mp.SurvivingPreCollapse++
 			if rec.mutSet != 0 {
-				ms := &pw.mutSets[rec.mutSet-1]
+				ms := &tab.mutSets[rec.mutSet-1]
 				acc.mutatedSteps[0] |= ms[0]
 				acc.mutatedSteps[1] |= ms[1]
 				acc.mutatedSteps[2] |= ms[2]
 				acc.mutatedSteps[3] |= ms[3]
 			}
 
-			droppedSetID := pw.globalDroppedSet(&droppedIntern, rec.droppedSet)
+			droppedSetID := tab.globalDroppedSet(&droppedIntern, rec.droppedSet)
 			if existing, collided := seen.lookupOrInsert(rec.fp, seenSeriesEntry{
 				lastMutatingStep: rec.step,
 				droppedSetID:     droppedSetID,
@@ -550,7 +580,7 @@ func PredictCompiled(
 
 				postMetric := mp.MetricName
 				if rec.postName != 0 {
-					postMetric = pw.postNames[rec.postName-1]
+					postMetric = tab.postNames[rec.postName-1]
 				}
 				cAcc := collisions[postMetric]
 				if cAcc == nil {
@@ -572,7 +602,9 @@ func PredictCompiled(
 				mp.AfterSeries++
 			}
 		}
-		// Release each shard's records as soon as they are folded.
+		// Hand each shard's records back for a later shard as soon as they
+		// are folded.
+		task.recycle(task.records)
 		task.records = nil
 	}
 
@@ -916,24 +948,32 @@ type predictRecord struct {
 	flags      uint8
 }
 
-// predictTask holds one shard's records, in visit order, and the worker whose
-// local IDs they use.
+// predictTask holds one shard's records, in visit order, and the tables whose
+// local IDs they use. done is closed once records and tab are complete; the
+// fold reads neither before that.
 type predictTask struct {
 	records []predictRecord
-	worker  *predictWorker
+	tab     *predictTables
+	done    chan struct{}
+	free    chan []predictRecord
 }
 
-// predictWorker is one phase-1 goroutine's state. Each worker owns its pass
-// memo, eval workspace, and interners; the fold reads them only after every
-// worker has finished.
-type predictWorker struct {
-	steps   []CompiledStep
-	seed    maphash.Seed
-	memo    *passMemo
-	ws      evalWorkspace
-	hashBuf []byte
-	diff    []string
+// recycle offers a folded shard's record buffer to workers for a later shard.
+func (t *predictTask) recycle(records []predictRecord) {
+	if t.free == nil || cap(records) == 0 {
+		return
+	}
+	select {
+	case t.free <- records[:0]:
+	default:
+	}
+}
 
+// predictTables holds one shard's local IDs: the metric names, mutated-step
+// sets, post-rule names and dropped-label sets its records refer to. A worker
+// starts fresh tables for every shard it takes, so the fold can read a
+// finished shard's tables while the worker evaluates its next shard.
+type predictTables struct {
 	dropped   droppedSetInterner
 	globalIDs []uint32 // dropped-set local ID -> fold-global ID; used by the fold only
 
@@ -951,98 +991,115 @@ type predictWorker struct {
 	metricSeen  []bool // metric IDs below maxFlatMemoID already in metricNames
 }
 
+func newPredictTables() *predictTables {
+	return &predictTables{metricNames: make(map[uint32]string)}
+}
+
+// predictWorker is one phase-1 goroutine's state. Each worker owns its pass
+// memo and eval workspace for the whole pass, and writes the IDs of the shard
+// it is evaluating into that shard's tables.
+type predictWorker struct {
+	steps   []CompiledStep
+	seed    maphash.Seed
+	memo    *passMemo
+	ws      evalWorkspace
+	hashBuf []byte
+	diff    []string
+	tab     *predictTables
+}
+
 func newPredictWorker(steps []CompiledStep, seed maphash.Seed) *predictWorker {
 	return &predictWorker{
-		steps:       steps,
-		seed:        seed,
-		memo:        newPassMemo(steps),
-		hashBuf:     make([]byte, 0, 256),
-		metricNames: make(map[uint32]string),
+		steps:   steps,
+		seed:    seed,
+		memo:    newPassMemo(steps),
+		hashBuf: make([]byte, 0, 256),
 	}
 }
 
-func (pw *predictWorker) noteMetric(metricID uint32, metricName string) {
+func (t *predictTables) noteMetric(metricID uint32, metricName string) {
 	if metricID < maxFlatMemoID {
 		idx := int(metricID)
-		if idx < len(pw.metricSeen) && pw.metricSeen[idx] {
+		if idx < len(t.metricSeen) && t.metricSeen[idx] {
 			return
 		}
-		if idx >= len(pw.metricSeen) {
-			newLen := min(max(len(pw.metricSeen)*2, idx+1, 256), maxFlatMemoID)
+		if idx >= len(t.metricSeen) {
+			newLen := min(max(len(t.metricSeen)*2, idx+1, 256), maxFlatMemoID)
 			next := make([]bool, newLen)
-			copy(next, pw.metricSeen)
-			pw.metricSeen = next
+			copy(next, t.metricSeen)
+			t.metricSeen = next
 		}
-		pw.metricSeen[idx] = true
-		pw.metricNames[metricID] = metricName
+		t.metricSeen[idx] = true
+		t.metricNames[metricID] = metricName
 		return
 	}
-	if _, ok := pw.metricNames[metricID]; !ok {
-		pw.metricNames[metricID] = metricName
+	if _, ok := t.metricNames[metricID]; !ok {
+		t.metricNames[metricID] = metricName
 	}
 }
 
-func (pw *predictWorker) internMutated(steps [stepBitsetWords]uint64) uint32 {
-	if pw.lastMutID != 0 && steps == pw.lastMut {
-		return pw.lastMutID
+func (t *predictTables) internMutated(steps [stepBitsetWords]uint64) uint32 {
+	if t.lastMutID != 0 && steps == t.lastMut {
+		return t.lastMutID
 	}
-	id, ok := pw.mutByBits[steps]
+	id, ok := t.mutByBits[steps]
 	if !ok {
-		if pw.mutByBits == nil {
-			pw.mutByBits = make(map[[stepBitsetWords]uint64]uint32, 8)
+		if t.mutByBits == nil {
+			t.mutByBits = make(map[[stepBitsetWords]uint64]uint32, 8)
 		}
-		pw.mutSets = append(pw.mutSets, steps)
-		id = uint32(len(pw.mutSets)) //nolint:gosec // bounded by distinct mutated-step combinations
-		pw.mutByBits[steps] = id
+		t.mutSets = append(t.mutSets, steps)
+		id = uint32(len(t.mutSets)) //nolint:gosec // bounded by distinct mutated-step combinations
+		t.mutByBits[steps] = id
 	}
-	pw.lastMut = steps
-	pw.lastMutID = id
+	t.lastMut = steps
+	t.lastMutID = id
 	return id
 }
 
-func (pw *predictWorker) internPostName(name string) uint32 {
-	if pw.lastPostID != 0 && name == pw.lastPost {
-		return pw.lastPostID
+func (t *predictTables) internPostName(name string) uint32 {
+	if t.lastPostID != 0 && name == t.lastPost {
+		return t.lastPostID
 	}
-	id, ok := pw.postByName[name]
+	id, ok := t.postByName[name]
 	if !ok {
-		if pw.postByName == nil {
-			pw.postByName = make(map[string]uint32, 8)
+		if t.postByName == nil {
+			t.postByName = make(map[string]uint32, 8)
 		}
-		pw.postNames = append(pw.postNames, name)
-		id = uint32(len(pw.postNames)) //nolint:gosec // bounded by distinct post-rule metric names
-		pw.postByName[name] = id
+		t.postNames = append(t.postNames, name)
+		id = uint32(len(t.postNames)) //nolint:gosec // bounded by distinct post-rule metric names
+		t.postByName[name] = id
 	}
-	pw.lastPost = name
-	pw.lastPostID = id
+	t.lastPost = name
+	t.lastPostID = id
 	return id
 }
 
-// globalDroppedSet maps a worker-local dropped-label set ID to its ID in the
+// globalDroppedSet maps a shard-local dropped-label set ID to its ID in the
 // fold's interner, interning the set on first use.
-func (pw *predictWorker) globalDroppedSet(global *droppedSetInterner, local uint32) uint32 {
+func (t *predictTables) globalDroppedSet(global *droppedSetInterner, local uint32) uint32 {
 	if local == 0 {
 		return 0
 	}
 	idx := int(local)
-	if idx < len(pw.globalIDs) {
-		if id := pw.globalIDs[idx]; id != 0 {
+	if idx < len(t.globalIDs) {
+		if id := t.globalIDs[idx]; id != 0 {
 			return id
 		}
 	} else {
-		next := make([]uint32, max(idx+1, len(pw.dropped.sets)+1))
-		copy(next, pw.globalIDs)
-		pw.globalIDs = next
+		next := make([]uint32, max(idx+1, len(t.dropped.sets)+1))
+		copy(next, t.globalIDs)
+		t.globalIDs = next
 	}
-	id := global.internSlice(pw.dropped.get(local))
-	pw.globalIDs[idx] = id
+	id := global.internSlice(t.dropped.get(local))
+	t.globalIDs[idx] = id
 	return id
 }
 
 // record evaluates one series through the rule chain and returns its compact
-// phase-1 record.
+// phase-1 record, writing local IDs into pw.tab.
 func (pw *predictWorker) record(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) predictRecord {
-	pw.noteMetric(metricID, metricName)
+	tab := pw.tab
+	tab.noteMetric(metricID, metricName)
 	ws := &pw.ws
 	outcome := ws.eval(labels, labelIDs, metricID, metricName, true, pw.steps, pw.memo)
 	rec := predictRecord{metricID: metricID}
@@ -1057,60 +1114,90 @@ func (pw *predictWorker) record(metricID uint32, metricName string, labels []pip
 	rec.flags = recordKeep
 	rec.step = outcome.lastMutatingStep
 	if outcome.mutated {
-		rec.mutSet = pw.internMutated(outcome.mutatedSteps)
+		rec.mutSet = tab.internMutated(outcome.mutatedSteps)
 	}
 
 	if outcome.droppedFallback {
 		pw.diff = diffDroppedLabels(labels, ws.work, pw.diff[:0])
-		rec.droppedSet = pw.dropped.internSlice(pw.diff)
+		rec.droppedSet = tab.dropped.internSlice(pw.diff)
 	} else if mask := outcome.droppedMask; mask != 0 {
 		if mask&(mask-1) == 0 {
-			rec.droppedSet = pw.dropped.internSingle(labels[bits.TrailingZeros64(mask)].Name)
+			rec.droppedSet = tab.dropped.internSingle(labels[bits.TrailingZeros64(mask)].Name)
 		} else {
 			pw.diff = pw.diff[:0]
 			for m := mask; m != 0; m &= m - 1 {
 				pw.diff = append(pw.diff, labels[bits.TrailingZeros64(m)].Name)
 			}
-			rec.droppedSet = pw.dropped.internSlice(pw.diff)
+			rec.droppedSet = tab.dropped.internSlice(pw.diff)
 		}
 	}
 
 	rec.fp, pw.hashBuf = fingerprintWorkLabels(pw.seed, ws.work, pw.hashBuf)
 	if name := ws.getLabel(MetricNameLabel); name != "" && name != metricName {
-		rec.postName = pw.internPostName(name)
+		rec.postName = tab.internPostName(name)
 	}
 	return rec
 }
 
-// evaluatePredictTasks runs phase 1 and returns one task per shard in shard
-// order (one task in total for a reader that is not sharded).
-func evaluatePredictTasks(cat CatalogueReader, steps []CompiledStep, seed maphash.Seed, totalSeriesHint int64) []predictTask {
+// startPredictTasks starts phase 1 and returns one task per shard in shard
+// order (one task in total for a reader that is not sharded), with a function
+// that waits for every phase-1 goroutine to exit. Each task's done channel is
+// closed once its records are complete, so the fold can start on shard 0
+// while later shards are still being evaluated. A shard no worker took (the
+// catalogue closed mid-pass) is closed empty once every worker has exited.
+func startPredictTasks(cat CatalogueReader, steps []CompiledStep, seed maphash.Seed, totalSeriesHint int64) ([]predictTask, func()) {
 	sharded, ok := cat.(ShardedCatalogueReader)
 	if !ok || sharded.NumShards() <= 1 {
 		pw := newPredictWorker(steps, seed)
+		pw.tab = newPredictTables()
 		records := make([]predictRecord, 0, recordCapHint(totalSeriesHint, 1))
 		cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
 			records = append(records, pw.record(metricID, metricName, labels, labelIDs))
 			return true
 		})
-		return []predictTask{{records: records, worker: pw}}
+		done := make(chan struct{})
+		close(done)
+		return []predictTask{{records: records, tab: pw.tab, done: done}}, func() {}
 	}
 
 	nShards := sharded.NumShards()
 	tasks := make([]predictTask, nShards)
+	free := make(chan []predictRecord, nShards)
+	for i := range tasks {
+		tasks[i].done = make(chan struct{})
+		tasks[i].free = free
+	}
 	perShardHint := recordCapHint(totalSeriesHint, nShards)
 	var next atomic.Int64
 	runWorker := func() {
 		pw := newPredictWorker(steps, seed)
+		current := -1
+		finish := func() {
+			if current >= 0 {
+				tasks[current].tab = pw.tab
+				close(tasks[current].done)
+				current = -1
+			}
+		}
+		defer finish()
 		// Each shard index is handed out once, so this worker is the only
-		// writer of tasks[shard] for the shards it takes.
+		// writer of tasks[shard] for the shards it takes. VisitShards asks for
+		// the next shard only after the current one is fully visited.
 		nextShard := func() (int, bool) {
+			finish()
 			shard := int(next.Add(1) - 1)
 			if shard >= nShards {
 				return 0, false
 			}
-			tasks[shard].worker = pw
-			tasks[shard].records = make([]predictRecord, 0, perShardHint)
+			current = shard
+			pw.tab = newPredictTables()
+			var records []predictRecord
+			select {
+			case records = <-free:
+			default:
+				records = make([]predictRecord, 0, perShardHint)
+			}
+			tasks[shard].records = records
 			return shard, true
 		}
 		sharded.VisitShards(nextShard, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
@@ -1122,12 +1209,20 @@ func evaluatePredictTasks(cat CatalogueReader, steps []CompiledStep, seed maphas
 
 	workers := min(config.PredictMaxWorkers, runtime.GOMAXPROCS(0), nShards)
 	var wg sync.WaitGroup
-	for range workers - 1 {
+	for range workers {
 		wg.Go(runWorker)
 	}
-	runWorker()
-	wg.Wait()
-	return tasks
+	exited := make(chan struct{})
+	go func() {
+		wg.Wait()
+		// Shards from the first one never handed out were not taken: the
+		// visit ended early. Close them so the fold does not wait on them.
+		for shard := int(min(next.Load(), int64(nShards))); shard < nShards; shard++ {
+			close(tasks[shard].done)
+		}
+		close(exited)
+	}()
+	return tasks, func() { <-exited }
 }
 
 // recordCapHint sizes one task's record slice from the catalogue's series
