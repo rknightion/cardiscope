@@ -2767,3 +2767,74 @@ func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
 		}
 	})
 }
+
+// TestReadOnlyWorkspaceReturns409 pins the #18 contract for POST
+// /api/v1/write while a workspace is importing or holds a snapshot: 409 with
+// a fixed body, counted under status 409, whether the resolver's early state
+// check refused the request or the recorder refused it under the workspace
+// lock after the state changed.
+func TestReadOnlyWorkspaceReturns409(t *testing.T) {
+	payload := encodePRW2Request([]string{"", "__name__", "demo_total"}, []testPRW2Series{
+		{labelRefs: []uint32{1, 2}, samples: []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}}},
+	}, false)
+	post := func(h *Handler) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, payload)))
+		req.Header.Set("Content-Type", ContentTypePRW2)
+		req.Header.Set("Content-Encoding", "snappy")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	check := func(t *testing.T, rec *httptest.ResponseRecorder, obs *captureObserver) {
+		t.Helper()
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409", rec.Code)
+		}
+		if got := rec.Body.String(); got != readOnlyBody {
+			t.Errorf("body = %q, want the fixed %q", got, readOnlyBody)
+		}
+		obs.mu.Lock()
+		defer obs.mu.Unlock()
+		if len(obs.requests) != 1 || obs.requests[0].status != http.StatusConflict {
+			t.Errorf("observed requests = %+v, want one with status 409", obs.requests)
+		}
+		if obs.samples != 0 {
+			t.Errorf("observed %d samples written, want 0", obs.samples)
+		}
+	}
+
+	t.Run("resolver refuses before decoding", func(t *testing.T) {
+		var recorded bool
+		rec := recorderFunc(func(context.Context, pipeline.EvaluatedBatch, pipeline.ForwardResult) (pipeline.RecordResult, error) {
+			recorded = true
+			return pipeline.RecordResult{}, nil
+		})
+		obs := &captureObserver{}
+		h := NewHandler(Options{
+			Observer: obs,
+			Pipeline: &pipeline.Pipeline{Recorder: rec},
+			Resolver: resolverFunc(func(*http.Request) (Target, error) { return Target{}, ErrReadOnly }),
+		})
+		got := post(h)
+		check(t, got, obs)
+		if recorded {
+			t.Error("recorder called for a request the resolver refused")
+		}
+		assertNoWrittenHeaders(t, got.Header())
+	})
+
+	t.Run("recorder refuses after the state changed", func(t *testing.T) {
+		rec := recorderFunc(func(context.Context, pipeline.EvaluatedBatch, pipeline.ForwardResult) (pipeline.RecordResult, error) {
+			return pipeline.RecordResult{}, fmt.Errorf("record: %w", ErrReadOnly)
+		})
+		obs := &captureObserver{}
+		h := NewHandler(Options{
+			Observer: obs,
+			Pipeline: &pipeline.Pipeline{Recorder: rec},
+			Resolver: NewStaticResolver(rec),
+		})
+		got := post(h)
+		check(t, got, obs)
+		assertWrittenHeaders(t, got.Header(), "0", "0", "0")
+	})
+}

@@ -1150,6 +1150,7 @@ type recordingLifecycleHook struct {
 	mu        sync.Mutex
 	cancelled int
 	closed    int
+	targets   int
 }
 
 func (r *recordingLifecycleHook) CancelInflight() {
@@ -1161,6 +1162,18 @@ func (r *recordingLifecycleHook) CancelInflight() {
 func (r *recordingLifecycleHook) Close() {
 	r.mu.Lock()
 	r.closed++
+	r.mu.Unlock()
+}
+
+func (r *recordingLifecycleHook) ActiveTargets() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.targets
+}
+
+func (r *recordingLifecycleHook) addTarget() {
+	r.mu.Lock()
+	r.targets++
 	r.mu.Unlock()
 }
 
