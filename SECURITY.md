@@ -39,7 +39,8 @@ image. Particularly in scope:
   endpoint;
 - cross-site scripting (XSS) or injection via untrusted metric names, help strings, or label
   values rendered in the web UI or emitted into Alloy / Adaptive Metrics configs;
-- cross-session data leaks or authentication bypasses;
+- authentication bypasses, including use of the shared token or login cookie on a route that does
+  not accept it;
 - SSRF, DNS-rebinding, redirect, or allowlist bypasses on the opt-in active `/metrics` scraper;
 - raw incoming label values or credentials leaking into `cardiscope`'s own logs, self-telemetry, or
   error responses.
@@ -54,15 +55,15 @@ values as-is so operators can inspect cardinality and author exact drop rules. T
 running workbench and any files you explicitly export accordingly.
 
 - **Ephemeral memory and scratch-only history**: active cardinality state stays in memory and
-  expires automatically with its session. Rolling metric sample history (`-history-retention`,
+  is discarded by a workspace reset or a restart. Rolling metric sample history (`-history-retention`,
   default `0s` for zero-disk mode, opt-in `5m` to `24h`) uses local scratch disk only and is wiped
-  on startup, graceful shutdown, session purge, and session delete so history never survives a
+  on startup, graceful shutdown, and workspace reset so history never survives a
   restart. Explicit `-data-dir` paths fail closed on symlinks, lock contention, or non-empty
   foreign directories without deleting foreign files.
-- **Bounded memory and scratch disk**: per-session and global memory, series, and scratch-disk caps
+- **Bounded memory and scratch disk**: workspace-wide memory, series, and scratch-disk caps
   bound resource usage on untrusted or runaway senders.
 - **Content-free self-logs and errors**: `cardiscope`'s own structured logs, self-telemetry, and
-  error responses never include raw incoming label values, sample values, filesystem session UID
+  error responses never include raw incoming label values, sample values, filesystem scratch
   paths, or credentials.
 - **Safe network defaults**: binds to loopback (`127.0.0.1:8080`) with `Host` header validation
   when authentication is disabled, and refuses non-loopback listeners unless authentication or an
@@ -77,13 +78,14 @@ running workbench and any files you explicitly export accordingly.
   startup-only operator configuration with zero API or UI target controls, refuses HTTP redirects
   to prevent credential leakage, enforces verified TLS 1.2+ by default (failing closed on
   non-loopback `http://` unless `-forward-allow-insecure-http` is set), zeroes downstream secrets
-  from startup configuration before initialising session or history stores, requires Admin scope to
-  enable per-session `enforce_forwarding` (default `false`), and bounds Stage 3 verdict expansion
+  from startup configuration before initialising the workspace or history store, makes `enforce_forwarding`
+  a workspace setting that starts `false` and is set back to `false` by reset (any authenticated
+  caller can change it, because one token carries every power), and bounds Stage 3 verdict expansion
   and Stage 4 encode/wire buffers with process-wide admission pools.
 - **Opt-in active `/metrics` scraper guardrails**: disabled by default (`-scrape-enabled=false`)
   and refused at startup without an explicit `-scrape-allow-hosts` allowlist, or when combined with
   unauthenticated non-loopback listeners or relaxed loopback `-allowed-hosts`. Scrape endpoints
-  require Admin (or loopback) scope with CSRF and same-origin browser guards, never forward
+  require the shared token (or loopback) with CSRF and same-origin browser guards, never forward
   incoming credentials, block all `3xx` redirects, ignore `HTTP_PROXY`/`HTTPS_PROXY`, validate all
   DNS answers once before dialling literal IPs (with a `net.Dialer.Control` pre-`connect(2)` check),
   and unconditionally deny cloud metadata, link-local, multicast, unspecified, NAT64, Teredo, 6to4,

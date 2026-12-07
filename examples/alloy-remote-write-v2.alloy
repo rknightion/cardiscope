@@ -27,10 +27,13 @@ prometheus.remote_write "cardiscope" {
 		protobuf_message       = "io.prometheus.write.v2.Request"
 		send_native_histograms = true
 
-		// Uncomment when multi-session auth is enabled on cardiscope:
+		// Uncomment when authentication is enabled on cardiscope (one shared token):
+		// bearer_token = sys.env("CARDISCOPE_AUTH_TOKEN")
+		//
+		// Or use basic_auth with any username and the token as the password:
 		// basic_auth {
-		// 	username = sys.env("CARDISCOPE_SESSION_ID")
-		// 	password = sys.env("CARDISCOPE_INGEST_TOKEN")
+		// 	username = "alloy"
+		// 	password = sys.env("CARDISCOPE_AUTH_TOKEN")
 		// }
 	}
 }
