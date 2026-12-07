@@ -86,7 +86,7 @@ bench-load:
 [group('check')]
 [no-exit-message]
 bench-load-1m:
-    go test -tags=loadbudget -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M' ./internal/workspace ./internal/rules ./internal/history
+    go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M' ./internal/workspace ./internal/rules ./internal/history
 
 # Run the three ingest fuzz targets sequentially (15s each)
 [group('check')]
