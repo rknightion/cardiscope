@@ -32,9 +32,10 @@ import (
 // directly, workspaceRecorder implements pipeline.Recorder, and *Workspace
 // satisfies ingest.Resolver with zero adapters.
 var (
-	_ rules.CatalogueReader = (*catalogue.Catalogue)(nil)
-	_ pipeline.Recorder     = workspaceRecorder{}
-	_ ingest.Resolver       = (*Workspace)(nil)
+	_ rules.CatalogueReader        = (*catalogue.Catalogue)(nil)
+	_ rules.ShardedCatalogueReader = (*catalogue.Catalogue)(nil)
+	_ pipeline.Recorder            = workspaceRecorder{}
+	_ ingest.Resolver              = (*Workspace)(nil)
 )
 
 const (
@@ -113,6 +114,7 @@ type Workspace struct {
 	rulesRevision     uint64
 	predCache         *rules.PredictionCache
 	amCache           *amCache
+	dryRuns           chan struct{} // config.MaxConcurrentDryRuns slots
 
 	closeOnce sync.Once
 
@@ -204,6 +206,7 @@ func New(opts Options) *Workspace {
 		compiled:             compiled,
 		predCache:            rules.NewPredictionCache(obs),
 		amCache:              &amCache{},
+		dryRuns:              make(chan struct{}, config.MaxConcurrentDryRuns),
 	}
 	w.Catalogue = catalogue.New(catalogue.Options{
 		ActiveWindow: cfg.ActiveWindow,
@@ -405,6 +408,19 @@ func (w *Workspace) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, ui
 	return cloneRuleSet(cloned), rev, pred, nil
 }
 
+// AcquireDryRun claims one of config.MaxConcurrentDryRuns slots for a rule
+// dry run (POST /api/v1/rules/validate), each of which runs a full prediction
+// pass, waiting while every slot is in use. It returns the function that
+// releases the slot, or ctx.Err() when ctx ends before a slot frees.
+func (w *Workspace) AcquireDryRun(ctx context.Context) (func(), error) {
+	select {
+	case w.dryRuns <- struct{}{}:
+		return func() { <-w.dryRuns }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // ValidateRules performs dry-run validation and prediction against the current
 // catalogue without mutating stored rules, RulesRevision, or PredictionCache.
 func (w *Workspace) ValidateRules(rs rules.RuleSet, now time.Time) ([]rules.FieldError, *rules.Prediction) {
@@ -599,6 +615,13 @@ func (w *Workspace) ResolveIngest(r *http.Request) (ingest.Target, error) {
 	}, nil
 }
 
+// amCache memoises the Adaptive Metrics rules, expressibility report, and
+// projection keyed by (rulesRevision, seriesSetGeneration, metric-type
+// fingerprint). As for rules.PredictionCache, a change in the generation alone
+// is served from the cache until the cached result is
+// config.PredictionChurnInterval old (#117); a new rulesRevision, a change in
+// any metric's type or in the set of metrics, and invalidate (workspace reset)
+// always recompute.
 type amCache struct {
 	mu              sync.Mutex
 	seedOnce        sync.Once
@@ -606,6 +629,7 @@ type amCache struct {
 	valid           bool
 	rulesRev        uint64
 	gen             uint64
+	computedAt      time.Time
 	typeFP          uint64
 	rules           []emit.AggregationRule
 	report          emit.ExpressibilityReport
@@ -673,7 +697,7 @@ func (c *amCache) getFromReader(
 		preTypeFP     uint64
 		havePreTypeFP bool
 	)
-	if c.valid && c.rulesRev == rulesRev && c.gen == preGen {
+	if c.valid && c.rulesRev == rulesRev && c.serves(preGen, now) {
 		var (
 			metricCount  int
 			hasAnyDPM    bool
@@ -692,13 +716,18 @@ func (c *amCache) getFromReader(
 
 	amRules, report, proj := emit.EmitAdaptiveMetrics(rs, cat, incDPM, now)
 	unchangedIDs, unchangedSeries, postTypeFP := collectUnchangedAndTypeFP(cat, seed, amRules, now)
-	postGen := cat.Generation()
 
 	if !c.valid || rulesRev >= c.rulesRev {
-		if postGen == preGen && postTypeFP == preTypeFP {
+		// Cache under the generation read before the pass, as
+		// rules.PredictionCache does, so series churn during the pass does
+		// not stop the result being cached; the next call recomputes once
+		// the churn interval has passed. A metric type change during the pass
+		// still leaves the cache invalid.
+		if postTypeFP == preTypeFP {
 			c.valid = true
 			c.rulesRev = rulesRev
-			c.gen = postGen
+			c.gen = preGen
+			c.computedAt = now
 			c.typeFP = postTypeFP
 			c.rules = amRules
 			c.report = report
@@ -715,6 +744,16 @@ func (c *amCache) getFromReader(
 	}
 
 	return cloneAggregationRules(amRules), cloneExpressibilityReport(report), cloneAMProjection(proj)
+}
+
+// serves reports whether a cached result computed for generation c.gen may
+// answer a request at generation gen and time now. The caller holds c.mu.
+func (c *amCache) serves(gen uint64, now time.Time) bool {
+	if c.gen == gen {
+		return true
+	}
+	age := now.Sub(c.computedAt)
+	return age >= 0 && age < config.PredictionChurnInterval
 }
 
 func computeMetricTypeFP(cat rules.CatalogueReader, seed maphash.Seed, now time.Time) uint64 {

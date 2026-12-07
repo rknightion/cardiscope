@@ -778,7 +778,7 @@ func (h *Handler) routeLabels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	all := ws.Catalogue.LabelList()
+	all := ws.Catalogue.LabelList(h.now())
 	filtered := make([]LabelRow, 0, len(all))
 	for _, ls := range all {
 		if querySubstr != "" && !strings.Contains(strings.ToLower(ls.Name), querySubstr) {
@@ -963,6 +963,15 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid ruleset JSON")
 		return
 	}
+
+	// Each dry run is a full prediction pass plus an Adaptive Metrics pass;
+	// at most config.MaxConcurrentDryRuns run at once and the rest wait.
+	release, err := ws.AcquireDryRun(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "request ended while waiting for a dry-run slot")
+		return
+	}
+	defer release()
 
 	now := h.now()
 	fieldErrs, pred := ws.ValidateRules(rs, now)
