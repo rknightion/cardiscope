@@ -63,7 +63,7 @@ func (h *Handler) routeScrapeOnce(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	sess, ok := h.guardScrapeSession(w, r, true)
+	sess, ok := h.guardScrapeWorkspace(w, r, true)
 	if !ok {
 		return
 	}
@@ -104,7 +104,7 @@ func (h *Handler) routeScrapeTargets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleListScrapeTargets(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.guardScrapeSession(w, r, false); !ok {
+	if _, ok := h.guardScrapeWorkspace(w, r, false); !ok {
 		return
 	}
 	statuses := h.scraper.ListTargets()
@@ -116,7 +116,7 @@ func (h *Handler) handleListScrapeTargets(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleCreateScrapeTarget(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.guardScrapeSession(w, r, true)
+	sess, ok := h.guardScrapeWorkspace(w, r, true)
 	if !ok {
 		return
 	}
@@ -159,7 +159,7 @@ func (h *Handler) routeScrapeTargetByID(w http.ResponseWriter, r *http.Request) 
 	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
-	if _, ok := h.guardScrapeSession(w, r, false); !ok {
+	if _, ok := h.guardScrapeWorkspace(w, r, false); !ok {
 		return
 	}
 	targetID := r.PathValue("target_id")
@@ -175,10 +175,10 @@ func (h *Handler) routeScrapeTargetByID(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// guardScrapeSession authenticates a scrape route, applies the same-origin
+// guardScrapeWorkspace authenticates a scrape route, applies the same-origin
 // check to cookie (or unauthenticated loopback) callers, and refuses when the
 // scraper is disabled or (for mutating routes) the server is draining.
-func (h *Handler) guardScrapeSession(w http.ResponseWriter, r *http.Request, checkDraining bool) (*workspace.Workspace, bool) {
+func (h *Handler) guardScrapeWorkspace(w http.ResponseWriter, r *http.Request, checkDraining bool) (*workspace.Workspace, bool) {
 	ws, p, ok := h.authenticatePrincipal(w, r)
 	if !ok {
 		return nil, false

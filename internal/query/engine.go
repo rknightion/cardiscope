@@ -1027,7 +1027,7 @@ func (e *Engine) Exemplars(ctx context.Context, req ExemplarsRequest) (out *Exem
 	}, nil
 }
 
-// HistorySeries implements POST /api/v1/sessions/{id}/history/series with
+// HistorySeries implements POST /api/v1/history/series with
 // canonical (__name__ asc, labels.Compare asc) pagination, before/after rule
 // projection, lazy per-page ReadLatestPayload hydration, and the 2,048-bucket
 // per-page histogram budget.

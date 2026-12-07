@@ -12,7 +12,7 @@ import (
 const (
 	hllPrecision   = 12
 	hllM           = 1 << hllPrecision // 4,096 uint8 registers = 4 KiB per bucket
-	hllRingBuckets = 4                 // 4 * 4 KiB = 16 KiB per session
+	hllRingBuckets = 4                 // 4 * 4 KiB = 16 KiB per ring
 	hllMaxZeros    = 64 - hllPrecision // 52 remaining hash bits
 )
 
