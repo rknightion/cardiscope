@@ -22,14 +22,14 @@ import (
 // apiClient talks to a running cardiscope container over HTTP.
 type apiClient struct {
 	baseURL    string
-	adminToken string
+	token      string
 	httpClient *http.Client
 }
 
-func newAPIClient(baseURL, adminToken string) *apiClient {
+func newAPIClient(baseURL, token string) *apiClient {
 	return &apiClient{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		adminToken: adminToken,
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -78,53 +78,6 @@ func (c *apiClient) readyz(ctx context.Context) (int, error) {
 	return resp.StatusCode, nil
 }
 
-type createSessionReq struct {
-	ID         string `json:"id"`
-	TTLSeconds *int   `json:"ttl_seconds,omitempty"`
-}
-
-type createSessionResp struct {
-	Session struct {
-		ID string `json:"id"`
-	} `json:"session"`
-	IngestToken  string `json:"ingest_token"`
-	SessionToken string `json:"session_token"`
-}
-
-func (c *apiClient) createSession(ctx context.Context, id string, ttlSeconds int) (createSessionResp, error) {
-	body, err := json.Marshal(createSessionReq{ID: id, TTLSeconds: &ttlSeconds})
-	if err != nil {
-		return createSessionResp{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/sessions", bytes.NewReader(body))
-	if err != nil {
-		return createSessionResp{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
-	} else {
-		req.Header.Set("X-Cardiscope-CSRF", "1")
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return createSessionResp{}, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return createSessionResp{}, err
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return createSessionResp{}, fmt.Errorf("create session %q: status %d: %s", id, resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var out createSessionResp
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return createSessionResp{}, fmt.Errorf("decode create session %q: %w", id, err)
-	}
-	return out, nil
-}
-
 type summaryHistory struct {
 	Enabled                    bool   `json:"enabled"`
 	StorageMode                string `json:"storage_mode"`
@@ -140,11 +93,6 @@ type summaryHistory struct {
 }
 
 type summaryResp struct {
-	Session struct {
-		ID             string `json:"id"`
-		CapturedSeries int64  `json:"captured_series"`
-		MetricCount    int    `json:"metric_count"`
-	} `json:"session"`
 	Ingest struct {
 		CapReached                bool   `json:"cap_reached"`
 		CapReason                 string `json:"cap_reason"`
@@ -162,14 +110,14 @@ type summaryResp struct {
 	History summaryHistory `json:"history"`
 }
 
-func (c *apiClient) getSummary(ctx context.Context, sessionID string) (summaryResp, time.Duration, error) {
+func (c *apiClient) getSummary(ctx context.Context) (summaryResp, time.Duration, error) {
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/summary", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/summary", nil)
 	if err != nil {
 		return summaryResp{}, 0, err
 	}
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.httpClient.Do(req)
 	dur := time.Since(start)
@@ -182,11 +130,11 @@ func (c *apiClient) getSummary(ctx context.Context, sessionID string) (summaryRe
 		return summaryResp{}, dur, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return summaryResp{}, dur, fmt.Errorf("get summary %q: status %d: %s", sessionID, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return summaryResp{}, dur, fmt.Errorf("get summary: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var out summaryResp
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return summaryResp{}, dur, fmt.Errorf("decode summary %q: %w", sessionID, err)
+		return summaryResp{}, dur, fmt.Errorf("decode summary: %w", err)
 	}
 	return out, dur, nil
 }
@@ -228,18 +176,18 @@ func defaultSoakRuleSet() ruleSetPayload {
 	}
 }
 
-func (c *apiClient) putRules(ctx context.Context, sessionID string, rs ruleSetPayload) error {
+func (c *apiClient) putRules(ctx context.Context, rs ruleSetPayload) error {
 	body, err := json.Marshal(rs)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/rules", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/api/v1/rules", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	} else {
 		req.Header.Set("X-Cardiscope-CSRF", "1")
 	}
@@ -250,24 +198,24 @@ func (c *apiClient) putRules(ctx context.Context, sessionID string, rs ruleSetPa
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("put rules %q: status %d: %s", sessionID, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("put rules: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return nil
 }
 
-func (c *apiClient) validateRules(ctx context.Context, sessionID string, rs ruleSetPayload) (time.Duration, error) {
+func (c *apiClient) validateRules(ctx context.Context, rs ruleSetPayload) (time.Duration, error) {
 	body, err := json.Marshal(rs)
 	if err != nil {
 		return 0, err
 	}
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/rules/validate", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/rules/validate", bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	} else {
 		req.Header.Set("X-Cardiscope-CSRF", "1")
 	}
@@ -282,18 +230,18 @@ func (c *apiClient) validateRules(ctx context.Context, sessionID string, rs rule
 		return dur, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return dur, fmt.Errorf("validate rules %q: status %d: %s", sessionID, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return dur, fmt.Errorf("validate rules: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return dur, nil
 }
 
-func (c *apiClient) purgeSession(ctx context.Context, sessionID string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/purge", nil)
+func (c *apiClient) resetWorkspace(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/workspace/reset", nil)
 	if err != nil {
 		return err
 	}
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	} else {
 		req.Header.Set("X-Cardiscope-CSRF", "1")
 	}
@@ -304,7 +252,7 @@ func (c *apiClient) purgeSession(ctx context.Context, sessionID string) error {
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("purge session %q: status %d: %s", sessionID, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("reset workspace: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return nil
 }
@@ -319,7 +267,6 @@ type queryRangeResult struct {
 
 func (c *apiClient) queryRange(
 	ctx context.Context,
-	sessionID string,
 	promQL string,
 	startTS, endTS time.Time,
 	step string,
@@ -340,15 +287,15 @@ func (c *apiClient) queryRange(
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		c.baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/prom/api/v1/query_range",
+		c.baseURL+"/api/v1/prom/api/v1/query_range",
 		strings.NewReader(form.Encode()),
 	)
 	if err != nil {
 		return queryRangeResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	} else {
 		req.Header.Set("X-Cardiscope-CSRF", "1")
 	}
@@ -380,7 +327,7 @@ func (c *apiClient) queryRange(
 	return res, nil
 }
 
-func (c *apiClient) writePRW2(ctx context.Context, sessionID, ingestToken string, snappyBody []byte) (int, error) {
+func (c *apiClient) writePRW2(ctx context.Context, snappyBody []byte) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/write", bytes.NewReader(snappyBody))
 	if err != nil {
 		return 0, err
@@ -388,8 +335,8 @@ func (c *apiClient) writePRW2(ctx context.Context, sessionID, ingestToken string
 	req.Header.Set("Content-Type", prw2ContentType)
 	req.Header.Set("Content-Encoding", "snappy")
 	req.Header.Set("X-Prometheus-Remote-Write-Version", "2.0.0")
-	if sessionID != "" && ingestToken != "" {
-		req.SetBasicAuth(sessionID, ingestToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -449,7 +396,6 @@ type metricsSnapshot struct {
 	AllocBytes           int64
 	Goroutines           int64
 	ActiveSeries         int64
-	ActiveSessions       int64
 	HistoryDiskUsedBytes int64
 	HistoryDiskCapBytes  int64
 	IngestRequests       map[string]uint64 // key: "protocol:status"
@@ -470,8 +416,8 @@ func (c *apiClient) scrapeMetrics(ctx context.Context) (metricsSnapshot, error) 
 	if err != nil {
 		return metricsSnapshot{}, err
 	}
-	if c.adminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.adminToken)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -527,8 +473,6 @@ func parseMetricsText(raw string) (metricsSnapshot, error) {
 			snap.Goroutines = int64(fval)
 		case "cardiscope_active_series":
 			snap.ActiveSeries = int64(fval)
-		case "cardiscope_active_sessions":
-			snap.ActiveSessions = int64(fval)
 		case "cardiscope_history_disk_used_bytes":
 			snap.HistoryDiskUsedBytes = int64(fval)
 		case "cardiscope_history_disk_cap_bytes":

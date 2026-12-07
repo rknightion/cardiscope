@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Command soak orchestrates cardiscope's repeatable 250,000-series container
-// soak, supplemental fan-in and 32-session runs, and five fault-injection
+// Command soak orchestrates cardiscope's repeatable 250,000-series single-workspace
+// container soak, the supplemental fan-in run, and five fault-injection
 // checks from docs/design.md (Testing Strategy #7).
 package main
 
@@ -39,8 +39,6 @@ func runCLI(ctx context.Context, args []string) error {
 		return runMainCmd(ctx, rest)
 	case "fanin":
 		return runFaninCmd(ctx, rest)
-	case "sessions":
-		return runSessionsCmd(ctx, rest)
 	case "fault-readonly":
 		return runFaultCmd(ctx, rest, runFaultReadOnly)
 	case "fault-tmpfs":
@@ -64,14 +62,13 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage: soak <subcommand> [flags]
 
 Subcommands:
-  main            Run 250k-series 4-session (110k/70k/55k/15k) container soak
+  main            Run 250k-series single-workspace container soak (110k/70k/55k/15k shapes)
   fanin           Run Supplemental #1: 96-block (100k series) fan-in query check
-  sessions        Run Supplemental #2: 32-session overhead check
   fault-readonly  Run Fault #1: --read-only rootfs unwritable default fallback
   fault-tmpfs     Run Fault #2: Linux tmpfs automatic cap clamping
   fault-enospc    Run Fault #3: loopback ext4 genuine ENOSPC degradation & recovery
   fault-crash     Run Fault #4: SIGKILL crash-restart wipe & foreign-file refusal
-  fault-shutdown  Run Fault #5: concurrent queries during purge & graceful SIGTERM`)
+  fault-shutdown  Run Fault #5: concurrent queries during reset & graceful SIGTERM`)
 }
 
 func runMainCmd(ctx context.Context, args []string) error {
@@ -89,7 +86,7 @@ func runMainCmd(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.SynthkitBin, "synthkit-bin", "", "path to synthkit binary (overrides SYNTHKIT_BIN)")
 	fs.StringVar(&cfg.SynthkitDir, "synthkit-dir", "", "path to synthkit repo checkout (overrides SYNTHKIT_DIR)")
 	fs.StringVar(&cfg.SynthkitImage, "synthkit-image", "", "synthkit container image (overrides SYNTHKIT_IMAGE)")
-	fs.StringVar(&reqEvictStr, "require-evictions", "auto", "require disk-cap evictions on 110k/70k: auto|true|false")
+	fs.StringVar(&reqEvictStr, "require-evictions", "auto", "require disk-cap evictions on the workspace: auto|true|false")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,20 +115,6 @@ func runFaninCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	return runSupplementalFanin(ctx, cfg)
-}
-
-func runSessionsCmd(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
-	var cfg sessionsSoakConfig
-	fs.StringVar(&cfg.Image, "image", "cardiscope:soak", "cardiscope container image tag")
-	fs.DurationVar(&cfg.Duration, "duration", 10*time.Minute, "total run duration")
-	fs.IntVar(&cfg.SessionCount, "sessions", 32, "number of concurrent active sessions")
-	fs.IntVar(&cfg.SeriesPerSession, "series-per-session", 2000, "series per session")
-	fs.Int64Var(&cfg.DiskCapBytes, "disk-cap-bytes", 536870912, "history-max-disk-bytes cap (default 512 MiB)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	return runSupplementalSessions(ctx, cfg)
 }
 
 func runFaultCmd(ctx context.Context, args []string, fn func(context.Context, string) error) error {

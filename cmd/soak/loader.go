@@ -28,10 +28,9 @@ var customHistogramBounds = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 }
 
-// edgeSessionPlan defines the exact Go edge-case series counts for one soak session.
-type edgeSessionPlan struct {
-	SessionID         string
-	IngestToken       string
+// edgeShapePlan defines the exact Go edge-case series counts for one soak shape (one synthkit instance plus one edge loader).
+type edgeShapePlan struct {
+	ShapeID           string
 	TotalTarget       int
 	SynthkitTarget    int
 	ExpHistSeries     int // 15% of TotalTarget (native exponential histograms, 20 buckets, schema 3 + transitions)
@@ -41,7 +40,7 @@ type edgeSessionPlan struct {
 	QueryAnchorSeries int // fixed counters/gauges/drop-candidates for deterministic PromQL + rules
 }
 
-func buildSessionPlan(sessionID, ingestToken string, totalTarget int) edgeSessionPlan {
+func buildShapePlan(shapeID string, totalTarget int) edgeShapePlan {
 	expHist := totalTarget * 15 / 100
 	customHist := totalTarget * 5 / 100
 	churn := max(1, totalTarget/100)
@@ -53,9 +52,8 @@ func buildSessionPlan(sessionID, ingestToken string, totalTarget int) edgeSessio
 	}
 	// Reserve room for edge-case series so global total matches TotalTarget (~80% synthkit, ~20% edge loader).
 	synthTarget := max(0, totalTarget-expHist-customHist-churn-ooo-anchors)
-	return edgeSessionPlan{
-		SessionID:         sessionID,
-		IngestToken:       ingestToken,
+	return edgeShapePlan{
+		ShapeID:           shapeID,
 		TotalTarget:       totalTarget,
 		SynthkitTarget:    synthTarget,
 		ExpHistSeries:     expHist,
@@ -81,13 +79,13 @@ type loaderStats struct {
 
 type edgeLoader struct {
 	client   *apiClient
-	plan     edgeSessionPlan
+	plan     edgeShapePlan
 	interval time.Duration
 	stats    *loaderStats
 	startMs  int64
 }
 
-func newEdgeLoader(client *apiClient, plan edgeSessionPlan, interval time.Duration, stats *loaderStats) *edgeLoader {
+func newEdgeLoader(client *apiClient, plan edgeShapePlan, interval time.Duration, stats *loaderStats) *edgeLoader {
 	return &edgeLoader{
 		client:   client,
 		plan:     plan,
@@ -125,7 +123,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 	estCap := p.ExpHistSeries + p.CustomHistSeries + p.ChurnSeriesPerMin*2 + p.OOOSeriesPerTick + p.QueryAnchorSeries
 	out := make([]prw2Series, 0, estCap)
 
-	// 1. Native exponential histograms (15% of session): 20 buckets, schema 3,
+	// 1. Native exponential histograms (15% of shape): 20 buckets, schema 3,
 	// with periodic schema/bucket changes (schema 3 -> 2 -> 3 every 8 ticks / 2m).
 	schema := int32(3)
 	offset := int32(-4)
@@ -149,10 +147,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
 			{Name: "instance", Value: inst},
-			{Name: "cluster", Value: "soak-eks-" + p.SessionID},
+			{Name: "cluster", Value: "soak-eks-" + p.ShapeID},
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("exp-pod-%05d", i)},
-			{Name: "soak_session", Value: p.SessionID},
+			{Name: "soak_shape", Value: p.ShapeID},
 			{Name: "soak_cohort", Value: "exp_hist"},
 		}
 		h := buildExponentialHistogram(nowMs, l.startMs, schema, offset, tick, i)
@@ -180,7 +178,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		}
 	}
 
-	// 2. Custom-bucket (-53) histograms (5% of session): 10 custom bounds => 11 buckets.
+	// 2. Custom-bucket (-53) histograms (5% of shape): 10 custom bounds => 11 buckets.
 	for i := range p.CustomHistSeries {
 		metricName := "soak_custom_bucket_duration_seconds"
 		if m := i % 16; m != 0 {
@@ -194,10 +192,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
 			{Name: "instance", Value: inst},
-			{Name: "cluster", Value: "soak-eks-" + p.SessionID},
+			{Name: "cluster", Value: "soak-eks-" + p.ShapeID},
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("cb-pod-%05d", i)},
-			{Name: "soak_session", Value: p.SessionID},
+			{Name: "soak_shape", Value: p.ShapeID},
 			{Name: "soak_cohort", Value: "custom_hist"},
 		}
 		h := buildCustomBucketHistogram(nowMs, l.startMs, tick, i)
@@ -235,10 +233,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 				{Name: "env", Value: "staging"},
 				{Name: "service", Value: "worker-" + strconv.Itoa(i%8)},
 				{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:9100", (i%250)+1)},
-				{Name: "cluster", Value: "soak-eks-" + p.SessionID},
+				{Name: "cluster", Value: "soak-eks-" + p.ShapeID},
 				{Name: "region", Value: "eu-west-1"},
 				{Name: "pod", Value: fmt.Sprintf("ephemeral-g%d-%05d", g, i)},
-				{Name: "soak_session", Value: p.SessionID},
+				{Name: "soak_shape", Value: p.ShapeID},
 				{Name: "soak_cohort", Value: "churn"},
 			}
 		}
@@ -273,10 +271,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: "ingest-" + strconv.Itoa(i%8)},
 			{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:9200", (i%250)+1)},
-			{Name: "cluster", Value: "soak-eks-" + p.SessionID},
+			{Name: "cluster", Value: "soak-eks-" + p.ShapeID},
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "pod", Value: fmt.Sprintf("ooo-pod-%05d", i)},
-			{Name: "soak_session", Value: p.SessionID},
+			{Name: "soak_shape", Value: p.ShapeID},
 			{Name: "soak_cohort", Value: "ooo"},
 		}
 		// Emit both an in-order current sample and a late OOO sample so the series
@@ -304,10 +302,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
 			{Name: "instance", Value: fmt.Sprintf("198.51.100.%d:8081", (i%40)+1)},
-			{Name: "cluster", Value: "soak-eks-" + p.SessionID},
+			{Name: "cluster", Value: "soak-eks-" + p.ShapeID},
 			{Name: "region", Value: "eu-west-1"},
 			{Name: "soak_collapse_bucket", Value: collapseBucket},
-			{Name: "soak_session", Value: p.SessionID},
+			{Name: "soak_shape", Value: p.ShapeID},
 			{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
 		}
 
@@ -444,7 +442,7 @@ func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2Series) {
 					err    error
 				)
 				for attempt := range 3 {
-					status, err = l.client.writePRW2(ctx, l.plan.SessionID, l.plan.IngestToken, body)
+					status, err = l.client.writePRW2(ctx, body)
 					if err == nil && status == 429 && attempt < 2 {
 						select {
 						case <-ctx.Done():

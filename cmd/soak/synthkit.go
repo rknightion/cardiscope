@@ -176,7 +176,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 type synthkitInstance struct {
-	sessionID     string
+	shapeID       string
 	blueprintName string
 	estimated     int
 	cmd           *exec.Cmd
@@ -191,17 +191,17 @@ func startSynthkitInstance(
 	res synthkitResolver,
 	proxy *synthkitProxy,
 	scratchDir string,
-	sessionID string,
-	ingestToken string,
+	shapeID string,
+	authToken string,
 	targetSeries int,
 	scrapeInterval time.Duration,
 	churnPodsPerMin int,
 ) (*synthkitInstance, error) {
-	bpName := "soak-s" + sessionID
-	clusterName := "soak-eks-" + sessionID
+	bpName := "soak-s" + shapeID
+	clusterName := "soak-eks-" + shapeID
 	size := sizeSynthkitBlueprint(targetSeries)
 
-	instDir := filepath.Join(scratchDir, "synthkit-"+sessionID)
+	instDir := filepath.Join(scratchDir, "synthkit-"+shapeID)
 	bpDir := filepath.Join(instDir, "blueprints")
 	dataDir := filepath.Join(instDir, "data")
 	if err := os.MkdirAll(bpDir, 0o700); err != nil {
@@ -247,12 +247,12 @@ func startSynthkitInstance(
 	envPairs := []string{
 		"DRY_RUN=false",
 		"GC_PROM_RW=" + proxy.baseURL + "/api/prom/push",
-		"GC_PROM_USER=" + sessionID,
+		"GC_PROM_USER=" + shapeID,
 		"GC_LOKI=" + proxy.baseURL + "/loki/api/v1/push",
 		"GC_LOKI_USER=1",
 		"GC_OTLP_ENDPOINT=" + proxy.baseURL + "/otlp",
 		"GC_OTLP_USER=1",
-		"GC_TOKEN=" + ingestToken,
+		"GC_TOKEN=" + authToken,
 		"TICK_DEFAULT=5s",
 		"MAX_DPM_PER_SERIES=6",
 		"SEND_SHARDS=4",
@@ -263,7 +263,7 @@ func startSynthkitInstance(
 	}
 
 	inst := &synthkitInstance{
-		sessionID:     sessionID,
+		shapeID:       shapeID,
 		blueprintName: bpName,
 		estimated:     size.EstimatedCount,
 		logFile:       logFile,
@@ -285,7 +285,7 @@ func startSynthkitInstance(
 		)
 		if err := cmd.Start(); err != nil {
 			_ = logFile.Close()
-			return nil, fmt.Errorf("start synthkit binary for session %s: %w", sessionID, err)
+			return nil, fmt.Errorf("start synthkit binary for shape %s: %w", shapeID, err)
 		}
 		inst.cmd = cmd
 		go func() {
@@ -296,7 +296,7 @@ func startSynthkitInstance(
 	}
 
 	// Containerized synthkit fallback using --network=host so it reaches 127.0.0.1 proxy.
-	cname := fmt.Sprintf("cardiscope-soak-sk-%s-%d", sessionID, time.Now().UnixNano())
+	cname := fmt.Sprintf("cardiscope-soak-sk-%s-%d", shapeID, time.Now().UnixNano())
 	args := []string{
 		"run", "--rm", "--name", cname,
 		"--network=host",
@@ -318,7 +318,7 @@ func startSynthkitInstance(
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		return nil, fmt.Errorf("start synthkit container for session %s: %w", sessionID, err)
+		return nil, fmt.Errorf("start synthkit container for shape %s: %w", shapeID, err)
 	}
 	inst.cmd = cmd
 	inst.containerName = cname
