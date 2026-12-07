@@ -18,6 +18,13 @@ import (
 
 const metricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 
+// snapshotOps and snapshotOutcomes are the op and outcome label values of
+// cardiscope_snapshot_operations_total, sorted (#18).
+var (
+	snapshotOps      = []string{"export", "import"}
+	snapshotOutcomes = []string{"canceled", "conflict", "error", "invalid", "limit", "ok", "too_large"} //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
+)
+
 // catalogueOverflowReasons are the reason label values of
 // cardiscope_catalogue_overflow_records_total, sorted (#19).
 var catalogueOverflowReasons = []string{
@@ -41,11 +48,12 @@ var (
 )
 
 var (
-	_ Observer        = (*Metrics)(nil)
-	_ HistoryObserver = (*Metrics)(nil)
-	_ QueryObserver   = (*Metrics)(nil)
-	_ ForwardObserver = (*Metrics)(nil)
-	_ ScrapeObserver  = (*Metrics)(nil)
+	_ Observer         = (*Metrics)(nil)
+	_ HistoryObserver  = (*Metrics)(nil)
+	_ QueryObserver    = (*Metrics)(nil)
+	_ ForwardObserver  = (*Metrics)(nil)
+	_ ScrapeObserver   = (*Metrics)(nil)
+	_ SnapshotObserver = (*Metrics)(nil)
 )
 
 // MetricsOptions configures live gauge callbacks for Metrics.
@@ -86,6 +94,11 @@ type forwardRequestKey struct {
 
 type scrapeKey struct {
 	mode    string
+	outcome string
+}
+
+type snapshotKey struct {
+	op      string
 	outcome string
 }
 
@@ -170,11 +183,19 @@ type Metrics struct {
 	forwardBytes          map[string]uint64
 	scrapeRequests        map[scrapeKey]uint64
 	scrapeDuration        durationHistogram
+	snapshotOperations    map[snapshotKey]uint64
 }
 
 // NewMetrics constructs a Metrics collector implementing Observer,
-// HistoryObserver, QueryObserver, and ScrapeObserver.
+// HistoryObserver, QueryObserver, ForwardObserver, ScrapeObserver, and
+// SnapshotObserver.
 func NewMetrics(opts MetricsOptions) *Metrics {
+	snapshotOperations := make(map[snapshotKey]uint64, len(snapshotOps)*len(snapshotOutcomes))
+	for _, op := range snapshotOps {
+		for _, out := range snapshotOutcomes {
+			snapshotOperations[snapshotKey{op: op, outcome: out}] = 0
+		}
+	}
 	return &Metrics{
 		activeSeriesFn:             opts.ActiveSeries,
 		historyDiskUsedBytesFn:     opts.HistoryDiskUsedBytes,
@@ -241,8 +262,9 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 			"prw1": 0,
 			"prw2": 0,
 		},
-		scrapeRequests: make(map[scrapeKey]uint64),
-		scrapeDuration: newDurationHistogram(scrapeDurationBuckets, scrapeDurationBucketLabels),
+		scrapeRequests:     make(map[scrapeKey]uint64),
+		scrapeDuration:     newDurationHistogram(scrapeDurationBuckets, scrapeDurationBucketLabels),
+		snapshotOperations: snapshotOperations,
 	}
 }
 
@@ -409,6 +431,21 @@ func (m *Metrics) ObserveScrape(mode, outcome string, dur time.Duration) {
 	m.mu.Unlock()
 }
 
+// ObserveSnapshotOperation counts one snapshot export or import by its fixed
+// outcome. An op outside {"export","import"} is dropped and an outcome
+// outside the fixed set counts as "error", so no other value is rendered.
+func (m *Metrics) ObserveSnapshotOperation(op, outcome string) {
+	if m == nil || !slices.Contains(snapshotOps, op) {
+		return
+	}
+	if !slices.Contains(snapshotOutcomes, outcome) {
+		outcome = "error"
+	}
+	m.mu.Lock()
+	m.snapshotOperations[snapshotKey{op: op, outcome: outcome}]++
+	m.mu.Unlock()
+}
+
 // HandleMetrics returns an HTTP handler serving Prometheus text exposition 0.0.4.
 func (m *Metrics) HandleMetrics() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -547,6 +584,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		fwdSeries  []labelSample
 		fwdBytes   []labelSample
 		scrapes    []scrapeSample
+		snapOps    = make([]uint64, len(snapshotOps)*len(snapshotOutcomes))
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -580,6 +618,11 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		queryH = m.historyQueryDuration.snapshot()
 		forwardH = m.forwardDuration.snapshot()
 		scrapeH = m.scrapeDuration.snapshot()
+		for i, op := range snapshotOps {
+			for j, out := range snapshotOutcomes {
+				snapOps[i*len(snapshotOutcomes)+j] = m.snapshotOperations[snapshotKey{op: op, outcome: out}]
+			}
+		}
 		m.mu.Unlock()
 	}
 
@@ -773,6 +816,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_inflight Current number of admitted in-flight active scrapes.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_scrape_inflight gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_scrape_inflight %d\n", scrapeInflight)
+
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_snapshot_operations_total Total number of catalogue snapshot exports and imports by operation and outcome.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_snapshot_operations_total counter\n")
+	for i, op := range snapshotOps {
+		for j, out := range snapshotOutcomes {
+			_, _ = fmt.Fprintf(w, "cardiscope_snapshot_operations_total{op=%q,outcome=%q} %d\n", op, out, snapOps[i*len(snapshotOutcomes)+j])
+		}
+	}
 }
 
 func writeHistogram(w io.Writer, name, help string, h durationHistogram) {

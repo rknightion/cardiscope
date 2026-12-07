@@ -79,11 +79,17 @@ type AuthMeResponse struct {
 }
 
 // WorkspaceSummary describes the one workspace's settings and lifecycle.
+// Importing and Snapshot are omitted while the workspace is live (#18).
 type WorkspaceSummary struct {
 	IncludedDPM       float64    `json:"included_dpm"`
 	EnforceForwarding bool       `json:"enforce_forwarding"`
 	StartedAt         time.Time  `json:"started_at"`
 	LastResetAt       *time.Time `json:"last_reset_at"`
+	// Importing is true while a snapshot import loads the catalogue.
+	Importing bool `json:"importing,omitempty"`
+	// Snapshot describes the imported snapshot while the workspace is
+	// read-only.
+	Snapshot *SnapshotInfo `json:"snapshot,omitempty"`
 }
 
 // PatchWorkspaceRequest carries mutable workspace settings for PATCH /api/v1/workspace.
@@ -386,6 +392,10 @@ type Handler struct {
 	maxBatchBytes int64
 	limits        map[string]OverflowLimit
 	mux           *http.ServeMux
+
+	snapshotObserver selfobs.SnapshotObserver
+	snapshotSem      *limit.CountSemaphore
+	snap             snapshotLimits
 }
 
 // NewHandler constructs a Handler for the /api/v1/ management API.
@@ -427,6 +437,11 @@ func NewHandler(opts Options) *Handler {
 		queryEng = query.NewEngine(qObs)
 	}
 
+	snapObs, ok := observer.(selfobs.SnapshotObserver)
+	if !ok {
+		snapObs = selfobs.NopSnapshotObserver{}
+	}
+
 	fwdCfg := opts.Forwarding
 	if !fwdCfg.Configured {
 		fwdCfg = ForwardingStatus{
@@ -460,6 +475,10 @@ func NewHandler(opts Options) *Handler {
 		maxBatchBytes: config.MaxBatchBytes,
 		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent),
 		mux:           http.NewServeMux(),
+
+		snapshotObserver: snapObs,
+		snapshotSem:      newSnapshotSemaphore(),
+		snap:             defaultSnapshotLimits(),
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
@@ -467,6 +486,8 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/auth/logout", h.routeAuthLogout)
 	h.mux.HandleFunc("/api/v1/workspace", h.routeWorkspace)
 	h.mux.HandleFunc("/api/v1/workspace/reset", h.routeReset)
+	h.mux.HandleFunc(routeSnapshotExport, h.routeSnapshotExport)
+	h.mux.HandleFunc(routeSnapshotImport, h.routeSnapshotImport)
 	h.mux.HandleFunc("/api/v1/ingest/exposition", h.routeIngestExposition)
 	h.mux.HandleFunc("/api/v1/scrape", h.routeScrapeOnce)
 	h.mux.HandleFunc("/api/v1/scrape/targets", h.routeScrapeTargets)
@@ -618,22 +639,39 @@ func (h *Handler) routeWorkspace(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
-	if req.IncludedDPM != nil {
-		if err := ws.SetIncludedDPM(*req.IncludedDPM); err != nil {
-			if errors.Is(err, workspace.ErrInvalidIncludedDPM) {
-				writeValidationError(w, []FieldError{{
-					Field:   "included_dpm",
-					Message: workspace.ErrInvalidIncludedDPM.Error(),
-				}})
-				return
+	apply := func() error {
+		if req.IncludedDPM != nil {
+			if err := ws.SetIncludedDPM(*req.IncludedDPM); err != nil {
+				return err
 			}
+		}
+		if req.EnforceForwarding != nil {
+			ws.SetEnforceForwarding(*req.EnforceForwarding)
+		}
+		return nil
+	}
+	var err error
+	if req.EnforceForwarding != nil && *req.EnforceForwarding {
+		// Forwarding cannot be turned on while the workspace is importing or
+		// holds a snapshot (#18); WhileLive applies the change only while live.
+		err = ws.WhileLive(apply)
+	} else {
+		err = apply()
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, workspace.ErrReadOnly):
+			writeError(w, http.StatusConflict, "conflict", msgReadOnly)
+		case errors.Is(err, workspace.ErrInvalidIncludedDPM):
+			writeValidationError(w, []FieldError{{
+				Field:   "included_dpm",
+				Message: workspace.ErrInvalidIncludedDPM.Error(),
+			}})
+		default:
 			h.logger.Error("failed to update workspace included_dpm")
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update workspace")
-			return
 		}
-	}
-	if req.EnforceForwarding != nil {
-		ws.SetEnforceForwarding(*req.EnforceForwarding)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, buildWorkspaceSummary(ws))
@@ -647,7 +685,11 @@ func (h *Handler) routeReset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ws.Reset()
+	if err := ws.Reset(); err != nil {
+		// The only refusal: an import owns the catalogue (#18).
+		writeError(w, http.StatusConflict, "conflict", msgImporting)
+		return
+	}
 	writeJSON(w, http.StatusOK, ResetResponse{Reset: true})
 }
 
@@ -1263,6 +1305,12 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 		observe(http.StatusUnauthorized)
 		return
 	}
+	// An early answer with no decode work; the recorder checks again (#18).
+	if ws.State() != workspace.StateLive {
+		writeError(w, http.StatusConflict, "conflict", msgReadOnly)
+		observe(http.StatusConflict)
+		return
+	}
 
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
@@ -1312,6 +1360,11 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	batch.ReceivedAt = now.UTC()
 
 	recRes, procErr := h.pipeline.ProcessWithRecorder(r.Context(), batch, ws.Recorder())
+	if errors.Is(procErr, workspace.ErrReadOnly) {
+		writeError(w, http.StatusConflict, "conflict", msgReadOnly)
+		observe(http.StatusConflict)
+		return
+	}
 	if procErr != nil {
 		h.logger.Error("exposition pipeline processing failed")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to record exposition batch")
@@ -1679,12 +1732,23 @@ func isValidMetricTypeFilter(t string) bool {
 }
 
 func buildWorkspaceSummary(ws *workspace.Workspace) WorkspaceSummary {
-	return WorkspaceSummary{
+	sum := WorkspaceSummary{
 		IncludedDPM:       ws.IncludedDPM(),
 		EnforceForwarding: ws.EnforceForwarding(),
 		StartedAt:         ws.StartedAt,
 		LastResetAt:       ws.LastResetAt(),
+		Importing:         ws.State() == workspace.StateImporting,
 	}
+	if info := ws.Snapshot(); info != nil {
+		sum.Snapshot = &SnapshotInfo{
+			CapturedAt:    info.CapturedAt,
+			ExportedAt:    info.ExportedAt,
+			ImportedAt:    info.ImportedAt,
+			SourceVersion: info.SourceVersion,
+			FormatVersion: info.FormatVersion,
+		}
+	}
+	return sum
 }
 
 func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.MetricPrediction, hasPred bool) MetricRow {
