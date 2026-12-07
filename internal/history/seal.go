@@ -661,8 +661,10 @@ func discardExact(br *bufio.Reader, n int64) error {
 	return nil
 }
 
-func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
-	var buf [8]byte
+// skipSpoolFramePayload discards the payload of a non-SERIES_DEF frame. buf
+// is the caller's scratch: a local array would escape through io.Reader and
+// cost one heap allocation per skipped frame (#102).
+func skipSpoolFramePayload(br *bufio.Reader, tag uint8, buf *[8]byte) error {
 	switch tag {
 	case spoolTagFloat:
 		return discardExact(br, 16)
@@ -672,7 +674,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, 53); err != nil {
 			return err
 		}
-		posSpanN, err := readStreamUint32(br, &buf)
+		posSpanN, err := readStreamUint32(br, buf)
 		if err != nil {
 			return err
 		}
@@ -682,7 +684,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, int64(posSpanN)*8); err != nil {
 			return err
 		}
-		negSpanN, err := readStreamUint32(br, &buf)
+		negSpanN, err := readStreamUint32(br, buf)
 		if err != nil {
 			return err
 		}
@@ -692,7 +694,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, int64(negSpanN)*8); err != nil {
 			return err
 		}
-		posBktN, err := readStreamUint32(br, &buf)
+		posBktN, err := readStreamUint32(br, buf)
 		if err != nil {
 			return err
 		}
@@ -702,7 +704,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, int64(posBktN)*8); err != nil {
 			return err
 		}
-		negBktN, err := readStreamUint32(br, &buf)
+		negBktN, err := readStreamUint32(br, buf)
 		if err != nil {
 			return err
 		}
@@ -712,7 +714,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, int64(negBktN)*8); err != nil {
 			return err
 		}
-		customN, err := readStreamUint32(br, &buf)
+		customN, err := readStreamUint32(br, buf)
 		if err != nil {
 			return err
 		}
@@ -725,7 +727,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 		if err := discardExact(br, 16); err != nil {
 			return err
 		}
-		count, err := readStreamUint16(br, &buf)
+		count, err := readStreamUint16(br, buf)
 		if err != nil {
 			return err
 		}
@@ -733,7 +735,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 			return fmt.Errorf("%w: exemplar label count %d exceeds cap %d", errCorruptSpool, count, config.MaxExemplarLabels)
 		}
 		for range count {
-			nLen, err := readStreamUint32(br, &buf)
+			nLen, err := readStreamUint32(br, buf)
 			if err != nil {
 				return err
 			}
@@ -743,7 +745,7 @@ func skipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
 			if err := discardExact(br, int64(nLen)); err != nil {
 				return err
 			}
-			vLen, err := readStreamUint32(br, &buf)
+			vLen, err := readStreamUint32(br, buf)
 			if err != nil {
 				return err
 			}
@@ -820,7 +822,7 @@ func sampleSkewedMetricSplitters(
 		}
 
 		if tag != spoolTagSeriesDef {
-			if err := skipSpoolFramePayload(br, tag); err != nil {
+			if err := skipSpoolFramePayload(br, tag, &buf); err != nil {
 				return nil, err
 			}
 			continue

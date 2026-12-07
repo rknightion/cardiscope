@@ -694,6 +694,12 @@ func (s *ReadSnapshot) MetricNames(
 		return nil, nil
 	}
 
+	// As in ScanSeries: optional chunk read-ahead gives its pool bytes back
+	// before this call charges the pool.
+	if s.sr != nil {
+		s.sr.dropChunkWindows()
+	}
+
 	res := &poolReservation{pool: mem, sessionID: sessionID}
 	defer res.release()
 
@@ -915,6 +921,14 @@ type scanSpoolPlan struct {
 	pos        int
 }
 
+// scanCursorBudgetBytes caps the decoded sub-index bytes one ScanSeries metric
+// merge keeps pinned across all of its segment cursors: one sixth (4 MiB) of
+// the 24 MiB per-session query pool, whatever the segment count. Each cursor
+// gets an equal share; a sub-index larger than its share is held as a compact
+// window of consecutive series that is refilled from disk as the merge moves
+// on, instead of pinning the whole sub-index for every one of 96 segments.
+const scanCursorBudgetBytes = config.QueryMemPoolSessionBytes / 6
+
 type snapshotSubBlockCursor struct {
 	snap       *ReadSnapshot
 	segIdx     int
@@ -924,6 +938,9 @@ type snapshotSubBlockCursor struct {
 	cm         *compiledMatcherSet
 	mem        *limit.BytePool
 	sessionID  string
+	// budget is this cursor's share of scanCursorBudgetBytes; <= 0 pins
+	// whole sub-indexes.
+	budget int64
 
 	nextSubBlk int
 	curSubBlk  csgSubBlockRef
@@ -932,6 +949,13 @@ type snapshotSubBlockCursor struct {
 	seriesIdx  int
 	curLabels  []pipeline.LabelPair
 	valid      bool
+
+	// windowed reports that curSubIdx is a compact window over source series
+	// [windowEnd-len(curSubIdx.series), windowEnd) of a sub-block holding
+	// subTotal series.
+	windowed  bool
+	windowEnd int
+	subTotal  int
 }
 
 func (c *snapshotSubBlockCursor) close() {
@@ -977,6 +1001,17 @@ func (c *snapshotSubBlockCursor) advance(ctx context.Context) error {
 			c.curSubIdx = nil
 			c.curLabels = nil
 			c.valid = false
+
+			if c.windowed && c.windowEnd < c.subTotal {
+				// Refill the next window of the same sub-block.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := c.load(c.curSubBlk, c.windowEnd); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 
 		if c.nextSubBlk >= len(c.subBlocks) {
@@ -988,21 +1023,186 @@ func (c *snapshotSubBlockCursor) advance(ctx context.Context) error {
 		}
 		ref := c.subBlocks[c.nextSubBlk]
 		c.nextSubBlk++
-		subIdx, rel, err := c.snap.sr.readSubIndexWithMem(c.src, ref, c.mem, c.sessionID)
-		if err != nil {
-			if errors.Is(err, errCorruptSegment) {
-				c.snap.recordCorruptSegment(c.segIdx)
-				c.nextSubBlk = len(c.subBlocks)
-				c.valid = false
-				return nil
-			}
+		if err := c.load(ref, 0); err != nil {
 			return err
 		}
-		c.curSubBlk = ref
+	}
+}
+
+// load decodes sub-block ref and makes series from onward current. A
+// sub-index within the cursor's budget is pinned whole; a larger one is copied
+// into a compact window of as many consecutive series as fit the budget (at
+// least one) and the full decode is released straight away. A corrupt segment
+// is recorded and ends the cursor.
+func (c *snapshotSubBlockCursor) load(ref csgSubBlockRef, from int) error {
+	c.windowed = false
+	subIdx, rel, err := c.snap.sr.readSubIndexWithMem(c.src, ref, c.mem, c.sessionID)
+	if err != nil {
+		if errors.Is(err, errCorruptSegment) {
+			c.snap.recordCorruptSegment(c.segIdx)
+			c.nextSubBlk = len(c.subBlocks)
+			c.valid = false
+			return nil
+		}
+		return err
+	}
+	c.curSubBlk = ref
+	c.seriesIdx = 0
+	if from == 0 && (c.budget <= 0 || subIndexRetainedBytes(subIdx) <= c.budget) {
 		c.curSubIdx = subIdx
 		c.curRelease = rel
-		c.seriesIdx = 0
+		return nil
 	}
+	total := len(subIdx.series)
+	if from >= total {
+		rel()
+		return nil
+	}
+	res := poolReservation{pool: c.mem, sessionID: c.sessionID}
+	win, end, err := compactSubIndexWindow(subIdx, from, c.budget, &res)
+	rel()
+	if err != nil {
+		res.release()
+		return err
+	}
+	c.curSubIdx = win
+	c.curRelease = res.releaseFunc()
+	c.windowed = true
+	c.windowEnd = end
+	c.subTotal = total
+	return nil
+}
+
+// subIndexBytes is the pool charge parseSubIndex makes for a sub-index with
+// the given element counts and symbol slab length.
+func subIndexBytes(syms, slab, series, labelSyms, chunks, exemplars, exemplarLabels int) int64 {
+	return int64(unsafe.Sizeof(csgSubIndex{})) +
+		int64(syms)*int64(unsafe.Sizeof(csgSymbolSpan{})) +
+		int64(slab) +
+		int64(series)*int64(unsafe.Sizeof(csgSeriesDesc{})) +
+		int64(labelSyms+exemplarLabels)*int64(unsafe.Sizeof(csgLabelSym{})) +
+		int64(chunks)*int64(unsafe.Sizeof(csgChunkDesc{})) +
+		int64(exemplars)*int64(unsafe.Sizeof(csgExemplarDesc{}))
+}
+
+func subIndexRetainedBytes(s *csgSubIndex) int64 {
+	return subIndexBytes(len(s.symSpans), len(s.symSlab), len(s.series), len(s.labelSyms),
+		len(s.chunks), len(s.exemplars), len(s.exemplarLabels))
+}
+
+// compactSubIndexWindow copies source series [from, end) of src into a
+// standalone sub-index carrying only the symbols those series reference, in
+// their original ascending order. end is the largest bound whose retained
+// bytes fit budget, always taking at least one series. The window's bytes are
+// charged to res before allocation; a transient symbol remap is charged and
+// released inside the call.
+func compactSubIndexWindow(src *csgSubIndex, from int, budget int64, res *poolReservation) (*csgSubIndex, int, error) {
+	symCount, err := checkedUint32(len(src.symSpans))
+	if err != nil {
+		return nil, 0, limit.ErrPoolLimitExceeded
+	}
+	scratch := poolReservation{pool: res.pool, sessionID: res.sessionID}
+	defer scratch.release()
+	if err := scratch.reserveSlice(symCount, unsafe.Sizeof(uint32(0))); err != nil {
+		return nil, 0, err
+	}
+	// remap[id] is 0 for an unused source symbol, else 1 while sizing and
+	// newID+1 once assigned.
+	remap := make([]uint32, len(src.symSpans))
+	var added []uint32
+
+	var syms, slab, labelSyms, chunks, exemplars, exLabels int
+	markSyms := func(pairs []csgLabelSym) {
+		for _, p := range pairs {
+			for _, id := range [2]uint32{p.nameSym, p.valSym} {
+				if remap[id] == 0 {
+					remap[id] = 1
+					added = append(added, id)
+					syms++
+					slab += int(src.symSpans[id].len)
+				}
+			}
+		}
+	}
+
+	end := from
+	for end < len(src.series) {
+		desc := src.series[end]
+		added = added[:0]
+		prev := [6]int{syms, slab, labelSyms, chunks, exemplars, exLabels}
+		lsyms := src.labelSyms[desc.labelOff : desc.labelOff+desc.labelLen]
+		markSyms(lsyms)
+		labelSyms += len(lsyms)
+		chunks += int(desc.chunkLen)
+		if desc.exemplarIdx >= 0 {
+			ex := src.exemplars[desc.exemplarIdx]
+			exSyms := src.exemplarLabels[ex.labelOff : ex.labelOff+ex.labelLen]
+			markSyms(exSyms)
+			exemplars++
+			exLabels += len(exSyms)
+		}
+		if end > from && subIndexBytes(syms, slab, end+1-from, labelSyms, chunks, exemplars, exLabels) > budget {
+			for _, id := range added {
+				remap[id] = 0
+			}
+			syms, slab, labelSyms, chunks, exemplars, exLabels = prev[0], prev[1], prev[2], prev[3], prev[4], prev[5]
+			break
+		}
+		end++
+	}
+
+	if err := res.reserve(subIndexBytes(syms, slab, end-from, labelSyms, chunks, exemplars, exLabels)); err != nil {
+		return nil, 0, err
+	}
+
+	out := &csgSubIndex{
+		symSpans:       make([]csgSymbolSpan, 0, syms),
+		series:         make([]csgSeriesDesc, 0, end-from),
+		labelSyms:      make([]csgLabelSym, 0, labelSyms),
+		chunks:         make([]csgChunkDesc, 0, chunks),
+		exemplars:      make([]csgExemplarDesc, 0, exemplars),
+		exemplarLabels: make([]csgLabelSym, 0, exLabels),
+	}
+	var sb strings.Builder
+	sb.Grow(slab)
+	for id := range remap {
+		if remap[id] == 0 {
+			continue
+		}
+		sym := src.symbol(uint32(id)) //nolint:gosec // id < len(symSpans) fits uint32 (checked above)
+		out.symSpans = append(out.symSpans, csgSymbolSpan{
+			off: uint32(sb.Len()), //nolint:gosec // slab <= len(src.symSlab) fits uint32
+			len: uint32(len(sym)), //nolint:gosec // symbol length came from a uint32 span
+		})
+		sb.WriteString(sym)
+		remap[id] = uint32(len(out.symSpans)) //nolint:gosec // <= symCount
+	}
+	out.symSlab = sb.String()
+
+	mapPairs := func(dst []csgLabelSym, pairs []csgLabelSym) []csgLabelSym {
+		for _, p := range pairs {
+			dst = append(dst, csgLabelSym{nameSym: remap[p.nameSym] - 1, valSym: remap[p.valSym] - 1})
+		}
+		return dst
+	}
+	for i := from; i < end; i++ {
+		desc := src.series[i]
+		nd := desc
+		nd.labelOff = uint32(len(out.labelSyms)) //nolint:gosec // bounded by the source sub-index counts
+		out.labelSyms = mapPairs(out.labelSyms, src.labelSyms[desc.labelOff:desc.labelOff+desc.labelLen])
+		nd.chunkOff = uint32(len(out.chunks)) //nolint:gosec // bounded by the source sub-index counts
+		out.chunks = append(out.chunks, src.chunks[desc.chunkOff:desc.chunkOff+desc.chunkLen]...)
+		if desc.exemplarIdx >= 0 {
+			ex := src.exemplars[desc.exemplarIdx]
+			nex := ex
+			nex.labelOff = uint32(len(out.exemplarLabels)) //nolint:gosec // bounded by the source sub-index counts
+			out.exemplarLabels = mapPairs(out.exemplarLabels, src.exemplarLabels[ex.labelOff:ex.labelOff+ex.labelLen])
+			nd.exemplarIdx = int32(len(out.exemplars)) //nolint:gosec // bounded by the source exemplar count
+			out.exemplars = append(out.exemplars, nex)
+		}
+		out.series = append(out.series, nd)
+	}
+	return out, end, nil
 }
 
 type snapshotSpoolMetricCursor struct {
@@ -1044,6 +1244,12 @@ func (s *ReadSnapshot) ScanSeries(
 	}
 	if cm.impossible || s.maxt < s.mint {
 		return nil
+	}
+
+	// Chunk read-ahead windows from earlier ReadChunks calls give their pool
+	// bytes back before this scan and its caller charge the pool again.
+	if s.sr != nil {
+		s.sr.dropChunkWindows()
 	}
 
 	metaRes := &poolReservation{pool: req.Mem, sessionID: req.SessionID}
@@ -1289,6 +1495,12 @@ func (s *ReadSnapshot) mergeMetricSeries(
 		}
 	}()
 
+	if n := int64(len(segCursors)); n > 0 {
+		perCursor := scanCursorBudgetBytes / n
+		for i := range segCursors {
+			segCursors[i].budget = perCursor
+		}
+	}
 	for i := range segCursors {
 		if err := segCursors[i].advance(ctx); err != nil {
 			return err
@@ -1536,7 +1748,7 @@ func (s *ReadSnapshot) ReadChunks(
 			estWork = 256
 		}
 		if mem != nil {
-			if err := mem.TryAcquire(sessionID, estWork); err != nil {
+			if err := s.acquireEvictingReadAhead(mem, sessionID, estWork); err != nil {
 				releaseAll()
 				return nil, err
 			}
@@ -1556,7 +1768,7 @@ func (s *ReadSnapshot) ReadChunks(
 			}
 			nBytes := int64(cap(ec.data))
 			if mem != nil {
-				if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+				if err := s.acquireEvictingReadAhead(mem, sessionID, nBytes); err != nil {
 					mem.Release(sessionID, estWork)
 					releaseAll()
 					return nil, err
@@ -1584,6 +1796,17 @@ func (s *ReadSnapshot) ReadChunks(
 	})
 
 	return out, nil
+}
+
+// acquireEvictingReadAhead charges n bytes to mem. When the pool is short it
+// drops the snapshot's optional chunk read-ahead windows and retries once, so
+// read-ahead never fails a read the pool could satisfy without it.
+func (s *ReadSnapshot) acquireEvictingReadAhead(mem *limit.BytePool, sessionID string, n int64) error {
+	err := mem.TryAcquire(sessionID, n)
+	if err == nil || s.sr == nil || !s.sr.dropChunkWindows() {
+		return err
+	}
+	return mem.TryAcquire(sessionID, n)
 }
 
 // --- ReadLatestPayload ---
@@ -1854,6 +2077,9 @@ func scanSpoolFiltered(
 		readerScratchBytes    = int64(spoolReadBufBytes + spoolS2BlockSize)
 		localMapEntryBytes    = int64(unsafe.Sizeof(uint32(0)) + unsafe.Sizeof((*scannedSeriesAcc)(nil)))
 		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
+		// localMap entries are reserved in chunks so a non-matching
+		// SERIES_DEF does not touch the BytePool (#102).
+		localMapReserveChunk = 1024 * localMapEntryBytes
 	)
 
 	transient := &poolReservation{pool: opts.Mem, sessionID: opts.SessionID}
@@ -1891,10 +2117,12 @@ func scanSpoolFiltered(
 	byCanonical := make(map[string]*filteredAcc)
 
 	var (
-		buf        [8]byte
-		scratch    []byte
-		appendOrd  uint64
-		frameCount int
+		buf              [8]byte
+		scratch          []byte
+		defView          spoolLabelView
+		localMapReserved int64
+		appendOrd        uint64
+		frameCount       int
 	)
 
 	for {
@@ -1926,40 +2154,47 @@ func scanSpoolFiltered(
 			if count == 0 || int(count) > config.MaxLabelsPerSeries {
 				return nil, nil, fmt.Errorf("%w: series label count %d outside [1, %d]", errCorruptSpool, count, config.MaxLabelsPerSeries)
 			}
-			ls, err := readStreamLabels(br, count, config.MaxLabelsPerSeries, &buf, &scratch, transient, retained)
-			if err != nil {
+			// view aliases defView's buffers: validate and match it in
+			// place, and copy it into retained memory only on a match.
+			if err := defView.read(br, count, &buf, transient); err != nil {
 				return nil, nil, err
 			}
-			if _, err := validateCanonicalLabels(ls); err != nil {
+			view := defView.labels
+			if _, err := validateCanonicalLabels(view); err != nil {
 				return nil, nil, fmt.Errorf("%w: %w", errCorruptSpool, err)
 			}
 
 			if _, hadLocal := localMap[localID]; !hadLocal {
-				if err := transient.reserve(localMapEntryBytes); err != nil {
-					return nil, nil, err
+				if int64(len(localMap)+1)*localMapEntryBytes > localMapReserved {
+					if err := transient.reserve(localMapReserveChunk); err != nil {
+						return nil, nil, err
+					}
+					localMapReserved += localMapReserveChunk
 				}
 			}
 
-			if cm != nil && !cm.matchesLabels(ls) {
-				retained.releasePartial(labelsHeapBytes(ls))
+			if cm != nil && !cm.matchesLabels(view) {
 				localMap[localID] = nil
 				continue
 			}
 
-			keyLen := canonicalLabelsKeyLen(ls)
+			keyLen := canonicalLabelsKeyLen(view)
 			if err := transient.reserve(keyLen); err != nil {
 				return nil, nil, err
 			}
-			key := canonicalLabelsKey(ls)
+			key := canonicalLabelsKey(view)
 			acc, exists := byCanonical[key]
 			if !exists {
+				ls, err := defView.clone(retained)
+				if err != nil {
+					return nil, nil, err
+				}
 				if err := transient.reserve(byCanonicalEntryBytes); err != nil {
 					return nil, nil, err
 				}
 				acc = &filteredAcc{labels: ls}
 				byCanonical[key] = acc
 			} else {
-				retained.releasePartial(labelsHeapBytes(ls))
 				transient.releasePartial(keyLen)
 			}
 			localMap[localID] = acc
@@ -1971,7 +2206,7 @@ func scanSpoolFiltered(
 			return nil, nil, fmt.Errorf("%w: frame references unknown localID %d", errCorruptSpool, localID)
 		}
 		if acc == nil {
-			if err := skipSpoolFramePayload(br, tag); err != nil {
+			if err := skipSpoolFramePayload(br, tag, &buf); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -2113,8 +2348,9 @@ func scanSpoolFiltered(
 		return nil, nil, err
 	}
 
-	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + int64(len(localMap))*localMapEntryBytes)
+	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + localMapReserved + defView.reserved)
 	scratch = nil
+	defView = spoolLabelView{}
 
 	nonEmptyCount := 0
 	for _, acc := range byCanonical {
