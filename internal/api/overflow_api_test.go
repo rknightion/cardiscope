@@ -80,11 +80,13 @@ const (
 )
 
 // newOverflowTestAPI builds a workspace with the given -max-series and the
-// API over it, as cmd/cardiscope wires them.
+// per-metric cap off (-max-series-per-metric-percent=100), so a flood reaches
+// the workspace series cap, and the API over it, as cmd/cardiscope wires them.
 func newOverflowTestAPI(t *testing.T, now time.Time, maxSeries int) (*workspace.Workspace, http.Handler) {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.MaxSeriesGlobal = maxSeries
+	cfg.MaxSeriesPerMetricPercent = 100
 	store := workspace.New(workspace.Options{
 		Config: cfg,
 		Now:    func() time.Time { return now },
@@ -94,6 +96,8 @@ func newOverflowTestAPI(t *testing.T, now time.Time, maxSeries int) (*workspace.
 		Workspace: store,
 		Now:       func() time.Time { return now },
 		MaxSeries: cfg.MaxSeriesGlobal,
+
+		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
 	}))
 	return store, h
 }
@@ -173,8 +177,7 @@ func TestSummaryOverflowNamesFloodingMetric(t *testing.T) {
 	if ov.MetricsOverflowing != 1 || ov.MetricsEstimated != 1 {
 		t.Errorf("metrics_overflowing = %d, metrics_estimated = %d; want 1, 1", ov.MetricsOverflowing, ov.MetricsEstimated)
 	}
-	// The per-metric cap is not wired until #19 PR 3, so the effective cap is
-	// the workspace cap.
+	// The per-metric cap is off, so the effective cap is the workspace cap.
 	if ov.MaxSeriesPerMetric != 100 {
 		t.Errorf("max_series_per_metric = %d, want 100", ov.MaxSeriesPerMetric)
 	}
@@ -211,7 +214,7 @@ func TestSummaryOverflowQuietWorkspace(t *testing.T) {
 // cap off, no flag can raise any limit.
 func TestSummaryOverflowLimitsAtDefaults(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	_, h := newTestAPI(t, now)
+	_, h := newOverflowTestAPI(t, now, 1_000_000)
 
 	var sum overflowSummaryResp
 	getJSON(t, h, "/api/v1/summary", &sum)
@@ -401,7 +404,10 @@ func TestEmitSummaryListsOverflowingMetrics(t *testing.T) {
 // POST /history/series reports how many metrics are overflowing, so the
 // Series table can warn when per-metric overflow leaves history incomplete.
 func TestHistorySeriesReportsMetricsOverflowing(t *testing.T) {
-	f := newPromTestFixture(t, func(cfg *config.Config) { cfg.MaxSeriesGlobal = 100 })
+	f := newPromTestFixture(t, func(cfg *config.Config) {
+		cfg.MaxSeriesGlobal = 100
+		cfg.MaxSeriesPerMetricPercent = 100 // per-metric cap off, so the flood fills the workspace
+	})
 	ts := f.now.UnixMilli()
 	entries := make([]testFloatEntry, 0, 140)
 	for i := range 140 {

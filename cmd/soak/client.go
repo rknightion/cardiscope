@@ -393,6 +393,7 @@ func (h promHistogram) quantile(q float64) (float64, bool) {
 type metricsSnapshot struct {
 	Raw                  string
 	HeapInuseBytes       int64
+	HeapLiveBytes        int64
 	AllocBytes           int64
 	Goroutines           int64
 	ActiveSeries         int64
@@ -467,6 +468,8 @@ func parseMetricsText(raw string) (metricsSnapshot, error) {
 		switch name {
 		case "go_memstats_heap_inuse_bytes":
 			snap.HeapInuseBytes = int64(fval)
+		case "go_gc_heap_live_bytes":
+			snap.HeapLiveBytes = int64(fval)
 		case "go_memstats_alloc_bytes":
 			snap.AllocBytes = int64(fval)
 		case "go_goroutines":

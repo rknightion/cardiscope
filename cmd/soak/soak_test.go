@@ -185,7 +185,10 @@ func TestParseMetricsAndQuantile(t *testing.T) {
 
 	sample := `# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.
 # TYPE go_memstats_heap_inuse_bytes gauge
-go_memstats_heap_inuse_bytes 209715200
+go_memstats_heap_inuse_bytes 1572864000
+# HELP go_gc_heap_live_bytes Heap memory occupied by live objects that were marked by the previous GC.
+# TYPE go_gc_heap_live_bytes gauge
+go_gc_heap_live_bytes 209715200
 cardiscope_active_series 249500
 cardiscope_history_disk_used_bytes 419430400
 cardiscope_history_disk_cap_bytes 536870912
@@ -205,7 +208,7 @@ cardiscope_history_query_duration_seconds_count 100
 	if err != nil {
 		t.Fatalf("parseMetricsText: %v", err)
 	}
-	if snap.HeapInuseBytes != 209715200 || snap.ActiveSeries != 249500 {
+	if snap.HeapInuseBytes != 1572864000 || snap.HeapLiveBytes != 209715200 || snap.ActiveSeries != 249500 {
 		t.Fatalf("unexpected gauges: %+v", snap)
 	}
 	if snap.Ingest2xxTotal != 1234 || snap.Ingest5xxTotal != 2 {
@@ -228,7 +231,7 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 			BinaryChecked:            true,
 			BinaryBytes:              18 * mib,
 			Mem:                      memTracker{MaxAnonKernelBytes: 1700 * mib, KernelSource: "kernel", MaxCurrentBytes: 2100 * mib, CurrentSource: "cgroupv2"},
-			MaxHeapInuseBytes:        1100 * mib,
+			MaxHeapLiveBytes:         1100 * mib,
 			Ingest2xxTotal:           500,
 			Proxy2xxTotal:            400,
 			Loader2xxTotal:           200,
@@ -260,7 +263,8 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"oom killed", func(m *soakMeasurements) { m.OOMKilled = true }},
 		{"anon+kernel over 2 GiB", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 2048*mib + 1 }},
 		{"anon+kernel not measured", func(m *soakMeasurements) { m.Mem.MaxAnonKernelBytes = 0 }},
-		{"heap inuse at 1280 MiB", func(m *soakMeasurements) { m.MaxHeapInuseBytes = 1280 * mib }},
+		{"live heap at 1280 MiB", func(m *soakMeasurements) { m.MaxHeapLiveBytes = 1280 * mib }},
+		{"live heap not measured", func(m *soakMeasurements) { m.MaxHeapLiveBytes = 0 }},
 		{"server 5xx", func(m *soakMeasurements) { m.Ingest5xxTotal = 1 }},
 		{"proxy 4xx rejection", func(m *soakMeasurements) { m.Proxy4xxTotal = 1 }},
 		{"proxy 5xx", func(m *soakMeasurements) { m.Proxy5xxTotal = 1 }},
@@ -921,5 +925,76 @@ func TestAPIClientUsesWorkspacePathsAndSharedBearerToken(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("request %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// The heap gate reads the live heap after GC, never the raw heap_inuse
+// samples that include garbage (owner ruling 2026-12-07).
+func TestObserveHeapUsesLiveSeries(t *testing.T) {
+	t.Parallel()
+
+	var m soakMeasurements
+	// heap_inuse is far over the limit, the live heap is well under it.
+	m.observeHeap(metricsSnapshot{HeapInuseBytes: 1500 * mib, HeapLiveBytes: 300 * mib})
+	m.observeHeap(metricsSnapshot{HeapInuseBytes: 1700 * mib, HeapLiveBytes: 340 * mib})
+	m.observeHeap(metricsSnapshot{HeapInuseBytes: 400 * mib, HeapLiveBytes: 310 * mib})
+	if m.MaxHeapLiveBytes != 340*mib {
+		t.Fatalf("MaxHeapLiveBytes = %d MiB, want 340", m.MaxHeapLiveBytes/mib)
+	}
+
+	m.observeHeap(metricsSnapshot{HeapInuseBytes: 100 * mib, HeapLiveBytes: 1281 * mib})
+	if m.MaxHeapLiveBytes != 1281*mib {
+		t.Fatalf("MaxHeapLiveBytes = %d MiB, want 1281", m.MaxHeapLiveBytes/mib)
+	}
+}
+
+func TestHeapCriterionNamesLiveHeap(t *testing.T) {
+	t.Parallel()
+
+	m := soakMeasurements{MaxHeapLiveBytes: 1100 * mib}
+	var found bool
+	checks, _ := evaluateMainSoak(m)
+	for _, c := range checks {
+		if strings.Contains(c.Name, "heap") {
+			found = true
+			if !strings.Contains(c.Name, "live heap") || strings.Contains(c.Name, "inuse") {
+				t.Fatalf("heap criterion name %q must say live heap", c.Name)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no heap criterion in the main soak checks")
+	}
+}
+
+func TestFormatQueryErrorKinds(t *testing.T) {
+	t.Parallel()
+
+	if got := formatQueryErrorKinds(nil); got != "none" {
+		t.Fatalf("empty = %q, want none", got)
+	}
+	kinds := map[int]map[string]uint64{
+		503: {"unavailable": 2},
+		422: {"timeout": 3, "execution": 1, "": 4},
+	}
+	want := "422:{(none)=4,execution=1,timeout=3} 503:{unavailable=2}"
+	if got := formatQueryErrorKinds(kinds); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestRecordQueryErrorKindSkipsSuccess(t *testing.T) {
+	t.Parallel()
+
+	kinds := map[int]map[string]uint64{}
+	recordQueryErrorKind(kinds, queryRangeResult{StatusCode: 200, ErrorType: "x"})
+	recordQueryErrorKind(kinds, queryRangeResult{StatusCode: 204})
+	if len(kinds) != 0 {
+		t.Fatalf("2xx recorded: %v", kinds)
+	}
+	recordQueryErrorKind(kinds, queryRangeResult{StatusCode: 422, ErrorType: "timeout"})
+	recordQueryErrorKind(kinds, queryRangeResult{StatusCode: 422, ErrorType: "timeout"})
+	if kinds[422]["timeout"] != 2 {
+		t.Fatalf("kinds = %v", kinds)
 	}
 }
