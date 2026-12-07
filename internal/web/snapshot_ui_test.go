@@ -15,7 +15,7 @@ import (
 )
 
 // snapshotUIHarness drives app.js in a node vm with a fake DOM and a fake API
-// through the #18 snapshot dialogs and read-only state (docs/design.md
+// through the #18 snapshot dialogues and read-only state (docs/design.md
 // Section 15, Embedded Web UI).
 const snapshotUIHarness = uiHarnessPrelude + `
 const EVIL_VERSION = "<img src=x onerror=alert(1)>";

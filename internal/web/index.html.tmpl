@@ -52,6 +52,7 @@
     </nav>
 
     <div class="sidebar-footer">
+      <div class="sidebar-status-line" id="sidebar-snapshot-line" hidden></div>
       <div class="sidebar-status-line">
         <span class="status-badge status-ok" id="poll-status"><span aria-hidden="true">&#9632;</span> OK Live</span>
       </div>
@@ -98,6 +99,8 @@
       <span class="banner-text" id="banner-downstream-rejected-text"></span>
     </div>
 
+    <div class="banner banner-neutral" id="banner-snapshot" role="status" hidden></div>
+
     <div class="banner banner-warn" id="banner-overflow" role="status" hidden></div>
 
     <div class="banner banner-info" id="banner-allowlist" role="status" hidden>
@@ -114,6 +117,8 @@
         <span class="view-header-sub" id="metrics-count-label">0 metrics</span>
         <button class="btn" id="btn-open-scrape-modal" type="button" hidden>Scrape URL</button>
         <button class="btn" id="btn-open-exposition-modal" type="button">Paste metrics</button>
+        <button class="btn" id="btn-open-snapshot-export" type="button">Download snapshot</button>
+        <button class="btn" id="btn-open-snapshot-import" type="button">Import snapshot</button>
         <button class="btn btn-danger" id="btn-reset-workspace" type="button">Reset workspace</button>
         <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button">Copy Alloy rules</button>
       </header>
@@ -1044,6 +1049,58 @@
       <button class="btn btn-ghost" id="btn-cancel-reset" type="button">Cancel</button>
       <button class="btn btn-danger" id="btn-confirm-reset" type="button">Reset workspace</button>
     </div>
+  </section>
+</div>
+
+<!-- Download Snapshot Dialog (#18) -->
+<div class="modal-backdrop" id="snapshot-export-modal-backdrop" hidden>
+  <section class="modal modal-sm" id="snapshot-export-modal" role="dialog" aria-modal="true" aria-labelledby="snapshot-export-modal-title" aria-describedby="snapshot-export-modal-desc">
+    <h2 class="modal-title" id="snapshot-export-modal-title">Download snapshot</h2>
+    <p class="modal-text" id="snapshot-export-modal-desc">This file contains every captured metric name, label, and label value in this workspace, and the current rules. Anyone with the file can read them, and cardiscope keeps no copy.</p>
+    <p class="helper-note">It holds no sample values, sample history, exemplars, token, or cardiscope settings. Import it into any cardiscope to review rules offline.</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-cancel-snapshot-export" type="button">Cancel</button>
+      <a class="btn btn-primary" id="btn-snapshot-download" href="/api/v1/workspace/snapshot" download="cardiscope-snapshot.v1.ndjson.gz">Download</a>
+    </div>
+  </section>
+</div>
+
+<!-- Import Snapshot Dialog (#18) -->
+<div class="modal-backdrop" id="snapshot-import-modal-backdrop" hidden>
+  <section class="modal" id="snapshot-import-modal" role="dialog" aria-modal="true" aria-labelledby="snapshot-import-modal-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="snapshot-import-modal-title">Import snapshot</h2>
+      <button class="btn btn-sm" id="btn-close-snapshot-import" type="button">Close</button>
+    </div>
+    <form id="snapshot-import-form">
+      <div class="banner banner-warn banner-inset">
+        <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+        <span class="banner-text">Importing discards the captured series and sample history in this workspace, even if the file is rejected part-way. Until you reset the workspace, senders get an error and drop their data.</span>
+      </div>
+      <div class="field">
+        <label class="micro-label" for="snapshot-import-file">Snapshot file (.gz)</label>
+        <input id="snapshot-import-file" type="file" accept=".gz,application/gzip">
+      </div>
+      <fieldset class="snapshot-rules-choice">
+        <legend class="micro-label">Rules</legend>
+        <label class="field-check"><input id="snapshot-import-rules-replace" type="radio" name="snapshot-import-rules" value="replace"> Use the snapshot's rules</label>
+        <label class="field-check"><input id="snapshot-import-rules-keep" type="radio" name="snapshot-import-rules" value="keep"> Keep current rules</label>
+      </fieldset>
+      <div class="field">
+        <label class="micro-label" for="snapshot-import-dpm">Included DPM (optional)</label>
+        <input class="mono snapshot-dpm-input" id="snapshot-import-dpm" type="text" inputmode="decimal" placeholder="Blank uses the snapshot's">
+      </div>
+      <div class="snapshot-import-progress" id="snapshot-import-progress" role="status" hidden>
+        <progress aria-label="Importing snapshot"></progress>
+        <span>Uploading and loading the snapshot. A large file can take a few minutes.</span>
+      </div>
+      <div class="banner banner-fail banner-inset" id="snapshot-import-feedback" role="alert" hidden></div>
+      <ul class="error-list" id="snapshot-import-errors" hidden></ul>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btn-cancel-snapshot-import" type="button">Cancel</button>
+        <button class="btn btn-danger" id="btn-submit-snapshot-import" type="submit">Import and replace data</button>
+      </div>
+    </form>
   </section>
 </div>
 

@@ -252,6 +252,8 @@
       badge.classList.add("status-ok");
     } else if (level === "warn") {
       badge.classList.add("status-warn");
+    } else if (level === "neutral") {
+      badge.classList.add("status-neutral");
     } else {
       badge.classList.add("status-fail");
     }
@@ -323,7 +325,7 @@
       }
     }
     if (toggle) {
-      var canToggle = configured;
+      var canToggle = configured && !workspaceReadOnly();
       toggle.hidden = !canToggle;
       toggle.textContent = active ? "Disable forwarding" : "Enable forwarding";
       toggle.setAttribute("aria-pressed", active ? "true" : "false");
@@ -741,6 +743,298 @@
     }
   }
 
+  /* Imported snapshot (#18): read-only state, badge, banner, dialogues */
+  var SNAPSHOT_HISTORY_OFF =
+    "This workspace holds an imported snapshot, which has no sample history, so charts and queries have no data. Reset the workspace to receive live data again.";
+  var snapshotBannerKey = null;
+  var snapshotImportBusy = false;
+
+  // currentSnapshot returns the imported snapshot's details while the
+  // workspace holds one, else null.
+  function currentSnapshot() {
+    var ws = state.summary && state.summary.workspace;
+    return ws && ws.snapshot ? ws.snapshot : null;
+  }
+
+  // workspaceReadOnly is true while an import runs or a snapshot is loaded:
+  // the server refuses ingest, paste, scrapes and forwarding then.
+  function workspaceReadOnly() {
+    var ws = state.summary && state.summary.workspace;
+    return Boolean(ws && (ws.snapshot || ws.importing));
+  }
+
+  function renderSnapshotState(ws) {
+    var info = ws && ws.snapshot ? ws.snapshot : null;
+    var importing = Boolean(ws && ws.importing);
+    var readOnly = Boolean(info) || importing;
+
+    ["btn-open-exposition-modal", "btn-empty-paste"].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.hidden = readOnly;
+      }
+    });
+    var scrapeBtn = byId("btn-open-scrape-modal");
+    if (scrapeBtn) {
+      scrapeBtn.hidden = !state.scrapeEnabled || readOnly;
+    }
+    var exportBtn = byId("btn-open-snapshot-export");
+    if (exportBtn) {
+      exportBtn.hidden = importing;
+    }
+
+    var key = info
+      ? "snapshot|" + info.captured_at + "|" + info.source_version
+      : importing
+        ? "importing"
+        : "";
+    if (key === snapshotBannerKey) {
+      return;
+    }
+    snapshotBannerKey = key;
+
+    var banner = byId("banner-snapshot");
+    var line = byId("sidebar-snapshot-line");
+    if (!key) {
+      if (banner) {
+        banner.hidden = true;
+        banner.replaceChildren();
+      }
+      if (line) {
+        line.hidden = true;
+        line.replaceChildren();
+      }
+      return;
+    }
+    var word = info ? "SNAPSHOT" : "IMPORTING";
+    if (line) {
+      line.replaceChildren(statusBadge("neutral", "\u25A1", word), el("span", "meta", "Read-only"));
+      line.hidden = false;
+    }
+    if (!banner) {
+      return;
+    }
+    var body = el("div", "banner-body");
+    if (info) {
+      body.append(
+        el(
+          "p",
+          "banner-line",
+          "Imported snapshot captured " +
+            formatTimestamp(info.captured_at) +
+            " by cardiscope " +
+            String(info.source_version || "unknown") +
+            ". Read-only: no ingest and no sample history. Samples per minute are frozen at capture. Reset the workspace to receive live data again."
+        ),
+        el(
+          "p",
+          "banner-note",
+          "Totals match the source. Per-metric results can differ from the source when rules rename or merge metrics."
+        )
+      );
+      var resetBtn = el("button", "btn btn-sm", "Reset workspace");
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", openResetModal);
+      banner.replaceChildren(statusBadge("neutral", "\u25A1", word), body, resetBtn);
+    } else {
+      body.append(
+        el("p", "banner-line", "A snapshot import is in progress. Ingest, paste and scrapes are refused until it finishes.")
+      );
+      banner.replaceChildren(statusBadge("neutral", "\u25A1", word), body);
+    }
+    banner.hidden = false;
+  }
+
+  function renderSnapshotHistoryStatus() {
+    var banner = byId("history-status-banner");
+    var statVal = byId("stat-history");
+    var statSub = byId("stat-history-sub");
+    if (statVal) {
+      statVal.textContent = "Off";
+    }
+    if (statSub) {
+      statSub.textContent = "Imported snapshot";
+    }
+    setSidebarHistoryBadge("warn", "\u25C6", "OFF");
+    if (banner) {
+      banner.hidden = true;
+      banner.replaceChildren();
+    }
+  }
+
+  function openSnapshotExportModal() {
+    byId("snapshot-export-modal-backdrop").hidden = false;
+    var cancelBtn = byId("btn-cancel-snapshot-export");
+    if (cancelBtn && typeof cancelBtn.focus === "function") {
+      cancelBtn.focus();
+    }
+  }
+
+  function closeSnapshotExportModal() {
+    var bd = byId("snapshot-export-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+  }
+
+  // setSnapshotImportErrors shows message in the dialog's FAIL banner and
+  // each line in the error list; empty values clear them.
+  function setSnapshotImportErrors(lines, message) {
+    var box = byId("snapshot-import-feedback");
+    if (box) {
+      if (message) {
+        box.replaceChildren(statusBadge("fail", "\u25CF", "FAIL"), el("span", "banner-text", message));
+        box.hidden = false;
+      } else {
+        box.hidden = true;
+        box.replaceChildren();
+      }
+    }
+    var list = byId("snapshot-import-errors");
+    if (list) {
+      list.replaceChildren();
+      (lines || []).forEach(function (line) {
+        list.append(el("li", "", line));
+      });
+      list.hidden = !lines || lines.length === 0;
+    }
+  }
+
+  function setSnapshotImportBusy(busy) {
+    snapshotImportBusy = busy;
+    var progress = byId("snapshot-import-progress");
+    if (progress) {
+      progress.hidden = !busy;
+    }
+    [
+      "btn-submit-snapshot-import",
+      "btn-cancel-snapshot-import",
+      "btn-close-snapshot-import",
+      "snapshot-import-file",
+      "snapshot-import-rules-replace",
+      "snapshot-import-rules-keep",
+      "snapshot-import-dpm"
+    ].forEach(function (id) {
+      var node = byId(id);
+      if (node) {
+        node.disabled = busy;
+      }
+    });
+  }
+
+  function selectSnapshotImportRules() {
+    var hasRules = Boolean(state.ruleset && state.ruleset.rules && state.ruleset.rules.length > 0);
+    byId("snapshot-import-rules-replace").checked = !hasRules;
+    byId("snapshot-import-rules-keep").checked = hasRules;
+  }
+
+  async function openSnapshotImportModal() {
+    if (snapshotImportBusy) {
+      byId("snapshot-import-modal-backdrop").hidden = false;
+      return;
+    }
+    setSnapshotImportErrors([], "");
+    setSnapshotImportBusy(false);
+    byId("snapshot-import-file").value = "";
+    byId("snapshot-import-dpm").value = "";
+    selectSnapshotImportRules();
+    byId("snapshot-import-modal-backdrop").hidden = false;
+    var fileInput = byId("snapshot-import-file");
+    if (fileInput && typeof fileInput.focus === "function") {
+      fileInput.focus();
+    }
+    if (!state.rulesLoaded) {
+      try {
+        await loadRules();
+        selectSnapshotImportRules();
+      } catch (_err) {
+        // Keep the choice made from what is known; the user can change it.
+      }
+    }
+  }
+
+  function closeSnapshotImportModal() {
+    if (snapshotImportBusy) {
+      return;
+    }
+    var bd = byId("snapshot-import-modal-backdrop");
+    if (bd) {
+      bd.hidden = true;
+    }
+  }
+
+  // submitSnapshotImport uploads the chosen file. The server replaces the
+  // workspace's data; on failure the summary is reloaded, because a file
+  // rejected after the preflight leaves the workspace reset and empty.
+  async function submitSnapshotImport(ev) {
+    if (ev && typeof ev.preventDefault === "function") {
+      ev.preventDefault();
+    }
+    if (snapshotImportBusy) {
+      return;
+    }
+    setSnapshotImportErrors([], "");
+    var fileInput = byId("snapshot-import-file");
+    var file = fileInput && fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+    if (!file) {
+      setSnapshotImportErrors(["Choose a snapshot file (.gz) first."], "");
+      return;
+    }
+    var query = "rules=" + (byId("snapshot-import-rules-keep").checked ? "keep" : "replace");
+    var dpmRaw = String(byId("snapshot-import-dpm").value || "").trim();
+    if (dpmRaw !== "") {
+      var dpm = Number(dpmRaw);
+      if (!isFinite(dpm) || dpm < 0.01 || dpm > 1000) {
+        setSnapshotImportErrors(["Included DPM: enter a number from 0.01 to 1000, or leave it blank to use the snapshot's."], "");
+        return;
+      }
+      query += "&included_dpm=" + String(dpm);
+    }
+
+    var ws = state.summary && state.summary.workspace;
+    var resetBefore = ws ? String(ws.last_reset_at || "") : "";
+    setSnapshotImportBusy(true);
+    try {
+      var resp = await apiFetch("/api/v1/workspace/import?" + query, {
+        method: "POST",
+        headers: { "Content-Type": "application/gzip" },
+        body: file
+      });
+      setSnapshotImportBusy(false);
+      closeSnapshotImportModal();
+      resetWorkspaceContext();
+      var metrics = Number(resp.metrics || 0);
+      showToast(
+        "Snapshot imported: " +
+          formatInt(resp.series) +
+          " series in " +
+          formatInt(metrics) +
+          (metrics === 1 ? " metric" : " metrics") +
+          ". Read-only until you reset the workspace."
+      );
+      await refreshAll();
+    } catch (err) {
+      setSnapshotImportBusy(false);
+      var fieldErrors = err && err.payload && Array.isArray(err.payload.field_errors) ? err.payload.field_errors : [];
+      setSnapshotImportErrors(
+        fieldErrors.map(function (fe) {
+          return fe.field + ": " + fe.message;
+        }),
+        "Import failed: " + err.message
+      );
+      try {
+        var data = await apiFetch("/api/v1/summary");
+        var resetAfter = data && data.workspace ? String(data.workspace.last_reset_at || "") : "";
+        if (resetAfter !== resetBefore) {
+          resetWorkspaceContext();
+        }
+      } catch (_err) {
+        // refreshAll below reports a failed refresh.
+      }
+      await refreshAll();
+    }
+  }
+
   /* Modals & focus management */
   function openResetModal() {
     byId("reset-modal-backdrop").hidden = false;
@@ -781,6 +1075,8 @@
     closeScrapeModal();
     closeExpositionModal();
     closeResetModal();
+    closeSnapshotExportModal();
+    closeSnapshotImportModal();
   }
 
   function isCurrentWorkspace(reqEpoch) {
@@ -1059,6 +1355,23 @@
                 " after the last refusal."
             )
           );
+        } else if (currentSnapshot()) {
+          // A frozen snapshot reports the source's cap: say what the file lacks.
+          banner.className = "banner banner-warn";
+          banner.setAttribute("role", "status");
+          badge = statusBadge("warn", "\u25C6", "WARN");
+          var missing = Number(ingest.overflow_estimated_series || 0);
+          body.append(
+            el(
+              "p",
+              "banner-line",
+              "The source hit " +
+                (ingest.cap_reason || "a limit") +
+                "; " +
+                (missing > 0 ? "about " + formatInt(missing) + " series were" : "some series were") +
+                " not captured and are not in this snapshot. Predictions cover captured series only."
+            )
+          );
         } else {
           banner.className = "banner banner-warn";
           banner.setAttribute("role", "status");
@@ -1136,6 +1449,8 @@
             statusBadge("warn", "\u25C6", "WARN"),
             " Overflow: " + count + (count === 1 ? " metric" : " metrics")
           );
+        } else if (currentSnapshot()) {
+          link.append(statusBadge("warn", "\u25C6", "WARN"), " Source hit a limit");
         } else {
           link.append(statusBadge("warn", "\u25C6", "WARN"), " Limit reached earlier");
         }
@@ -1317,8 +1632,13 @@
 
     renderOverflow(ingest);
 
-    renderHistoryStatus(data.history);
+    if (workspaceReadOnly()) {
+      renderSnapshotHistoryStatus();
+    } else {
+      renderHistoryStatus(data.history);
+    }
     renderForwardingStatus(data.forwarding, ingest);
+    renderSnapshotState(data.workspace);
     renderRulesSummaryBadges();
     renderCollisions(pred.collision_warnings || []);
   }
@@ -1954,6 +2274,13 @@
     byId("metric-chart-caption").textContent =
       "Default query for " + m.type + ". Click Open in Explore to customise.";
 
+    if (currentSnapshot()) {
+      warnText.textContent = SNAPSHOT_HISTORY_OFF;
+      warnBox.hidden = false;
+      container.replaceChildren(el("div", "chart-empty-note", "An imported snapshot has no sample history."));
+      byId("metric-chart-stats-wrap").hidden = true;
+      return;
+    }
     var histEnabled = !(state.summary && state.summary.history && !state.summary.history.enabled);
     if (!histEnabled) {
       warnText.textContent =
@@ -2545,6 +2872,16 @@
     if (!note) {
       return;
     }
+    if (currentSnapshot()) {
+      note.className = "banner banner-neutral banner-compact";
+      note.replaceChildren(
+        statusBadge("neutral", "\u25A1", "SNAPSHOT"),
+        el("span", "banner-text", "This workspace holds an imported snapshot, which has no sample history, so series have no latest value.")
+      );
+      note.hidden = false;
+      return;
+    }
+    note.className = "banner banner-warn banner-compact";
     var n = Number((resp && resp.metrics_overflowing) || 0);
     var text = "";
     if (n > 0) {
@@ -2794,6 +3131,13 @@
     if (!queryStr) {
       errText.textContent = "Enter a PromQL query expression first.";
       errBox.hidden = false;
+      return;
+    }
+    if (currentSnapshot()) {
+      destroyExploreChart();
+      warnText.textContent = SNAPSHOT_HISTORY_OFF;
+      warnBox.hidden = false;
+      metaEl.textContent = "No sample history in an imported snapshot";
       return;
     }
 
@@ -4977,6 +5321,26 @@
     });
 
     byId("btn-reset-workspace").addEventListener("click", openResetModal);
+
+    /* Snapshot dialogues (#18) */
+    byId("btn-open-snapshot-export").addEventListener("click", openSnapshotExportModal);
+    byId("btn-cancel-snapshot-export").addEventListener("click", closeSnapshotExportModal);
+    // The link downloads the file; the dialog has done its job.
+    byId("btn-snapshot-download").addEventListener("click", closeSnapshotExportModal);
+    byId("snapshot-export-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("snapshot-export-modal-backdrop")) {
+        closeSnapshotExportModal();
+      }
+    });
+    byId("btn-open-snapshot-import").addEventListener("click", openSnapshotImportModal);
+    byId("btn-close-snapshot-import").addEventListener("click", closeSnapshotImportModal);
+    byId("btn-cancel-snapshot-import").addEventListener("click", closeSnapshotImportModal);
+    byId("snapshot-import-modal-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === byId("snapshot-import-modal-backdrop")) {
+        closeSnapshotImportModal();
+      }
+    });
+    byId("snapshot-import-form").addEventListener("submit", submitSnapshotImport);
     byId("btn-cancel-reset").addEventListener("click", closeResetModal);
     byId("btn-confirm-reset").addEventListener("click", confirmResetWorkspace);
     byId("reset-modal-backdrop").addEventListener("click", function (ev) {
@@ -5498,7 +5862,9 @@
         [
           "scrape-modal-backdrop",
           "exposition-modal-backdrop",
-          "reset-modal-backdrop"
+          "reset-modal-backdrop",
+          "snapshot-export-modal-backdrop",
+          "snapshot-import-modal-backdrop"
         ].forEach(function (id) {
           var bd = byId(id);
           if (bd && !bd.hidden) {

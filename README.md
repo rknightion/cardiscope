@@ -164,6 +164,49 @@ file downloads), `cardiscope` emits five formats from the same workspace ruleset
 - **Markdown summary** (`GET /api/v1/emit/summary`): change summary report combining
   projections, top metrics, active rules, Alloy config, and Adaptive Metrics JSON.
 
+## Offline catalogue snapshots
+
+A snapshot puts the workspace's captured series in a file you keep, so someone who cannot reach this
+instance or the exporter can review rules later against the same cardinality. Download it with
+**Download snapshot** in the Overview header, and load it into any `cardiscope` with **Import
+snapshot**, or use the API:
+
+```bash
+curl -fsS -o cardiscope-snapshot.v1.ndjson.gz http://127.0.0.1:8080/api/v1/workspace/snapshot
+
+curl -fsS -X POST 'http://127.0.0.1:8080/api/v1/workspace/import?rules=replace' \
+  -H 'Content-Type: application/gzip' \
+  -H 'X-Cardiscope-CSRF: 1' \
+  --data-binary @cardiscope-snapshot.v1.ndjson.gz
+```
+
+With authentication enabled, send the shared token as for any other API call. `rules=replace`
+installs the snapshot's rules and `rules=keep` keeps the workspace's; an optional `included_dpm`
+overrides the snapshot's value.
+
+**Import replaces the workspace's data.** It resets the workspace first, so the captured series and
+sample history are gone even when the file is rejected part way through (a file that is not a
+snapshot, is a newer format, or holds more series than `-max-series` is refused before the reset).
+Import is refused while interval scrape targets exist. Afterwards the workspace is read-only until you
+reset it: Remote-Write gets `409` and senders drop those batches, and paste, scrapes and forwarding
+are refused. Rules, dry runs, predictions and every export work as on a live workspace. Samples per
+minute are frozen at capture, there is no sample history for charts or Explore, and nothing is
+written to disk.
+
+Predictions on the import match the source's totals exactly. Per-metric results can differ when
+rules rename or merge metrics, because which source metric keeps a merged series depends on visit
+order.
+
+**What the file holds**, raw and unredacted: every captured series' full label set, each metric's
+type, help, unit and estimated samples per minute, the workspace's cap and overflow state, the rule
+set, and the exporting `cardiscope` version and times. **What it never holds:** the auth token,
+login cookies, this instance's address or host name, the forwarding URL or credentials, scrape
+target URLs, other settings, sample values or timestamps, histogram buckets, exemplars, or sample
+history. Host names that a sender put into label values (an `instance` label, say) are captured
+data and are in the file. Anyone with the file can read everything in it, and `cardiscope` keeps
+no copy. The file is gzip-compressed JSON lines (`gunzip -c` it to read it); the format, limits and
+validation are in [`docs/design.md`](./docs/design.md) Section 15.
+
 ## Querying rolling history
 
 When `-history-retention` is non-zero (default `1h`, up to `24h`), `cardiscope` exposes a
@@ -304,7 +347,7 @@ scraped exposition snapshots remain preview-only and are never forwarded.
   discarded by a workspace reset or a restart. Rolling sample history (`-history-retention`, default `1h`, up to `24h`, or
   `0s` to disable scratch disk) uses local scratch files only - wiped on startup, graceful
   shutdown, workspace reset so history never survives a restart. Nothing is
-  persisted across restarts unless you explicitly export rules or summaries.
+  persisted across restarts unless you explicitly export rules, summaries, or a snapshot.
 - **Raw visibility vs content-free telemetry:** `cardiscope` displays incoming metric names,
   labels, and values as-is in the workbench and exports so you can author exact rules. Its own
   structured logs, HTTP error responses, and `/metrics` endpoint remain free of raw label values
