@@ -82,19 +82,20 @@ tools-check:
 bench-load:
     go test -tags=loadbudget -v -run 'TestBudget100k|TestCombinedBudget100k|TestOverflowSketchHeap' -bench 'BenchmarkPredict100k|BenchmarkIngestPRW2|BenchmarkIngestPRW2WithHistory' -benchmem ./internal/rules ./internal/ingest ./internal/workspace ./internal/catalogue
 
-# Owner-run 1M-series gates (#117, #19, #110): workspace memory, Predict p95, history seal, history query p95 and per-metric overflow flood; minutes and several GiB, not a CI step
+# Owner-run 1M-series gates (#117, #19, #110, #18): workspace memory, Predict p95, history seal, history query p95, per-metric overflow flood and snapshot export and load; minutes and several GiB, not a CI step
 [group('check')]
 [no-exit-message]
 bench-load-1m:
-    go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M|TestOverflowFlood1M' ./internal/workspace ./internal/rules ./internal/history ./internal/catalogue
+    go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestHistory1M|TestOverflowFlood1M|TestSnapshot1M' ./internal/workspace ./internal/rules ./internal/history ./internal/catalogue ./internal/snapshot
 
-# Run the three ingest fuzz targets sequentially (15s each)
+# Run the three ingest fuzz targets and the snapshot loader fuzz target sequentially (15s each)
 [group('check')]
 [no-exit-message]
 fuzz:
     go test -run=^$ -fuzz=^FuzzDecodePRW2$ -fuzztime=15s ./internal/ingest
     go test -run=^$ -fuzz=^FuzzDecodePRW1$ -fuzztime=15s ./internal/ingest
     go test -run=^$ -fuzz=^FuzzParseExposition$ -fuzztime=15s ./internal/ingest
+    go test -run=^$ -fuzz=^FuzzLoadSnapshot$ -fuzztime=15s ./internal/snapshot
 
 # Fail if go.mod or go.sum need tidying
 [group('check')]
