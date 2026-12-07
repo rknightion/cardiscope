@@ -500,3 +500,54 @@ func TestPredictParallelEqualsSerialOnCatalogue(t *testing.T) {
 		cat.Close()
 	}
 }
+
+// closingShardedCatalogue is a shardedFakeCatalogue whose VisitShards stops
+// after visiting one shard per call, as *catalogue.Catalogue does when it is
+// closed mid-visit, so the remaining shards are never handed out.
+type closingShardedCatalogue struct {
+	*shardedFakeCatalogue
+}
+
+func (f closingShardedCatalogue) VisitShards(next func() (int, bool), fn func(int, uint32, string, []pipeline.LabelPair, []uint32) bool) {
+	shard, ok := next()
+	if !ok {
+		return
+	}
+	for _, s := range f.shards[shard] {
+		if !fn(shard, s.metricID, s.metricName, s.labels, s.labelIDs) {
+			return
+		}
+	}
+}
+
+// TestPredictReturnsWhenVisitEndsEarly checks that a pass whose visit ends
+// before every shard was handed out (the catalogue closed mid-pass) still
+// returns, folding the shards that were visited: the fold must not wait for
+// a shard no worker took.
+func TestPredictReturnsWhenVisitEndsEarly(t *testing.T) {
+	prev := runtime.GOMAXPROCS(config.PredictMaxWorkers)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	src := randomShardedCatalogue(rand.New(rand.NewPCG(110, 1)), 300)
+	compiled, err := Compile(RuleSet{SchemaVersion: SchemaVersion})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	done := make(chan Prediction, 1)
+	go func() { done <- PredictCompiled(closingShardedCatalogue{src}, compiled, 1, 1.0, now, nil) }()
+	select {
+	case pred := <-done:
+		// Each of the PredictMaxWorkers workers visits one shard and stops.
+		var want int64
+		for _, sh := range src.shards[:config.PredictMaxWorkers] {
+			want += int64(len(sh))
+		}
+		if pred.BeforeSeries != want {
+			t.Fatalf("BeforeSeries = %d, want %d (the shards visited before the visit ended)", pred.BeforeSeries, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("PredictCompiled did not return after the visit ended early")
+	}
+}
