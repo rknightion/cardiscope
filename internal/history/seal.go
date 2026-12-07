@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/s2"
 
 	"github.com/rknightion/cardiscope/internal/config"
+	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
@@ -57,6 +58,12 @@ type sealOptions struct {
 	MaxPartitions      int
 	AllocSeq           func() uint64
 	Now                func() time.Time
+	// DecodeBudget caps the bytes one spool or partition scan may decode
+	// (zero leaves scans unbounded).
+	DecodeBudget int64
+	// OnScan, when set, observes each spool or partition file the seal
+	// decodes and whether that decode stayed within DecodeBudget.
+	OnScan func(relPath string, bounded bool)
 
 	// Optional csgWriter tuning overrides (zero values select defaults).
 	SubBlockMaxSeries int
@@ -149,16 +156,27 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 	return emitter.results, nil
 }
 
+func sealScanMem(opts sealOptions) *limit.BytePool {
+	if opts.DecodeBudget <= 0 {
+		return nil
+	}
+	return limit.NewBytePool(opts.DecodeBudget)
+}
+
 func sealSpoolDirect(ctx context.Context, opts sealOptions, emitter *sealedSegmentEmitter) error {
 	series, release, err := scanSpool(ctx, scanSpoolOptions{
 		Root:            opts.Root,
 		RelPath:         opts.SpoolRelPath,
 		PublishedOffset: opts.PublishedOffset,
+		Mem:             sealScanMem(opts),
 	})
 	if err != nil {
 		return err
 	}
 	defer release()
+	if opts.OnScan != nil {
+		opts.OnScan(opts.SpoolRelPath, true)
+	}
 
 	for i := range series {
 		if i%spoolCtxCheckInterval == 0 {
@@ -195,6 +213,7 @@ func sealSpoolPartitioned(
 	}
 	defer cleanupPartitionFiles(parts)
 
+	mem := sealScanMem(opts)
 	for k := range parts {
 		pf := parts[k]
 		if pf == nil || pf.writtenOffset <= 0 {
@@ -208,9 +227,13 @@ func sealSpoolPartitioned(
 			Root:            opts.Root,
 			RelPath:         pf.relPath,
 			PublishedOffset: pf.writtenOffset,
+			Mem:             mem,
 		})
 		if err != nil {
 			return err
+		}
+		if opts.OnScan != nil {
+			opts.OnScan(pf.relPath, true)
 		}
 
 		// Partition temp file has been completely scanned; unlink and deduct its
