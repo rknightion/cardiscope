@@ -168,7 +168,7 @@ func scanSpoolFilteredLegacy(
 			return nil, nil, fmt.Errorf("%w: frame references unknown localID %d", errCorruptSpool, localID)
 		}
 		if acc == nil {
-			if err := skipSpoolFramePayload(br, tag); err != nil {
+			if err := legacySkipSpoolFramePayload(br, tag); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -362,4 +362,12 @@ func scanSpoolFilteredLegacy(
 	transient.release()
 	committed = true
 	return out, retained.releaseFunc(), nil
+}
+
+// legacySkipSpoolFramePayload reproduces the pre-#102 skipSpoolFramePayload,
+// whose own scratch array escaped and cost one heap allocation per skipped
+// frame, so the legacy leg of the benchmark keeps its original cost.
+func legacySkipSpoolFramePayload(br *bufio.Reader, tag uint8) error {
+	var buf [8]byte
+	return skipSpoolFramePayload(br, tag, &buf)
 }
