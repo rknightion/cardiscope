@@ -21,11 +21,6 @@
     </div>
 
     <div class="sidebar-controls">
-      <div class="sidebar-field">
-        <label class="micro-label" for="session-selector">Session</label>
-        <span class="session-pill" id="session-badge">session: default</span>
-        <select class="mono" id="session-selector" aria-label="Active session" hidden></select>
-      </div>
       <form class="sidebar-field" id="included-dpm-form">
         <label class="micro-label" for="included-dpm-input">Included DPM / series</label>
         <div class="dpm-input-row">
@@ -53,10 +48,6 @@
       </button>
       <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">
         <span>Output</span>
-      </button>
-      <button class="tab-btn" type="button" role="tab" id="tab-sessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions" hidden>
-        <span>Sessions</span>
-        <span class="tab-count" id="nav-count-sessions"></span>
       </button>
     </nav>
 
@@ -125,11 +116,11 @@
         <span class="view-header-sub" id="metrics-count-label">0 metrics</span>
         <button class="btn" id="btn-open-scrape-modal" type="button" hidden>Scrape URL</button>
         <button class="btn" id="btn-open-exposition-modal" type="button">Paste metrics</button>
-        <button class="btn btn-danger" id="btn-purge" type="button">Purge data</button>
+        <button class="btn btn-danger" id="btn-reset-workspace" type="button">Reset workspace</button>
         <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button">Copy Alloy rules</button>
       </header>
 
-      <div class="stat-strip-4" aria-label="Session summary">
+      <div class="stat-strip-4" aria-label="Workspace summary">
         <div class="stat-cell">
           <div class="stat-label">Active series now</div>
           <div class="stat-value" id="stat-series-before">0</div>
@@ -607,7 +598,7 @@
         <span class="view-header-sub">Applied top to bottom · <span id="rules-rev-label">Revision 0</span></span>
         <button class="btn" id="btn-toggle-add-rule" type="button">Add rule</button>
         <button class="btn" id="btn-toggle-import-rules" type="button">Import JSON</button>
-        <a class="btn" id="btn-export-rules" href="/api/v1/sessions/default/rules?download=true">Export JSON</a>
+        <a class="btn" id="btn-export-rules" href="/api/v1/rules?download=true">Export JSON</a>
         <button class="btn btn-danger" id="btn-clear-rules" type="button">Clear all</button>
         <button class="btn btn-primary" id="btn-rules-copy-alloy" type="button">Copy Alloy rules</button>
       </header>
@@ -806,7 +797,7 @@
           <div class="alloy-code-pane">
             <div class="toolbar-group">
               <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
-              <a class="btn" id="btn-download-alloy" href="/api/v1/sessions/default/emit/alloy?download=true">Download relabel.alloy</a>
+              <a class="btn" id="btn-download-alloy" href="/api/v1/emit/alloy?download=true">Download relabel.alloy</a>
             </div>
             <pre class="code-block" id="alloy-output"></pre>
           </div>
@@ -833,7 +824,7 @@
           <div class="alloy-code-pane">
             <div class="toolbar-group">
               <button class="btn btn-primary" id="btn-copy-otel" type="button">Copy YAML</button>
-              <a class="btn" id="btn-download-otel" href="/api/v1/sessions/default/emit/otel?download=true">Download otel-collector-processors.yaml</a>
+              <a class="btn" id="btn-download-otel" href="/api/v1/emit/otel?download=true">Download otel-collector-processors.yaml</a>
             </div>
             <pre class="code-block" id="otel-output"></pre>
           </div>
@@ -890,7 +881,7 @@
             <h2>adaptive-metrics-rules.json</h2>
             <span class="spacer"></span>
             <button class="btn btn-primary" id="btn-copy-am" type="button">Copy JSON</button>
-            <a class="btn" id="btn-download-am" href="/api/v1/sessions/default/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
+            <a class="btn" id="btn-download-am" href="/api/v1/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
           </div>
           <pre class="code-block" id="am-output"></pre>
         </section>
@@ -920,7 +911,7 @@
           <div class="alloy-code-pane">
             <div class="toolbar-group">
               <button class="btn btn-primary" id="btn-copy-tf" type="button">Copy HCL</button>
-              <a class="btn" id="btn-download-tf" href="/api/v1/sessions/default/emit/terraform?download=true">Download adaptive-metrics.tf</a>
+              <a class="btn" id="btn-download-tf" href="/api/v1/emit/terraform?download=true">Download adaptive-metrics.tf</a>
             </div>
             <pre class="code-block" id="tf-output"></pre>
           </div>
@@ -953,63 +944,11 @@
             <span class="spacer"></span>
             <button class="btn" id="btn-refresh-summary" type="button">Refresh</button>
             <button class="btn btn-primary" id="btn-copy-summary" type="button">Copy Markdown</button>
-            <a class="btn" id="btn-download-summary" href="/api/v1/sessions/default/emit/summary?download=true">Download cardiscope-summary.md</a>
+            <a class="btn" id="btn-download-summary" href="/api/v1/emit/summary?download=true">Download cardiscope-summary.md</a>
           </div>
           <pre class="code-block summary-block" id="summary-output"></pre>
         </section>
       </div>
-    </section>
-
-    <!-- View 7: Sessions Management -->
-    <section id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
-      <header class="view-header">
-        <h1>Sessions</h1>
-        <span class="view-header-sub" id="sessions-count-label">0 sessions</span>
-        <button class="btn" id="btn-refresh-sessions" type="button">Refresh</button>
-      </header>
-
-      <div class="table-pad">
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Session</th>
-                <th class="col-num">Active series</th>
-                <th class="col-num">Metrics</th>
-                <th class="col-num">Included DPM</th>
-                <th>Created</th>
-                <th>Expires</th>
-                <th class="col-num">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="sessions-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <section class="section-band">
-        <div class="section-head">
-          <h2>Create session</h2>
-        </div>
-        <form id="create-session-form">
-          <div class="form-row">
-            <label class="field">
-              <span class="micro-label">Session ID</span>
-              <input class="mono" id="create-session-id" type="text" required placeholder="team-alpha-net">
-            </label>
-            <label class="field field-narrow">
-              <span class="micro-label">TTL seconds</span>
-              <input class="mono" id="create-session-ttl" type="number" min="900" max="86400" step="60" value="14400">
-            </label>
-            <label class="field field-narrow">
-              <span class="micro-label">Included DPM</span>
-              <input class="mono" id="create-session-dpm" type="number" min="0.01" max="1000" step="0.01" value="1.0">
-            </label>
-            <button class="btn btn-primary" id="btn-create-session" type="submit">Create session</button>
-          </div>
-          <ul class="error-list" id="sessions-errors" hidden></ul>
-        </form>
-      </section>
     </section>
   </main>
 </div>
@@ -1034,7 +973,7 @@
     </div>
 
     <div class="scrape-section">
-      <div class="micro-label">Interval scrape targets (up to 8 per session)</div>
+      <div class="micro-label">Interval scrape targets (up to 64)</div>
       <form class="form-row" id="scrape-target-form">
         <div class="field">
           <input class="mono" id="scrape-target-url" type="url" placeholder="http://127.0.0.1:9100/metrics" aria-label="Interval target URL">
@@ -1094,68 +1033,14 @@
   </section>
 </div>
 
-<!-- Purge Data Confirmation Dialog -->
-<div class="modal-backdrop" id="purge-modal-backdrop" hidden>
-  <section class="modal modal-sm" id="purge-modal" role="dialog" aria-modal="true" aria-labelledby="purge-modal-title">
-    <h2 class="modal-title" id="purge-modal-title">Purge data for <span class="mono" id="purge-modal-session">default</span>?</h2>
-    <p class="helper-note" id="purge-modal-desc">Removes all captured series and stored samples. Rules and tokens are kept. This cannot be undone.</p>
+<!-- Reset Workspace Confirmation Dialog -->
+<div class="modal-backdrop" id="reset-modal-backdrop" hidden>
+  <section class="modal modal-sm" id="reset-modal" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+    <h2 class="modal-title" id="reset-modal-title">Reset workspace?</h2>
+    <p class="helper-note" id="reset-modal-desc">Removes all captured series and stored sample history. Your rules and settings are kept, and forwarding is turned off so a new exporter's data is never forwarded under rules written for the previous one. Senders and interval scrape targets keep running. This cannot be undone.</p>
     <div class="modal-actions">
-      <button class="btn btn-ghost" id="btn-cancel-purge" type="button">Cancel</button>
-      <button class="btn btn-danger" id="btn-confirm-purge" type="button">Purge data</button>
-    </div>
-  </section>
-</div>
-
-<!-- Delete Session Confirmation Dialog -->
-<div class="modal-backdrop" id="delete-session-modal-backdrop" hidden>
-  <section class="modal modal-sm" id="delete-session-modal" role="dialog" aria-modal="true" aria-labelledby="delete-session-modal-title">
-    <h2 class="modal-title" id="delete-session-modal-title">Delete <span class="mono" id="delete-session-modal-id"></span>?</h2>
-    <p class="helper-note" id="delete-session-modal-desc">Removes its series, samples, and rules, and revokes its tokens. Senders using them will be refused.</p>
-    <div class="modal-actions">
-      <button class="btn btn-ghost" id="btn-cancel-delete-session" type="button">Cancel</button>
-      <button class="btn btn-danger" id="btn-confirm-delete-session" type="button">Delete session</button>
-    </div>
-  </section>
-</div>
-
-<!-- One-Time Session Tokens Modal -->
-<div class="modal-backdrop" id="session-tokens-modal-backdrop" hidden>
-  <section class="modal" id="session-tokens-modal" role="dialog" aria-modal="true" aria-labelledby="session-tokens-modal-title">
-    <div class="modal-head">
-      <div>
-        <h2 class="modal-title" id="session-tokens-modal-title">Tokens created</h2>
-        <span class="meta" id="created-session-id"></span>
-      </div>
-      <button class="btn btn-sm" id="btn-close-session-tokens-modal" type="button">Close</button>
-    </div>
-
-    <div class="banner banner-warn" role="status">
-      <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> ONCE ONLY</span>
-      <span class="banner-text">Copy these tokens now. They are stored only as SHA-256 digests and cannot be shown again.</span>
-    </div>
-
-    <div class="token-block">
-      <div class="toolbar">
-        <span class="micro-label">Ingest token (remote write password)</span>
-        <button class="btn btn-sm btn-primary" id="btn-copy-ingest-token" type="button">Copy</button>
-      </div>
-      <pre class="code-block token-value" id="created-ingest-token"></pre>
-    </div>
-
-    <div class="token-block" id="created-session-token-row" hidden>
-      <div class="toolbar">
-        <span class="micro-label">Session access token (workbench log in)</span>
-        <button class="btn btn-sm btn-primary" id="btn-copy-session-token" type="button">Copy</button>
-      </div>
-      <pre class="code-block token-value" id="created-session-token"></pre>
-    </div>
-
-    <div class="token-block">
-      <div class="toolbar">
-        <span class="micro-label">Alloy prometheus.remote_write snippet</span>
-        <button class="btn btn-sm" id="btn-copy-created-alloy" type="button">Copy Alloy block</button>
-      </div>
-      <pre class="code-block" id="created-alloy-snippet"></pre>
+      <button class="btn btn-ghost" id="btn-cancel-reset" type="button">Cancel</button>
+      <button class="btn btn-danger" id="btn-confirm-reset" type="button">Reset workspace</button>
     </div>
   </section>
 </div>

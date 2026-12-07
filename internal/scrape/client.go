@@ -43,7 +43,7 @@ var (
 	ErrTargetLimitExceeded  = errors.New("scrape: target limit exceeded")
 	ErrDuplicateTarget      = errors.New("scrape: target already exists")
 	ErrTargetNotFound       = errors.New("scrape: target not found")
-	ErrSessionClosed        = errors.New("scrape: session closed")
+	ErrClosed               = errors.New("scrape: manager closed")
 	ErrDraining             = errors.New("scrape: server draining")
 	ErrCanceled             = errors.New("scrape: cancelled")
 )
@@ -59,7 +59,7 @@ func ErrorCode(err error) string {
 		return "scrape_disabled"
 	case errors.Is(err, ErrTargetBlocked):
 		return "scrape_target_blocked"
-	case errors.Is(err, ErrTargetNotFound), errors.Is(err, ErrSessionClosed):
+	case errors.Is(err, ErrTargetNotFound):
 		return "not_found"
 	case errors.Is(err, ErrDuplicateTarget):
 		return "conflict"
@@ -79,7 +79,7 @@ func ErrorCode(err error) string {
 		return "limit_exceeded"
 	case errors.Is(err, ErrCanceled):
 		return "scrape_canceled" //nolint:misspell // cardiscope API wire contract
-	case errors.Is(err, ErrDraining):
+	case errors.Is(err, ErrDraining), errors.Is(err, ErrClosed):
 		return "draining"
 	case errors.Is(err, ErrTimeout):
 		return "scrape_timeout"
@@ -376,7 +376,7 @@ func (c *Client) dialContext(ctx context.Context, _ string, addr string) (net.Co
 // bounded wire/decompressed body under disjoint ScrapePoolA, parses exposition
 // under shared PoolB, and returns the resulting Batch plus PoolB bytes held.
 // The caller must release poolBHeld from Limiter.PoolB after Stage 5 finishes.
-func (c *Client) FetchAndParse(ctx context.Context, sessionID string, target ValidatedURL) (*pipeline.Batch, int64, error) {
+func (c *Client) FetchAndParse(ctx context.Context, target ValidatedURL) (*pipeline.Batch, int64, error) {
 	if c == nil || c.policy == nil {
 		return nil, 0, ErrTargetBlocked
 	}
@@ -451,7 +451,6 @@ func (c *Client) FetchAndParse(ctx context.Context, sessionID string, target Val
 		c.scrapePoolA,
 		c.limiter.PoolB,
 		c.limiter.WaitTimeout,
-		sessionID,
 		config.ScrapeMaxDecompressedBytes,
 		c.now().UTC(),
 		ingest.DecodeOptions{
@@ -463,7 +462,6 @@ func (c *Client) FetchAndParse(ctx context.Context, sessionID string, target Val
 		return nil, 0, classifyParseError(ctx, reqCtx, wireLimit.exceeded, parseErr)
 	}
 
-	batch.SessionID = sessionID
 	batch.ReceivedAt = c.now().UTC()
 	return batch, poolBHeld, nil
 }

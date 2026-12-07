@@ -47,23 +47,14 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.LogLevel != "info" || cfg.SlogLevel() != slog.LevelInfo {
 		t.Errorf("LogLevel = %q (%v), want info", cfg.LogLevel, cfg.SlogLevel())
 	}
-	if cfg.MaxSeriesPerSession != 100_000 {
-		t.Errorf("MaxSeriesPerSession = %d, want 100000", cfg.MaxSeriesPerSession)
-	}
 	if cfg.MaxSeriesGlobal != 250_000 {
 		t.Errorf("MaxSeriesGlobal = %d, want 250000", cfg.MaxSeriesGlobal)
 	}
 	if cfg.ActiveWindow != 20*time.Minute {
 		t.Errorf("ActiveWindow = %v, want 20m", cfg.ActiveWindow)
 	}
-	if cfg.MaxSessions != 32 {
-		t.Errorf("MaxSessions = %d, want 32", cfg.MaxSessions)
-	}
-	if cfg.DefaultSessionTTL != 4*time.Hour {
-		t.Errorf("DefaultSessionTTL = %v, want 4h", cfg.DefaultSessionTTL)
-	}
-	if cfg.AdminTokenFile != "" || cfg.AdminToken != "" {
-		t.Errorf("AdminTokenFile=%q AdminToken=%q, want both empty", cfg.AdminTokenFile, cfg.AdminToken)
+	if cfg.AuthTokenFile != "" || cfg.AuthToken != "" || cfg.AuthTokenEnv != "" || cfg.AuthTokenFileEnv != "" {
+		t.Errorf("auth token sources = %q/%q/%q/%q, want all empty", cfg.AuthTokenFile, cfg.AuthToken, cfg.AuthTokenEnv, cfg.AuthTokenFileEnv)
 	}
 	if cfg.CookieSecure {
 		t.Error("CookieSecure = true, want false")
@@ -81,23 +72,20 @@ func TestParseDefaults(t *testing.T) {
 		t.Error("HistoryMaxDiskSet = true, want false")
 	}
 	if cfg.AuthEnabled() {
-		t.Error("AuthEnabled() = true, want false when no admin token is configured")
+		t.Error("AuthEnabled() = true, want false when no auth token is configured")
 	}
 }
 
 func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 	env := envMap(map[string]string{
-		"CARDISCOPE_LISTEN":                 "0.0.0.0:9090",
-		"CARDISCOPE_ALLOW_UNAUTHENTICATED":  "true",
-		"CARDISCOPE_ALLOWED_HOSTS":          "env.example.com, extra.example.com",
-		"CARDISCOPE_SHUTDOWN_DRAIN_DELAY":   "5s",
-		"CARDISCOPE_LOG_LEVEL":              "warn",
-		"CARDISCOPE_MAX_SERIES_PER_SESSION": "5000",
-		"CARDISCOPE_MAX_SERIES_GLOBAL":      "10000",
-		"CARDISCOPE_ACTIVE_WINDOW":          "10m",
-		"CARDISCOPE_MAX_SESSIONS":           "8",
-		"CARDISCOPE_DEFAULT_SESSION_TTL":    "2h",
-		"CARDISCOPE_COOKIE_SECURE":          "true",
+		"CARDISCOPE_LISTEN":                "0.0.0.0:9090",
+		"CARDISCOPE_ALLOW_UNAUTHENTICATED": "true",
+		"CARDISCOPE_ALLOWED_HOSTS":         "env.example.com, extra.example.com",
+		"CARDISCOPE_SHUTDOWN_DRAIN_DELAY":  "5s",
+		"CARDISCOPE_LOG_LEVEL":             "warn",
+		"CARDISCOPE_MAX_SERIES":            "10000",
+		"CARDISCOPE_ACTIVE_WINDOW":         "10m",
+		"CARDISCOPE_COOKIE_SECURE":         "true",
 	})
 
 	// Env wins over defaults when flags are omitted.
@@ -114,10 +102,10 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 	if fromEnv.ShutdownDrainDelay != 5*time.Second || fromEnv.LogLevel != "warn" || fromEnv.SlogLevel() != slog.LevelWarn {
 		t.Errorf("env drain/log = %v/%q", fromEnv.ShutdownDrainDelay, fromEnv.LogLevel)
 	}
-	if fromEnv.MaxSeriesPerSession != 5000 || fromEnv.MaxSeriesGlobal != 10000 {
-		t.Errorf("env series caps = %d/%d", fromEnv.MaxSeriesPerSession, fromEnv.MaxSeriesGlobal)
+	if fromEnv.MaxSeriesGlobal != 10000 {
+		t.Errorf("env series cap = %d", fromEnv.MaxSeriesGlobal)
 	}
-	if fromEnv.ActiveWindow != 10*time.Minute || fromEnv.MaxSessions != 8 || fromEnv.DefaultSessionTTL != 2*time.Hour || !fromEnv.CookieSecure {
+	if fromEnv.ActiveWindow != 10*time.Minute || !fromEnv.CookieSecure {
 		t.Errorf("unexpected env fields: %+v", fromEnv)
 	}
 
@@ -128,11 +116,8 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 		"-allowed-hosts", "",
 		"-shutdown-drain-delay", "0s",
 		"-log-level", "DEBUG",
-		"-max-series-per-session", "200",
-		"-max-series-global", "400",
+		"-max-series", "400",
 		"-active-window", "30m",
-		"-max-sessions", "4",
-		"-default-session-ttl", "1h",
 		"-cookie-secure=false",
 	}
 	fromFlags, err := Parse(args, env)
@@ -148,10 +133,10 @@ func TestParsePrecedenceFlagOverEnvOverDefault(t *testing.T) {
 	if fromFlags.ShutdownDrainDelay != 0 || fromFlags.LogLevel != "debug" || fromFlags.SlogLevel() != slog.LevelDebug {
 		t.Errorf("flags did not override drain/log: %v/%q", fromFlags.ShutdownDrainDelay, fromFlags.LogLevel)
 	}
-	if fromFlags.MaxSeriesPerSession != 200 || fromFlags.MaxSeriesGlobal != 400 || fromFlags.ActiveWindow != 30*time.Minute {
+	if fromFlags.MaxSeriesGlobal != 400 || fromFlags.ActiveWindow != 30*time.Minute {
 		t.Errorf("flags did not override series/window: %+v", fromFlags)
 	}
-	if fromFlags.MaxSessions != 4 || fromFlags.DefaultSessionTTL != time.Hour || fromFlags.CookieSecure {
+	if fromFlags.CookieSecure {
 		t.Errorf("flags did not override remaining fields: %+v", fromFlags)
 	}
 }
@@ -185,15 +170,15 @@ func TestIsLoopbackHost(t *testing.T) {
 }
 
 func TestFailClosedStartup(t *testing.T) {
-	t.Run("non-loopback rejected without opt-in and error names both CARDISCOPE_ADMIN_TOKEN and -allow-unauthenticated", func(t *testing.T) {
+	t.Run("non-loopback rejected without opt-in and error names both CARDISCOPE_AUTH_TOKEN and -allow-unauthenticated", func(t *testing.T) {
 		for _, addr := range []string{":8080", "0.0.0.0:8080", "[::]:8080", "198.51.100.10:8080", "metrics.example.com:8080"} {
 			_, err := Parse([]string{"-listen", addr}, envMap(nil))
 			if err == nil {
 				t.Errorf("Parse(-listen %s) succeeded, want fail-closed error", addr)
 				continue
 			}
-			if !strings.Contains(err.Error(), "CARDISCOPE_ADMIN_TOKEN") || !strings.Contains(err.Error(), "-allow-unauthenticated") {
-				t.Errorf("Parse(-listen %s) error = %q, want both CARDISCOPE_ADMIN_TOKEN and -allow-unauthenticated", addr, err.Error())
+			if !strings.Contains(err.Error(), "CARDISCOPE_AUTH_TOKEN") || !strings.Contains(err.Error(), "-allow-unauthenticated") {
+				t.Errorf("Parse(-listen %s) error = %q, want both CARDISCOPE_AUTH_TOKEN and -allow-unauthenticated", addr, err.Error())
 			}
 		}
 	})
@@ -216,11 +201,11 @@ func TestFailClosedStartup(t *testing.T) {
 		}
 	})
 
-	t.Run("admin token loading, trimming, length check, and mutual-exclusion conflicts", func(t *testing.T) {
+	t.Run("auth token loading, trimming, length check, and mutual-exclusion conflicts", func(t *testing.T) {
 		validToken := strings.Repeat("a", 32)
 		shortToken := strings.Repeat("b", 31)
 
-		tokenFile := filepath.Join(t.TempDir(), "admin-token")
+		tokenFile := filepath.Join(t.TempDir(), "auth-token")
 		if err := os.WriteFile(tokenFile, []byte(validToken+"\r\n\n"), 0o600); err != nil {
 			t.Fatalf("write valid token file: %v", err)
 		}
@@ -230,59 +215,64 @@ func TestFailClosedStartup(t *testing.T) {
 		}
 		missingFile := filepath.Join(t.TempDir(), "missing-token")
 
-		// Valid CARDISCOPE_ADMIN_TOKEN enables auth and permits non-loopback listen.
+		// Valid CARDISCOPE_AUTH_TOKEN enables auth and permits non-loopback listen.
 		cfgEnv, err := Parse([]string{"-listen", "0.0.0.0:8080"}, envMap(map[string]string{
-			"CARDISCOPE_ADMIN_TOKEN": validToken + "\r\n",
+			"CARDISCOPE_AUTH_TOKEN": validToken,
 		}))
 		if err != nil {
-			t.Fatalf("Parse(CARDISCOPE_ADMIN_TOKEN) error = %v", err)
+			t.Fatalf("Parse(CARDISCOPE_AUTH_TOKEN) error = %v", err)
 		}
 		if !cfgEnv.AuthEnabled() {
-			t.Error("AuthEnabled() = false, want true for CARDISCOPE_ADMIN_TOKEN")
+			t.Error("AuthEnabled() = false, want true for CARDISCOPE_AUTH_TOKEN")
 		}
-		if got := cfgEnv.EffectiveAdminToken(); got != validToken {
-			t.Errorf("EffectiveAdminToken() = %q, want trimmed %q", got, validToken)
+		if got := cfgEnv.EffectiveAuthToken(); got != validToken {
+			t.Errorf("EffectiveAuthToken() = %q, want %q", got, validToken)
 		}
 
-		// Valid -admin-token-file enables auth, trims trailing \r\n, and permits non-loopback listen.
-		cfgFile, err := Parse([]string{"-listen", "0.0.0.0:8080", "-admin-token-file", tokenFile}, envMap(nil))
+		// Valid -auth-token-file enables auth, trims trailing \r\n, and permits non-loopback listen.
+		cfgFile, err := Parse([]string{"-listen", "0.0.0.0:8080", "-auth-token-file", tokenFile}, envMap(nil))
 		if err != nil {
-			t.Fatalf("Parse(-admin-token-file) error = %v", err)
+			t.Fatalf("Parse(-auth-token-file) error = %v", err)
 		}
 		if !cfgFile.AuthEnabled() {
-			t.Error("AuthEnabled() = false, want true for -admin-token-file")
+			t.Error("AuthEnabled() = false, want true for -auth-token-file")
 		}
-		if got := cfgFile.EffectiveAdminToken(); got != validToken {
-			t.Errorf("EffectiveAdminToken() = %q, want trimmed %q", got, validToken)
+		if got := cfgFile.EffectiveAuthToken(); got != validToken {
+			t.Errorf("EffectiveAuthToken() = %q, want trimmed %q", got, validToken)
 		}
 
-		// Env CARDISCOPE_ADMIN_TOKEN_FILE works when CLI flag is omitted.
+		// Env CARDISCOPE_AUTH_TOKEN_FILE works when CLI flag is omitted.
 		cfgEnvFile, err := Parse([]string{"-listen", "0.0.0.0:8080"}, envMap(map[string]string{
-			"CARDISCOPE_ADMIN_TOKEN_FILE": tokenFile,
+			"CARDISCOPE_AUTH_TOKEN_FILE": tokenFile,
 		}))
 		if err != nil {
-			t.Fatalf("Parse(CARDISCOPE_ADMIN_TOKEN_FILE) error = %v", err)
+			t.Fatalf("Parse(CARDISCOPE_AUTH_TOKEN_FILE) error = %v", err)
 		}
-		if got := cfgEnvFile.EffectiveAdminToken(); got != validToken {
-			t.Errorf("EffectiveAdminToken() = %q, want %q", got, validToken)
+		if got := cfgEnvFile.EffectiveAuthToken(); got != validToken {
+			t.Errorf("EffectiveAuthToken() = %q, want %q", got, validToken)
 		}
 
-		// Trailing spaces are NOT trimmed as \r\n; 31 bytes + spaces = 32 bytes is allowed,
-		// while 31 bytes + \r\n is rejected without echoing the token.
+		// A file token is trimmed of trailing \r\n; a flag or environment token
+		// is used as given and must not carry CR or LF. Every refusal keeps the
+		// token out of the error.
 		rejectCases := []struct {
 			name   string
 			args   []string
 			env    map[string]string
 			noEcho string
 		}{
-			{"short env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN": shortToken + "\r\n"}, shortToken},
-			{"only newlines env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN": "\r\n"}, ""},
-			{"short file token", []string{"-admin-token-file", shortFile}, nil, shortToken},
-			{"missing file", []string{"-admin-token-file", missingFile}, nil, ""},
-			{"both file and env token", []string{"-admin-token-file", tokenFile}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
-			{"both env file and env token", nil, map[string]string{"CARDISCOPE_ADMIN_TOKEN_FILE": tokenFile, "CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
-			{"allow-unauthenticated with env token", []string{"-allow-unauthenticated"}, map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken}, validToken},
-			{"allow-unauthenticated with token file", []string{"-allow-unauthenticated", "-admin-token-file", tokenFile}, nil, validToken},
+			{"short env token", nil, map[string]string{"CARDISCOPE_AUTH_TOKEN": shortToken}, shortToken},
+			{"env token with trailing CRLF", nil, map[string]string{"CARDISCOPE_AUTH_TOKEN": validToken + "\r\n"}, validToken},
+			{"only newlines env token", nil, map[string]string{"CARDISCOPE_AUTH_TOKEN": "\r\n"}, ""},
+			{"flag token with LF", []string{"-auth-token", validToken + "\n"}, nil, validToken},
+			{"empty flag token", []string{"-auth-token", ""}, nil, ""},
+			{"empty token file flag", []string{"-auth-token-file", ""}, nil, ""},
+			{"short file token", []string{"-auth-token-file", shortFile}, nil, shortToken},
+			{"missing file", []string{"-auth-token-file", missingFile}, nil, ""},
+			{"both file and env token", []string{"-auth-token-file", tokenFile}, map[string]string{"CARDISCOPE_AUTH_TOKEN": validToken}, validToken},
+			{"both env file and env token", nil, map[string]string{"CARDISCOPE_AUTH_TOKEN_FILE": tokenFile, "CARDISCOPE_AUTH_TOKEN": validToken}, validToken},
+			{"allow-unauthenticated with env token", []string{"-allow-unauthenticated"}, map[string]string{"CARDISCOPE_AUTH_TOKEN": validToken}, validToken},
+			{"allow-unauthenticated with token file", []string{"-allow-unauthenticated", "-auth-token-file", tokenFile}, nil, validToken},
 		}
 		for _, tc := range rejectCases {
 			_, err := Parse(tc.args, envMap(tc.env))
@@ -298,8 +288,8 @@ func TestFailClosedStartup(t *testing.T) {
 
 	t.Run("version bypasses runtime startup checks", func(t *testing.T) {
 		cfg, err := Parse([]string{"-version"}, envMap(map[string]string{
-			"CARDISCOPE_LISTEN":      "0.0.0.0:8080",
-			"CARDISCOPE_ADMIN_TOKEN": "synthetic-admin-token-0123456789abcdef",
+			"CARDISCOPE_LISTEN":     "0.0.0.0:8080",
+			"CARDISCOPE_AUTH_TOKEN": "synthetic-auth-token-0123456789abcdef",
 		}))
 		if err != nil {
 			t.Fatalf("Parse(-version) error = %v", err)
@@ -322,18 +312,12 @@ func TestParseValidationErrors(t *testing.T) {
 		{"negative drain delay", []string{"-shutdown-drain-delay", "-1s"}, nil},
 		{"excessive drain delay", []string{"-shutdown-drain-delay", "61s"}, nil},
 		{"invalid log level", []string{"-log-level", "trace"}, nil},
-		{"max-series-per-session too low", []string{"-max-series-per-session", "99"}, nil},
-		{"max-series-per-session too high", []string{"-max-series-per-session", "500001"}, nil},
-		{"max-series-global below per-session", []string{"-max-series-per-session", "5000", "-max-series-global", "4999"}, nil},
-		{"max-series-global too high", []string{"-max-series-global", "1000001"}, nil},
+		{"max-series too low", []string{"-max-series", "99"}, nil},
+		{"max-series too high", []string{"-max-series", "1000001"}, nil},
 		{"active-window too short", []string{"-active-window", "59s"}, nil},
 		{"active-window too long", []string{"-active-window", "2h1s"}, nil},
-		{"max-sessions too low", []string{"-max-sessions", "0"}, nil},
-		{"max-sessions too high", []string{"-max-sessions", "129"}, nil},
-		{"default-session-ttl too short", []string{"-default-session-ttl", "14m"}, nil},
-		{"default-session-ttl too long", []string{"-default-session-ttl", "25h"}, nil},
 		{"bad env bool", nil, map[string]string{"CARDISCOPE_COOKIE_SECURE": "maybe"}},
-		{"bad env int", nil, map[string]string{"CARDISCOPE_MAX_SESSIONS": "twelve"}},
+		{"bad env int", nil, map[string]string{"CARDISCOPE_MAX_SERIES": "twelve"}},
 		{"bad env duration", nil, map[string]string{"CARDISCOPE_ACTIVE_WINDOW": "soon"}},
 		{"positional argument", []string{"extra-arg"}, nil},
 	}
@@ -629,7 +613,7 @@ func TestParseTLSConfigPrecedenceAndValidation(t *testing.T) {
 		if err == nil {
 			t.Fatal("Parse(0.0.0.0:8443 + TLS without auth) succeeded, want fail-closed error")
 		}
-		if !strings.Contains(err.Error(), "CARDISCOPE_ADMIN_TOKEN") {
+		if !strings.Contains(err.Error(), "CARDISCOPE_AUTH_TOKEN") {
 			t.Errorf("error = %q, want non-loopback auth guard error", err.Error())
 		}
 
@@ -639,7 +623,7 @@ func TestParseTLSConfigPrecedenceAndValidation(t *testing.T) {
 			"-tls-cert", "/tmp/cert.pem",
 			"-tls-key", "/tmp/key.pem",
 		}, envMap(map[string]string{
-			"CARDISCOPE_ADMIN_TOKEN": strings.Repeat("k", MinAdminTokenBytes),
+			"CARDISCOPE_AUTH_TOKEN": strings.Repeat("k", MinAuthTokenBytes),
 		}))
 		if err != nil {
 			t.Fatalf("Parse(0.0.0.0:8443 + TLS + auth) error = %v", err)
@@ -919,7 +903,7 @@ func TestScrapeConfigFlagsEnvAndValidation(t *testing.T) {
 		"-listen", "0.0.0.0:8080",
 		"-scrape-enabled",
 		"-scrape-allow-hosts", "exporter.example.com:9100",
-	}, envMap(map[string]string{"CARDISCOPE_ADMIN_TOKEN": validToken})); err != nil {
+	}, envMap(map[string]string{"CARDISCOPE_AUTH_TOKEN": validToken})); err != nil {
 		t.Fatalf("Parse(auth non-loopback + scrape) error = %v", err)
 	}
 	if _, err := Parse([]string{

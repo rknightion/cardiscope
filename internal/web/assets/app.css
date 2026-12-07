@@ -265,18 +265,6 @@ a:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.session-pill {
-  font: var(--t2o-fw-medium) var(--t2o-fs-xs)/1.3 var(--t2o-mono);
-  padding: 4px 8px;
-  background: var(--t2o-accent-soft);
-  color: var(--t2o-accent);
-  border: 1px solid var(--t2o-line-strong);
-  border-radius: var(--t2o-radius-control);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .sidebar-nav {
   display: flex;
   flex-direction: column;
@@ -1353,17 +1341,6 @@ tr.series-row-dimmed {
   gap: 8px;
   justify-content: flex-end;
   margin-top: 4px;
-}
-
-.token-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.token-value {
-  word-break: break-all;
-  white-space: pre-wrap;
 }
 
 /* Toast */

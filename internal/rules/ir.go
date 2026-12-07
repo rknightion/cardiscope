@@ -399,8 +399,8 @@ func Validate(rs RuleSet) []FieldError {
 	if rs.SchemaVersion != SchemaVersion {
 		addErr("", "schema_version", fmt.Sprintf("schema_version must be %d", SchemaVersion))
 	}
-	if len(rs.Rules) > config.MaxRulesPerSession {
-		addErr("", "rules", fmt.Sprintf("rules count %d exceeds maximum %d", len(rs.Rules), config.MaxRulesPerSession))
+	if len(rs.Rules) > config.MaxRules {
+		addErr("", "rules", fmt.Sprintf("rules count %d exceeds maximum %d", len(rs.Rules), config.MaxRules))
 	}
 
 	seenIDs := make(map[string]struct{}, len(rs.Rules))
@@ -517,7 +517,7 @@ func Validate(rs RuleSet) []FieldError {
 			if r.Enabled {
 				enabledKeepMetrics++
 				if enabledKeepMetrics > 1 {
-					addErr(rid, "kind", "only one enabled keep_metrics rule is allowed per session")
+					addErr(rid, "kind", "only one enabled keep_metrics rule is allowed per rule set")
 				}
 			}
 			validateKeepMetrics(r, rid, addErr)

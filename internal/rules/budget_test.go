@@ -84,7 +84,6 @@ func buildStandard100kCatalogue(tb testing.TB, now time.Time) *catalogue.Catalog
 		}
 		eval := pipeline.EvaluatedBatch{
 			Input: &pipeline.Batch{
-				SessionID:  "budget-100k",
 				Protocol:   pipeline.ProtocolPRW2,
 				ReceivedAt: now,
 				Series:     batchSeries,
@@ -322,7 +321,6 @@ func TestBudget100k(t *testing.T) {
 			if len(batchSeries) == batchSize {
 				eval := pipeline.EvaluatedBatch{
 					Input: &pipeline.Batch{
-						SessionID:  "adv-128",
 						Protocol:   pipeline.ProtocolPRW2,
 						ReceivedAt: now,
 						Series:     batchSeries,
@@ -396,7 +394,6 @@ func TestBudget100k(t *testing.T) {
 			if len(batchSeries) == batchSize {
 				eval := pipeline.EvaluatedBatch{
 					Input: &pipeline.Batch{
-						SessionID:  "adv-10k-metrics",
 						Protocol:   pipeline.ProtocolPRW2,
 						ReceivedAt: now,
 						Series:     batchSeries,

@@ -39,7 +39,6 @@ var (
 // MetricsOptions configures live gauge callbacks for Metrics.
 type MetricsOptions struct {
 	ActiveSeries             func() int64
-	ActiveSessions           func() int
 	HistoryDiskUsedBytes     func() int64
 	HistoryDiskCapBytes      func() int64
 	HistoryActiveBufferBytes func() int64
@@ -120,7 +119,6 @@ func (h *durationHistogram) snapshot() durationHistogram {
 // GET /metrics. It never records incoming label values or tenant identifiers.
 type Metrics struct {
 	activeSeriesFn             func() int64
-	activeSessionsFn           func() int
 	historyDiskUsedBytesFn     func() int64
 	historyDiskCapBytesFn      func() int64
 	historyActiveBufferBytesFn func() int64
@@ -156,7 +154,6 @@ type Metrics struct {
 func NewMetrics(opts MetricsOptions) *Metrics {
 	return &Metrics{
 		activeSeriesFn:             opts.ActiveSeries,
-		activeSessionsFn:           opts.ActiveSessions,
 		historyDiskUsedBytesFn:     opts.HistoryDiskUsedBytes,
 		historyDiskCapBytesFn:      opts.HistoryDiskCapBytes,
 		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
@@ -448,10 +445,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.activeSeriesFn != nil {
 		activeSeries = m.activeSeriesFn()
 	}
-	var activeSessions int
-	if m != nil && m.activeSessionsFn != nil {
-		activeSessions = m.activeSessionsFn()
-	}
 	var historyDiskUsed int64
 	if m != nil && m.historyDiskUsedBytesFn != nil {
 		historyDiskUsed = m.historyDiskUsedBytesFn()
@@ -608,13 +601,9 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 
 	writeHistogram(w, "cardiscope_ingest_duration_seconds", "Ingest request handling duration in seconds.", ingestH)
 
-	_, _ = fmt.Fprintf(w, "# HELP cardiscope_active_series Current number of active captured series across all sessions.\n")
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_active_series Current number of active captured series in the workspace.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_active_series gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_active_series %d\n", activeSeries)
-
-	_, _ = fmt.Fprintf(w, "# HELP cardiscope_active_sessions Current number of active in-memory sessions.\n")
-	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_active_sessions gauge\n")
-	_, _ = fmt.Fprintf(w, "cardiscope_active_sessions %d\n", activeSessions)
 
 	writeHistogram(w, "cardiscope_predict_duration_seconds", "Rule prediction evaluation duration in seconds.", predictH)
 
@@ -710,7 +699,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 
 	writeHistogram(w, "cardiscope_scrape_duration_seconds", "Active scrape execution duration in seconds.", scrapeH)
 
-	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_targets_active Current number of active interval scrape targets across all sessions.\n")
+	_, _ = fmt.Fprintf(w, "# HELP cardiscope_scrape_targets_active Current number of active interval scrape targets.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_scrape_targets_active gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_scrape_targets_active %d\n", scrapeTargetsActive)
 

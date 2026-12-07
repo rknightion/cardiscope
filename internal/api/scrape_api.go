@@ -10,17 +10,17 @@ import (
 
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/scrape"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 var scrapeTargetUUIDv4Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-// ScrapeOnceRequest carries the JSON body for POST /api/v1/sessions/{id}/scrape.
+// ScrapeOnceRequest carries the JSON body for POST /api/v1/scrape.
 type ScrapeOnceRequest struct {
 	URL string `json:"url"`
 }
 
-// ScrapeOnceResponse is returned by POST /api/v1/sessions/{id}/scrape.
+// ScrapeOnceResponse is returned by POST /api/v1/scrape.
 type ScrapeOnceResponse struct {
 	SeriesIngested                   int    `json:"series_ingested"`
 	MetricsUpdated                   int    `json:"metrics_updated"`
@@ -28,7 +28,7 @@ type ScrapeOnceResponse struct {
 	DurationMs                       int64  `json:"duration_ms"`
 }
 
-// CreateScrapeTargetRequest carries inputs for POST /api/v1/sessions/{id}/scrape/targets.
+// CreateScrapeTargetRequest carries inputs for POST /api/v1/scrape/targets.
 type CreateScrapeTargetRequest struct {
 	URL             string `json:"url"`
 	IntervalSeconds *int   `json:"interval_seconds,omitempty"`
@@ -54,7 +54,7 @@ type ScrapeTargetResponse struct {
 	Target ScrapeTargetView `json:"target"`
 }
 
-// ScrapeTargetsResponse wraps the list returned by GET /api/v1/sessions/{id}/scrape/targets.
+// ScrapeTargetsResponse wraps the list returned by GET /api/v1/scrape/targets.
 type ScrapeTargetsResponse struct {
 	Targets []ScrapeTargetView `json:"targets"`
 }
@@ -77,11 +77,7 @@ func (h *Handler) routeScrapeOnce(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.scraper.ScrapeOnce(r.Context(), scrape.TargetSink{
-		SessionID:  sess.ID,
-		SessionUID: sess.UID,
-		Recorder:   sess.Recorder(),
-	}, req.URL)
+	res, err := h.scraper.ScrapeOnce(r.Context(), scrape.TargetSink{Recorder: sess.Recorder()}, req.URL)
 	if err != nil {
 		h.writeScrapeError(w, r, err)
 		return
@@ -108,11 +104,10 @@ func (h *Handler) routeScrapeTargets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleListScrapeTargets(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.guardScrapeSession(w, r, false)
-	if !ok {
+	if _, ok := h.guardScrapeSession(w, r, false); !ok {
 		return
 	}
-	statuses := h.scraper.ListTargets(sess.UID)
+	statuses := h.scraper.ListTargets()
 	views := make([]ScrapeTargetView, 0, len(statuses))
 	for _, st := range statuses {
 		views = append(views, toScrapeTargetView(st))
@@ -149,11 +144,7 @@ func (h *Handler) handleCreateScrapeTarget(w http.ResponseWriter, r *http.Reques
 		interval = time.Duration(*req.IntervalSeconds) * time.Second
 	}
 
-	status, err := h.scraper.AddTarget(scrape.TargetSink{
-		SessionID:  sess.ID,
-		SessionUID: sess.UID,
-		Recorder:   sess.Recorder(),
-	}, req.URL, interval)
+	status, err := h.scraper.AddTarget(scrape.TargetSink{Recorder: sess.Recorder()}, req.URL, interval)
 	if err != nil {
 		h.writeScrapeError(w, r, err)
 		return
@@ -168,8 +159,7 @@ func (h *Handler) routeScrapeTargetByID(w http.ResponseWriter, r *http.Request) 
 	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
-	sess, ok := h.guardScrapeSession(w, r, false)
-	if !ok {
+	if _, ok := h.guardScrapeSession(w, r, false); !ok {
 		return
 	}
 	targetID := r.PathValue("target_id")
@@ -178,19 +168,22 @@ func (h *Handler) routeScrapeTargetByID(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := h.scraper.DeleteTarget(r.Context(), sess.UID, targetID); err != nil {
+	if err := h.scraper.DeleteTarget(r.Context(), targetID); err != nil {
 		h.writeScrapeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) guardScrapeSession(w http.ResponseWriter, r *http.Request, checkDraining bool) (*session.Session, bool) {
-	p, ok := h.requireAdminPrincipal(w, r)
+// guardScrapeSession authenticates a scrape route, applies the same-origin
+// check to cookie (or unauthenticated loopback) callers, and refuses when the
+// scraper is disabled or (for mutating routes) the server is draining.
+func (h *Handler) guardScrapeSession(w http.ResponseWriter, r *http.Request, checkDraining bool) (*workspace.Workspace, bool) {
+	ws, p, ok := h.authenticatePrincipal(w, r)
 	if !ok {
 		return nil, false
 	}
-	if p.ViaCookie || !h.store.AuthEnabled() {
+	if p.ViaCookie || !ws.AuthEnabled() {
 		if !checkPromSameOrigin(r) {
 			writeError(w, http.StatusForbidden, "forbidden", "cross-origin scrape request rejected")
 			return nil, false
@@ -204,12 +197,7 @@ func (h *Handler) guardScrapeSession(w http.ResponseWriter, r *http.Request, che
 		writeError(w, http.StatusServiceUnavailable, "draining", "server is shutting down")
 		return nil, false
 	}
-	sess, found := h.store.Get(r.PathValue("id"))
-	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, false
-	}
-	return sess, true
+	return ws, true
 }
 
 func (h *Handler) writeScrapeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -222,8 +210,6 @@ func (h *Handler) writeScrapeError(w http.ResponseWriter, r *http.Request, err e
 		writeError(w, http.StatusForbidden, "scrape_target_blocked", "scrape target blocked by policy")
 	case errors.Is(err, scrape.ErrTargetNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "scrape target not found")
-	case errors.Is(err, scrape.ErrSessionClosed):
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
 	case errors.Is(err, scrape.ErrDuplicateTarget):
 		writeError(w, http.StatusConflict, "conflict", "scrape target already exists")
 	case errors.Is(err, scrape.ErrBodyTooLarge):
@@ -250,7 +236,7 @@ func (h *Handler) writeScrapeError(w http.ResponseWriter, r *http.Request, err e
 			return
 		}
 		writeError(w, statusClientClosedRequest, "scrape_canceled", "scrape cancelled") //nolint:misspell // cardiscope API wire contract
-	case errors.Is(err, scrape.ErrDraining):
+	case errors.Is(err, scrape.ErrDraining), errors.Is(err, scrape.ErrClosed):
 		writeError(w, http.StatusServiceUnavailable, "draining", "server is shutting down")
 	case errors.Is(err, scrape.ErrTimeout):
 		writeError(w, http.StatusGatewayTimeout, "scrape_timeout", "scrape target timed out")

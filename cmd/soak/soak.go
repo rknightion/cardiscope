@@ -41,8 +41,7 @@ type mainSoakConfig struct {
 	RequireEvictions bool
 }
 
-type sessionTracker struct {
-	ID                         string
+type workspaceTracker struct {
 	TargetSeries               int
 	MaxCapturedSeries          int64
 	MaxDiskUsedBytes           int64
@@ -58,7 +57,7 @@ type sessionTracker struct {
 	LastDegradedError          string
 }
 
-func (st *sessionTracker) observe(s summaryResp) {
+func (st *workspaceTracker) observe(s summaryResp) {
 	if s.Ingest.CapturedSeries > st.MaxCapturedSeries {
 		st.MaxCapturedSeries = s.Ingest.CapturedSeries
 	}
@@ -145,8 +144,8 @@ type soakMeasurements struct {
 	LoaderErrsTotal          uint64
 	PredictP95Metrics        time.Duration
 	PredictCountMetrics      uint64
-	PredictP95Client110k     time.Duration
-	PredictCountClient110k   int
+	PredictP95Client         time.Duration
+	PredictCountClient       int
 	QueryP95Metrics          time.Duration
 	QueryCountMetrics        uint64
 	QueryClientErrors        int
@@ -159,7 +158,7 @@ type soakMeasurements struct {
 	DiskCapEvictionsGlobal   uint64
 	LeakedInStderr           []string
 	LeakedInMetrics          []string
-	Sessions                 map[string]*sessionTracker
+	Workspace                *workspaceTracker
 	RequireEvictions         bool
 	RequireActiveSeriesFloor int64
 }
@@ -207,13 +206,13 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 		fmt.Sprintf("loader_2xx=%d loader_4xx=%d loader_5xx=%d loader_errs=%d",
 			m.Loader2xxTotal, m.Loader4xxTotal, m.Loader5xxTotal, m.LoaderErrsTotal))
 
-	predictOK := m.PredictCountClient110k > 0 && m.PredictP95Client110k < maxPredictP95
+	predictOK := m.PredictCountClient > 0 && m.PredictP95Client < maxPredictP95
 	if m.PredictCountMetrics > 0 && m.PredictP95Metrics >= maxPredictP95 {
 		predictOK = false
 	}
-	add("Predict p95 < 250 ms on 110k session", predictOK,
+	add("Predict p95 < 250 ms on the workspace", predictOK,
 		fmt.Sprintf("client_p95=%v (n=%d) metrics_p95=%v (n=%d)",
-			m.PredictP95Client110k.Round(time.Millisecond), m.PredictCountClient110k,
+			m.PredictP95Client.Round(time.Millisecond), m.PredictCountClient,
 			m.PredictP95Metrics.Round(time.Millisecond), m.PredictCountMetrics))
 
 	queryOK := m.QueryCountMetrics > 0 && m.QueryP95Metrics < maxQueryP95 && m.QueryClientErrors == 0
@@ -225,31 +224,15 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	add("Open FDs <= 256", m.MaxOpenFDs > 0 && m.MaxOpenFDs <= maxOpenFDs,
 		fmt.Sprintf("max=%d (source=%s)", m.MaxOpenFDs, m.FDSource))
 
-	s110 := m.Sessions["110"]
-	s70 := m.Sessions["70"]
-	s15 := m.Sessions["15"]
-	monoOK := true
-	for _, st := range m.Sessions {
-		if st.RetentionStartNonMonotonic {
-			monoOK = false
-		}
-	}
+	ws := m.Workspace
+	monoOK := ws == nil || !ws.RetentionStartNonMonotonic
 	if m.RequireEvictions {
-		evictOK := monoOK &&
-			s110 != nil && s110.FinalTruncated && s110.MaxEvictions > 0 &&
-			s70 != nil && s70.FinalTruncated && s70.MaxEvictions > 0 &&
-			s15 != nil && !s15.SawTruncated && s15.MaxEvictions == 0
-		add("Fair-share disk eviction & monotonic watermark (110k/70k truncated, 15k untouched)", evictOK,
-			fmt.Sprintf("monotonic=%v 110k(trunc=%v ev=%d) 70k(trunc=%v ev=%d) 15k(trunc=%v ev=%d)",
-				monoOK,
-				s110 != nil && s110.FinalTruncated, safeEv(s110),
-				s70 != nil && s70.FinalTruncated, safeEv(s70),
-				s15 != nil && s15.SawTruncated, safeEv(s15)))
+		evictOK := monoOK && ws != nil && ws.FinalTruncated && ws.MaxEvictions > 0
+		add("Disk-cap eviction & monotonic watermark (workspace truncated)", evictOK,
+			fmt.Sprintf("monotonic=%v trunc=%v ev=%d", monoOK, ws != nil && ws.FinalTruncated, safeEv(ws)))
 	} else {
-		fairOK := monoOK && (s15 == nil || !s15.SawTruncated)
-		add("Monotonic retention watermark & 15k session un-truncated (smoke mode)", fairOK,
-			fmt.Sprintf("monotonic=%v 110k_ev=%d 70k_ev=%d 15k_trunc=%v",
-				monoOK, safeEv(s110), safeEv(s70), s15 != nil && s15.SawTruncated))
+		add("Monotonic retention watermark (smoke mode)", monoOK,
+			fmt.Sprintf("monotonic=%v ev=%d", monoOK, safeEv(ws)))
 	}
 
 	leakOK := len(m.LeakedInStderr) == 0 && len(m.LeakedInMetrics) == 0
@@ -257,24 +240,12 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 		fmt.Sprintf("stderr_leaks=%v metrics_leaks=%v", m.LeakedInStderr, m.LeakedInMetrics))
 
 	if m.RequireActiveSeriesFloor > 0 {
-		perSessionOK := true
-		var shortfall []string
-		for _, id := range []string{"110", "70", "55", "15"} {
-			st := m.Sessions[id]
-			if st == nil || st.TargetSeries <= 0 {
-				continue
-			}
-			minSession := int64(st.TargetSeries * 80 / 100)
-			if st.MaxCapturedSeries < minSession {
-				perSessionOK = false
-				shortfall = append(shortfall, fmt.Sprintf("%s=%d/%d", id, st.MaxCapturedSeries, st.TargetSeries))
-			}
+		var captured int64
+		if ws != nil {
+			captured = ws.MaxCapturedSeries
 		}
-		detail := fmt.Sprintf("max_active=%d floor=%d", m.MaxGlobalSeries, m.RequireActiveSeriesFloor)
-		if len(shortfall) > 0 {
-			detail += " session_shortfall=[" + strings.Join(shortfall, ",") + "]"
-		}
-		add("Active global series reached >= 95% of target", m.MaxGlobalSeries >= m.RequireActiveSeriesFloor && perSessionOK, detail)
+		add("Active series reached >= 95% of target", m.MaxGlobalSeries >= m.RequireActiveSeriesFloor,
+			fmt.Sprintf("max_active=%d max_captured=%d floor=%d", m.MaxGlobalSeries, captured, m.RequireActiveSeriesFloor))
 	}
 
 	allOK := true
@@ -286,7 +257,7 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	return checks, allOK
 }
 
-func safeEv(st *sessionTracker) uint64 {
+func safeEv(st *workspaceTracker) uint64 {
 	if st == nil {
 		return 0
 	}
@@ -335,13 +306,14 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		return err
 	}
 
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
 
-	// Scale the 110k / 70k / 55k / 15k split cleanly.
-	sessionSpecs := []struct {
+	// Scale the 110k / 70k / 55k / 15k split cleanly. The four shapes are four
+	// senders into the one workspace; each has its own synthkit instance and edge loader.
+	shapeSpecs := []struct {
 		id     string
 		target int
 	}{
@@ -351,13 +323,11 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		{"15", max(100, int(float64(15_000)*cfg.Scale))},
 	}
 	totalTarget := 0
-	for _, sp := range sessionSpecs {
+	for _, sp := range shapeSpecs {
 		totalTarget += sp.target
 	}
-	// Allow headroom above 110k per session so the 110k session admits its full target
-	// (including 1% churn overlap) while enforcing the 250k global ceiling.
-	maxPerSession := max(100_000, sessionSpecs[0].target+5_000)
-	maxGlobal := max(250_000, totalTarget)
+	// The workspace series cap is the 250k total target (or more, if scale ever exceeds it).
+	maxSeries := max(250_000, totalTarget)
 
 	cname := fmt.Sprintf("cardiscope-soak-main-%d", time.Now().Unix())
 	rc, err := startContainer(ctx, containerOpts{
@@ -368,7 +338,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		CPUs:       "2",
 		Env: []string{
 			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
+			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Volumes: []string{
 			dataDir + ":/var/lib/cardiscope",
@@ -378,10 +348,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			"-data-dir", "/var/lib/cardiscope",
 			"-history-retention", cfg.Retention.String(),
 			"-history-max-disk-bytes", fmt.Sprintf("%d", cfg.DiskCapBytes),
-			"-max-sessions", fmt.Sprintf("%d", len(sessionSpecs)),
-			"-max-series-per-session", fmt.Sprintf("%d", maxPerSession),
-			"-max-series-global", fmt.Sprintf("%d", maxGlobal),
-			"-default-session-ttl", "24h",
+			"-max-series", fmt.Sprintf("%d", maxSeries),
 		},
 	})
 	if err != nil {
@@ -389,7 +356,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, readyCancel := context.WithTimeout(ctx, 30*time.Second)
 	err = client.waitReady(readyCtx)
 	readyCancel()
@@ -407,31 +374,26 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	fmt.Printf("Started cardiscope container %s (%s) limits=512m/2CPU GOMEMLIMIT=400MiB cap=%d MiB duration=%s\n",
 		cname, rc.baseURL, cfg.DiskCapBytes/mib, cfg.Duration)
 
-	plans := make([]edgeSessionPlan, 0, len(sessionSpecs))
-	trackers := make(map[string]*sessionTracker, len(sessionSpecs))
-	for _, sp := range sessionSpecs {
-		created, cerr := client.createSession(ctx, sp.id, 86400)
-		if cerr != nil {
-			return cerr
-		}
-		plan := buildSessionPlan(sp.id, created.IngestToken, sp.target)
+	plans := make([]edgeShapePlan, 0, len(shapeSpecs))
+	tracker := &workspaceTracker{}
+	for _, sp := range shapeSpecs {
+		plan := buildShapePlan(sp.id, sp.target)
 		plans = append(plans, plan)
-		trackers[sp.id] = &sessionTracker{ID: sp.id, TargetSeries: sp.target}
-		fmt.Printf("  session %s: total=%d (synthkit_target=%d exp_hist=%d custom_hist=%d churn/m=%d ooo=%d anchors=%d)\n",
+		fmt.Printf("  shape %s: total=%d (synthkit_target=%d exp_hist=%d custom_hist=%d churn/m=%d ooo=%d anchors=%d)\n",
 			sp.id, plan.TotalTarget, plan.SynthkitTarget, plan.ExpHistSeries, plan.CustomHistSeries,
 			plan.ChurnSeriesPerMin, plan.OOOSeriesPerTick, plan.QueryAnchorSeries)
 	}
 
-	// Install rules on the 110k session so Predict and rule_mode=after exercise drops and collapses.
+	// Install rules on the workspace so Predict and rule_mode=after exercise drops and collapses.
 	soakRules := defaultSoakRuleSet()
-	if err := client.putRules(ctx, "110", soakRules); err != nil {
-		return fmt.Errorf("install rules on session 110: %w", err)
+	if err := client.putRules(ctx, soakRules); err != nil {
+		return fmt.Errorf("install rules on workspace: %w", err)
 	}
 
 	loadCtx, loadCancel := context.WithCancel(ctx)
 	defer loadCancel()
 
-	// Start 4 synthkit instances (one per session).
+	// Start 4 synthkit instances (one per shape).
 	skInstances := make([]*synthkitInstance, 0, len(plans))
 	defer func() {
 		for _, inst := range skInstances {
@@ -446,7 +408,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		// emitting StaleNaN, whereas edgeLoader drives genuine 1%/min StaleNaN pod churn.
 		inst, serr := startSynthkitInstance(
 			loadCtx, skRes, proxy, scratchDir,
-			plan.SessionID, plan.IngestToken, plan.SynthkitTarget, cfg.ScrapeInterval, 0,
+			plan.ShapeID, authToken, plan.SynthkitTarget, cfg.ScrapeInterval, 0,
 		)
 		if serr != nil {
 			return serr
@@ -454,7 +416,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		skInstances = append(skInstances, inst)
 	}
 
-	// Start Go edge-case loaders (one per session).
+	// Start Go edge-case loaders (one per shape).
 	lStats := &loaderStats{}
 	var loaderWG sync.WaitGroup
 	for _, plan := range plans {
@@ -479,8 +441,8 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 
 	var (
 		mu                sync.Mutex
-		meas              = soakMeasurements{Sessions: trackers, RequireEvictions: cfg.RequireEvictions}
-		predictDurs110k   []time.Duration
+		meas              = soakMeasurements{Workspace: tracker, RequireEvictions: cfg.RequireEvictions}
+		predictDurs       []time.Duration
 		queryErrors       int
 		queryStatusCounts = make(map[int]uint64)
 		perQueryDurs      = make(map[string][]time.Duration)
@@ -518,10 +480,10 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			queryPhaseStarted = true
 			fmt.Printf("[%s] Starting query-mix & live summary/validate phase (%s)...\n",
 				time.Since(soakStart).Round(time.Second), time.Until(soakDeadline).Round(time.Second))
-			runQueryMixAsync(qCtx, &queryWG, client, "110", soakRules, &mu, &predictDurs110k, &queryErrors, queryStatusCounts, perQueryDurs)
+			runQueryMixAsync(qCtx, &queryWG, client, soakRules, &mu, &predictDurs, &queryErrors, queryStatusCounts, perQueryDurs)
 		}
 
-		// Sample container state, memory, FDs, /metrics, and all 4 session summaries.
+		// Sample container state, memory, FDs, /metrics, and the workspace summary.
 		st, ierr := rc.inspect(ctx)
 		if ierr != nil || !st.Running || st.OOMKilled {
 			mu.Lock()
@@ -578,19 +540,17 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			mu.Unlock()
 		}
 
-		for _, sp := range sessionSpecs {
-			if sum, _, serr := client.getSummary(ctx, sp.id); serr == nil {
-				mu.Lock()
-				trackers[sp.id].observe(sum)
-				mu.Unlock()
-			}
+		if sum, _, serr := client.getSummary(ctx); serr == nil {
+			mu.Lock()
+			tracker.observe(sum)
+			mu.Unlock()
 		}
 
 		// Print periodic progress every ~30s.
 		elapsed := time.Since(soakStart)
 		if int(elapsed.Seconds())%30 < 5 {
 			mu.Lock()
-			fmt.Printf("[%s] series=%d anon+kernel=%.1fMiB heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (110k=%d/trunc=%v 70k=%d/trunc=%v 55k=%d/trunc=%v 15k=%d/trunc=%v)\n",
+			fmt.Printf("[%s] series=%d anon+kernel=%.1fMiB heap=%.1fMiB fds=%d disk=%.1fMiB evict=%d coal=%d 2xx=%d 5xx=%d (workspace=%d/trunc=%v)\n",
 				elapsed.Round(time.Second),
 				meas.MaxGlobalSeries,
 				float64(meas.Mem.MaxAnonKernelBytes)/mib,
@@ -601,10 +561,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 				meas.CoalescedSegments,
 				meas.Ingest2xxTotal,
 				meas.Ingest5xxTotal,
-				trackers["110"].MaxCapturedSeries, trackers["110"].FinalTruncated,
-				trackers["70"].MaxCapturedSeries, trackers["70"].FinalTruncated,
-				trackers["55"].MaxCapturedSeries, trackers["55"].FinalTruncated,
-				trackers["15"].MaxCapturedSeries, trackers["15"].FinalTruncated,
+				tracker.MaxCapturedSeries, tracker.FinalTruncated,
 			)
 			mu.Unlock()
 		}
@@ -664,9 +621,9 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	meas.LoaderErrsTotal = lStats.writeErrors.Load()
 	meas.QueryClientErrors = queryErrors
 	meas.QueryStatusCounts = queryStatusCounts
-	meas.PredictCountClient110k = len(predictDurs110k)
-	if p95, perr := percentileDuration(predictDurs110k, 0.95); perr == nil {
-		meas.PredictP95Client110k = p95
+	meas.PredictCountClient = len(predictDurs)
+	if p95, perr := percentileDuration(predictDurs, 0.95); perr == nil {
+		meas.PredictP95Client = p95
 	}
 	meas.LeakedInStderr = scanForLeaks(stderrLogs, soakLeakNeedles)
 	meas.LeakedInMetrics = scanForLeaks(lastMetricsRaw, soakLeakNeedles)
@@ -686,11 +643,8 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	fmt.Printf("  edge shapes sent:      exp_hist=%d custom_-53=%d exemplars=%d stale_nan=%d ooo=%d schema_flip_ticks=%d\n",
 		lStats.expHistSent.Load(), lStats.customHistSent.Load(), lStats.exemplarsSent.Load(),
 		lStats.staleNaNSent.Load(), lStats.oooSamplesSent.Load(), lStats.schemaFlipTicks.Load())
-	fmt.Printf("  per-session peak:      110k=%d(cap=%v/%s) 70k=%d(cap=%v/%s) 55k=%d(cap=%v/%s) 15k=%d(cap=%v/%s)\n",
-		trackers["110"].MaxCapturedSeries, trackers["110"].SawCapReached, trackers["110"].LastCapReason,
-		trackers["70"].MaxCapturedSeries, trackers["70"].SawCapReached, trackers["70"].LastCapReason,
-		trackers["55"].MaxCapturedSeries, trackers["55"].SawCapReached, trackers["55"].LastCapReason,
-		trackers["15"].MaxCapturedSeries, trackers["15"].SawCapReached, trackers["15"].LastCapReason)
+	fmt.Printf("  workspace peak:        %d(cap=%v/%s)\n",
+		tracker.MaxCapturedSeries, tracker.SawCapReached, tracker.LastCapReason)
 	fmt.Printf("  history segments:      coalesced=%d disk_cap_evictions=%d max_disk=%.2f MiB\n",
 		meas.CoalescedSegments, meas.DiskCapEvictionsGlobal, float64(meas.MaxGlobalDiskUsedBytes)/mib)
 	if len(perQueryDurs) > 0 {
@@ -715,12 +669,11 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 // runQueryMixAsync launches 4 concurrent PromQL range-query clients (covering
 // rate, ratio a/b, histogram_quantile(0.95, ...), and non-__name__ label queries
 // across rule_mode=before and rule_mode=after) plus live GET /summary and
-// POST /rules/validate polling on the target session.
+// POST /rules/validate polling on the workspace.
 func runQueryMixAsync(
 	ctx context.Context,
 	wg *sync.WaitGroup,
 	client *apiClient,
-	sessionID string,
 	rs ruleSetPayload,
 	mu *sync.Mutex,
 	predictDurs *[]time.Duration,
@@ -755,7 +708,7 @@ func runQueryMixAsync(
 
 				end := time.Now()
 				start := end.Add(-15 * time.Minute)
-				res, err := client.queryRange(ctx, sessionID, q.expr, start, end, "30s", mode, "15s")
+				res, err := client.queryRange(ctx, q.expr, start, end, "30s", mode, "15s")
 				mu.Lock()
 				if err != nil {
 					if ctx.Err() == nil {
@@ -779,15 +732,15 @@ func runQueryMixAsync(
 		}(workerID)
 	}
 
-	// Live GET /summary + POST /rules/validate poller on the 110k session.
+	// Live GET /summary + POST /rules/validate poller on the workspace.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		t := time.NewTicker(1500 * time.Millisecond)
 		defer t.Stop()
 		for {
-			_, _, _ = client.getSummary(ctx, sessionID)
-			dur, verr := client.validateRules(ctx, sessionID, rs)
+			_, _, _ = client.getSummary(ctx)
+			dur, verr := client.validateRules(ctx, rs)
 			if verr == nil {
 				mu.Lock()
 				*predictDurs = append(*predictDurs, dur)

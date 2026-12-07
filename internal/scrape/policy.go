@@ -2,7 +2,7 @@
 
 // Package scrape implements cardiscope's SSRF-hardened active /metrics URL
 // scraper, allowlist/IP egress policy, DNS-TOCTOU-safe HTTP client, and
-// per-session interval target manager.
+// interval target manager.
 package scrape
 
 import (

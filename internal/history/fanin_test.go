@@ -101,7 +101,6 @@ func faninLabelSets(series int) (sets [][]pipeline.LabelPair, pairs int) {
 func faninBatch(sets [][]pipeline.LabelPair, receivedAt time.Time, epochStartMs int64, block, fromMin, toMin int) *pipeline.Batch {
 	n := toMin - fromMin
 	b := &pipeline.Batch{
-		SessionID:    faninSessionID,
 		Protocol:     pipeline.ProtocolPRW2,
 		ReceivedAt:   receivedAt,
 		Series:       make([]pipeline.SeriesRecord, len(sets)),

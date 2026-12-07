@@ -336,7 +336,7 @@ func newTestHandler(rec pipeline.Recorder, readiness *selfobs.Readiness, obs sel
 		Readiness: readiness,
 		Observer:  obs,
 		Pipeline:  &pipeline.Pipeline{Recorder: rec},
-		Resolver:  NewStaticSessionResolver(config.DefaultSessionID, rec),
+		Resolver:  NewStaticResolver(rec),
 	})
 }
 
@@ -382,9 +382,9 @@ func TestContentNegotiationAndPreStep5Responses(t *testing.T) {
 	})
 
 	t.Run("step 3 resolver 401 and 429 omit Written headers", func(t *testing.T) {
-		resolverFunc := func(err error) SessionResolver {
-			return sessionResolverFunc(func(_ *http.Request) (SessionTarget, error) {
-				return SessionTarget{}, err
+		resolverFunc := func(err error) Resolver {
+			return resolverFunc(func(_ *http.Request) (Target, error) {
+				return Target{}, err
 			})
 		}
 
@@ -480,9 +480,9 @@ func TestContentNegotiationAndPreStep5Responses(t *testing.T) {
 	})
 }
 
-type sessionResolverFunc func(*http.Request) (SessionTarget, error)
+type resolverFunc func(*http.Request) (Target, error)
 
-func (f sessionResolverFunc) ResolveIngest(r *http.Request) (SessionTarget, error) {
+func (f resolverFunc) ResolveIngest(r *http.Request) (Target, error) {
 	return f(r)
 }
 
@@ -1062,7 +1062,7 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:  limiter,
 			Pipeline: &pipeline.Pipeline{},
-			Resolver: NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{}),
+			Resolver: NewStaticResolver(pipeline.NopRecorder{}),
 		})
 
 		// Construct a valid PRW 2.0 payload whose uncompressed size is exactly 32 MiB
@@ -1192,12 +1192,12 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		// Saturate Pool A per-session budget.
 		limA := NewLimiter()
 		limA.WaitTimeout = 20 * time.Millisecond
-		if err := limA.PoolA.Acquire(context.Background(), config.DefaultSessionID, config.CompressedPoolPerSession, time.Second); err != nil {
+		if err := limA.PoolA.Acquire(context.Background(), poolKey, config.CompressedPoolPerSession, time.Second); err != nil {
 			t.Fatalf("pre-acquire PoolA: %v", err)
 		}
-		defer limA.PoolA.Release(config.DefaultSessionID, config.CompressedPoolPerSession)
+		defer limA.PoolA.Release(poolKey, config.CompressedPoolPerSession)
 
-		hA := NewHandler(Options{Limiter: limA, Resolver: NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{})})
+		hA := NewHandler(Options{Limiter: limA, Resolver: NewStaticResolver(pipeline.NopRecorder{})})
 		reqA := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressed))
 		reqA.Header.Set("Content-Type", ContentTypePRW2)
 		reqA.Header.Set("Content-Encoding", "snappy")
@@ -1211,12 +1211,12 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		// Saturate Pool B per-session budget.
 		limB := NewLimiter()
 		limB.WaitTimeout = 20 * time.Millisecond
-		if err := limB.PoolB.Acquire(context.Background(), config.DefaultSessionID, config.DecodedPoolPerSession, time.Second); err != nil {
+		if err := limB.PoolB.Acquire(context.Background(), poolKey, config.DecodedPoolPerSession, time.Second); err != nil {
 			t.Fatalf("pre-acquire PoolB: %v", err)
 		}
-		defer limB.PoolB.Release(config.DefaultSessionID, config.DecodedPoolPerSession)
+		defer limB.PoolB.Release(poolKey, config.DecodedPoolPerSession)
 
-		hB := NewHandler(Options{Limiter: limB, Resolver: NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{})})
+		hB := NewHandler(Options{Limiter: limB, Resolver: NewStaticResolver(pipeline.NopRecorder{})})
 		reqB := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressed))
 		reqB.Header.Set("Content-Type", ContentTypePRW2)
 		reqB.Header.Set("Content-Encoding", "snappy")
@@ -1240,7 +1240,7 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:       limiter,
 			Pipeline:      &pipeline.Pipeline{Recorder: rec},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, rec),
+			Resolver:      NewStaticResolver(rec),
 			RetainSamples: true,
 		})
 		// Pad symbol table with unused 4 KiB symbols so decodedLen (~16 KiB) is
@@ -1280,7 +1280,7 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		hErr := NewHandler(Options{
 			Limiter:       limiter,
 			Pipeline:      &pipeline.Pipeline{Recorder: errRec},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, errRec),
+			Resolver:      NewStaticResolver(errRec),
 			RetainSamples: true,
 		})
 		req2 := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, payload)))
@@ -1308,7 +1308,7 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		}
 		defer lim.Inflight.Release()
 
-		h := NewHandler(Options{Limiter: lim, Resolver: NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{})})
+		h := NewHandler(Options{Limiter: lim, Resolver: NewStaticResolver(pipeline.NopRecorder{})})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
 		req.Header.Set("Content-Type", ContentTypePRW2)
 		req.Header.Set("Content-Encoding", "snappy")
@@ -1446,7 +1446,7 @@ func TestM9HistogramExemplarRollbackAndRetainToggle(t *testing.T) {
 		capRec := &captureRecorder{}
 		h := NewHandler(Options{
 			Pipeline:      &pipeline.Pipeline{Recorder: capRec},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRec),
+			Resolver:      NewStaticResolver(capRec),
 			RetainSamples: true,
 		})
 
@@ -1484,7 +1484,7 @@ func TestM9HistogramExemplarRollbackAndRetainToggle(t *testing.T) {
 		capRecNoRetain := &captureRecorder{}
 		hNoRetain := NewHandler(Options{
 			Pipeline:      &pipeline.Pipeline{Recorder: capRecNoRetain},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRecNoRetain),
+			Resolver:      NewStaticResolver(capRecNoRetain),
 			RetainSamples: false,
 		})
 		req2 := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, raw)))
@@ -1696,7 +1696,7 @@ func TestM9MaxBatchBytes413AndReserveExtra429(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:       lim,
 			Pipeline:      &pipeline.Pipeline{},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{}),
+			Resolver:      NewStaticResolver(pipeline.NopRecorder{}),
 			RetainSamples: true,
 		})
 
@@ -1805,7 +1805,7 @@ func TestM9MaxBatchBytes413AndReserveExtra429(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:       lim,
 			Pipeline:      &pipeline.Pipeline{},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, pipeline.NopRecorder{}),
+			Resolver:      NewStaticResolver(pipeline.NopRecorder{}),
 			RetainSamples: true,
 		})
 
@@ -1926,7 +1926,7 @@ func TestM9InvalidSeriesRollbackRestoresBudget(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:       lim,
 			Pipeline:      &pipeline.Pipeline{Recorder: capRec},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRec),
+			Resolver:      NewStaticResolver(capRec),
 			RetainSamples: true,
 		})
 
@@ -2050,7 +2050,7 @@ func TestM9InvalidSeriesRollbackRestoresBudget(t *testing.T) {
 		h := NewHandler(Options{
 			Limiter:       lim,
 			Pipeline:      &pipeline.Pipeline{Recorder: capRec},
-			Resolver:      NewStaticSessionResolver(config.DefaultSessionID, capRec),
+			Resolver:      NewStaticResolver(capRec),
 			RetainSamples: true,
 		})
 
@@ -2558,10 +2558,10 @@ func (s stubForwarder) Forward(ctx context.Context, eval *pipeline.EvaluatedBatc
 }
 
 type stubEnforceResolver struct {
-	target SessionTarget
+	target Target
 }
 
-func (r stubEnforceResolver) ResolveIngest(_ *http.Request) (SessionTarget, error) {
+func (r stubEnforceResolver) ResolveIngest(_ *http.Request) (Target, error) {
 	return r.target, nil
 }
 
@@ -2691,10 +2691,9 @@ func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
 			h := NewHandler(Options{
 				Observer: obs,
 				Pipeline: pipe,
-				Resolver: stubEnforceResolver{target: SessionTarget{
-					SessionID: "default",
-					Recorder:  pipeline.NopRecorder{},
-					Enforce:   true,
+				Resolver: stubEnforceResolver{target: Target{
+					Recorder: pipeline.NopRecorder{},
+					Enforce:  true,
 				}},
 				RetainSamples: true,
 			})
@@ -2747,10 +2746,9 @@ func TestIngestHandlerForwardingStatusTableCancelAndRetryGuard(t *testing.T) {
 				Readiness: ready,
 				Observer:  obs,
 				Pipeline:  pipe,
-				Resolver: stubEnforceResolver{target: SessionTarget{
-					SessionID: "default",
-					Recorder:  pipeline.NopRecorder{},
-					Enforce:   true,
+				Resolver: stubEnforceResolver{target: Target{
+					Recorder: pipeline.NopRecorder{},
+					Enforce:  true,
 				}},
 				RetainSamples: true,
 			})

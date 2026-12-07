@@ -2,7 +2,7 @@
 
 //go:build loadbudget
 
-package session_test
+package workspace_test
 
 import (
 	"cmp"
@@ -24,7 +24,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 const (
@@ -249,7 +249,7 @@ func ingestCombinedScrape(
 	tb testing.TB,
 	ctx context.Context,
 	pipe *pipeline.Pipeline,
-	sess *session.Session,
+	sess *workspace.Workspace,
 	scrapeIdx int,
 	scrapeTime time.Time,
 	startTSMs int64,
@@ -303,7 +303,6 @@ func ingestCombinedScrape(
 		if decRes.InvalidSeries != 0 {
 			tb.Fatalf("scrape %d req %d InvalidSeries = %d, want 0 (%s)", scrapeIdx, r, decRes.InvalidSeries, decRes.FirstInvalidReason)
 		}
-		decRes.Batch.SessionID = sess.ID
 		decRes.Batch.ReceivedAt = scrapeTime
 		recRes, err := pipe.ProcessWithRecorder(ctx, decRes.Batch, recorder)
 		elapsed += time.Since(t0)
@@ -346,17 +345,12 @@ func TestCombinedBudget100k(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	store := session.NewStore(session.StoreOptions{
+	sess := workspace.New(workspace.Options{
 		Config:  cfg,
 		History: mgr,
 		Now:     func() time.Time { return now },
 	})
-	defer store.Close()
-
-	sess, ok := store.Get(config.DefaultSessionID)
-	if !ok {
-		t.Fatalf("missing default session %q", config.DefaultSessionID)
-	}
+	defer sess.Close()
 	if sess.History == nil {
 		t.Fatal("expected sess.History to be initialised when HistoryRetention=1h")
 	}
@@ -478,7 +472,6 @@ func TestCombinedBudget100k(t *testing.T) {
 		t.Fatalf("combined 100k Predict p95 = %v, want < %v", p95, combinedBudgetMaxP95Predict)
 	}
 
-	runtime.KeepAlive(store)
 	runtime.KeepAlive(mgr)
 	runtime.KeepAlive(sess)
 }
@@ -510,17 +503,12 @@ func BenchmarkIngestPRW2WithHistory(b *testing.B) {
 	}
 	defer func() { _ = mgr.Close() }()
 
-	store := session.NewStore(session.StoreOptions{
+	sess := workspace.New(workspace.Options{
 		Config:  cfg,
 		History: mgr,
 		Now:     func() time.Time { return now },
 	})
-	defer store.Close()
-
-	sess, ok := store.Get(config.DefaultSessionID)
-	if !ok {
-		b.Fatalf("missing default session %q", config.DefaultSessionID)
-	}
+	defer sess.Close()
 
 	pipe := &pipeline.Pipeline{
 		Mode:      pipeline.ModePredictOnly,
@@ -544,7 +532,6 @@ func BenchmarkIngestPRW2WithHistory(b *testing.B) {
 	if warmRes.InvalidSeries != 0 {
 		b.Fatalf("warm InvalidSeries = %d, want 0 (%s)", warmRes.InvalidSeries, warmRes.FirstInvalidReason)
 	}
-	warmRes.Batch.SessionID = sess.ID
 	warmRes.Batch.ReceivedAt = now
 	warmRec, err := pipe.ProcessWithRecorder(ctx, warmRes.Batch, recorder)
 	if err != nil {
@@ -576,7 +563,6 @@ func BenchmarkIngestPRW2WithHistory(b *testing.B) {
 		if res.InvalidSeries != 0 {
 			b.Fatalf("InvalidSeries = %d, want 0 (%s)", res.InvalidSeries, res.FirstInvalidReason)
 		}
-		res.Batch.SessionID = sess.ID
 		res.Batch.ReceivedAt = now
 		recRes, err := pipe.ProcessWithRecorder(ctx, res.Batch, recorder)
 		if err != nil {

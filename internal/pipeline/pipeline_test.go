@@ -138,7 +138,6 @@ func TestPipelineStageOrderingAndForwardPropagation(t *testing.T) {
 				Recorder:  rec,
 			}
 			batch := &Batch{
-				SessionID:  "default",
 				Protocol:   ProtocolPRW2,
 				ReceivedAt: time.Unix(1700000000, 0).UTC(),
 				Series: []SeriesRecord{
@@ -179,7 +178,7 @@ func TestPipelineStageOrderingAndForwardPropagation(t *testing.T) {
 }
 
 func TestPipelineErrorsShortCircuit(t *testing.T) {
-	batch := &Batch{SessionID: "default", Protocol: ProtocolPRW2}
+	batch := &Batch{Protocol: ProtocolPRW2}
 
 	t.Run("nil batch", func(t *testing.T) {
 		p := &Pipeline{}
@@ -223,8 +222,7 @@ func TestPipelineErrorsShortCircuit(t *testing.T) {
 
 func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 	batch := &Batch{
-		SessionID: "default",
-		Protocol:  ProtocolPRW2,
+		Protocol: ProtocolPRW2,
 		Series: []SeriesRecord{
 			{SampleCount: 2, HistogramCount: 0, ExemplarCount: 1},
 			{SampleCount: 0, HistogramCount: 4, ExemplarCount: 3},
@@ -258,8 +256,7 @@ func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 
 func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 	batch := &Batch{
-		SessionID: "default",
-		Protocol:  ProtocolPRW2,
+		Protocol: ProtocolPRW2,
 		Series: []SeriesRecord{
 			{
 				Labels:      []LabelPair{{Name: "__name__", Value: "demo_total"}},
@@ -275,9 +272,9 @@ func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
 		p := &Pipeline{Mode: ModeEnforce, Evaluator: eval, Forwarder: fwd, Recorder: rec}
 
-		res, err := p.ProcessSession(context.Background(), batch, false, eval, rec)
+		res, err := p.ProcessBatch(context.Background(), batch, false, eval, rec)
 		if err != nil {
-			t.Fatalf("ProcessSession(enforce=false) error = %v", err)
+			t.Fatalf("ProcessBatch(enforce=false) error = %v", err)
 		}
 		if !reflect.DeepEqual(order, []string{"record"}) {
 			t.Fatalf("order = %v, want [record]", order)
@@ -307,9 +304,9 @@ func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
 		p := &Pipeline{Forwarder: fwd, Recorder: rec}
 
-		res, err := p.ProcessSession(context.Background(), batch, true, evalFn, rec)
+		res, err := p.ProcessBatch(context.Background(), batch, true, evalFn, rec)
 		if err != nil {
-			t.Fatalf("ProcessSession(enforce=true) error = %v", err)
+			t.Fatalf("ProcessBatch(enforce=true) error = %v", err)
 		}
 		if released != 1 {
 			t.Fatalf("verdict releaser called %d times, want 1", released)
@@ -332,9 +329,9 @@ func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 		rec := &fakeRecorder{order: &order, result: RecordResult{SamplesRecorded: 2}}
 		p := &Pipeline{Forwarder: fwd}
 
-		res, err := p.ProcessSession(context.Background(), batch, true, eval, rec)
+		res, err := p.ProcessBatch(context.Background(), batch, true, eval, rec)
 		if err != nil {
-			t.Fatalf("ProcessSession error = %v", err)
+			t.Fatalf("ProcessBatch error = %v", err)
 		}
 		if !reflect.DeepEqual(order, []string{"evaluate", "record"}) {
 			t.Fatalf("order = %v, want [evaluate record]", order)
@@ -354,9 +351,9 @@ func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 		rec := &fakeRecorder{order: &order}
 		p := &Pipeline{Forwarder: fwd}
 
-		res, err := p.ProcessSession(context.Background(), batch, true, eval, rec)
+		res, err := p.ProcessBatch(context.Background(), batch, true, eval, rec)
 		if err != nil {
-			t.Fatalf("ProcessSession error = %v", err)
+			t.Fatalf("ProcessBatch error = %v", err)
 		}
 		if !reflect.DeepEqual(order, []string{"evaluate"}) {
 			t.Fatalf("order = %v, want [evaluate]", order)
@@ -381,9 +378,9 @@ func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
 		rec := &fakeRecorder{order: &order}
 		p := &Pipeline{Forwarder: fwd}
 
-		res, err := p.ProcessSession(ctx, batch, true, evalFn, rec)
+		res, err := p.ProcessBatch(ctx, batch, true, evalFn, rec)
 		if err != nil {
-			t.Fatalf("ProcessSession canceled error = %v, want nil", err)
+			t.Fatalf("ProcessBatch canceled error = %v, want nil", err)
 		}
 		if !reflect.DeepEqual(order, []string{"evaluate"}) {
 			t.Fatalf("order = %v, want [evaluate]", order)

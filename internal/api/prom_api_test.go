@@ -27,7 +27,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/selfobs"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 type promAPIErrorBody struct {
@@ -66,7 +66,7 @@ type promTestFixture struct {
 	t         *testing.T
 	cfg       config.Config
 	histMgr   *history.Manager
-	store     *session.Store
+	store     *workspace.Workspace
 	readiness *selfobs.Readiness
 	metrics   *selfobs.Metrics
 	queryEng  *query.Engine
@@ -89,7 +89,7 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	var (
-		store    *session.Store
+		store    *workspace.Workspace
 		histMgr  *history.Manager
 		queryEng *query.Engine
 	)
@@ -99,12 +99,6 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 				return 0
 			}
 			return store.ActiveSeries()
-		},
-		ActiveSessions: func() int {
-			if store == nil {
-				return 0
-			}
-			return store.ActiveSessions()
 		},
 		HistoryDiskUsedBytes: func() int64 {
 			if histMgr == nil {
@@ -143,7 +137,7 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	store = session.NewStore(session.StoreOptions{
+	store = workspace.New(workspace.Options{
 		Config:   cfg,
 		History:  histMgr,
 		Observer: metrics,
@@ -154,7 +148,7 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 	readiness := selfobs.NewReadiness()
 
 	handler := NewHandler(Options{
-		Store:         store,
+		Workspace:     store,
 		History:       histMgr,
 		Query:         queryEng,
 		Readiness:     readiness,
@@ -179,7 +173,7 @@ func newPromTestFixture(t *testing.T, configure func(*config.Config)) *promTestF
 		metrics:   metrics,
 		queryEng:  queryEng,
 		handler:   handler,
-		csrfWrap:  session.CSRF(handler),
+		csrfWrap:  workspace.CSRF(handler),
 		logBuf:    &logBuf,
 		now:       now,
 	}
@@ -195,10 +189,9 @@ type testFloatEntry struct {
 	meta   *pipeline.MetricMetadata
 }
 
-func (f *promTestFixture) recordFloats(sess *session.Session, entries []testFloatEntry) {
+func (f *promTestFixture) recordFloats(sess *workspace.Workspace, entries []testFloatEntry) {
 	f.t.Helper()
 	batch := &pipeline.Batch{
-		SessionID:  sess.ID,
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: f.now,
 	}
@@ -260,7 +253,7 @@ type testHistEntry struct {
 	count  uint64
 }
 
-func (f *promTestFixture) recordHistograms(sess *session.Session, entries []testHistEntry) {
+func (f *promTestFixture) recordHistograms(sess *workspace.Workspace, entries []testHistEntry) {
 	f.t.Helper()
 	// Build a real PRW 2.0 wire payload and decode via ingest.DecodePRW2WithOptions
 	// so internal/api tests stay completely free of prometheus/* imports.
@@ -356,7 +349,6 @@ func (f *promTestFixture) recordHistograms(sess *session.Session, entries []test
 	if len(decRes.Batch.Series) != len(entries) || len(decRes.Batch.Histograms) != len(entries) {
 		f.t.Fatalf("DecodePRW2WithOptions decoded %d series / %d histograms, want %d", len(decRes.Batch.Series), len(decRes.Batch.Histograms), len(entries))
 	}
-	decRes.Batch.SessionID = sess.ID
 	decRes.Batch.ReceivedAt = f.now
 	pipe := &pipeline.Pipeline{
 		Mode:      pipeline.ModePredictOnly,
@@ -398,128 +390,96 @@ func assertPromSuccess(t *testing.T, rec *httptest.ResponseRecorder) promAPISucc
 	return body
 }
 
-func TestPromAPIThreeScopeAuthAndUnmatchedFallback(t *testing.T) {
-	adminToken := strings.Repeat("a", config.MinAdminTokenBytes)
+func TestPromAPISharedTokenAuthAndUnmatchedFallback(t *testing.T) {
+	token := strings.Repeat("a", config.MinAuthTokenBytes)
 	fix := newPromTestFixture(t, func(cfg *config.Config) {
-		cfg.AdminToken = adminToken
-		cfg.ResolvedAdminToken = adminToken
+		cfg.AuthToken = token
+		cfg.ResolvedAuthToken = token
 	})
-
-	alpha, err := fix.store.Create(session.CreateSessionParams{ID: "team-alpha"})
-	if err != nil {
-		t.Fatalf("create team-alpha: %v", err)
-	}
-	beta, err := fix.store.Create(session.CreateSessionParams{ID: "team-beta"})
-	if err != nil {
-		t.Fatalf("create team-beta: %v", err)
-	}
 
 	tsMs := fix.now.UnixMilli()
-	fix.recordFloats(alpha.Session, []testFloatEntry{
+	fix.recordFloats(fix.store, []testFloatEntry{
 		{metric: "alpha_requests_total", extra: map[string]string{"env": "prod"}, tsMs: tsMs, val: 11},
 	})
-	fix.recordFloats(beta.Session, []testFloatEntry{
-		{metric: "beta_requests_total", extra: map[string]string{"env": "staging"}, tsMs: tsMs, val: 22},
-	})
 
-	_, alphaCookie, err := fix.store.Login(alpha.SessionToken)
+	_, cookie, err := fix.store.Login(token)
 	if err != nil {
-		t.Fatalf("login alpha: %v", err)
+		t.Fatalf("login: %v", err)
 	}
 
 	promPaths := []string{
-		"/api/v1/sessions/team-alpha/prom/api/v1/query?query=alpha_requests_total",
-		"/api/v1/sessions/team-alpha/prom/api/v1/metadata",
-		"/api/v1/sessions/team-alpha/prom/api/v1/doesnotexist",
-		"/api/v1/sessions/team-alpha/prom",
+		"/api/v1/prom/api/v1/query?query=alpha_requests_total",
+		"/api/v1/prom/api/v1/metadata",
+		"/api/v1/prom/api/v1/doesnotexist",
+		"/api/v1/prom",
 	}
 
-	// 1. Unauthenticated -> 401 Prometheus JSON on all /prom/ paths including unmatched 404 fallback.
+	// 1. Unauthenticated or wrong token -> 401 Prometheus JSON on all /prom/ paths including the unmatched 404 fallback.
 	for _, p := range promPaths {
-		req := httptest.NewRequest(http.MethodGet, p, nil)
-		rec := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(rec, req)
-		assertPromError(t, rec, http.StatusUnauthorized, promErrTypeUnauthorized)
-	}
-
-	// 2. Session Ingest Bearer -> 403 Prometheus JSON on all /prom/ paths and 403 Cardiscope JSON on /history/series.
-	for _, p := range promPaths {
-		req := httptest.NewRequest(http.MethodGet, p, nil)
-		req.Header.Set("Authorization", "Bearer "+alpha.IngestToken)
-		rec := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(rec, req)
-		assertPromError(t, rec, http.StatusForbidden, "forbidden")
-	}
-	{
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/history/series", strings.NewReader(`{}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+alpha.IngestToken)
-		rec := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("ingest token on /history/series status = %d, want 403", rec.Code)
+		for _, auth := range []string{"", "Bearer wrong-token"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			rec := httptest.NewRecorder()
+			fix.csrfWrap.ServeHTTP(rec, req)
+			assertPromError(t, rec, http.StatusUnauthorized, promErrTypeUnauthorized)
 		}
 	}
 
-	// 3. Cross-session Session Access (Bearer and cookie) -> 403 Prometheus JSON (including unmatched subpath!).
-	for _, p := range []string{
-		"/api/v1/sessions/team-beta/prom/api/v1/query?query=beta_requests_total",
-		"/api/v1/sessions/team-beta/prom/api/v1/doesnotexist",
-	} {
-		reqB := httptest.NewRequest(http.MethodGet, p, nil)
-		reqB.Header.Set("Authorization", "Bearer "+alpha.SessionToken)
-		recB := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(recB, reqB)
-		assertPromError(t, recB, http.StatusForbidden, "forbidden")
-
-		reqC := httptest.NewRequest(http.MethodGet, p, nil)
-		reqC.AddCookie(alphaCookie)
-		recC := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(recC, reqC)
-		assertPromError(t, recC, http.StatusForbidden, "forbidden")
+	// 2. Basic Auth carrying the token is rejected on /prom/ (Basic is accepted on /api/v1/write only).
+	{
+		req := httptest.NewRequest(http.MethodGet, promPaths[0], nil)
+		req.SetBasicAuth("any", token)
+		rec := httptest.NewRecorder()
+		fix.csrfWrap.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("Basic Auth on /prom/ status = %d, want 401", rec.Code)
+		}
 	}
 
-	// 4. Unknown session ID as Admin -> 404 Prometheus JSON.
-	{
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/no-such-session/prom/api/v1/query?query=up", nil)
-		req.Header.Set("Authorization", "Bearer "+adminToken)
+	// 3. Bearer and cookie both query successfully.
+	for name, apply := range map[string]func(*http.Request){
+		"bearer": func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token) },
+		"cookie": func(r *http.Request) { r.AddCookie(cookie) },
+	} {
+		req := httptest.NewRequest(http.MethodGet, promPaths[0], nil)
+		apply(req)
+		rec := httptest.NewRecorder()
+		fix.csrfWrap.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s query status = %d, want 200 (%s)", name, rec.Code, rec.Body.String())
+		}
+		assertPromSuccess(t, rec)
+	}
+
+	// 4. Valid Bearer on an unmatched /prom/ subpath -> 404 Prometheus JSON.
+	for _, p := range []string{"/api/v1/prom/api/v1/doesnotexist", "/api/v1/prom"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromError(t, rec, http.StatusNotFound, "not_found")
 	}
 
-	// 5. Valid Admin & Session Access Bearer on unmatched /prom/ subpath -> 404 Prometheus JSON.
-	for _, tok := range []string{adminToken, alpha.SessionToken} {
-		for _, p := range []string{
-			"/api/v1/sessions/team-alpha/prom/api/v1/doesnotexist",
-			"/api/v1/sessions/team-alpha/prom",
-		} {
-			req := httptest.NewRequest(http.MethodGet, p, nil)
-			req.Header.Set("Authorization", "Bearer "+tok)
-			rec := httptest.NewRecorder()
-			fix.csrfWrap.ServeHTTP(rec, req)
-			assertPromError(t, rec, http.StatusNotFound, "not_found")
-		}
+	// 5. POST /history/series reports the series and the workspace's disk usage.
+	reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`))
+	reqHist.Header.Set("Content-Type", "application/json")
+	reqHist.Header.Set("Authorization", "Bearer "+token)
+	recHist := httptest.NewRecorder()
+	fix.csrfWrap.ServeHTTP(recHist, reqHist)
+	if recHist.Code != http.StatusOK {
+		t.Fatalf("/history/series status = %d body=%s", recHist.Code, recHist.Body.String())
 	}
-
-	// 6. Session-scoped disk_used_bytes in POST /history/series: team-alpha and team-beta report independent usage.
-	reqAlphaHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-alpha/history/series", strings.NewReader(`{}`))
-	reqAlphaHist.Header.Set("Content-Type", "application/json")
-	reqAlphaHist.Header.Set("Authorization", "Bearer "+alpha.SessionToken)
-	recAlphaHist := httptest.NewRecorder()
-	fix.csrfWrap.ServeHTTP(recAlphaHist, reqAlphaHist)
-	if recAlphaHist.Code != http.StatusOK {
-		t.Fatalf("alpha /history/series status = %d body=%s", recAlphaHist.Code, recAlphaHist.Body.String())
+	var histResp historySeriesWireResp
+	if err := json.Unmarshal(recHist.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("decode /history/series: %v", err)
 	}
-	var alphaResp historySeriesWireResp
-	if err := json.Unmarshal(recAlphaHist.Body.Bytes(), &alphaResp); err != nil {
-		t.Fatalf("decode alpha /history/series: %v", err)
+	if histResp.Total != 1 || histResp.Items[0].Labels["__name__"] != "alpha_requests_total" || histResp.Items[0].LatestValue == nil || *histResp.Items[0].LatestValue != "11" {
+		t.Fatalf("/history/series = %+v, want only alpha_requests_total=11", histResp)
 	}
-	if alphaResp.Total != 1 || alphaResp.Items[0].Labels["__name__"] != "alpha_requests_total" || alphaResp.Items[0].LatestValue == nil || *alphaResp.Items[0].LatestValue != "11" {
-		t.Fatalf("alpha /history/series = %+v, want only alpha_requests_total=11", alphaResp)
-	}
-	if alphaResp.History.DiskUsedBytes <= 0 || alphaResp.History.DiskCapEvictionsTotal != 0 {
-		t.Fatalf("alpha history status = %+v, want DiskUsedBytes>0 and evictions=0", alphaResp.History)
+	if histResp.History.DiskUsedBytes <= 0 || histResp.History.DiskCapEvictionsTotal != 0 {
+		t.Fatalf("history status = %+v, want DiskUsedBytes>0 and evictions=0", histResp.History)
 	}
 }
 
@@ -544,11 +504,11 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 
 	runGuardSuite := func(t *testing.T, mode string, configure func(*config.Config), authEnabled bool) {
 		t.Helper()
-		adminToken := strings.Repeat("b", config.MinAdminTokenBytes)
+		token := strings.Repeat("b", config.MinAuthTokenBytes)
 		fix := newPromTestFixture(t, func(cfg *config.Config) {
 			if authEnabled {
-				cfg.AdminToken = adminToken
-				cfg.ResolvedAdminToken = adminToken
+				cfg.AuthToken = token
+				cfg.ResolvedAuthToken = token
 			}
 			if configure != nil {
 				configure(cfg)
@@ -556,33 +516,23 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 		})
 
 		var (
-			sessID      = config.DefaultSessionID
 			bearerToken string
 			cookie      *http.Cookie
 		)
 		if authEnabled {
-			created, err := fix.store.Create(session.CreateSessionParams{ID: "team-guard"})
+			bearerToken = token
+			var err error
+			_, cookie, err = fix.store.Login(token)
 			if err != nil {
-				t.Fatalf("create team-guard: %v", err)
+				t.Fatalf("login: %v", err)
 			}
-			sessID = created.Session.ID
-			bearerToken = created.SessionToken
-			_, cookie, err = fix.store.Login(created.SessionToken)
-			if err != nil {
-				t.Fatalf("login team-guard: %v", err)
-			}
-			fix.recordFloats(created.Session, []testFloatEntry{
-				{metric: "guard_up", tsMs: fix.now.UnixMilli(), val: 1},
-			})
-		} else {
-			sess, _ := fix.store.Get(config.DefaultSessionID)
-			fix.recordFloats(sess, []testFloatEntry{
-				{metric: "guard_up", tsMs: fix.now.UnixMilli(), val: 1},
-			})
 		}
+		fix.recordFloats(fix.store, []testFloatEntry{
+			{metric: "guard_up", tsMs: fix.now.UnixMilli(), val: 1},
+		})
 
 		makeReq := func(method string) *http.Request {
-			target := fmt.Sprintf("http://127.0.0.1:8080/api/v1/sessions/%s/prom/api/v1/query", sessID)
+			target := "http://127.0.0.1:8080/api/v1/prom/api/v1/query"
 			if method == http.MethodGet {
 				req := httptest.NewRequest(http.MethodGet, target+"?query=guard_up", nil)
 				req.Host = "127.0.0.1:8080"
@@ -601,7 +551,7 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 				if authEnabled {
 					req.AddCookie(cookie)
 					if method == http.MethodPost {
-						req.Header.Set(session.HeaderCSRF, "1")
+						req.Header.Set(workspace.HeaderCSRF, "1")
 					}
 				}
 				for k, v := range tc.header {
@@ -621,7 +571,7 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 			if authEnabled {
 				req.AddCookie(cookie)
 				if method == http.MethodPost {
-					req.Header.Set(session.HeaderCSRF, "1")
+					req.Header.Set(workspace.HeaderCSRF, "1")
 				}
 			}
 			rec := httptest.NewRecorder()
@@ -635,7 +585,7 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 			if cookie != nil {
 				req.AddCookie(cookie)
 			} else {
-				req.AddCookie(&http.Cookie{Name: session.CookieName, Value: "synthetic-cookie"})
+				req.AddCookie(&http.Cookie{Name: workspace.CookieName, Value: "synthetic-cookie"})
 			}
 			rec := httptest.NewRecorder()
 			fix.csrfWrap.ServeHTTP(rec, req)
@@ -653,9 +603,9 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 			assertPromSuccess(t, rec)
 		}
 
-		// 5. POST /history/series ALWAYS requires X-Cardiscope-CSRF: 1 (or Bearer) via session.CSRF.
+		// 5. POST /history/series ALWAYS requires X-Cardiscope-CSRF: 1 (or Bearer) via workspace.CSRF.
 		{
-			target := fmt.Sprintf("http://127.0.0.1:8080/api/v1/sessions/%s/history/series", sessID)
+			target := "http://127.0.0.1:8080/api/v1/history/series"
 			reqNoCSRF := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{}`))
 			reqNoCSRF.Host = "127.0.0.1:8080"
 			reqNoCSRF.Header.Set("Content-Type", "application/json")
@@ -671,7 +621,7 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 			reqWithCSRF := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{}`))
 			reqWithCSRF.Host = "127.0.0.1:8080"
 			reqWithCSRF.Header.Set("Content-Type", "application/json")
-			reqWithCSRF.Header.Set(session.HeaderCSRF, "1")
+			reqWithCSRF.Header.Set(workspace.HeaderCSRF, "1")
 			if authEnabled {
 				reqWithCSRF.AddCookie(cookie)
 			}
@@ -699,7 +649,7 @@ func TestPromAPIGuardOriginAndCSRFMatrix(t *testing.T) {
 
 func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 	fix := newPromTestFixture(t, nil)
-	sess, _ := fix.store.Get(config.DefaultSessionID)
+	sess := fix.store
 
 	t0 := fix.now.Add(-2 * time.Minute).UnixMilli()
 	t1 := fix.now.Add(-1 * time.Minute).UnixMilli()
@@ -781,7 +731,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 			"time":      {fmt.Sprintf("%d", t2/1000)},
 			"rule_mode": {"before"},
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query", strings.NewReader(form.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
@@ -796,7 +746,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 			"time":      {fmt.Sprintf("%d", t2/1000)},
 			"rule_mode": {"after"},
 		}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?"+q.Encode(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?"+q.Encode(), nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		body := assertPromSuccess(t, rec)
@@ -817,7 +767,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 			"step":      {"60s"},
 			"rule_mode": {"after"},
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query_range", strings.NewReader(form.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query_range", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
@@ -830,7 +780,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 	// 3. Discovery /series, /labels, /label/{name}/values (percent-encoded UTF-8 label name).
 	{
 		form := url.Values{"match[]": {"{__name__=~\".+\"}"}, "rule_mode": {"after"}}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/series", strings.NewReader(form.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/series", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
@@ -840,7 +790,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 		}
 	}
 	{
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/labels?rule_mode=after", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/labels?rule_mode=after", nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		body := assertPromSuccess(t, rec)
@@ -849,7 +799,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 		}
 	}
 	{
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/label/http%2Fmethod/values", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/label/http%2Fmethod/values", nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		body := assertPromSuccess(t, rec)
@@ -861,7 +811,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 	// 4. /query_exemplars under rule_mode=after: seriesLabels relabelled, exemplar trace_id unmodified.
 	{
 		form := url.Values{"query": {"rate(app_requests_total[5m])"}, "rule_mode": {"after"}}
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query_exemplars", strings.NewReader(form.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query_exemplars", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
@@ -873,7 +823,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 
 	// 5. /metadata: live Catalogue metadata, ignores rule_mode=after, supports metric & limit.
 	{
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/metadata?rule_mode=after", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/metadata?rule_mode=after", nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		body := assertPromSuccess(t, rec)
@@ -889,7 +839,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 		}
 
 		// Filter by exact metric name.
-		reqOne := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/metadata?metric=app_requests_total", nil)
+		reqOne := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/metadata?metric=app_requests_total", nil)
 		recOne := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recOne, reqOne)
 		bodyOne := assertPromSuccess(t, recOne)
@@ -900,7 +850,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 		}
 
 		// limit=1 returns exactly 1 metric.
-		reqLim := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/metadata?limit=1", nil)
+		reqLim := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/metadata?limit=1", nil)
 		recLim := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recLim, reqLim)
 		bodyLim := assertPromSuccess(t, recLim)
@@ -913,9 +863,9 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 
 	// 6. POST /history/series before & after: rules_revision, collapsed_series_count, active_in_catalogue, JSONFloat.
 	{
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{"metric":"special_floats_gauge"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{"metric":"special_floats_gauge"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set(workspace.HeaderCSRF, "1")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -929,9 +879,9 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 		}
 	}
 	{
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{"rule_mode":"after","metric":"app_requests_total"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{"rule_mode":"after","metric":"app_requests_total"}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set(workspace.HeaderCSRF, "1")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -952,7 +902,7 @@ func TestPromAPIAllEndpointsRuleModeAfterAndMetadata(t *testing.T) {
 
 func TestPromAPIContentFreeErrorsAndSlog(t *testing.T) {
 	fix := newPromTestFixture(t, nil)
-	sess, _ := fix.store.Get(config.DefaultSessionID)
+	sess := fix.store
 
 	tsMs := fix.now.UnixMilli()
 	secretA := "secret-label-value-alpha-999"
@@ -968,7 +918,7 @@ func TestPromAPIContentFreeErrorsAndSlog(t *testing.T) {
 		"query": {"m2m_left_total + on(k) m2m_right_total"},
 		"time":  {fmt.Sprintf("%d", tsMs/1000)},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	fix.csrfWrap.ServeHTTP(rec, req)
@@ -989,7 +939,7 @@ func TestPromAPIContentFreeErrorsAndSlog(t *testing.T) {
 
 func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	fix := newPromTestFixture(t, nil)
-	sess, _ := fix.store.Get(config.DefaultSessionID)
+	sess := fix.store
 	tsMs := fix.now.UnixMilli()
 
 	// Seed 12 native histogram series for raw-histogram guardrail checks.
@@ -1004,9 +954,9 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 		method string
 		path   string
 	}{
-		{http.MethodPost, "/api/v1/sessions/default/prom/api/v1/metadata"},
-		{http.MethodPost, "/api/v1/sessions/default/prom/api/v1/label/inst/values"},
-		{http.MethodPut, "/api/v1/sessions/default/prom/api/v1/query"},
+		{http.MethodPost, "/api/v1/prom/api/v1/metadata"},
+		{http.MethodPost, "/api/v1/prom/api/v1/label/inst/values"},
+		{http.MethodPut, "/api/v1/prom/api/v1/query"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		rec := httptest.NewRecorder()
@@ -1019,7 +969,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 
 	// 2. 415 bad_data on POST /prom/ with non-form Content-Type or missing Content-Type.
 	for _, ct := range []string{"", "application/json", "text/plain"} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query", strings.NewReader("query=up"))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query", strings.NewReader("query=up"))
 		if ct != "" {
 			req.Header.Set("Content-Type", ct)
 		}
@@ -1031,7 +981,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	// 3. 413 on > 64 KiB POST body for both /prom/ (bad_data) and /history/series (payload_too_large).
 	bigBody := "query=" + strings.Repeat("a", config.MaxQueryBodyBytes+10)
 	{
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/prom/api/v1/query", strings.NewReader(bigBody))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/prom/api/v1/query", strings.NewReader(bigBody))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
@@ -1039,9 +989,9 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	}
 	{
 		bigJSON := `{"metric":"` + strings.Repeat("a", config.MaxQueryBodyBytes+10) + `"}`
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(bigJSON))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(bigJSON))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set(workspace.HeaderCSRF, "1")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		if rec.Code != http.StatusRequestEntityTooLarge {
@@ -1052,7 +1002,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	// 4. 400 bad_data on GET query > 16 KiB, steps > 1200, invalid limit, missing match[], invalid rule_mode.
 	{
 		bigQ := "query=" + strings.Repeat("a", config.MaxQueryGetBytes+10)
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?"+bigQ, nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?"+bigQ, nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromError(t, rec, http.StatusBadRequest, "bad_data")
@@ -1064,17 +1014,17 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 			"end":   {"1700002000"},
 			"step":  {"1s"}, // 2001 steps > 1200
 		}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query_range?"+q.Encode(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query_range?"+q.Encode(), nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromError(t, rec, http.StatusBadRequest, "bad_data")
 	}
 	for _, target := range []string{
-		"/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=-1",
-		"/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=501",
-		"/api/v1/sessions/default/prom/api/v1/series",
-		"/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&rule_mode=bogus",
-		"/api/v1/sessions/default/prom/api/v1/metadata?limit=501",
+		"/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=-1",
+		"/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=501",
+		"/api/v1/prom/api/v1/series",
+		"/api/v1/prom/api/v1/query?query=raw_hist_seconds&rule_mode=bogus",
+		"/api/v1/prom/api/v1/metadata?limit=501",
 	} {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		rec := httptest.NewRecorder()
@@ -1084,9 +1034,9 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 
 	// 5. Explicit page=0 / limit=0 / limit=201 on POST /history/series -> 400 invalid_request.
 	for _, payload := range []string{`{"page":0}`, `{"limit":0}`, `{"limit":201}`, `{"rule_mode":"bogus"}`} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(payload))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set(workspace.HeaderCSRF, "1")
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
@@ -1100,19 +1050,19 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	//    - limit=0 on /series -> default 500 -> 200 OK
 	//    - > 120 steps on /query_range -> 422 execution
 	{
-		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&time=%d", tsMs/1000), nil)
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/prom/api/v1/query?query=raw_hist_seconds&time=%d", tsMs/1000), nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromError(t, rec, http.StatusUnprocessableEntity, "execution")
 	}
 	{
-		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&time=%d&limit=5", tsMs/1000), nil)
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/prom/api/v1/query?query=raw_hist_seconds&time=%d&limit=5", tsMs/1000), nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromSuccess(t, rec)
 	}
 	{
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/series?match[]=raw_hist_seconds&limit=0", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/series?match[]=raw_hist_seconds&limit=0", nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromSuccess(t, rec)
@@ -1124,7 +1074,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 			"end":   {fmt.Sprintf("%d", tsMs/1000)},
 			"step":  {"1s"}, // 131 steps > 120 raw histogram step cap
 		}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query_range?"+q.Encode(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query_range?"+q.Encode(), nil)
 		rec := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(rec, req)
 		assertPromError(t, rec, http.StatusUnprocessableEntity, "execution")
@@ -1151,7 +1101,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 			<-entered
 		}
 
-		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil)
+		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil)
 		recProm := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recProm, reqProm)
 		assertPromError(t, recProm, http.StatusTooManyRequests, "unavailable")
@@ -1159,9 +1109,9 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 			t.Errorf("/prom/ 429 Retry-After = %q, want 1", recProm.Header().Get("Retry-After"))
 		}
 
-		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{}`))
+		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`))
 		reqHist.Header.Set("Content-Type", "application/json")
-		reqHist.Header.Set(session.HeaderCSRF, "1")
+		reqHist.Header.Set(workspace.HeaderCSRF, "1")
 		recHist := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recHist, reqHist)
 		if recHist.Code != http.StatusTooManyRequests || recHist.Header().Get("Retry-After") != "1" {
@@ -1177,14 +1127,14 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 		expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
 
-		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil).WithContext(expiredCtx)
+		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil).WithContext(expiredCtx)
 		recProm := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recProm, reqProm)
 		assertPromError(t, recProm, http.StatusGatewayTimeout, "timeout")
 
-		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{}`)).WithContext(expiredCtx)
+		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`)).WithContext(expiredCtx)
 		reqHist.Header.Set("Content-Type", "application/json")
-		reqHist.Header.Set(session.HeaderCSRF, "1")
+		reqHist.Header.Set(workspace.HeaderCSRF, "1")
 		recHist := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recHist, reqHist)
 		if recHist.Code != http.StatusGatewayTimeout {
@@ -1197,14 +1147,14 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 		cctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil).WithContext(cctx)
+		reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil).WithContext(cctx)
 		recProm := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recProm, reqProm)
 		assertPromError(t, recProm, statusClientClosedRequest, "canceled") //nolint:misspell // Prometheus contract
 
-		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{}`)).WithContext(cctx)
+		reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`)).WithContext(cctx)
 		reqHist.Header.Set("Content-Type", "application/json")
-		reqHist.Header.Set(session.HeaderCSRF, "1")
+		reqHist.Header.Set(workspace.HeaderCSRF, "1")
 		recHist := httptest.NewRecorder()
 		fix.csrfWrap.ServeHTTP(recHist, reqHist)
 		if recHist.Code != statusClientClosedRequest {
@@ -1213,7 +1163,7 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 
 		// Server-initiated cancel (e.g., Session.Purge cancelling internal query while client
 		// request context is still live) -> 503 canceled / query_canceled.
-		liveReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=up", nil)
+		liveReq := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=up", nil)
 		recServerCancelProm := httptest.NewRecorder()
 		fix.handler.writePromQueryError(recServerCancelProm, liveReq, query.ErrCanceled)
 		assertPromError(t, recServerCancelProm, http.StatusServiceUnavailable, "canceled") //nolint:misspell // Prometheus contract
@@ -1231,17 +1181,17 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 		// Server-initiated cancel during readiness drain -> 503.
 		fix.readiness.SetDraining()
 		recDrainCancelProm := httptest.NewRecorder()
-		fix.handler.writePromQueryError(recDrainCancelProm, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query", nil).WithContext(cctx), query.ErrCanceled)
+		fix.handler.writePromQueryError(recDrainCancelProm, httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query", nil).WithContext(cctx), query.ErrCanceled)
 		assertPromError(t, recDrainCancelProm, http.StatusServiceUnavailable, "canceled") //nolint:misspell // Prometheus contract
 
 		recDrainProm := httptest.NewRecorder()
-		fix.csrfWrap.ServeHTTP(recDrainProm, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil))
+		fix.csrfWrap.ServeHTTP(recDrainProm, httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=raw_hist_seconds&limit=1", nil))
 		assertPromError(t, recDrainProm, http.StatusServiceUnavailable, "unavailable")
 
 		recDrainHist := httptest.NewRecorder()
-		reqDrainHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{}`))
+		reqDrainHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`))
 		reqDrainHist.Header.Set("Content-Type", "application/json")
-		reqDrainHist.Header.Set(session.HeaderCSRF, "1")
+		reqDrainHist.Header.Set(workspace.HeaderCSRF, "1")
 		fix.csrfWrap.ServeHTTP(recDrainHist, reqDrainHist)
 		if recDrainHist.Code != http.StatusServiceUnavailable {
 			t.Errorf("/history/series draining status = %d, want 503", recDrainHist.Code)
@@ -1256,14 +1206,14 @@ func TestPromAPIHistoryDisabledReturns503(t *testing.T) {
 		cfg.DataDir = ""
 	})
 
-	reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/default/prom/api/v1/query?query=up", nil)
+	reqProm := httptest.NewRequest(http.MethodGet, "/api/v1/prom/api/v1/query?query=up", nil)
 	recProm := httptest.NewRecorder()
 	fix.csrfWrap.ServeHTTP(recProm, reqProm)
 	assertPromError(t, recProm, http.StatusServiceUnavailable, "unavailable")
 
-	reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/default/history/series", strings.NewReader(`{}`))
+	reqHist := httptest.NewRequest(http.MethodPost, "/api/v1/history/series", strings.NewReader(`{}`))
 	reqHist.Header.Set("Content-Type", "application/json")
-	reqHist.Header.Set(session.HeaderCSRF, "1")
+	reqHist.Header.Set(workspace.HeaderCSRF, "1")
 	recHist := httptest.NewRecorder()
 	fix.csrfWrap.ServeHTTP(recHist, reqHist)
 	if recHist.Code != http.StatusServiceUnavailable {
@@ -1277,7 +1227,7 @@ func TestPromAPIHistoryDisabledReturns503(t *testing.T) {
 
 func TestPromAPIGuardTLSOriginSchemeEnforcement(t *testing.T) {
 	fix := newPromTestFixture(t, nil)
-	sess, _ := fix.store.Get(config.DefaultSessionID)
+	sess := fix.store
 	fix.recordFloats(sess, []testFloatEntry{
 		{metric: "tls_origin_up", tsMs: fix.now.UnixMilli(), val: 1},
 	})
@@ -1301,7 +1251,7 @@ func TestPromAPIGuardTLSOriginSchemeEnforcement(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, method := range []string{http.MethodGet, http.MethodPost} {
-				target := "/api/v1/sessions/default/prom/api/v1/query"
+				target := "/api/v1/prom/api/v1/query"
 				var req *http.Request
 				if method == http.MethodGet {
 					req = httptest.NewRequest(http.MethodGet, target+"?query=tls_origin_up", nil)

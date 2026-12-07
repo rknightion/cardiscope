@@ -23,10 +23,9 @@ type SummaryMetricRow struct {
 	EstimatedDPM   *float64
 }
 
-// SummaryInput provides pre-computed session, ingest, projection, and
+// SummaryInput provides pre-computed workspace, ingest, projection, and
 // expressibility data to EmitSummary with zero dependency on internal/api.
 type SummaryInput struct {
-	SessionID               string
 	GeneratedAt             time.Time
 	ActiveWindow            time.Duration
 	IncludedDPM             float64
@@ -69,9 +68,6 @@ func EmitSummary(in SummaryInput, rs rules.RuleSet, alloy string, am []Aggregati
 
 func writeOverview(b *strings.Builder, in SummaryInput) {
 	b.WriteString("## Overview\n\n")
-	if in.SessionID != "" {
-		fmt.Fprintf(b, "- **Session:** %s\n", formatInlineCode(in.SessionID, false))
-	}
 	if !in.GeneratedAt.IsZero() {
 		fmt.Fprintf(b, "- **Generated:** `%s`\n", in.GeneratedAt.UTC().Format(time.RFC3339))
 	}

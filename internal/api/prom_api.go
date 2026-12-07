@@ -21,7 +21,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/history"
 	"github.com/rknightion/cardiscope/internal/query"
 	"github.com/rknightion/cardiscope/internal/rules"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 const (
@@ -33,7 +33,7 @@ const (
 	promErrTypeUnauthorized = "unauthorized" //nolint:misspell // Prometheus HTTP API v1 wire contract
 )
 
-// HistorySeriesRequest carries the JSON body for POST /api/v1/sessions/{id}/history/series.
+// HistorySeriesRequest carries the JSON body for POST /api/v1/history/series.
 type HistorySeriesRequest struct {
 	Metric   string   `json:"metric,omitempty"`
 	Matchers []string `json:"matchers,omitempty"`
@@ -44,7 +44,7 @@ type HistorySeriesRequest struct {
 	Limit    *int     `json:"limit,omitempty"`
 }
 
-// HistorySeriesResponse is returned by POST /api/v1/sessions/{id}/history/series.
+// HistorySeriesResponse is returned by POST /api/v1/history/series.
 type HistorySeriesResponse struct {
 	Total                   int                       `json:"total"`
 	Page                    int                       `json:"page"`
@@ -85,7 +85,7 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	sess, ok := h.lookupSession(w, r)
+	sess, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -105,7 +105,7 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 
 	compiled, rulesRev := sess.CompiledRules()
 	res, err := h.query.HistorySeries(r.Context(), query.HistorySeriesRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		CompiledRules: compiled,
 		RulesRevision: rulesRev,
@@ -189,7 +189,7 @@ func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.InstantQuery(r.Context(), query.InstantQueryRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -253,7 +253,7 @@ func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.RangeQuery(r.Context(), query.RangeQueryRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -308,7 +308,7 @@ func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Series(r.Context(), query.SeriesRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -366,7 +366,7 @@ func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelNames(r.Context(), query.LabelNamesRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -424,7 +424,7 @@ func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelValues(r.Context(), query.LabelValuesRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -483,7 +483,7 @@ func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Exemplars(r.Context(), query.ExemplarsRequest{
-		SessionID:     sess.ID,
+		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -574,20 +574,20 @@ func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
 	writePromSuccess(w, data, nil)
 }
 
-// lookupSessionForProm enforces the cohesive /prom/ auth, CSRF, origin, and
-// three-scope session guard and formats all rejections as Prometheus JSON
-// envelopes.
-func (h *Handler) lookupSessionForProm(w http.ResponseWriter, r *http.Request) (*session.Session, bool) {
-	if h.store == nil {
-		writePromError(w, http.StatusNotFound, "not_found", "session not found")
+// queryPoolKey is the one query memory-pool key the workspace charges
+// (limit.BytePool loses keys in #117-B).
+const queryPoolKey = ""
+
+// lookupSessionForProm enforces the cohesive /prom/ auth, CSRF, and origin
+// guard and formats all rejections as Prometheus JSON envelopes.
+func (h *Handler) lookupSessionForProm(w http.ResponseWriter, r *http.Request) (*workspace.Workspace, bool) {
+	if h.ws == nil {
+		writePromError(w, http.StatusNotFound, "not_found", "workspace unavailable")
 		return nil, false
 	}
 
-	authEnabled := h.store.AuthEnabled()
-	hasCookie := hasLoginCookie(r)
-
-	if authEnabled {
-		p, ok := h.store.AuthenticateRequest(r)
+	if h.ws.AuthEnabled() {
+		p, ok := h.ws.AuthenticateRequest(r)
 		if !ok {
 			writePromError(w, http.StatusUnauthorized, promErrTypeUnauthorized, "authentication required")
 			return nil, false
@@ -602,15 +602,10 @@ func (h *Handler) lookupSessionForProm(w http.ResponseWriter, r *http.Request) (
 				return nil, false
 			}
 		}
-		sess, status, _, msg := h.decideSessionForPrincipal(r.PathValue("id"), p, false)
-		if status != 0 {
-			writePromError(w, status, promErrorTypeForHTTPStatus(status), msg)
-			return nil, false
-		}
-		return sess, true
+		return h.ws, true
 	}
 
-	if isPromMutatingMethod(r.Method) && hasCookie {
+	if isPromMutatingMethod(r.Method) && hasLoginCookie(r) {
 		if !hasNonEmptyBearer(r.Header) && !hasValidCSRFHeader(r.Header) {
 			writePromError(w, http.StatusForbidden, "forbidden", "missing CSRF header or bearer token")
 			return nil, false
@@ -620,13 +615,7 @@ func (h *Handler) lookupSessionForProm(w http.ResponseWriter, r *http.Request) (
 		writePromError(w, http.StatusForbidden, "forbidden", "cross-origin browser request rejected")
 		return nil, false
 	}
-
-	sess, ok := h.store.Get(r.PathValue("id"))
-	if !ok {
-		writePromError(w, http.StatusNotFound, "not_found", "session not found")
-		return nil, false
-	}
-	return sess, true
+	return h.ws, true
 }
 
 func isPromMutatingMethod(method string) bool {
@@ -639,7 +628,7 @@ func isPromMutatingMethod(method string) bool {
 }
 
 func hasLoginCookie(r *http.Request) bool {
-	c, err := r.Cookie(session.CookieName)
+	c, err := r.Cookie(workspace.CookieName)
 	return err == nil && c.Value != ""
 }
 
@@ -656,7 +645,7 @@ func hasNonEmptyBearer(h http.Header) bool {
 }
 
 func hasValidCSRFHeader(h http.Header) bool {
-	vals := h.Values(session.HeaderCSRF)
+	vals := h.Values(workspace.HeaderCSRF)
 	return len(vals) == 1 && vals[0] == "1"
 }
 
@@ -702,11 +691,11 @@ func isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool {
 	if u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(originHeader, "?#") {
 		return false
 	}
-	origHost, origPort, ok := session.ParseRequestHost(u.Host)
+	origHost, origPort, ok := workspace.ParseRequestHost(u.Host)
 	if !ok {
 		return false
 	}
-	rHost, rPort, ok := session.ParseRequestHost(reqHost)
+	rHost, rPort, ok := workspace.ParseRequestHost(reqHost)
 	if !ok {
 		return false
 	}
@@ -724,19 +713,6 @@ func isSameOriginHeader(originHeader, reqHost string, isTLS bool) bool {
 		rPort = defaultPort
 	}
 	return origPort == rPort
-}
-
-func promErrorTypeForHTTPStatus(status int) string {
-	switch status {
-	case http.StatusUnauthorized:
-		return promErrTypeUnauthorized
-	case http.StatusForbidden:
-		return "forbidden"
-	case http.StatusNotFound:
-		return "not_found"
-	default:
-		return "bad_data"
-	}
 }
 
 func requirePromMethods(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
@@ -841,7 +817,7 @@ func parsePromLimit(w http.ResponseWriter, vals url.Values) (int, bool) {
 	return v, true
 }
 
-func (h *Handler) parsePromOptionalBounds(w http.ResponseWriter, sess *session.Session, vals url.Values) (*time.Time, *time.Time, bool) {
+func (h *Handler) parsePromOptionalBounds(w http.ResponseWriter, sess *workspace.Workspace, vals url.Values) (*time.Time, *time.Time, bool) {
 	var (
 		startVal time.Time
 		endVal   time.Time
@@ -885,7 +861,7 @@ func (h *Handler) parsePromOptionalBounds(w http.ResponseWriter, sess *session.S
 	return &startVal, &endVal, true
 }
 
-func snapshotRulesForMode(sess *session.Session, ruleMode string) (*rules.CompiledRuleSet, uint64) {
+func snapshotRulesForMode(sess *workspace.Workspace, ruleMode string) (*rules.CompiledRuleSet, uint64) {
 	if ruleMode != query.RuleModeAfter {
 		return nil, 0
 	}

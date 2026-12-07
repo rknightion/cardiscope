@@ -113,7 +113,6 @@ func TestNopScrapeObserverSatisfiesScrapeObserver(t *testing.T) {
 
 func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	activeSeries := int64(42)
-	activeSessions := 3
 	historyDiskUsed := int64(123456)
 	historyDiskCap := int64(67108864)
 	historyActiveBuf := int64(4096)
@@ -127,11 +126,6 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 			gaugeMu.RLock()
 			defer gaugeMu.RUnlock()
 			return activeSeries
-		},
-		ActiveSessions: func() int {
-			gaugeMu.RLock()
-			defer gaugeMu.RUnlock()
-			return activeSessions
 		},
 		HistoryDiskUsedBytes: func() int64 {
 			gaugeMu.RLock()
@@ -189,7 +183,6 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_ingest_histograms_total",
 		"cardiscope_ingest_duration_seconds",
 		"cardiscope_active_series",
-		"cardiscope_active_sessions",
 		"cardiscope_predict_duration_seconds",
 		"cardiscope_history_disk_used_bytes",
 		"cardiscope_history_disk_cap_bytes",
@@ -208,6 +201,9 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 		"cardiscope_scrape_targets_active",
 		"cardiscope_scrape_inflight",
 	}
+	if strings.Contains(body0, "cardiscope_active_sessions") {
+		t.Error("cardiscope_active_sessions is still exposed; it was removed with sessions (#117)")
+	}
 	for _, name := range wantFamilies {
 		if !strings.Contains(body0, "# HELP "+name+" ") {
 			t.Errorf("missing # HELP for %s", name)
@@ -218,7 +214,6 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	}
 	for _, gaugeLine := range []string{
 		"cardiscope_active_series 42\n",
-		"cardiscope_active_sessions 3\n",
 		"cardiscope_history_disk_used_bytes 123456\n",
 		"cardiscope_history_disk_cap_bytes 67108864\n",
 		"cardiscope_history_active_buffer_bytes 4096\n",

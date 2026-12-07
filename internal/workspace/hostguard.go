@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package session provides loopback DNS-rebinding Host validation, multi-session
-// in-memory storage, CSRF protection, decoupled rate limiting, and three-scope
-// capability authentication.
-package session
+// Package workspace holds the one in-memory workspace a cardiscope process
+// serves (catalogue, rolling history, rules, and settings) together with
+// shared-token authentication, login cookies, CSRF protection, decoupled rate
+// limiting, and loopback DNS-rebinding Host validation.
+package workspace
 
 import (
 	"net"

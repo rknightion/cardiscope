@@ -22,34 +22,29 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/scrape"
 	"github.com/rknightion/cardiscope/internal/selfobs"
-	"github.com/rknightion/cardiscope/internal/session"
+	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
 func TestScrapeAPIDisabledAuthScopeAndAuthMeContract(t *testing.T) {
-	adminTok := strings.Repeat("a", config.MinAdminTokenBytes)
+	tok := strings.Repeat("a", config.MinAuthTokenBytes)
 	cfg := config.Defaults()
-	cfg.AdminToken = adminTok
+	cfg.AuthToken = tok
+	cfg.ResolvedAuthToken = tok
 
-	store := session.NewStore(session.StoreOptions{Config: cfg})
+	store := workspace.New(workspace.Options{Config: cfg})
 	defer store.Close()
 
-	team, err := store.Create(session.CreateSessionParams{ID: "team-a"})
-	if err != nil {
-		t.Fatalf("Create team-a: %v", err)
-	}
-
-	h := session.CSRF(NewHandler(Options{
-		Store:   store,
-		Scraper: nil, // disabled
+	h := workspace.CSRF(NewHandler(Options{
+		Workspace: store,
+		Scraper:   nil, // disabled
 	}))
 
-	// 1. AuthMeResponse.ScrapeEnabled is false for Admin and Session when disabled.
+	// 1. AuthMeResponse.ScrapeEnabled is false when scraping is disabled.
 	for _, tc := range []struct {
 		name  string
 		token string
 	}{
-		{"admin", adminTok},
-		{"session", team.SessionToken},
+		{"token", tok},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
 		req.Header.Set("Authorization", "Bearer "+tc.token)
@@ -67,59 +62,45 @@ func TestScrapeAPIDisabledAuthScopeAndAuthMeContract(t *testing.T) {
 		}
 	}
 
-	// 2. Guard order: unauthenticated gets 401, Session/Ingest get 403 forbidden
-	// BEFORE scrape_disabled so non-admins cannot probe -scrape-enabled.
+	// 2. Guard order: unauthenticated gets 401 before scrape_disabled, so only
+	// a token holder can probe -scrape-enabled.
 	routes := []struct {
 		method string
 		path   string
 		body   string
 	}{
-		{http.MethodPost, "/api/v1/sessions/team-a/scrape", `{"url":"http://198.51.100.10/metrics"}`},
-		{http.MethodGet, "/api/v1/sessions/team-a/scrape/targets", ""},
-		{http.MethodPost, "/api/v1/sessions/team-a/scrape/targets", `{"url":"http://198.51.100.10/metrics"}`},
-		{http.MethodDelete, "/api/v1/sessions/team-a/scrape/targets/00000000-0000-4000-8000-000000000001", ""},
+		{http.MethodPost, "/api/v1/scrape", `{"url":"http://198.51.100.10/metrics"}`},
+		{http.MethodGet, "/api/v1/scrape/targets", ""},
+		{http.MethodPost, "/api/v1/scrape/targets", `{"url":"http://198.51.100.10/metrics"}`},
+		{http.MethodDelete, "/api/v1/scrape/targets/00000000-0000-4000-8000-000000000001", ""},
 	}
 	for _, rt := range routes {
 		// Unauthenticated -> 401.
 		req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(session.HeaderCSRF, "1")
+		req.Header.Set(workspace.HeaderCSRF, "1")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("unauth %s %s status = %d, want 401", rt.method, rt.path, rec.Code)
 		}
 
-		// ScopeSession -> 403 forbidden (NOT scrape_disabled!).
-		for _, tok := range []string{team.SessionToken, team.IngestToken} {
-			req2 := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
-			req2.Header.Set("Content-Type", "application/json")
-			req2.Header.Set("Authorization", "Bearer "+tok)
-			rec2 := httptest.NewRecorder()
-			h.ServeHTTP(rec2, req2)
-			var errEnv ErrorResponse
-			_ = json.Unmarshal(rec2.Body.Bytes(), &errEnv)
-			if rec2.Code != http.StatusForbidden || errEnv.Error.Code != "forbidden" {
-				t.Errorf("non-admin %s %s = %d/%q, want 403/forbidden", rt.method, rt.path, rec2.Code, errEnv.Error.Code)
-			}
-		}
-
-		// ScopeAdmin -> 403 scrape_disabled.
-		reqAdmin := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
-		reqAdmin.Header.Set("Content-Type", "application/json")
-		reqAdmin.Header.Set("Authorization", "Bearer "+adminTok)
-		recAdmin := httptest.NewRecorder()
-		h.ServeHTTP(recAdmin, reqAdmin)
+		// Authenticated -> 403 scrape_disabled.
+		reqToken := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
+		reqToken.Header.Set("Content-Type", "application/json")
+		reqToken.Header.Set("Authorization", "Bearer "+tok)
+		recToken := httptest.NewRecorder()
+		h.ServeHTTP(recToken, reqToken)
 		var errEnv ErrorResponse
-		_ = json.Unmarshal(recAdmin.Body.Bytes(), &errEnv)
-		if recAdmin.Code != http.StatusForbidden || errEnv.Error.Code != "scrape_disabled" {
-			t.Errorf("admin disabled %s %s = %d/%q, want 403/scrape_disabled", rt.method, rt.path, recAdmin.Code, errEnv.Error.Code)
+		_ = json.Unmarshal(recToken.Body.Bytes(), &errEnv)
+		if recToken.Code != http.StatusForbidden || errEnv.Error.Code != "scrape_disabled" {
+			t.Errorf("authenticated disabled %s %s = %d/%q, want 403/scrape_disabled", rt.method, rt.path, recToken.Code, errEnv.Error.Code)
 		}
 	}
 }
 
 func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
-	adminTok := strings.Repeat("b", config.MinAdminTokenBytes)
+	tok := strings.Repeat("b", config.MinAuthTokenBytes)
 	secretBanner := "TOP-SECRET-UPSTREAM-BANNER-XYZ"
 	secretLabelVal := "TOP-SECRET-LABEL-VALUE-999"
 
@@ -133,7 +114,7 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 		seenHeadersMu.Lock()
 		seenAuth = r.Header.Get("Authorization")
 		seenCookie = r.Header.Get("Cookie")
-		seenCSRF = r.Header.Get(session.HeaderCSRF)
+		seenCSRF = r.Header.Get(workspace.HeaderCSRF)
 		seenHeadersMu.Unlock()
 
 		switch r.URL.Path {
@@ -202,8 +183,9 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	defer scrapeMgr.Close()
 
 	cfg := config.Defaults()
-	cfg.AdminToken = adminTok
-	store := session.NewStore(session.StoreOptions{
+	cfg.AuthToken = tok
+	cfg.ResolvedAuthToken = tok
+	store := workspace.New(workspace.Options{
 		Config:        cfg,
 		LifecycleHook: scrapeMgr,
 		Observer:      metrics,
@@ -211,13 +193,8 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	})
 	defer store.Close()
 
-	team, err := store.Create(session.CreateSessionParams{ID: "team-b"})
-	if err != nil {
-		t.Fatalf("Create team-b: %v", err)
-	}
-
 	apiHandler := NewHandler(Options{
-		Store:     store,
+		Workspace: store,
 		Scraper:   scrapeMgr,
 		Limiter:   limiter,
 		Pipeline:  pipe,
@@ -225,56 +202,45 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 		Observer:  metrics,
 		Logger:    logger,
 	})
-	h := session.CSRF(apiHandler)
+	h := workspace.CSRF(apiHandler)
 
-	// 1. AuthMeResponse.ScrapeEnabled is true for Admin and false for ScopeSession
-	// on BOTH /api/v1/auth/login AND /api/v1/auth/me.
-	loginAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(fmt.Sprintf(`{"token":%q}`, adminTok)))
-	loginAdmin.Header.Set("Content-Type", "application/json")
-	loginAdmin.Header.Set(session.HeaderCSRF, "1")
-	recLoginAdmin := httptest.NewRecorder()
-	h.ServeHTTP(recLoginAdmin, loginAdmin)
-	if recLoginAdmin.Code != http.StatusOK {
-		t.Fatalf("admin login status = %d, want 200", recLoginAdmin.Code)
+	// 1. AuthMeResponse.ScrapeEnabled is true on BOTH /api/v1/auth/login AND
+	// /api/v1/auth/me when scraping is enabled.
+	loginToken := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(fmt.Sprintf(`{"token":%q}`, tok)))
+	loginToken.Header.Set("Content-Type", "application/json")
+	loginToken.Header.Set(workspace.HeaderCSRF, "1")
+	recLoginToken := httptest.NewRecorder()
+	h.ServeHTTP(recLoginToken, loginToken)
+	if recLoginToken.Code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", recLoginToken.Code)
 	}
-	var adminLoginMe AuthMeResponse
-	_ = json.Unmarshal(recLoginAdmin.Body.Bytes(), &adminLoginMe)
-	if !adminLoginMe.ScrapeEnabled {
-		t.Error("admin /auth/login scrape_enabled = false, want true")
+	var tokenLoginMe AuthMeResponse
+	_ = json.Unmarshal(recLoginToken.Body.Bytes(), &tokenLoginMe)
+	if !tokenLoginMe.ScrapeEnabled {
+		t.Error("/auth/login scrape_enabled = false, want true")
 	}
-	adminCookies := recLoginAdmin.Result().Cookies()
-	if len(adminCookies) == 0 {
-		t.Fatal("expected admin login cookie")
+	loginCookies := recLoginToken.Result().Cookies()
+	if len(loginCookies) == 0 {
+		t.Fatal("expected login cookie")
 	}
-	adminCookie := adminCookies[0]
+	loginCookie := loginCookies[0]
 
-	loginSess := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(fmt.Sprintf(`{"token":%q}`, team.SessionToken)))
-	loginSess.Header.Set("Content-Type", "application/json")
-	loginSess.Header.Set(session.HeaderCSRF, "1")
-	recLoginSess := httptest.NewRecorder()
-	h.ServeHTTP(recLoginSess, loginSess)
-	var sessLoginMe AuthMeResponse
-	_ = json.Unmarshal(recLoginSess.Body.Bytes(), &sessLoginMe)
-	if sessLoginMe.ScrapeEnabled {
-		t.Error("session /auth/login scrape_enabled = true, want false")
-	}
-
-	meAdminReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	meAdminReq.AddCookie(adminCookie)
-	recMeAdmin := httptest.NewRecorder()
-	h.ServeHTTP(recMeAdmin, meAdminReq)
-	var adminMe AuthMeResponse
-	_ = json.Unmarshal(recMeAdmin.Body.Bytes(), &adminMe)
-	if !adminMe.ScrapeEnabled {
-		t.Error("admin /auth/me scrape_enabled = false, want true")
+	meTokenReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meTokenReq.AddCookie(loginCookie)
+	recMeToken := httptest.NewRecorder()
+	h.ServeHTTP(recMeToken, meTokenReq)
+	var tokenMe AuthMeResponse
+	_ = json.Unmarshal(recMeToken.Body.Bytes(), &tokenMe)
+	if !tokenMe.ScrapeEnabled {
+		t.Error("/auth/me scrape_enabled = false, want true")
 	}
 
 	// 2. CSRF, Basic Auth, and Cross-Origin browser guards.
 	t.Run("CSRF, Basic Auth, and same-origin checks", func(t *testing.T) {
 		// Basic Auth rejected with 401.
-		reqBasic := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
+		reqBasic := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
 		reqBasic.Header.Set("Content-Type", "application/json")
-		reqBasic.SetBasicAuth("team-b", team.IngestToken)
+		reqBasic.SetBasicAuth("any", tok)
 		recBasic := httptest.NewRecorder()
 		h.ServeHTTP(recBasic, reqBasic)
 		if recBasic.Code != http.StatusUnauthorized {
@@ -282,9 +248,9 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 		}
 
 		// Cookie without CSRF header rejected with 403.
-		reqNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
+		reqNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
 		reqNoCSRF.Header.Set("Content-Type", "application/json")
-		reqNoCSRF.AddCookie(adminCookie)
+		reqNoCSRF.AddCookie(loginCookie)
 		recNoCSRF := httptest.NewRecorder()
 		h.ServeHTTP(recNoCSRF, reqNoCSRF)
 		if recNoCSRF.Code != http.StatusForbidden {
@@ -292,8 +258,8 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 		}
 
 		// Cookie with Sec-Fetch-Site: cross-site rejected with 403.
-		reqCrossSite := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-b/scrape/targets", nil)
-		reqCrossSite.AddCookie(adminCookie)
+		reqCrossSite := httptest.NewRequest(http.MethodGet, "/api/v1/scrape/targets", nil)
+		reqCrossSite.AddCookie(loginCookie)
 		reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
 		recCrossSite := httptest.NewRecorder()
 		h.ServeHTTP(recCrossSite, reqCrossSite)
@@ -302,11 +268,11 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 		}
 
 		// Cookie with mismatched Origin rejected with 403.
-		reqBadOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
+		reqBadOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(`{"url":"`+exporter.URL+`/ok"}`))
 		reqBadOrigin.Host = "cardiscope.example.com"
-		reqBadOrigin.AddCookie(adminCookie)
+		reqBadOrigin.AddCookie(loginCookie)
 		reqBadOrigin.Header.Set("Content-Type", "application/json")
-		reqBadOrigin.Header.Set(session.HeaderCSRF, "1")
+		reqBadOrigin.Header.Set(workspace.HeaderCSRF, "1")
 		reqBadOrigin.Header.Set("Origin", "https://evil.example.com")
 		recBadOrigin := httptest.NewRecorder()
 		h.ServeHTTP(recBadOrigin, reqBadOrigin)
@@ -316,12 +282,12 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	})
 
 	// 3. One-shot scrape succeeds AND never forwards incoming Authorization/Cookie/CSRF headers.
-	reqOnce := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+"/ok")))
+	reqOnce := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+"/ok")))
 	reqOnce.Host = "cardiscope.example.com"
 	reqOnce.Header.Set("Content-Type", "application/json")
-	reqOnce.Header.Set("Authorization", "Bearer "+adminTok)
-	reqOnce.AddCookie(adminCookie)
-	reqOnce.Header.Set(session.HeaderCSRF, "1")
+	reqOnce.Header.Set("Authorization", "Bearer "+tok)
+	reqOnce.AddCookie(loginCookie)
+	reqOnce.Header.Set(workspace.HeaderCSRF, "1")
 	recOnce := httptest.NewRecorder()
 	h.ServeHTTP(recOnce, reqOnce)
 	if recOnce.Code != http.StatusOK {
@@ -360,9 +326,9 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	}
 	var fetchBodies []string
 	for _, tc := range oracleCases {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, tc.url)))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, tc.url)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+adminTok)
+		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		var env ErrorResponse
@@ -407,9 +373,9 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	// 5. Target CRUD, validation, duplicate 409, invalid UUIDv4 400, Purge preservation,
 	// drain 503 on POST while GET/DELETE remain available, and delete-and-recreate cleanup.
 	// Out-of-range interval -> 422 validation_failed.
-	reqBadInt := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":3}`, exporter.URL+"/ok")))
+	reqBadInt := httptest.NewRequest(http.MethodPost, "/api/v1/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":3}`, exporter.URL+"/ok")))
 	reqBadInt.Header.Set("Content-Type", "application/json")
-	reqBadInt.Header.Set("Authorization", "Bearer "+adminTok)
+	reqBadInt.Header.Set("Authorization", "Bearer "+tok)
 	recBadInt := httptest.NewRecorder()
 	h.ServeHTTP(recBadInt, reqBadInt)
 	if recBadInt.Code != http.StatusUnprocessableEntity {
@@ -422,9 +388,9 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	}
 
 	// Create valid target -> 201 Created.
-	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":15}`, exporter.URL+"/ok")))
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":15}`, exporter.URL+"/ok")))
 	reqCreate.Header.Set("Content-Type", "application/json")
-	reqCreate.Header.Set("Authorization", "Bearer "+adminTok)
+	reqCreate.Header.Set("Authorization", "Bearer "+tok)
 	recCreate := httptest.NewRecorder()
 	h.ServeHTTP(recCreate, reqCreate)
 	if recCreate.Code != http.StatusCreated {
@@ -437,72 +403,65 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	}
 
 	// Duplicate target -> 409 conflict.
-	reqDup := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":30}`, exporter.URL+"/ok")))
+	reqDup := httptest.NewRequest(http.MethodPost, "/api/v1/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":30}`, exporter.URL+"/ok")))
 	reqDup.Header.Set("Content-Type", "application/json")
-	reqDup.Header.Set("Authorization", "Bearer "+adminTok)
+	reqDup.Header.Set("Authorization", "Bearer "+tok)
 	recDup := httptest.NewRecorder()
 	h.ServeHTTP(recDup, reqDup)
 	if recDup.Code != http.StatusConflict {
 		t.Fatalf("duplicate target status = %d, want 409", recDup.Code)
 	}
 
-	// Purge preserves configured interval targets.
-	reqPurge := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/purge", nil)
-	reqPurge.Header.Set("Authorization", "Bearer "+adminTok)
+	// Reset preserves configured interval targets.
+	reqPurge := httptest.NewRequest(http.MethodPost, "/api/v1/workspace/reset", nil)
+	reqPurge.Header.Set("Authorization", "Bearer "+tok)
 	recPurge := httptest.NewRecorder()
 	h.ServeHTTP(recPurge, reqPurge)
 	if recPurge.Code != http.StatusOK {
-		t.Fatalf("purge status = %d, want 200", recPurge.Code)
+		t.Fatalf("reset status = %d, want 200", recPurge.Code)
 	}
 
-	// GET targets still lists the target after Purge.
-	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-b/scrape/targets", nil)
-	reqList.Header.Set("Authorization", "Bearer "+adminTok)
+	// GET targets still lists the target after Reset.
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/scrape/targets", nil)
+	reqList.Header.Set("Authorization", "Bearer "+tok)
 	recList := httptest.NewRecorder()
 	h.ServeHTTP(recList, reqList)
 	var listResp ScrapeTargetsResponse
 	_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
 	if recList.Code != http.StatusOK || len(listResp.Targets) != 1 || listResp.Targets[0].ID != created.Target.ID {
-		t.Fatalf("list after purge = %d %+v, want 1 preserved target", recList.Code, listResp)
+		t.Fatalf("list after reset = %d %+v, want 1 preserved target", recList.Code, listResp)
 	}
 
-	// Invalid UUIDv4 target_id -> 400 (and unknown session -> 404 before UUIDv4 check).
-	reqBadUUID := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/team-b/scrape/targets/not-a-uuid", nil)
-	reqBadUUID.Header.Set("Authorization", "Bearer "+adminTok)
+	// Invalid UUIDv4 target_id -> 400.
+	reqBadUUID := httptest.NewRequest(http.MethodDelete, "/api/v1/scrape/targets/not-a-uuid", nil)
+	reqBadUUID.Header.Set("Authorization", "Bearer "+tok)
 	recBadUUID := httptest.NewRecorder()
 	h.ServeHTTP(recBadUUID, reqBadUUID)
 	if recBadUUID.Code != http.StatusBadRequest {
 		t.Errorf("DELETE invalid UUID status = %d, want 400", recBadUUID.Code)
 	}
-	reqMissingSess := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/no-such-sess/scrape/targets/not-a-uuid", nil)
-	reqMissingSess.Header.Set("Authorization", "Bearer "+adminTok)
-	recMissingSess := httptest.NewRecorder()
-	h.ServeHTTP(recMissingSess, reqMissingSess)
-	if recMissingSess.Code != http.StatusNotFound {
-		t.Errorf("DELETE unknown session + invalid UUID status = %d, want 404", recMissingSess.Code)
-	}
 
 	// Drain mode: POST returns 503 draining while GET and DELETE still succeed.
 	readiness.SetDraining()
-	reqDrainPost := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+"/ok")))
+	reqDrainPost := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+"/ok")))
 	reqDrainPost.Header.Set("Content-Type", "application/json")
-	reqDrainPost.Header.Set("Authorization", "Bearer "+adminTok)
+	reqDrainPost.Header.Set("Authorization", "Bearer "+tok)
 	recDrainPost := httptest.NewRecorder()
 	h.ServeHTTP(recDrainPost, reqDrainPost)
 	if recDrainPost.Code != http.StatusServiceUnavailable {
 		t.Errorf("POST /scrape while draining status = %d, want 503", recDrainPost.Code)
 	}
 
-	reqDrainGet := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-b/scrape/targets", nil)
-	reqDrainGet.Header.Set("Authorization", "Bearer "+adminTok)
+	reqDrainGet := httptest.NewRequest(http.MethodGet, "/api/v1/scrape/targets", nil)
+	reqDrainGet.Header.Set("Authorization", "Bearer "+tok)
 	recDrainGet := httptest.NewRecorder()
 	h.ServeHTTP(recDrainGet, reqDrainGet)
 	if recDrainGet.Code != http.StatusOK {
 		t.Errorf("GET /scrape/targets while draining status = %d, want 200", recDrainGet.Code)
 	}
 
-	reqDrainDel := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions/team-b/scrape/targets/"+created.Target.ID, nil)
-	reqDrainDel.Header.Set("Authorization", "Bearer "+adminTok)
+	reqDrainDel := httptest.NewRequest(http.MethodDelete, "/api/v1/scrape/targets/"+created.Target.ID, nil)
+	reqDrainDel.Header.Set("Authorization", "Bearer "+tok)
 	recDrainDel := httptest.NewRecorder()
 	h.ServeHTTP(recDrainDel, reqDrainDel)
 	if recDrainDel.Code != http.StatusNoContent {
@@ -510,32 +469,22 @@ func TestScrapeAPICRUDGuardsErrorOracleAndPrivacyHygiene(t *testing.T) {
 	}
 	readiness.SetReady()
 
-	// Delete-and-recreate session slug starts with zero targets.
-	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/team-b/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":60}`, exporter.URL+"/t2")))
+	// A new target after the drain, then workspace Close stops every target
+	// through the lifecycle hook.
+	reqCreate2 := httptest.NewRequest(http.MethodPost, "/api/v1/scrape/targets", strings.NewReader(fmt.Sprintf(`{"url":%q,"interval_seconds":60}`, exporter.URL+"/t2")))
 	reqCreate2.Header.Set("Content-Type", "application/json")
-	reqCreate2.Header.Set("Authorization", "Bearer "+adminTok)
+	reqCreate2.Header.Set("Authorization", "Bearer "+tok)
 	recCreate2 := httptest.NewRecorder()
 	h.ServeHTTP(recCreate2, reqCreate2)
 	if recCreate2.Code != http.StatusCreated {
 		t.Fatalf("re-create target status = %d, want 201", recCreate2.Code)
 	}
-	if err := store.Delete("team-b"); err != nil {
-		t.Fatalf("store.Delete(team-b): %v", err)
+	if scrapeMgr.ActiveTargets() != 1 {
+		t.Fatalf("ActiveTargets before Close = %d, want 1", scrapeMgr.ActiveTargets())
 	}
+	store.Close()
 	if scrapeMgr.ActiveTargets() != 0 {
-		t.Fatalf("ActiveTargets after session delete = %d, want 0", scrapeMgr.ActiveTargets())
-	}
-	if _, err := store.Create(session.CreateSessionParams{ID: "team-b"}); err != nil {
-		t.Fatalf("recreate team-b: %v", err)
-	}
-	reqListRec := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/team-b/scrape/targets", nil)
-	reqListRec.Header.Set("Authorization", "Bearer "+adminTok)
-	recListRec := httptest.NewRecorder()
-	h.ServeHTTP(recListRec, reqListRec)
-	var listRec ScrapeTargetsResponse
-	_ = json.Unmarshal(recListRec.Body.Bytes(), &listRec)
-	if len(listRec.Targets) != 0 {
-		t.Fatalf("recreated session targets = %d, want 0", len(listRec.Targets))
+		t.Fatalf("ActiveTargets after workspace Close = %d, want 0", scrapeMgr.ActiveTargets())
 	}
 }
 

@@ -100,7 +100,6 @@ func recordFloatSeries(
 		})
 	}
 	batch := &pipeline.Batch{
-		SessionID:  "sess-1",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{
@@ -128,7 +127,6 @@ func recordHistSeries(
 	hists []pipeline.HistogramSample,
 ) {
 	batch := &pipeline.Batch{
-		SessionID:  "sess-1",
 		Protocol:   pipeline.ProtocolPRW2,
 		ReceivedAt: now,
 		Series: []pipeline.SeriesRecord{

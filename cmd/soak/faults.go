@@ -25,7 +25,7 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 	if err := ensureDockerImage(ctx, image); err != nil {
 		return err
 	}
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 		ReadOnly:   true,
 		Env: []string{
 			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
+			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Args: []string{"-listen", "0.0.0.0:8080"},
 	})
@@ -48,19 +48,18 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	readyErr := client.waitReady(readyCtx)
 	cancel()
 
 	readyStatus, _ := client.readyz(ctx)
-	created, createErr := client.createSession(ctx, "ro-test", 3600)
 	var sum summaryResp
 	var sumErr error
 	var writeStatus int
 	var writeErr error
-	if createErr == nil {
-		sum, _, sumErr = client.getSummary(ctx, "ro-test")
+	{
+		sum, _, sumErr = client.getSummary(ctx)
 		body := encodePRW2Snappy([]prw2Series{{
 			Type: metricTypeCounter,
 			Labels: []labelPair{
@@ -69,7 +68,7 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 			},
 			Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 		}})
-		writeStatus, writeErr = client.writePRW2(ctx, "ro-test", created.IngestToken, body)
+		writeStatus, writeErr = client.writePRW2(ctx, body)
 	}
 
 	checks := []criterionResult{
@@ -104,7 +103,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 	if err := ensureDockerImage(ctx, image); err != nil {
 		return err
 	}
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -118,7 +117,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env: []string{
 			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
+			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Tmpfs: []string{
 			"/tmp:rw,noexec,nosuid,size=100m,uid=65532,gid=65532,mode=1777",
@@ -130,7 +129,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	readyErr := client.waitReady(readyCtx)
 	cancel()
@@ -139,10 +138,6 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 		return fmt.Errorf("%w\nstderr:\n%s", readyErr, stderr)
 	}
 
-	created, err := client.createSession(ctx, "tmpfs-test", 3600)
-	if err != nil {
-		return err
-	}
 	// Ingest a few thousand samples so history writes actively exercise the tmpfs cap.
 	tsMs := time.Now().UnixMilli()
 	batch := make([]prw2Series, 1000)
@@ -157,9 +152,9 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 			Samples: []floatSample{{Value: float64(i + 1), TimestampMs: tsMs}},
 		}
 	}
-	status, writeErr := client.writePRW2(ctx, "tmpfs-test", created.IngestToken, encodePRW2Snappy(batch))
+	status, writeErr := client.writePRW2(ctx, encodePRW2Snappy(batch))
 
-	sum, _, sumErr := client.getSummary(ctx, "tmpfs-test")
+	sum, _, sumErr := client.getSummary(ctx)
 	snap, metricsErr := client.scrapeMetrics(ctx)
 	_, stderr, _ := rc.logs(ctx)
 	st, inspectErr := rc.inspect(ctx)
@@ -195,7 +190,7 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 // startup's >= 64 MiB guard passes with -history-max-disk-bytes=67108864), then
 // write an external filler file after startup so seals hit genuine ENOSPC,
 // verifying emergency eviction, degraded_disk_error == "disk_full", zero OOM or
-// write failures, and recovery after removing the filler + POST .../purge.
+// write failures, and recovery after removing the filler + POST /api/v1/workspace/reset.
 func runFaultENOSPC(ctx context.Context, image string) error {
 	if err := ensureDockerImage(ctx, image); err != nil {
 		return err
@@ -244,7 +239,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 		return fmt.Errorf("chown %s: %w: %s", dataDir, err, strings.TrimSpace(string(out)))
 	}
 
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -258,7 +253,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 		CPUs:       "2",
 		Env: []string{
 			"GOMEMLIMIT=400MiB",
-			"CARDISCOPE_ADMIN_TOKEN=" + adminToken,
+			"CARDISCOPE_AUTH_TOKEN=" + authToken,
 		},
 		Volumes: []string{dataDir + ":/var/lib/cardiscope"},
 		Args: []string{
@@ -273,7 +268,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	readyErr := client.waitReady(readyCtx)
 	cancel()
@@ -282,14 +277,9 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 		return fmt.Errorf("%w\nstderr:\n%s", readyErr, stderr)
 	}
 
-	created, err := client.createSession(ctx, "enospc-test", 3600)
-	if err != nil {
-		return err
-	}
-
 	// Build a 60k-series template (~1.1 KiB labels/series) so a single round
 	// writes > 64 MiB uncompressed into ActiveSpool, forcing immediate spool_size
-	// rotation and sealing on the 64 MiB disk budget (effSpoolMax = 16 MiB for 1 session).
+	// rotation and sealing on the 64 MiB disk budget (effSpoolMax = 16 MiB for one workspace).
 	pad := strings.Repeat("x", 512)
 	templates := make([]prw2Series, 60_000)
 	for i := range templates {
@@ -324,13 +314,13 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 				}}
 				batch[j-start] = s
 			}
-			status, werr := client.writePRW2(ctx, "enospc-test", created.IngestToken, encodePRW2Snappy(batch))
+			status, werr := client.writePRW2(ctx, encodePRW2Snappy(batch))
 			if werr != nil || status >= 500 {
 				write5xx.Add(1)
 			} else if status != http.StatusNoContent {
 				writeNon204.Add(1)
 			}
-			// Stay strictly below cardiscope's 100 req/s per-session ingest rate limit.
+			// Pace the writes so the 2000-series batches do not queue up.
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
@@ -341,7 +331,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 		pushRound(r)
 		waitUntil := time.Now().Add(5 * time.Second)
 		for time.Now().Before(waitUntil) {
-			sum, _, serr := client.getSummary(ctx, "enospc-test")
+			sum, _, serr := client.getSummary(ctx)
 			if serr == nil && sum.History.SegmentCount >= 1 {
 				sealedBefore = sum.History.SegmentCount
 				break
@@ -372,7 +362,7 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 	for r := 100; r < 140; r++ {
 		pushRound(r)
 		time.Sleep(250 * time.Millisecond)
-		sum, _, serr := client.getSummary(ctx, "enospc-test")
+		sum, _, serr := client.getSummary(ctx)
 		if serr == nil && sum.History.DegradedDiskError == "disk_full" {
 			sawDiskFull = true
 			degradedSum = sum
@@ -381,16 +371,16 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 	}
 	snapDegraded, _ := client.scrapeMetrics(ctx)
 
-	// Step 4: Remove external filler files, call POST .../purge, and ingest fresh batches to verify recovery.
+	// Step 4: Remove external filler files, call POST /api/v1/workspace/reset, and ingest fresh batches to verify recovery.
 	// #nosec G204 -- controlled rm of temp filler files we created
 	_ = exec.CommandContext(ctx, "sudo", "-n", "rm", "-f", fillerPath, fillerExtraPath).Run()
-	purgeErr := client.purgeSession(ctx, "enospc-test")
+	resetErr := client.resetWorkspace(ctx)
 	recovered := false
 	var recoveredSum summaryResp
 	for r := 200; r < 210; r++ {
 		pushRound(r)
 		time.Sleep(200 * time.Millisecond)
-		sum, _, serr := client.getSummary(ctx, "enospc-test")
+		sum, _, serr := client.getSummary(ctx)
 		if serr == nil && sum.History.DegradedDiskError == "" {
 			recovered = true
 			recoveredSum = sum
@@ -420,10 +410,10 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 				st.OOMKilled, st.Running, write5xx.Load(), writeNon204.Load(), finalSnap.Ingest5xxTotal),
 		},
 		{
-			Name:   "Recovered cleanly after filler removal + POST .../purge",
-			Passed: purgeErr == nil && recovered && recoveredSum.History.DegradedDiskError == "",
-			Detail: fmt.Sprintf("purge_err=%v recovered=%v final_degraded=%q",
-				purgeErr, recovered, recoveredSum.History.DegradedDiskError),
+			Name:   "Recovered cleanly after filler removal + POST /api/v1/workspace/reset",
+			Passed: resetErr == nil && recovered && recoveredSum.History.DegradedDiskError == "",
+			Detail: fmt.Sprintf("reset_err=%v recovered=%v final_degraded=%q",
+				resetErr, recovered, recoveredSum.History.DegradedDiskError),
 		},
 	}
 	return finishFault("Fault #3: Loopback ext4 ENOSPC Degradation & Recovery", checks)
@@ -443,7 +433,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 	}
 	defer removeScratch(scratchDir)
 
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -459,7 +449,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{explicitDir + ":/var/lib/cardiscope"},
 		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
 	})
@@ -468,18 +458,14 @@ func runFaultCrash(ctx context.Context, image string) error {
 	}
 	defer rcA1.remove()
 
-	cA1 := newAPIClient(rcA1.baseURL, adminToken)
+	cA1 := newAPIClient(rcA1.baseURL, authToken)
 	rCtx, rCancel := context.WithTimeout(ctx, 20*time.Second)
 	err = cA1.waitReady(rCtx)
 	rCancel()
 	if err != nil {
 		return err
 	}
-	createdA, err := cA1.createSession(ctx, "crash-a", 3600)
-	if err != nil {
-		return err
-	}
-	_, _ = cA1.writePRW2(ctx, "crash-a", createdA.IngestToken, encodePRW2Snappy([]prw2Series{{
+	_, _ = cA1.writePRW2(ctx, encodePRW2Snappy([]prw2Series{{
 		Type:    metricTypeCounter,
 		Labels:  []labelPair{{Name: "__name__", Value: "soak_crash_a_total"}, {Name: "job", Value: "fault-crash"}},
 		Samples: []floatSample{{Value: 42, TimestampMs: time.Now().UnixMilli()}},
@@ -496,7 +482,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{explicitDir + ":/var/lib/cardiscope"},
 		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
 	})
@@ -504,7 +490,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		return err
 	}
 	defer rcA2.remove()
-	cA2 := newAPIClient(rcA2.baseURL, adminToken)
+	cA2 := newAPIClient(rcA2.baseURL, authToken)
 	rCtx2, rCancel2 := context.WithTimeout(ctx, 20*time.Second)
 	errA2 := cA2.waitReady(rCtx2)
 	rCancel2()
@@ -522,7 +508,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken, "TMPDIR=/tmp"},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken, "TMPDIR=/tmp"},
 		Volumes:    []string{tmpMount + ":/tmp"},
 		Args:       []string{"-listen", "0.0.0.0:8080"},
 	})
@@ -530,7 +516,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		return err
 	}
 	defer rcB1.remove()
-	cB1 := newAPIClient(rcB1.baseURL, adminToken)
+	cB1 := newAPIClient(rcB1.baseURL, authToken)
 	rCtxB1, rCancelB1 := context.WithTimeout(ctx, 20*time.Second)
 	err = cB1.waitReady(rCtxB1)
 	rCancelB1()
@@ -550,7 +536,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken, "TMPDIR=/tmp"},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken, "TMPDIR=/tmp"},
 		Volumes:    []string{tmpMount + ":/tmp"},
 		Args:       []string{"-listen", "0.0.0.0:8080"},
 	})
@@ -558,7 +544,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		return err
 	}
 	defer rcB2.remove()
-	cB2 := newAPIClient(rcB2.baseURL, adminToken)
+	cB2 := newAPIClient(rcB2.baseURL, authToken)
 	rCtxB2, rCancelB2 := context.WithTimeout(ctx, 20*time.Second)
 	errB2 := cB2.waitReady(rCtxB2)
 	rCancelB2()
@@ -589,7 +575,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{foreignDir + ":/var/lib/cardiscope"},
 		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
 	})
@@ -620,7 +606,7 @@ func runFaultCrash(ctx context.Context, image string) error {
 }
 
 // runFaultShutdown executes Fault-Injection #5 from Testing Strategy #7:
-// Concurrent 15s range queries during POST .../purge and graceful SIGTERM:
+// Concurrent 15s range queries during POST /api/v1/workspace/reset and graceful SIGTERM:
 // verifies queries cancel within the 5s shutdown timeout and
 // /var/lib/cardiscope/sessions/ is wiped on exit.
 func runFaultShutdown(ctx context.Context, image string) error {
@@ -637,7 +623,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	if err := prepareNonRootDir(ctx, dataDir); err != nil {
 		return err
 	}
-	adminToken, err := randomHexToken(24)
+	authToken, err := randomHexToken(24)
 	if err != nil {
 		return err
 	}
@@ -649,7 +635,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		Memory:     "512m",
 		MemorySwap: "512m",
 		CPUs:       "2",
-		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_ADMIN_TOKEN=" + adminToken},
+		Env:        []string{"GOMEMLIMIT=400MiB", "CARDISCOPE_AUTH_TOKEN=" + authToken},
 		Volumes:    []string{dataDir + ":/var/lib/cardiscope"},
 		Args:       []string{"-listen", "0.0.0.0:8080", "-data-dir", "/var/lib/cardiscope"},
 	})
@@ -658,7 +644,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	}
 	defer rc.remove()
 
-	client := newAPIClient(rc.baseURL, adminToken)
+	client := newAPIClient(rc.baseURL, authToken)
 	readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	err = client.waitReady(readyCtx)
 	cancel()
@@ -666,15 +652,10 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		return err
 	}
 
-	created, err := client.createSession(ctx, "shutdown-test", 3600)
-	if err != nil {
-		return err
-	}
-
 	// Populate 30k series across 6 rounds (1m apart inside [now-15m, now]):
 	// 2,000 target series in soak_shutdown_requests_total plus 28,000 sibling
 	// series in soak_shutdown_noise_total so ActiveSpool scans take ~150-350ms
-	// per query (providing observable in-flight work during purge and SIGTERM)
+	// per query (providing observable in-flight work during reset and SIGTERM)
 	// while retaining < 1 MiB per query (never tripping 422 QueryMemPool).
 	baseTS := time.Now().Add(-15 * time.Minute).UnixMilli()
 	const (
@@ -709,7 +690,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 					s.Samples = []floatSample{{Value: float64(round+1) * 10, TimestampMs: tsMs}}
 					batch[j-start] = s
 				}
-				status, werr := client.writePRW2(ctx, "shutdown-test", created.IngestToken, encodePRW2Snappy(batch))
+				status, werr := client.writePRW2(ctx, encodePRW2Snappy(batch))
 				if werr != nil || status < 200 || status >= 300 {
 					non2xx++
 				}
@@ -725,19 +706,19 @@ func runFaultShutdown(ctx context.Context, image string) error {
 	qEnd := time.UnixMilli(baseTS + 15*60_000)
 
 	// Baseline: prove the query succeeds with HTTP 200 and non-empty results before testing cancellation.
-	baselineRes, baselineErr := client.queryRange(ctx, "shutdown-test", heavyQuery, qStart, qEnd, "10s", "before", "15s")
+	baselineRes, baselineErr := client.queryRange(ctx, heavyQuery, qStart, qEnd, "10s", "before", "15s")
 	baselineOK := popErrs1 == 0 && baselineErr == nil &&
 		baselineRes.StatusCode == http.StatusOK &&
 		baselineRes.StatusField == "success" &&
 		baselineRes.ResultCount > 0
 
-	// Phase 1: Concurrent 15s range queries genuinely in flight during POST .../purge.
-	// A query that acquires its snapshot right after purge completes legally sees
+	// Phase 1: Concurrent 15s range queries genuinely in flight during POST /api/v1/workspace/reset.
+	// A query that acquires its snapshot right after reset completes legally sees
 	// an empty 200 response (status="success", result=[]), whereas 4xx/500/504 are errors.
-	purgeBatch := startTrackedQueries(ctx, client, "shutdown-test", heavyQuery, qStart, qEnd, "10s", 4, true)
-	purgeInFlight := purgeBatch.waitInFlight(2, 2*time.Second)
-	purgeErr := client.purgeSession(ctx, "shutdown-test")
-	purgeRes := purgeBatch.waitDone(time.Time{})
+	resetBatch := startTrackedQueries(ctx, client, heavyQuery, qStart, qEnd, "10s", 4, true)
+	resetInFlight := resetBatch.waitInFlight(2, 2*time.Second)
+	resetErr := client.resetWorkspace(ctx)
+	resetRes := resetBatch.waitDone(time.Time{})
 
 	// Re-populate data so sessions/ is non-empty and ActiveSpool has real work before graceful SIGTERM.
 	popErrs2 := populate()
@@ -745,7 +726,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 
 	// Phase 2: Launch 4 concurrent 15s range queries, wait until requests are written
 	// on the wire and in flight, then send graceful SIGTERM immediately.
-	termBatch := startTrackedQueries(ctx, client, "shutdown-test", heavyQuery, qStart, qEnd, "10s", 4, false)
+	termBatch := startTrackedQueries(ctx, client, heavyQuery, qStart, qEnd, "10s", 4, false)
 	termInFlight := termBatch.waitInFlight(2, 2*time.Second)
 	termStart := time.Now()
 	killErr := rc.kill(ctx, "TERM")
@@ -765,11 +746,11 @@ func runFaultShutdown(ctx context.Context, image string) error {
 				baselineRes.Duration.Round(time.Millisecond), popErrs1+popErrs2, baselineErr),
 		},
 		{
-			Name:   "Concurrent 15s queries in-flight during POST .../purge finish or cancel cleanly",
-			Passed: purgeErr == nil && purgeInFlight > 0 && purgeRes.total == 4 && purgeRes.unexpected == 0,
-			Detail: fmt.Sprintf("purge_err=%v in_flight_at_purge=%d ok200=%d cancelled=%d unexpected=%d statuses=%s",
-				purgeErr, purgeInFlight, purgeRes.ok200, purgeRes.cancelled, purgeRes.unexpected,
-				formatStatusCounts(purgeRes.statusCounts)),
+			Name:   "Concurrent 15s queries in-flight during POST /api/v1/workspace/reset finish or cancel cleanly",
+			Passed: resetErr == nil && resetInFlight > 0 && resetRes.total == 4 && resetRes.unexpected == 0,
+			Detail: fmt.Sprintf("reset_err=%v in_flight_at_reset=%d ok200=%d cancelled=%d unexpected=%d statuses=%s",
+				resetErr, resetInFlight, resetRes.ok200, resetRes.cancelled, resetRes.unexpected,
+				formatStatusCounts(resetRes.statusCounts)),
 		},
 		{
 			Name: "Graceful SIGTERM cancels in-flight queries and exits 0 within 5s timeout",
@@ -787,7 +768,7 @@ func runFaultShutdown(ctx context.Context, image string) error {
 			Detail: fmt.Sprintf("before_sigterm=%d after_sigterm=%d", entriesBeforeTerm, entriesAfterTerm),
 		},
 	}
-	return finishFault("Fault #5: Concurrent Queries During Purge & Graceful SIGTERM", checks)
+	return finishFault("Fault #5: Concurrent Queries During Reset & Graceful SIGTERM", checks)
 }
 
 type shutdownQueryOutcome int
@@ -839,7 +820,7 @@ type trackedQueryBatch struct {
 func startTrackedQueries(
 	ctx context.Context,
 	client *apiClient,
-	sessionID, promQL string,
+	promQL string,
 	qStart, qEnd time.Time,
 	step string,
 	workers int,
@@ -871,7 +852,7 @@ func startTrackedQueries(
 				},
 			}
 			reqCtx := httptrace.WithClientTrace(ctx, trace)
-			res, err := client.queryRange(reqCtx, sessionID, promQL, qStart, qEnd, step, "before", "15s")
+			res, err := client.queryRange(reqCtx, promQL, qStart, qEnd, step, "before", "15s")
 			doneAt := time.Now()
 			// Only decrement if WroteRequest ran and incremented inFlight.
 			wroteOnce.Do(func() { decremented.Store(true) })
@@ -900,7 +881,7 @@ func startTrackedQueries(
 
 // waitInFlight blocks until at least minWrote requests have written their HTTP
 // payload onto the wire (or timeout elapses), and returns the live in-flight
-// count observed right before the caller triggers purge or SIGTERM.
+// count observed right before the caller triggers reset or SIGTERM.
 func (b *trackedQueryBatch) waitInFlight(minWrote int32, timeout time.Duration) int32 {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()

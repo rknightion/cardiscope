@@ -143,7 +143,6 @@ func ingestIntoCardiscope(store *history.SessionStore, now time.Time, dataset []
 			}
 		}
 		batch := &pipeline.Batch{
-			SessionID:  "diff-sess",
 			Protocol:   pipeline.ProtocolPRW2,
 			ReceivedAt: now,
 			Series: []pipeline.SeriesRecord{

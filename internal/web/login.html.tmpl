@@ -20,7 +20,7 @@
 <main class="login-shell">
   <section class="login-card" aria-labelledby="login-heading">
     <h2 id="login-heading">Sign in to cardiscope</h2>
-    <p class="helper-note">Use the admin token or a session access token. Write-only ingest tokens are accepted only on ingest endpoints.</p>
+    <p class="helper-note">Enter the access token this cardiscope was started with.</p>
 
     <div class="banner banner-fail" id="login-error" role="alert" hidden>
       <span class="status-badge status-fail"><span aria-hidden="true">&#9679;</span> FAIL</span>
@@ -30,7 +30,7 @@
     <form class="login-form" id="login-form">
       <div class="field">
         <label class="micro-label" for="login-token">Access token</label>
-        <input class="mono" id="login-token" type="password" autocomplete="current-password" required placeholder="Paste admin or session token">
+        <input class="mono" id="login-token" type="password" autocomplete="current-password" required placeholder="Paste access token">
       </div>
       <div class="modal-actions">
         <button class="btn btn-primary" id="btn-login-submit" type="submit">Log in</button>

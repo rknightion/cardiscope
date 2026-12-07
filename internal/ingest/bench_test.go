@@ -146,7 +146,6 @@ func BenchmarkIngestPRW2(b *testing.B) {
 	if warmRes.InvalidSeries != 0 {
 		b.Fatalf("warm DecodePRW2 InvalidSeries = %d, want 0 (%s)", warmRes.InvalidSeries, warmRes.FirstInvalidReason)
 	}
-	warmRes.Batch.SessionID = "bench-prw2"
 	warmRes.Batch.ReceivedAt = now
 	warmRec, err := pipe.Process(ctx, warmRes.Batch)
 	if err != nil {
@@ -176,7 +175,6 @@ func BenchmarkIngestPRW2(b *testing.B) {
 		if res.InvalidSeries != 0 {
 			b.Fatalf("DecodePRW2 InvalidSeries = %d, want 0 (%s)", res.InvalidSeries, res.FirstInvalidReason)
 		}
-		res.Batch.SessionID = "bench-prw2"
 		res.Batch.ReceivedAt = now
 		recRes, err := pipe.Process(ctx, res.Batch)
 		if err != nil {

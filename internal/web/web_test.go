@@ -177,9 +177,8 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		`id="tf-output"`,
 		`id="subtab-summary"`,
 		`id="btn-logout"`,
-		`id="session-selector"`,
-		`id="create-session-form"`,
-		`id="session-tokens-modal"`,
+		`id="btn-reset-workspace"`,
+		`id="reset-modal"`,
 		`id="history-status-banner"`,
 		`id="stat-history"`,
 		`id="stat-history-sub"`,
@@ -240,7 +239,7 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 				"/api/v1/auth/login",
 				"/api/v1/auth/logout",
 				"/api/v1/auth/me",
-				"/api/v1/sessions",
+				"/api/v1/workspace/reset",
 			} {
 				if !strings.Contains(jsBody, endpoint) {
 					t.Errorf("app.js missing endpoint %q", endpoint)
@@ -267,7 +266,7 @@ func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 		AuthChecker: func(*http.Request) bool { return authed },
 	}))
 
-	// 1. Unauthenticated GET / serves login.html.tmpl with zero session data under strict CSP.
+	// 1. Unauthenticated GET / serves login.html.tmpl with zero workspace data under strict CSP.
 	recLogin := httptest.NewRecorder()
 	h.ServeHTTP(recLogin, httptest.NewRequest(http.MethodGet, "/", nil))
 	if recLogin.Code != http.StatusOK {
@@ -289,7 +288,7 @@ func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 			t.Errorf("login view missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{`metrics-tbody`, `rules-list`, `session: default`, `198.51.100.10:8080`, `<style`, `uplot`, `charts.js`} {
+	for _, forbidden := range []string{`metrics-tbody`, `rules-list`, `Reset workspace`, `198.51.100.10:8080`, `<style`, `uplot`, `charts.js`} {
 		if strings.Contains(strings.ToLower(loginBody), strings.ToLower(forbidden)) {
 			t.Errorf("login view must not contain %q", forbidden)
 		}
@@ -467,16 +466,16 @@ function emptyPrediction(rev) {
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
-  if (path === "/api/v1/sessions/default/summary") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 2 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     return jsonResp(200, {
       total: 2, page: 1, limit: 50,
       items: [
@@ -485,7 +484,7 @@ async function fakeFetch(path, opts) {
       ]
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics/1?")) {
+  if (path.startsWith("/api/v1/metrics/1?")) {
     return jsonResp(200, {
       metric: { metric_id: 1, name: "metric_alpha", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
       labels: [
@@ -493,10 +492,10 @@ async function fakeFetch(path, opts) {
       ]
     });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+  if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: serverRules, revision: serverRev });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+  if (path === "/api/v1/rules" && method === "PUT") {
     inFlightPuts++;
     if (inFlightPuts > maxConcurrentPuts) maxConcurrentPuts = inFlightPuts;
     const body = JSON.parse(opts.body);
@@ -881,22 +880,22 @@ function emptyPrediction(rev) {
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
-  if (path === "/api/v1/sessions/default/summary") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+  if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: serverRules, revision: serverRev });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+  if (path === "/api/v1/rules" && method === "PUT") {
     const body = JSON.parse(opts.body);
     putPayloads.push(body);
     serverRev++;
@@ -904,7 +903,7 @@ async function fakeFetch(path, opts) {
     amPhase = 3;
     return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
   }
-  if (path === "/api/v1/sessions/default/emit/adaptive-metrics") {
+  if (path === "/api/v1/emit/adaptive-metrics") {
     if (amPhase === 1) {
       return jsonResp(200, {
         rules: [],
@@ -1216,16 +1215,16 @@ function emptyPrediction(rev) {
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
-  if (path === "/api/v1/sessions/default/summary") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     return jsonResp(200, {
       total: 3, page: 1, limit: 50,
       items: [
@@ -1235,7 +1234,7 @@ async function fakeFetch(path, opts) {
       ]
     });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+  if (path === "/api/v1/rules" && method === "GET") {
     if (delayedGetRuleHandler) {
       const handler = delayedGetRuleHandler;
       delayedGetRuleHandler = null;
@@ -1243,7 +1242,7 @@ async function fakeFetch(path, opts) {
     }
     return jsonResp(200, { ruleset: serverRules, revision: serverRev });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+  if (path === "/api/v1/rules" && method === "PUT") {
     const body = JSON.parse(opts.body);
     serverRev++;
     serverRules = {
@@ -1433,1063 +1432,6 @@ function flush() {
 	}
 }
 
-func TestAppJSSessionSwitchEpochAndQueueIsolation(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") == "true" {
-			t.Fatalf("node binary is required in CI for app.js session isolation test: %v", err)
-		}
-		t.Skipf("node binary not found on PATH: %v", err)
-	}
-
-	const harness = `
-const fs = require("fs");
-const vm = require("vm");
-
-const appCode = fs.readFileSync(0, "utf8");
-
-class FakeElement {
-  constructor(tag, id) {
-    this.tagName = String(tag || "div").toUpperCase();
-    this.id = id || "";
-    this.className = "";
-    this.textContent = "";
-    this.value = "";
-    this.type = "";
-    this.title = "";
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.selected = false;
-    this.attrs = Object.create(null);
-    this.children = [];
-    this.listeners = Object.create(null);
-    this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); },
-      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
-    };
-  }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
-  addEventListener(ev, fn) {
-    if (!this.listeners[ev]) this.listeners[ev] = [];
-    this.listeners[ev].push(fn);
-  }
-  dispatch(ev, payload) {
-    const list = this.listeners[ev] || [];
-    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
-  }
-  append(...nodes) {
-    for (const n of nodes) {
-      if (typeof n === "string") this.textContent += n;
-      else if (n) this.children.push(n);
-    }
-  }
-  replaceChildren(...nodes) {
-    this.children = [];
-    this.textContent = "";
-    this.append(...nodes);
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const walk = (node) => {
-      for (const ch of node.children) {
-        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
-        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
-        else if (sel === "a" && ch.tagName === "A") out.push(ch);
-        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
-        walk(ch);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-}
-
-const byIdMap = new Map();
-function getOrCreate(id) {
-  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
-  return byIdMap.get(id);
-}
-
-const bodyEl = new FakeElement("body", "body");
-bodyEl.setAttribute("data-page", "workbench");
-
-const document = {
-  readyState: "complete",
-  hidden: false,
-  activeElement: null,
-  body: bodyEl,
-  documentElement: new FakeElement("html", "root"),
-  getElementById: (id) => getOrCreate(id),
-  createElement: (tag) => new FakeElement(tag),
-  querySelectorAll: () => [],
-  addEventListener: () => {}
-};
-
-const sessionsData = {
-  "team-alpha": {
-    rules: {
-      schema_version: 1,
-      rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "alpha_secret_metric", match_type: "exact" }]
-    },
-    rev: 5,
-    metrics: [
-      { metric_id: 1, name: "alpha_m1", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 },
-      { metric_id: 2, name: "alpha_m2", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 50, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  },
-  "team-beta": {
-    rules: {
-      schema_version: 1,
-      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "beta_existing_metric", match_type: "exact" }]
-    },
-    rev: 1,
-    metrics: [
-      { metric_id: 10, name: "beta_new_metric", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 100, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  }
-};
-
-function jsonResp(status, body) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
-    json: async () => JSON.parse(JSON.stringify(body)),
-    text: async () => JSON.stringify(body)
-  };
-}
-
-function emptyPrediction(rev) {
-  return {
-    rules_revision: rev,
-    before_series: 1, dropped_series: 0, collapsed_series: 0, after_series: 1,
-    reduction_percent: 0, before_billable_series_equiv: 1, alloy_projected_dpm: null,
-    alloy_billable_series_equiv: 1, am_projected_series: 1, am_projected_dpm: null,
-    am_billable_series_equiv: 1, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
-  };
-}
-
-let delayNextAlphaRulesGet = false;
-let releaseAlphaRulesGet = null;
-let delayNextAlphaPut = false;
-let releaseAlphaPut = null;
-const putLog = [];
-
-async function fakeFetch(path, opts) {
-  const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: true, scope: "admin" });
-  }
-  if (path === "/api/v1/sessions") {
-    return jsonResp(200, {
-      sessions: [
-        { id: "team-alpha", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 2, metric_count: 2 },
-        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 1, metric_count: 1 }
-      ]
-    });
-  }
-  const m = path.match(/^\/api\/v1\/sessions\/([^/?]+)\/(.+)$/);
-  if (!m) return jsonResp(404, { error: { code: "not_found", message: "not found" } });
-  const sid = decodeURIComponent(m[1]);
-  const rest = m[2];
-  const s = sessionsData[sid];
-  if (!s) return jsonResp(404, { error: { code: "not_found", message: "session not found" } });
-
-  if (rest === "summary") {
-    return jsonResp(200, {
-      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: s.metrics.length, metric_count: s.metrics.length },
-      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: s.metrics.length, overflow_estimated_series: 0, metric_count: s.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
-      prediction: emptyPrediction(s.rev)
-    });
-  }
-  if (rest.startsWith("metrics?")) {
-    return jsonResp(200, { total: s.metrics.length, page: 1, limit: 50, items: s.metrics });
-  }
-  if (rest === "rules" && method === "GET") {
-    if (sid === "team-alpha" && delayNextAlphaRulesGet) {
-      delayNextAlphaRulesGet = false;
-      await new Promise((r) => { releaseAlphaRulesGet = r; });
-    }
-    return jsonResp(200, { ruleset: s.rules, revision: s.rev });
-  }
-  if (rest === "rules" && method === "PUT") {
-    const body = JSON.parse(opts.body);
-    putLog.push({ session: sid, rules: body.rules });
-    if (sid === "team-alpha" && delayNextAlphaPut) {
-      delayNextAlphaPut = false;
-      await new Promise((r) => { releaseAlphaPut = r; });
-    }
-    s.rev++;
-    s.rules = {
-      schema_version: 1,
-      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(s.rev * 100 + i).padStart(12, "0")) }, r))
-    };
-    return jsonResp(200, { ruleset: s.rules, revision: s.rev, prediction: emptyPrediction(s.rev) });
-  }
-  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
-}
-
-const windowObj = {
-  document,
-  localStorage: { getItem: () => null, setItem: () => {} },
-  matchMedia: () => ({ matches: false }),
-  fetch: fakeFetch,
-  setInterval: () => 1,
-  clearInterval: () => {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  location: { hash: "#overview", reload: () => {}, assign: () => {} },
-  addEventListener: () => {}
-};
-const context = vm.createContext({
-  window: windowObj, document, URLSearchParams, navigator: {},
-  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
-});
-
-vm.runInContext(appCode, context);
-
-function flush() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
-(async () => {
-  for (let i = 0; i < 15; i++) await flush();
-
-  // Scenario 1: Trigger a delayed GET /team-alpha/rules via Refresh, switch to team-beta,
-  // let team-beta finish loading, then resolve stale team-alpha GET, then click Drop on team-beta.
-  delayNextAlphaRulesGet = true;
-  byIdMap.get("btn-refresh").dispatch("click");
-  await flush();
-  if (!releaseAlphaRulesGet) throw new Error("expected delayed GET /team-alpha/rules");
-
-  const selector = byIdMap.get("session-selector");
-  selector.value = "team-beta";
-  selector.dispatch("change", { target: selector });
-  for (let i = 0; i < 15; i++) await flush();
-
-  // Now resolve the stale team-alpha GET /rules AFTER team-beta has loaded!
-  releaseAlphaRulesGet();
-  for (let i = 0; i < 15; i++) await flush();
-
-  // Drop beta_new_metric in team-beta via bulk selection.
-  const betaRows = byIdMap.get("metrics-tbody").children;
-  if (betaRows.length !== 1) throw new Error("expected 1 beta metric row, got " + betaRows.length);
-  const betaCb = betaRows[0].querySelectorAll("input")[0];
-  betaCb.checked = true;
-  betaCb.dispatch("change");
-  byIdMap.get("btn-bulk-drop").dispatch("click");
-  for (let i = 0; i < 20; i++) await flush();
-
-  const betaRulesAfterDrop = sessionsData["team-beta"].rules.rules.map((r) => r.metric);
-
-  // Scenario 2: Switch back to team-alpha, start a slow PUT on alpha_m1, queue a second edit on alpha_m2,
-  // then switch to team-beta before the first PUT finishes. The queued alpha_m2 edit MUST NOT be PUT to team-beta!
-  selector.value = "team-alpha";
-  selector.dispatch("change", { target: selector });
-  for (let i = 0; i < 15; i++) await flush();
-
-  delayNextAlphaPut = true;
-  const alphaRows = byIdMap.get("metrics-tbody").children;
-  const alphaCb0 = alphaRows[0].querySelectorAll("input")[0];
-  const alphaCb1 = alphaRows[1].querySelectorAll("input")[0];
-  alphaCb0.checked = true;
-  alphaCb0.dispatch("change");
-  byIdMap.get("btn-bulk-drop").dispatch("click");
-  await flush();
-  alphaCb0.checked = false;
-  alphaCb0.dispatch("change");
-  alphaCb1.checked = true;
-  alphaCb1.dispatch("change");
-  byIdMap.get("btn-bulk-drop").dispatch("click");
-  await flush();
-
-  selector.value = "team-beta";
-  selector.dispatch("change", { target: selector });
-  await flush();
-  if (releaseAlphaPut) releaseAlphaPut();
-  for (let i = 0; i < 25; i++) await flush();
-
-  process.stdout.write(JSON.stringify({
-    betaRulesAfterDrop,
-    finalBetaMetrics: sessionsData["team-beta"].rules.rules.map((r) => r.metric),
-    putLog
-  }));
-})().catch((err) => {
-  process.stderr.write(String(err && err.stack || err) + "\n");
-  process.exit(1);
-});
-`
-
-	cmd := exec.Command(nodeBin, "-e", harness)
-	cmd.Stdin = bytes.NewReader(appJSBody)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("node session isolation harness failed: %v\nstderr:\n%s", err, errBuf.String())
-	}
-
-	var res struct {
-		BetaRulesAfterDrop []string `json:"betaRulesAfterDrop"`
-		FinalBetaMetrics   []string `json:"finalBetaMetrics"`
-		PutLog             []struct {
-			Session string       `json:"session"`
-			Rules   []rules.Rule `json:"rules"`
-		} `json:"putLog"`
-	}
-	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
-		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
-	}
-
-	wantBeta := []string{"beta_existing_metric", "beta_new_metric"}
-	if len(res.BetaRulesAfterDrop) != len(wantBeta) ||
-		res.BetaRulesAfterDrop[0] != wantBeta[0] ||
-		res.BetaRulesAfterDrop[1] != wantBeta[1] {
-		t.Errorf("team-beta rules after stale alpha response + Drop = %v, want %v", res.BetaRulesAfterDrop, wantBeta)
-	}
-	if len(res.FinalBetaMetrics) != len(wantBeta) ||
-		res.FinalBetaMetrics[0] != wantBeta[0] ||
-		res.FinalBetaMetrics[1] != wantBeta[1] {
-		t.Errorf("queued alpha edit leaked into team-beta: finalBetaMetrics = %v, want %v (putLog=%+v)",
-			res.FinalBetaMetrics, wantBeta, res.PutLog)
-	}
-	for _, entry := range res.PutLog {
-		if entry.Session == "team-beta" {
-			for _, r := range entry.Rules {
-				if strings.HasPrefix(r.Metric, "alpha_") {
-					t.Errorf("PUT to team-beta contained team-alpha rule %q", r.Metric)
-				}
-			}
-		}
-	}
-}
-
-func TestAppJSClearsViewsAndBlocksEditsUntilRulesLoad(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") == "true" {
-			t.Fatalf("node binary is required in CI for app.js slow-rules guard test: %v", err)
-		}
-		t.Skipf("node binary not found on PATH: %v", err)
-	}
-
-	const harness = `
-const fs = require("fs");
-const vm = require("vm");
-
-const appCode = fs.readFileSync(0, "utf8");
-
-class FakeElement {
-  constructor(tag, id) {
-    this.tagName = String(tag || "div").toUpperCase();
-    this.id = id || "";
-    this.className = "";
-    this.textContent = "";
-    this.value = "";
-    this.type = "";
-    this.title = "";
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.selected = false;
-    this.attrs = Object.create(null);
-    this.children = [];
-    this.listeners = Object.create(null);
-    this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); },
-      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
-    };
-  }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
-  addEventListener(ev, fn) {
-    if (!this.listeners[ev]) this.listeners[ev] = [];
-    this.listeners[ev].push(fn);
-  }
-  dispatch(ev, payload) {
-    const list = this.listeners[ev] || [];
-    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
-  }
-  append(...nodes) {
-    for (const n of nodes) {
-      if (typeof n === "string") this.textContent += n;
-      else if (n) this.children.push(n);
-    }
-  }
-  replaceChildren(...nodes) {
-    this.children = [];
-    this.textContent = "";
-    this.append(...nodes);
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const walk = (node) => {
-      for (const ch of node.children) {
-        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
-        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
-        walk(ch);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-}
-
-const byIdMap = new Map();
-function getOrCreate(id) {
-  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
-  return byIdMap.get(id);
-}
-
-const bodyEl = new FakeElement("body", "body");
-bodyEl.setAttribute("data-page", "workbench");
-
-const document = {
-  readyState: "complete",
-  hidden: false,
-  activeElement: null,
-  body: bodyEl,
-  documentElement: new FakeElement("html", "root"),
-  getElementById: (id) => getOrCreate(id),
-  createElement: (tag) => new FakeElement(tag),
-  querySelectorAll: () => [],
-  addEventListener: () => {}
-};
-
-const sessionsData = {
-  "team-alpha": {
-    rules: {
-      schema_version: 1,
-      rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "alpha_existing_metric", match_type: "exact" }]
-    },
-    rev: 2,
-    metrics: [
-      { metric_id: 1, name: "alpha_m1", type: "counter", help: "", unit: "", active_series: 4, percent_of_total: 100, estimated_dpm: null, after_series: 4, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  },
-  "team-beta": {
-    rules: {
-      schema_version: 1,
-      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "beta_existing_metric", match_type: "exact" }]
-    },
-    rev: 3,
-    metrics: [
-      { metric_id: 10, name: "beta_m1", type: "counter", help: "", unit: "", active_series: 5, percent_of_total: 100, estimated_dpm: null, after_series: 5, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  }
-};
-
-function jsonResp(status, body) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
-    json: async () => JSON.parse(JSON.stringify(body)),
-    text: async () => JSON.stringify(body)
-  };
-}
-
-function emptyPrediction(rev) {
-  return {
-    rules_revision: rev,
-    before_series: 5, dropped_series: 0, collapsed_series: 0, after_series: 5,
-    reduction_percent: 0, before_billable_series_equiv: 5, alloy_projected_dpm: null,
-    alloy_billable_series_equiv: 5, am_projected_series: 5, am_projected_dpm: null,
-    am_billable_series_equiv: 5, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
-  };
-}
-
-let delayNextBetaRulesGet = false;
-let releaseBetaRulesGet = null;
-const putLog = [];
-
-async function fakeFetch(path, opts) {
-  const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: true, scope: "admin" });
-  }
-  if (path === "/api/v1/sessions") {
-    return jsonResp(200, {
-      sessions: [
-        { id: "team-alpha", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 4, metric_count: 1 },
-        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 5, metric_count: 1 }
-      ]
-    });
-  }
-  const m = path.match(/^\/api\/v1\/sessions\/([^/?]+)\/(.+)$/);
-  if (!m) return jsonResp(404, { error: { code: "not_found", message: "not found" } });
-  const sid = decodeURIComponent(m[1]);
-  const rest = m[2];
-  const s = sessionsData[sid];
-  if (!s) return jsonResp(404, { error: { code: "not_found", message: "session not found" } });
-
-  if (rest === "summary") {
-    return jsonResp(200, {
-      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-03T20:00:00Z", expires_at: "2026-12-04T00:00:00Z", captured_series: 4, metric_count: s.metrics.length },
-      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 4, overflow_estimated_series: 0, metric_count: s.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
-      prediction: emptyPrediction(s.rev)
-    });
-  }
-  if (rest.startsWith("metrics?")) {
-    return jsonResp(200, { total: s.metrics.length, page: 1, limit: 50, items: s.metrics });
-  }
-  if (rest === "rules" && method === "GET") {
-    if (sid === "team-beta" && delayNextBetaRulesGet) {
-      delayNextBetaRulesGet = false;
-      await new Promise((r) => { releaseBetaRulesGet = r; });
-    }
-    return jsonResp(200, { ruleset: s.rules, revision: s.rev });
-  }
-  if (rest === "rules" && method === "PUT") {
-    const body = JSON.parse(opts.body);
-    putLog.push({ session: sid, rules: body.rules });
-    s.rev++;
-    s.rules = {
-      schema_version: 1,
-      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(s.rev * 100 + i).padStart(12, "0")) }, r))
-    };
-    return jsonResp(200, { ruleset: s.rules, revision: s.rev, prediction: emptyPrediction(s.rev) });
-  }
-  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
-}
-
-const windowObj = {
-  document,
-  localStorage: { getItem: () => null, setItem: () => {} },
-  matchMedia: () => ({ matches: false }),
-  fetch: fakeFetch,
-  setInterval: () => 1,
-  clearInterval: () => {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  location: { hash: "#overview", reload: () => {}, assign: () => {} },
-  addEventListener: () => {}
-};
-const context = vm.createContext({
-  window: windowObj, document, URLSearchParams, navigator: {},
-  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
-});
-
-vm.runInContext(appCode, context);
-
-function flush() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
-(async () => {
-  for (let i = 0; i < 15; i++) await flush();
-
-  // Populate stale views from team-alpha before switching.
-  getOrCreate("labels-tbody").append(new FakeElement("tr"));
-  getOrCreate("am-expressibility-tbody").append(new FakeElement("tr"));
-  getOrCreate("alloy-output").textContent = "// stale alpha alloy";
-  getOrCreate("am-output").textContent = "[{\"stale\":\"alpha\"}]";
-  getOrCreate("summary-output").textContent = "# stale alpha summary";
-
-  const alphaRows = getOrCreate("metrics-tbody").children;
-  if (alphaRows.length !== 1) throw new Error("expected 1 alpha metric row before switch, got " + alphaRows.length);
-  const staleAlphaCb = alphaRows[0].querySelectorAll("input")[0];
-  if (!staleAlphaCb) throw new Error("missing alpha selection checkbox");
-
-  // Delay GET /api/v1/sessions/team-beta/rules while switching to team-beta.
-  delayNextBetaRulesGet = true;
-  const selector = getOrCreate("session-selector");
-  selector.value = "team-beta";
-  selector.dispatch("change", { target: selector });
-
-  // Immediately after resetSessionContext (before any network response), stale views MUST be empty.
-  const metricsRowsImmediatelyAfterSwitch = getOrCreate("metrics-tbody").children.length;
-  const labelsRowsImmediatelyAfterSwitch = getOrCreate("labels-tbody").children.length;
-  const rulesRowsImmediatelyAfterSwitch = getOrCreate("rules-list").children.length;
-  const amExpRowsImmediatelyAfterSwitch = getOrCreate("am-expressibility-tbody").children.length;
-  const alloyOutputImmediatelyAfterSwitch = getOrCreate("alloy-output").textContent;
-  const amOutputImmediatelyAfterSwitch = getOrCreate("am-output").textContent;
-  const summaryOutputImmediatelyAfterSwitch = getOrCreate("summary-output").textContent;
-
-  for (let i = 0; i < 5; i++) await flush();
-  if (!releaseBetaRulesGet) throw new Error("expected delayed GET /team-beta/rules");
-
-  // Trigger stale selection + Bulk Drop, Clear Rules, AND Add Rule while team-beta rules are still loading.
-  staleAlphaCb.checked = true;
-  staleAlphaCb.dispatch("change");
-  getOrCreate("btn-bulk-drop").dispatch("click");
-  getOrCreate("btn-clear-rules").dispatch("click");
-  getOrCreate("rule-kind").value = "drop_metric";
-  getOrCreate("rule-metric").value = "premature_metric";
-  getOrCreate("rule-match-type").value = "exact";
-  getOrCreate("add-rule-form").dispatch("submit", { preventDefault() {} });
-  for (let i = 0; i < 10; i++) await flush();
-
-  const putsWhileBetaLoading = putLog.length;
-  const toastWhileBetaLoading = getOrCreate("toast").textContent;
-
-  // Now resolve GET /team-beta/rules and allow team-beta's overview metrics to load.
-  releaseBetaRulesGet();
-  for (let i = 0; i < 20; i++) await flush();
-
-  const betaRows = getOrCreate("metrics-tbody").children;
-  if (betaRows.length !== 1) throw new Error("expected 1 beta metric row after load, got " + betaRows.length);
-  getOrCreate("btn-bulk-clear").dispatch("click");
-  const betaCb = betaRows[0].querySelectorAll("input")[0];
-  betaCb.checked = true;
-  betaCb.dispatch("change");
-  getOrCreate("btn-bulk-drop").dispatch("click");
-  for (let i = 0; i < 20; i++) await flush();
-
-  process.stdout.write(JSON.stringify({
-    metricsRowsImmediatelyAfterSwitch,
-    labelsRowsImmediatelyAfterSwitch,
-    rulesRowsImmediatelyAfterSwitch,
-    amExpRowsImmediatelyAfterSwitch,
-    alloyOutputImmediatelyAfterSwitch,
-    amOutputImmediatelyAfterSwitch,
-    summaryOutputImmediatelyAfterSwitch,
-    putsWhileBetaLoading,
-    toastWhileBetaLoading,
-    putLog,
-    finalBetaRules: sessionsData["team-beta"].rules.rules.map((r) => r.metric)
-  }));
-})().catch((err) => {
-  process.stderr.write(String(err && err.stack || err) + "\n");
-  process.exit(1);
-});
-`
-
-	cmd := exec.Command(nodeBin, "-e", harness)
-	cmd.Stdin = bytes.NewReader(appJSBody)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("node slow-rules guard harness failed: %v\nstderr:\n%s", err, errBuf.String())
-	}
-
-	var res struct {
-		MetricsRowsImmediatelyAfterSwitch   int    `json:"metricsRowsImmediatelyAfterSwitch"`
-		LabelsRowsImmediatelyAfterSwitch    int    `json:"labelsRowsImmediatelyAfterSwitch"`
-		RulesRowsImmediatelyAfterSwitch     int    `json:"rulesRowsImmediatelyAfterSwitch"`
-		AMExpRowsImmediatelyAfterSwitch     int    `json:"amExpRowsImmediatelyAfterSwitch"`
-		AlloyOutputImmediatelyAfterSwitch   string `json:"alloyOutputImmediatelyAfterSwitch"`
-		AMOutputImmediatelyAfterSwitch      string `json:"amOutputImmediatelyAfterSwitch"`
-		SummaryOutputImmediatelyAfterSwitch string `json:"summaryOutputImmediatelyAfterSwitch"`
-		PutsWhileBetaLoading                int    `json:"putsWhileBetaLoading"`
-		ToastWhileBetaLoading               string `json:"toastWhileBetaLoading"`
-		PutLog                              []struct {
-			Session string       `json:"session"`
-			Rules   []rules.Rule `json:"rules"`
-		} `json:"putLog"`
-		FinalBetaRules []string `json:"finalBetaRules"`
-	}
-	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
-		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
-	}
-
-	if res.MetricsRowsImmediatelyAfterSwitch != 0 {
-		t.Errorf("metrics-tbody children immediately after switch = %d, want 0", res.MetricsRowsImmediatelyAfterSwitch)
-	}
-	if res.LabelsRowsImmediatelyAfterSwitch != 0 {
-		t.Errorf("labels-tbody children immediately after switch = %d, want 0", res.LabelsRowsImmediatelyAfterSwitch)
-	}
-	if res.RulesRowsImmediatelyAfterSwitch != 0 {
-		t.Errorf("rules-list children immediately after switch = %d, want 0", res.RulesRowsImmediatelyAfterSwitch)
-	}
-	if res.AMExpRowsImmediatelyAfterSwitch != 0 {
-		t.Errorf("am-expressibility-tbody children immediately after switch = %d, want 0", res.AMExpRowsImmediatelyAfterSwitch)
-	}
-	if res.AlloyOutputImmediatelyAfterSwitch != "" || res.AMOutputImmediatelyAfterSwitch != "" || res.SummaryOutputImmediatelyAfterSwitch != "" {
-		t.Errorf("stale output panes not cleared on switch: alloy=%q am=%q summary=%q",
-			res.AlloyOutputImmediatelyAfterSwitch, res.AMOutputImmediatelyAfterSwitch, res.SummaryOutputImmediatelyAfterSwitch)
-	}
-	if res.PutsWhileBetaLoading != 0 {
-		t.Errorf("PUT requests sent while team-beta rules were still loading = %d, want 0 (putLog=%+v)", res.PutsWhileBetaLoading, res.PutLog)
-	}
-	if res.ToastWhileBetaLoading != "Session rules are still loading" {
-		t.Errorf("toast while loading = %q, want %q", res.ToastWhileBetaLoading, "Session rules are still loading")
-	}
-	wantBeta := []string{"beta_existing_metric", "beta_m1"}
-	if len(res.FinalBetaRules) != len(wantBeta) || res.FinalBetaRules[0] != wantBeta[0] || res.FinalBetaRules[1] != wantBeta[1] {
-		t.Errorf("final team-beta rules = %v, want %v (putLog=%+v)", res.FinalBetaRules, wantBeta, res.PutLog)
-	}
-}
-
-func TestAppJSResetsWorkbenchOnRecreatedSessionSlug(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") == "true" {
-			t.Fatalf("node binary is required in CI for app.js recreated-slug test: %v", err)
-		}
-		t.Skipf("node binary not found on PATH: %v", err)
-	}
-
-	const harness = `
-const fs = require("fs");
-const vm = require("vm");
-
-const appCode = fs.readFileSync(0, "utf8");
-
-class FakeElement {
-  constructor(tag, id) {
-    this.tagName = String(tag || "div").toUpperCase();
-    this.id = id || "";
-    this.className = "";
-    this.textContent = "";
-    this.value = "";
-    this.type = "";
-    this.title = "";
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.selected = false;
-    this.attrs = Object.create(null);
-    this.children = [];
-    this.listeners = Object.create(null);
-    this.classList = {
-      add: (c) => { this.className = (this.className + " " + c).trim(); },
-      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
-    };
-  }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
-  addEventListener(ev, fn) {
-    if (!this.listeners[ev]) this.listeners[ev] = [];
-    this.listeners[ev].push(fn);
-  }
-  dispatch(ev, payload) {
-    const list = this.listeners[ev] || [];
-    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
-  }
-  append(...nodes) {
-    for (const n of nodes) {
-      if (typeof n === "string") this.textContent += n;
-      else if (n) this.children.push(n);
-    }
-  }
-  replaceChildren(...nodes) {
-    this.children = [];
-    this.textContent = "";
-    this.append(...nodes);
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const walk = (node) => {
-      for (const ch of node.children) {
-        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
-        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
-        walk(ch);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-}
-
-const byIdMap = new Map();
-function getOrCreate(id) {
-  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
-  return byIdMap.get(id);
-}
-
-const bodyEl = new FakeElement("body", "body");
-bodyEl.setAttribute("data-page", "workbench");
-
-const document = {
-  readyState: "complete",
-  hidden: false,
-  activeElement: null,
-  body: bodyEl,
-  documentElement: new FakeElement("html", "root"),
-  getElementById: (id) => getOrCreate(id),
-  createElement: (tag) => new FakeElement(tag),
-  querySelectorAll: () => [],
-  addEventListener: () => {}
-};
-
-// Incarnation 1 of "team-alpha": revision 5 with old_metric.
-let currentSession = {
-  id: "team-alpha",
-  created_at: "2026-12-03T20:00:00Z",
-  expires_at: "2026-12-04T00:00:00Z",
-  rev: 5,
-  rules: {
-    schema_version: 1,
-    rules: [{ id: "00000000-0000-4000-8000-0000000000a1", kind: "drop_metric", enabled: true, metric: "old_metric", match_type: "exact" }]
-  },
-  metrics: [
-    { metric_id: 1, name: "old_m1", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-  ]
-};
-
-let staleSessionsListOnce = null;
-let delayNextRulesGet = false;
-let releaseNextRulesGet = null;
-let pollCallback = null;
-const putLog = [];
-
-function jsonResp(status, body) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
-    json: async () => JSON.parse(JSON.stringify(body)),
-    text: async () => JSON.stringify(body)
-  };
-}
-
-function emptyPrediction(rev) {
-  return {
-    rules_revision: rev,
-    before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2,
-    reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null,
-    alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null,
-    am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
-  };
-}
-
-async function fakeFetch(path, opts) {
-  const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: true, scope: "admin" });
-  }
-  if (path === "/api/v1/sessions") {
-    if (staleSessionsListOnce) {
-      const snap = staleSessionsListOnce;
-      staleSessionsListOnce = null;
-      return jsonResp(200, { sessions: [snap] });
-    }
-    return jsonResp(200, {
-      sessions: [{
-        id: currentSession.id,
-        included_dpm: 1.0,
-        created_at: currentSession.created_at,
-        expires_at: currentSession.expires_at,
-        captured_series: currentSession.metrics.length,
-        metric_count: currentSession.metrics.length
-      }]
-    });
-  }
-  if (path === "/api/v1/sessions/team-alpha/summary") {
-    return jsonResp(200, {
-      session: {
-        id: currentSession.id,
-        included_dpm: 1.0,
-        created_at: currentSession.created_at,
-        expires_at: currentSession.expires_at,
-        captured_series: currentSession.metrics.length,
-        metric_count: currentSession.metrics.length
-      },
-      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: currentSession.metrics.length, overflow_estimated_series: 0, metric_count: currentSession.metrics.length, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
-      prediction: emptyPrediction(currentSession.rev)
-    });
-  }
-  if (path.startsWith("/api/v1/sessions/team-alpha/metrics?")) {
-    return jsonResp(200, { total: currentSession.metrics.length, page: 1, limit: 50, items: currentSession.metrics });
-  }
-  if (path === "/api/v1/sessions/team-alpha/rules" && method === "GET") {
-    if (delayNextRulesGet) {
-      delayNextRulesGet = false;
-      await new Promise((r) => { releaseNextRulesGet = r; });
-    }
-    return jsonResp(200, { ruleset: currentSession.rules, revision: currentSession.rev });
-  }
-  if (path === "/api/v1/sessions/team-alpha/rules" && method === "PUT") {
-    const body = JSON.parse(opts.body);
-    putLog.push({ created_at: currentSession.created_at, rules: body.rules });
-    currentSession.rev++;
-    currentSession.rules = {
-      schema_version: 1,
-      rules: body.rules.map((r, i) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(currentSession.rev * 100 + i).padStart(12, "0")) }, r))
-    };
-    return jsonResp(200, { ruleset: currentSession.rules, revision: currentSession.rev, prediction: emptyPrediction(currentSession.rev) });
-  }
-  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
-}
-
-const windowObj = {
-  document,
-  localStorage: { getItem: () => null, setItem: () => {} },
-  matchMedia: () => ({ matches: false }),
-  fetch: fakeFetch,
-  setInterval: (fn) => { pollCallback = fn; return 1; },
-  clearInterval: () => {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  location: { hash: "#overview", reload: () => {}, assign: () => {} },
-  addEventListener: () => {}
-};
-const context = vm.createContext({
-  window: windowObj, document, URLSearchParams, navigator: {},
-  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
-});
-
-vm.runInContext(appCode, context);
-
-function flush() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
-(async () => {
-  for (let i = 0; i < 15; i++) await flush();
-  if (typeof pollCallback !== "function") throw new Error("expected setInterval poll callback");
-
-  const revBeforeRecreate = getOrCreate("rules-rev-label").textContent;
-  const staleOldCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
-  if (!staleOldCb) throw new Error("missing initial row checkbox");
-
-  // Scenario 1: Another admin deletes and recreates "team-alpha" with lower revision (1 < 5)
-  // and different rules ([drop replacement_metric]), detected via loadSessions() on poll.
-  currentSession = {
-    id: "team-alpha",
-    created_at: "2026-12-03T20:05:00Z",
-    expires_at: "2026-12-04T00:05:00Z",
-    rev: 1,
-    rules: {
-      schema_version: 1,
-      rules: [{ id: "00000000-0000-4000-8000-0000000000b1", kind: "drop_metric", enabled: true, metric: "replacement_metric", match_type: "exact" }]
-    },
-    metrics: [
-      { metric_id: 2, name: "new_metric", type: "counter", help: "", unit: "", active_series: 3, percent_of_total: 100, estimated_dpm: null, after_series: 3, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  };
-  delayNextRulesGet = true;
-
-  pollCallback();
-  for (let i = 0; i < 6; i++) await flush();
-  if (!releaseNextRulesGet) throw new Error("expected delayed GET /rules for recreated session");
-
-  // While replacement rules are still loading: stale DOM rows must be cleared and edits blocked.
-  const metricsRowsWhileReloading = getOrCreate("metrics-tbody").children.length;
-  staleOldCb.checked = true;
-  staleOldCb.dispatch("change");
-  getOrCreate("btn-bulk-drop").dispatch("click");
-  getOrCreate("btn-clear-rules").dispatch("click");
-  for (let i = 0; i < 8; i++) await flush();
-  const putsWhileReloading = putLog.length;
-
-  // Release replacement GET /rules (revision 1).
-  releaseNextRulesGet();
-  releaseNextRulesGet = null;
-  for (let i = 0; i < 20; i++) await flush();
-
-  const revAfterRecreate = getOrCreate("rules-rev-label").textContent;
-
-  // Drop new_metric in the recreated session via bulk selection.
-  getOrCreate("btn-bulk-clear").dispatch("click");
-  const newCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
-  if (!newCb) throw new Error("missing checkbox for new_metric");
-  newCb.checked = true;
-  newCb.dispatch("change");
-  getOrCreate("btn-bulk-drop").dispatch("click");
-  for (let i = 0; i < 20; i++) await flush();
-
-  const incarnation2RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
-
-  // Scenario 2: Slug recreated between GET /api/v1/sessions and GET /summary (incarnation 3, rev 0).
-  staleSessionsListOnce = {
-    id: "team-alpha",
-    included_dpm: 1.0,
-    created_at: currentSession.created_at,
-    expires_at: currentSession.expires_at,
-    captured_series: 1,
-    metric_count: 1
-  };
-  currentSession = {
-    id: "team-alpha",
-    created_at: "2026-12-03T20:10:00Z",
-    expires_at: "2026-12-04T00:10:00Z",
-    rev: 0,
-    rules: { schema_version: 1, rules: [] },
-    metrics: [
-      { metric_id: 3, name: "third_metric", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 100, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }
-    ]
-  };
-
-  pollCallback();
-  for (let i = 0; i < 25; i++) await flush();
-
-  const revAfterSummaryRecreate = getOrCreate("rules-rev-label").textContent;
-  const thirdCb = getOrCreate("metrics-tbody").children[0].querySelectorAll("input")[0];
-  if (!thirdCb) throw new Error("missing checkbox for third_metric");
-  thirdCb.checked = true;
-  thirdCb.dispatch("change");
-  getOrCreate("btn-bulk-drop").dispatch("click");
-  for (let i = 0; i < 20; i++) await flush();
-
-  const incarnation3RulesAfterDrop = currentSession.rules.rules.map((r) => r.metric);
-
-  process.stdout.write(JSON.stringify({
-    revBeforeRecreate,
-    metricsRowsWhileReloading,
-    putsWhileReloading,
-    revAfterRecreate,
-    incarnation2RulesAfterDrop,
-    revAfterSummaryRecreate,
-    incarnation3RulesAfterDrop,
-    putLog
-  }));
-})().catch((err) => {
-  process.stderr.write(String(err && err.stack || err) + "\n");
-  process.exit(1);
-});
-`
-
-	cmd := exec.Command(nodeBin, "-e", harness)
-	cmd.Stdin = bytes.NewReader(appJSBody)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("node recreated-slug harness failed: %v\nstderr:\n%s", err, errBuf.String())
-	}
-
-	var res struct {
-		RevBeforeRecreate          string   `json:"revBeforeRecreate"`
-		MetricsRowsWhileReloading  int      `json:"metricsRowsWhileReloading"`
-		PutsWhileReloading         int      `json:"putsWhileReloading"`
-		RevAfterRecreate           string   `json:"revAfterRecreate"`
-		Incarnation2RulesAfterDrop []string `json:"incarnation2RulesAfterDrop"`
-		RevAfterSummaryRecreate    string   `json:"revAfterSummaryRecreate"`
-		Incarnation3RulesAfterDrop []string `json:"incarnation3RulesAfterDrop"`
-		PutLog                     []struct {
-			CreatedAt string       `json:"created_at"`
-			Rules     []rules.Rule `json:"rules"`
-		} `json:"putLog"`
-	}
-	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
-		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
-	}
-
-	if res.RevBeforeRecreate != "Revision 5" {
-		t.Errorf("revBeforeRecreate = %q, want %q", res.RevBeforeRecreate, "Revision 5")
-	}
-	if res.MetricsRowsWhileReloading != 0 {
-		t.Errorf("metricsRowsWhileReloading = %d, want 0 (stale rows not cleared on slug recreation)", res.MetricsRowsWhileReloading)
-	}
-	if res.PutsWhileReloading != 0 {
-		t.Errorf("putsWhileReloading = %d, want 0 (edits allowed before recreated rules loaded; putLog=%+v)", res.PutsWhileReloading, res.PutLog)
-	}
-	if res.RevAfterRecreate != "Revision 1" {
-		t.Errorf("revAfterRecreate = %q, want %q (recreated session rev 1 rejected as < 5)", res.RevAfterRecreate, "Revision 1")
-	}
-	wantInc2 := []string{"replacement_metric", "new_metric"}
-	if len(res.Incarnation2RulesAfterDrop) != len(wantInc2) ||
-		res.Incarnation2RulesAfterDrop[0] != wantInc2[0] ||
-		res.Incarnation2RulesAfterDrop[1] != wantInc2[1] {
-		t.Errorf("incarnation 2 rules after Drop = %v, want %v (putLog=%+v)", res.Incarnation2RulesAfterDrop, wantInc2, res.PutLog)
-	}
-	if res.RevAfterSummaryRecreate != "Revision 0" {
-		t.Errorf("revAfterSummaryRecreate = %q, want %q (summary-detected recreation did not reset revision)", res.RevAfterSummaryRecreate, "Revision 0")
-	}
-	wantInc3 := []string{"third_metric"}
-	if len(res.Incarnation3RulesAfterDrop) != len(wantInc3) || res.Incarnation3RulesAfterDrop[0] != wantInc3[0] {
-		t.Errorf("incarnation 3 rules after Drop = %v, want %v (putLog=%+v)", res.Incarnation3RulesAfterDrop, wantInc3, res.PutLog)
-	}
-}
-
 func TestAppJSHistoryStatusBannerAndOverviewStats(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -2651,25 +1593,20 @@ function emptyPrediction() {
 
 async function fakeFetch(path) {
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
-  if (path === "/api/v1/sessions") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T12:00:00Z", expires_at: null, captured_series: 10, metric_count: 2 }]
-    });
-  }
-  if (path === "/api/v1/sessions/default/summary") {
-    return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T12:00:00Z", expires_at: null, captured_series: 10, metric_count: 2 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 10, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(),
       history: currentHistory
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
   }
-  if (path === "/api/v1/sessions/default/rules") {
+  if (path === "/api/v1/rules") {
     return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
@@ -4049,7 +2986,7 @@ function getOrCreate(id) {
 }
 
 const outcomeBtns = ["all", "kept", "collapsed", "dropped"].map((o) => getOrCreate("outcome-btn-" + o));
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const subtabBtns = ["alloy", "adaptive", "summary"].map((t) => getOrCreate("subtab-" + t));
 const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
 const exploreModeBtns = ["before", "after"].map((m) => getOrCreate("explore-mode-" + m));
@@ -4123,16 +3060,16 @@ async function fakeFetch(path, opts) {
   fetchLog.push({ method, path, csrf, body: opts && opts.body ? String(opts.body) : "" });
 
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: true, scope: "session", session_id: "team-s1" });
+    return jsonResp(200, { auth_enabled: true });
   }
-  if (path === "/api/v1/sessions/team-s1" && method === "PATCH") {
+  if (path === "/api/v1/workspace" && method === "PATCH") {
     const b = JSON.parse(opts.body);
     return jsonResp(200, { id: "team-s1", included_dpm: b.included_dpm, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 });
   }
-  if (path === "/api/v1/sessions/team-s1/summary") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "team-s1", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 1450, metric_count: 3 },
-      ingest: { active_window_seconds: 1200, cap_reached: true, cap_reason: "session_series_cap", captured_series: 1450, overflow_estimated_series: 42, metric_count: 3, estimated_dpm: null, out_of_order_samples: 4, duplicate_timestamp_samples: 3 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: true, cap_reason: "series_limit", captured_series: 1450, overflow_estimated_series: 42, metric_count: 3, estimated_dpm: null, out_of_order_samples: 4, duplicate_timestamp_samples: 3 },
       prediction: {
         rules_revision: rulesRev, before_series: 1450, dropped_series: 150, collapsed_series: 900, after_series: 400,
         reduction_percent: 72.4, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 400,
@@ -4148,32 +3085,32 @@ async function fakeFetch(path, opts) {
       }
     });
   }
-  if (path.startsWith("/api/v1/sessions/team-s1/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     const qs = new URLSearchParams(path.split("?")[1]);
     const outcome = qs.get("outcome") || "all";
     const items = outcome === "all" ? allMetrics : allMetrics.filter((m) => m.rule_outcome === outcome);
     return jsonResp(200, { total: items.length, page: 1, limit: 50, items });
   }
-  if (path.startsWith("/api/v1/sessions/team-s1/metrics/2?")) {
+  if (path.startsWith("/api/v1/metrics/2?")) {
     return jsonResp(200, {
       metric: allMetrics[1],
       labels: [{ label_id: 21, name: "route", distinct_values: 2, top_values: [{ value: "/v1/orders", series_count: 200 }] }]
     });
   }
-  if (path.startsWith("/api/v1/sessions/team-s1/labels?")) {
+  if (path.startsWith("/api/v1/labels?")) {
     return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ label_id: 21, name: "route", distinct_values: 2, metric_count: 2 }] });
   }
-  if (path.startsWith("/api/v1/sessions/team-s1/labels/21?")) {
+  if (path.startsWith("/api/v1/labels/21?")) {
     return jsonResp(200, {
       label: { label_id: 21, name: "route", distinct_values: 2, metric_count: 2 },
       top_values: [{ value: "/v1/orders", series_count: 200 }],
       metrics: ["app_http_requests_total", "http_request_duration_seconds"]
     });
   }
-  if (path === "/api/v1/sessions/team-s1/rules" && method === "GET") {
+  if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
   }
-  if (path === "/api/v1/sessions/team-s1/rules" && method === "PUT") {
+  if (path === "/api/v1/rules" && method === "PUT") {
     const body = JSON.parse(opts.body);
     rulesRev++;
     rulesState = body;
@@ -4182,7 +3119,7 @@ async function fakeFetch(path, opts) {
       prediction: { rules_revision: rulesRev, before_series: 1450, dropped_series: 450, collapsed_series: 900, after_series: 100, reduction_percent: 93.1, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 100, am_projected_series: 100, am_projected_dpm: null, am_billable_series_equiv: 100, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
     });
   }
-  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_range" && method === "POST") {
+  if (path === "/api/v1/prom/api/v1/query_range" && method === "POST") {
     return jsonResp(200, {
       status: "success",
       data: {
@@ -4192,13 +3129,13 @@ async function fakeFetch(path, opts) {
       warnings: ["collapsed series warning"]
     });
   }
-  if (path === "/api/v1/sessions/team-s1/prom/api/v1/query_exemplars" && method === "POST") {
+  if (path === "/api/v1/prom/api/v1/query_exemplars" && method === "POST") {
     return jsonResp(200, {
       status: "success",
       data: [{ seriesLabels: { route: "/v1/orders" }, exemplars: [{ labels: { trace_id: "trace-abc-1" }, value: "0.042", timestamp: 1700000060 }] }]
     });
   }
-  if (path === "/api/v1/sessions/team-s1/history/series" && method === "POST") {
+  if (path === "/api/v1/history/series" && method === "POST") {
     return jsonResp(200, {
       total: 1, page: 1, limit: 50, rules_revision: rulesRev, collapsed_series_count: 0, cap_reached: false, overflow_estimated_series: 0,
       history: { enabled: true, storage_mode: "disk", configured_retention_seconds: 3600, effective_retention_start_ms: Date.now() - 3600000, effective_retention_seconds: 3600, disk_used_bytes: 1024, disk_cap_bytes: 1073741824, disk_cap_evictions_total: 0, truncated_by_disk_cap: false, degraded_disk_error: "", segment_count: 1 },
@@ -4211,7 +3148,7 @@ async function fakeFetch(path, opts) {
       }]
     });
   }
-  if (path === "/api/v1/sessions/team-s1/ingest/exposition" && method === "POST") {
+  if (path === "/api/v1/ingest/exposition" && method === "POST") {
     return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: 2 });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
@@ -4253,8 +3190,7 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 (async () => {
   for (let i = 0; i < 15; i++) await flush();
 
-  // 1. Session-access scope hides Sessions tab, preserves Included DPM PATCH.
-  const sessionsTabHidden = getOrCreate("tab-sessions").hidden;
+  // 1. Included DPM PATCH goes to the workspace endpoint.
   getOrCreate("included-dpm-input").value = "2.5";
   getOrCreate("included-dpm-form").dispatch("submit");
   for (let i = 0; i < 10; i++) await flush();
@@ -4330,8 +3266,7 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const expositionFeedback = getOrCreate("exposition-feedback").textContent;
 
   process.stdout.write(JSON.stringify({
-    sessionsTabHidden,
-    dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/sessions/team-s1" && f.csrf === "1"),
+    dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/workspace" && f.csrf === "1"),
     overviewDropBtnCount,
     overviewKeepBtnCount,
     overviewText,
@@ -4372,7 +3307,6 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	}
 
 	var res struct {
-		SessionsTabHidden                 bool   `json:"sessionsTabHidden"`
 		DPMPatched                        bool   `json:"dpmPatched"`
 		OverviewDropBtnCount              int    `json:"overviewDropBtnCount"`
 		OverviewKeepBtnCount              int    `json:"overviewKeepBtnCount"`
@@ -4405,11 +3339,8 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	if res.StyleAttrWrites != 0 {
 		t.Errorf("styleAttrWrites = %d, want 0", res.StyleAttrWrites)
 	}
-	if !res.SessionsTabHidden {
-		t.Error("session scope must hide Sessions tab")
-	}
 	if !res.DPMPatched {
-		t.Error("session scope must be able to PATCH included_dpm with CSRF header")
+		t.Error("must be able to PATCH included_dpm to /api/v1/workspace with CSRF header")
 	}
 	if res.OverviewDropBtnCount != 0 {
 		t.Errorf("overviewDropBtnCount = %d, want 0 (Overview uses checkboxes + bulk bar)", res.OverviewDropBtnCount)
@@ -4579,7 +3510,7 @@ function getOrCreate(id) {
   }
   return byIdMap.get(id);
 }
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const bodyEl = new FakeElement("body", "body");
 bodyEl.setAttribute("data-page", "workbench");
 
@@ -4626,22 +3557,21 @@ function jsonResp(status, body) {
 
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
-  if (path === "/api/v1/sessions") return jsonResp(200, { items: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 }] });
-  if (path === "/api/v1/sessions/default/summary") {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
     });
   }
-  if (path.startsWith("/api/v1/sessions/default/metrics?")) {
+  if (path.startsWith("/api/v1/metrics?")) {
     return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ metric_id: 1, name: "app_http_requests_total", type: "counter", help: "", unit: "", active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2, rule_outcome: "kept", affecting_rules: [], has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }] });
   }
-  if (path.startsWith("/api/v1/sessions/default/labels?")) {
+  if (path.startsWith("/api/v1/labels?")) {
     return jsonResp(200, { total: 1, page: 1, limit: 50, items: [{ label_id: 7, name: "request_id", distinct_values: 2, metric_count: 1 }] });
   }
-  if (path.startsWith("/api/v1/sessions/default/labels/7?")) {
+  if (path.startsWith("/api/v1/labels/7?")) {
     labelDetailFetches++;
     return jsonResp(200, {
       label: { label_id: 7, name: "request_id", distinct_values: 2, metric_count: 1 },
@@ -4649,15 +3579,15 @@ async function fakeFetch(path, opts) {
       metrics: ["app_http_requests_total"]
     });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "GET") {
+  if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
   }
-  if (path === "/api/v1/sessions/default/rules" && method === "PUT") {
+  if (path === "/api/v1/rules" && method === "PUT") {
     rulesState = JSON.parse(opts.body);
     rulesRev++;
     return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] } });
   }
-  if (path === "/api/v1/sessions/default/prom/api/v1/query_range" && method === "POST") {
+  if (path === "/api/v1/prom/api/v1/query_range" && method === "POST") {
     return await new Promise((resolve) => {
       releaseExploreQuery = () => resolve(jsonResp(200, {
         status: "success",
@@ -4896,7 +3826,7 @@ function getOrCreate(id) {
   return byIdMap.get(id);
 }
 
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
 const bodyEl = new FakeElement("body", "body");
 bodyEl.setAttribute("data-page", "workbench");
@@ -4961,19 +3891,11 @@ const metricsList = [
 
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
-  if (path === "/api/v1/sessions") {
-    return jsonResp(200, {
-      sessions: [
-        { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
-        { id: "team-beta", included_dpm: 1.0, created_at: "2026-12-04T20:01:00Z", expires_at: null, captured_series: 1, metric_count: 1 }
-      ]
-    });
-  }
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/workspace/reset" && method === "POST") return jsonResp(200, { reset: true });
   if (path.endsWith("/summary")) {
-    const sid = path.includes("team-beta") ? "team-beta" : "default";
     return jsonResp(200, {
-      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 3, metric_count: 3 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 3, overflow_estimated_series: 0, metric_count: 3, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPred(rulesRev)
     });
@@ -5096,10 +4018,9 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   // Verify Metric Detail labels cell does NOT repeat "Most common values: " prefix.
   const labelsCellText = getOrCreate("metric-detail-labels").textContent;
 
-  // 3. Switching session via sidebar selector while on Metric Detail leaves Metric Detail cleanly.
-  const selector = getOrCreate("session-selector");
-  selector.value = "team-beta";
-  selector.dispatch("change", { target: selector });
+  // 3. Resetting the workspace while on Metric Detail leaves Metric Detail cleanly.
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
   for (let i = 0; i < 15; i++) await flush();
 
   process.stdout.write(JSON.stringify({
@@ -5107,9 +4028,9 @@ function flush() { return new Promise((r) => setImmediate(r)); }
     seriesTextAfterStaleSuccess,
     seriesTextAfterStaleError,
     labelsCellText,
-    viewMetricHiddenAfterSessionSwitch: getOrCreate("view-metric").hidden,
-    viewOverviewHiddenAfterSessionSwitch: getOrCreate("view-overview").hidden,
-    hashAfterSessionSwitch: windowObj.location.hash,
+    viewMetricHiddenAfterReset: getOrCreate("view-metric").hidden,
+    viewOverviewHiddenAfterReset: getOrCreate("view-overview").hidden,
+    hashAfterReset: windowObj.location.hash,
     metricDetailTitleAfterSwitch: getOrCreate("metric-detail-title").textContent
   }));
 })().catch((err) => {
@@ -5128,14 +4049,14 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	}
 
 	var res struct {
-		RulesAfterBulkKeepOnly               rules.RuleSet `json:"rulesAfterBulkKeepOnly"`
-		SeriesTextAfterStaleSuccess          string        `json:"seriesTextAfterStaleSuccess"`
-		SeriesTextAfterStaleError            string        `json:"seriesTextAfterStaleError"`
-		LabelsCellText                       string        `json:"labelsCellText"`
-		ViewMetricHiddenAfterSessionSwitch   bool          `json:"viewMetricHiddenAfterSessionSwitch"`
-		ViewOverviewHiddenAfterSessionSwitch bool          `json:"viewOverviewHiddenAfterSessionSwitch"`
-		HashAfterSessionSwitch               string        `json:"hashAfterSessionSwitch"`
-		MetricDetailTitleAfterSwitch         string        `json:"metricDetailTitleAfterSwitch"`
+		RulesAfterBulkKeepOnly       rules.RuleSet `json:"rulesAfterBulkKeepOnly"`
+		SeriesTextAfterStaleSuccess  string        `json:"seriesTextAfterStaleSuccess"`
+		SeriesTextAfterStaleError    string        `json:"seriesTextAfterStaleError"`
+		LabelsCellText               string        `json:"labelsCellText"`
+		ViewMetricHiddenAfterReset   bool          `json:"viewMetricHiddenAfterReset"`
+		ViewOverviewHiddenAfterReset bool          `json:"viewOverviewHiddenAfterReset"`
+		HashAfterReset               string        `json:"hashAfterReset"`
+		MetricDetailTitleAfterSwitch string        `json:"metricDetailTitleAfterSwitch"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
 		t.Fatalf("decode Codex P2 regression output %q: %v", outBuf.String(), err)
@@ -5164,14 +4085,14 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		t.Errorf("Metric Detail labels row should not repeat 'Most common values:' prefix: %q", res.LabelsCellText)
 	}
 
-	if !res.ViewMetricHiddenAfterSessionSwitch || res.ViewOverviewHiddenAfterSessionSwitch {
-		t.Errorf("switching session while on Metric Detail did not return to Overview: viewMetricHidden=%v viewOverviewHidden=%v", res.ViewMetricHiddenAfterSessionSwitch, res.ViewOverviewHiddenAfterSessionSwitch)
+	if !res.ViewMetricHiddenAfterReset || res.ViewOverviewHiddenAfterReset {
+		t.Errorf("resetting the workspace while on Metric Detail did not return to Overview: viewMetricHidden=%v viewOverviewHidden=%v", res.ViewMetricHiddenAfterReset, res.ViewOverviewHiddenAfterReset)
 	}
-	if res.HashAfterSessionSwitch != "#overview" {
-		t.Errorf("hash after session switch from Metric Detail = %q, want #overview", res.HashAfterSessionSwitch)
+	if res.HashAfterReset != "#overview" {
+		t.Errorf("hash after reset from Metric Detail = %q, want #overview", res.HashAfterReset)
 	}
 	if res.MetricDetailTitleAfterSwitch != "" {
-		t.Errorf("metric-detail-title not cleared on session switch: %q", res.MetricDetailTitleAfterSwitch)
+		t.Errorf("metric-detail-title not cleared on workspace reset: %q", res.MetricDetailTitleAfterSwitch)
 	}
 }
 
@@ -5279,7 +4200,7 @@ function getOrCreate(id) {
   }
   return byIdMap.get(id);
 }
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const bodyEl = new FakeElement("body", "body");
 bodyEl.setAttribute("data-page", "workbench");
 
@@ -5354,11 +4275,10 @@ function emptyPred(rev) {
 
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
-  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 }] });
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
   if (path.endsWith("/summary")) {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 36, metric_count: 4 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 36, overflow_estimated_series: 0, metric_count: 4, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPred(rulesRev)
     });
@@ -5668,7 +4588,7 @@ function getOrCreate(id) {
   }
   return byIdMap.get(id);
 }
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const bodyEl = new FakeElement("body", "body");
 bodyEl.setAttribute("data-page", "workbench");
 
@@ -5718,11 +4638,10 @@ const metricObj = {
 
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
-  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 }] });
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
   if (path.endsWith("/summary")) {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 6, metric_count: 1 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 6, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPred(rulesRev)
     });
@@ -6052,7 +4971,7 @@ function getOrCreate(id) {
   }
   return byIdMap.get(id);
 }
-const tabBtns = ["overview", "explore", "labels", "rules", "output", "sessions"].map((t) => getOrCreate("tab-" + t));
+const tabBtns = ["overview", "explore", "labels", "rules", "output"].map((t) => getOrCreate("tab-" + t));
 const metricModeBtns = ["before", "after"].map((m) => getOrCreate("metric-mode-" + m));
 const bodyEl = new FakeElement("body", "body");
 bodyEl.setAttribute("data-page", "workbench");
@@ -6106,11 +5025,10 @@ const metricsItems = [
 
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
-  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
-  if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 }] });
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
   if (path.endsWith("/summary")) {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-04T20:00:00Z", expires_at: null, captured_series: 15, metric_count: 2 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 15, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPred(0)
     });
@@ -6519,7 +5437,7 @@ function jsonResp(status, body) {
 
 async function fakeFetch(path) {
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
 }
@@ -6747,24 +5665,18 @@ let releaseBetaFetches = null;
 async function fakeFetch(path, opts) {
   const method = ((opts && opts.method) || "GET").toUpperCase();
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: true, scope: "admin" });
+    return jsonResp(200, { auth_enabled: true });
   }
-  if (path === "/api/v1/sessions") {
-    return jsonResp(200, {
-      sessions: [
-        { id: "alpha", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 2, metric_count: 1 },
-        { id: "beta", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 }
-      ]
-    });
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    return jsonResp(200, { reset: true });
   }
-  if (path.startsWith("/api/v1/sessions/beta/") && blockBetaFetches) {
+  if (path.startsWith("/api/v1/") && blockBetaFetches) {
     await new Promise((r) => { releaseBetaFetches = r; });
   }
   if (path.endsWith("/summary")) {
-    const sid = path.includes("/beta/") ? "beta" : "alpha";
     return jsonResp(200, {
-      session: { id: sid, included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: sid === "alpha" ? 2 : 0, metric_count: sid === "alpha" ? 1 : 0 },
-      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: sid === "alpha" ? 2 : 0, overflow_estimated_series: 0, metric_count: sid === "alpha" ? 1 : 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-06T10:00:00Z", last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
   }
@@ -6926,15 +5838,14 @@ function flush() {
   const tfChoiceVisibleAfter = !byIdMap.get("tf-choice-banner").hidden;
   const tfOutputAfterApply = byIdMap.get("tf-output").textContent;
 
-  // 3. Session switch clears OTel & Terraform views and hides banners immediately.
-  byIdMap.get("otel-warn-banner").hidden = false;
-  byIdMap.get("tf-choice-banner").hidden = false;
-  byIdMap.get("am-choice-banner").hidden = false;
+  // 3. Workspace reset clears OTel & Terraform views and hides banners immediately.
+  getOrCreate("otel-warn-banner").hidden = false;
+  getOrCreate("tf-choice-banner").hidden = false;
+  getOrCreate("am-choice-banner").hidden = false;
   blockBetaFetches = true;
-  const sel = byIdMap.get("session-selector");
-  sel.value = "beta";
-  sel.dispatch("change", { target: sel });
-  await flush();
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  for (let i = 0; i < 5; i++) await flush();
 
   const clearedOnSwitch = {
     otelOutput: byIdMap.get("otel-output").textContent,
@@ -7043,7 +5954,7 @@ function flush() {
 
 	c := res.ClearedOnSwitch
 	if c.OTelOutput != "" || c.TFOutput != "" || c.OTelRows != 0 || c.TFRows != 0 || !c.OTelWarnHidden || !c.TFChoiceHidden || !c.AMChoiceHidden {
-		t.Errorf("session switch did not clear OTel/Terraform views and hide banners: %+v", c)
+		t.Errorf("workspace reset did not clear OTel/Terraform views and hide banners: %+v", c)
 	}
 }
 
@@ -7172,16 +6083,16 @@ function defer(key) {
 
 async function fakeFetch(path) {
   if (path === "/api/v1/auth/me") {
-    return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default" });
+    return jsonResp(200, { auth_enabled: false });
   }
-  if (path === "/api/v1/sessions/default/summary") {
+  if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      session: { id: "default", included_dpm: 1.0, created_at: "2026-12-06T10:00:00Z", expires_at: null, captured_series: 1, metric_count: 1 },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 1, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction()
     });
   }
-  if (path === "/api/v1/sessions/default/rules") {
+  if (path === "/api/v1/rules") {
     return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 1 });
   }
   if (path.includes("/emit/alloy")) {
@@ -7459,17 +6370,16 @@ function runScenario(scope, initialActive, rejectedCount) {
   }
   async function fakeFetch(path, opts) {
     const method = ((opts && opts.method) || "GET").toUpperCase();
-    if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: scope !== "loopback", scope, session_id: "s1" });
-    if (path === "/api/v1/sessions") return jsonResp(200, { sessions: [{ id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 }] });
-    if (path === "/api/v1/sessions/s1" && method === "PATCH") {
+    if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: scope !== "loopback" });
+    if (path === "/api/v1/workspace" && method === "PATCH") {
       const body = JSON.parse(opts.body);
       patches.push({ headers: opts.headers || {}, body });
       if (typeof body.enforce_forwarding === "boolean") active = body.enforce_forwarding;
-      return jsonResp(200, { id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 });
+      return jsonResp(200, { included_dpm: 1, enforce_forwarding: active, started_at: "2026-12-06T12:00:00Z", last_reset_at: null });
     }
     if (path.endsWith("/summary")) {
       return jsonResp(200, {
-        session: { id: "s1", included_dpm: 1, enforce_forwarding: active, created_at: "2026-12-06T12:00:00Z", expires_at: null, captured_series: 0, metric_count: 0 },
+        workspace: { included_dpm: 1, enforce_forwarding: active, started_at: "2026-12-06T12:00:00Z", last_reset_at: null },
         ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 0, overflow_estimated_series: 0, metric_count: 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0, downstream_rejected_batches: rejectedCount },
         prediction: { rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0, reduction_percent: 0, before_billable_series_equiv: 0, alloy_projected_dpm: null, alloy_billable_series_equiv: 0, am_projected_series: null, am_projected_dpm: null, am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] },
         history: { enabled: false },
@@ -7526,8 +6436,8 @@ function runScenario(scope, initialActive, rejectedCount) {
 }
 
 (async () => {
-  const adminRes = await runScenario("admin", false, 3);
-  const sessRes = await runScenario("session", true, 0);
+  const adminRes = await runScenario("loopback", false, 3);
+  const sessRes = await runScenario("token", true, 0);
   process.stdout.write(JSON.stringify({ adminRes, sessRes }));
 })();
 `
@@ -7581,7 +6491,7 @@ function runScenario(scope, initialActive, rejectedCount) {
 	if res.AdminRes.Before.ToggleHidden || res.AdminRes.Before.ToggleText != "Enable forwarding" {
 		t.Errorf("admin toggle before click unexpected: %+v", res.AdminRes.Before)
 	}
-	if res.AdminRes.Before.BannerHidden || res.AdminRes.Before.BannerText != "3 batches rejected by downstream target in this session" {
+	if res.AdminRes.Before.BannerHidden || res.AdminRes.Before.BannerText != "3 batches rejected by downstream target" {
 		t.Errorf("downstream rejection banner unexpected: %+v", res.AdminRes.Before)
 	}
 	if len(res.AdminRes.After.Patches) != 1 || res.AdminRes.After.Patches[0].Headers["X-Cardiscope-CSRF"] != "1" || res.AdminRes.After.Patches[0].Body["enforce_forwarding"] != true {
@@ -7590,8 +6500,8 @@ function runScenario(scope, initialActive, rejectedCount) {
 	if !strings.Contains(res.AdminRes.After.BadgeText, "ENFORCE") || !strings.Contains(res.AdminRes.After.BadgeClass, "status-warn") || res.AdminRes.After.ToggleText != "Disable forwarding" {
 		t.Errorf("admin enforce state after click unexpected: %+v", res.AdminRes.After)
 	}
-	if res.SessRes.Before.BoxHidden || !strings.Contains(res.SessRes.Before.BadgeText, "ENFORCE") || !res.SessRes.Before.ToggleHidden || !res.SessRes.Before.BannerHidden {
-		t.Errorf("session scope read-only state unexpected: %+v", res.SessRes.Before)
+	if res.SessRes.Before.BoxHidden || !strings.Contains(res.SessRes.Before.BadgeText, "ENFORCE") || res.SessRes.Before.ToggleHidden || !res.SessRes.Before.BannerHidden {
+		t.Errorf("token-authenticated user must see the forwarding toggle: %+v", res.SessRes.Before)
 	}
 }
 
@@ -7702,27 +6612,27 @@ function runScenario(scrapeEnabled) {
     const method = ((opts && opts.method) || "GET").toUpperCase();
     requests.push({ method, path, csrf: opts && opts.headers ? opts.headers["X-Cardiscope-CSRF"] : "" });
     if (path === "/api/v1/auth/me") {
-      return jsonResp(200, { auth_enabled: false, scope: "loopback", session_id: "default", scrape_enabled: scrapeEnabled });
+      return jsonResp(200, { auth_enabled: false, scrape_enabled: scrapeEnabled });
     }
-    if (path === "/api/v1/sessions/default/scrape/targets" && method === "GET") {
+    if (path === "/api/v1/scrape/targets" && method === "GET") {
       return jsonResp(200, { targets });
     }
-    if (path === "/api/v1/sessions/default/scrape" && method === "POST") {
+    if (path === "/api/v1/scrape" && method === "POST") {
       return jsonResp(200, { series_ingested: 3, metrics_updated: 1, history_samples_dropped_out_of_window: 0, duration_ms: 12 });
     }
-    if (path === "/api/v1/sessions/default/scrape/targets/00000000-0000-4000-8000-000000000001" && method === "DELETE") {
+    if (path === "/api/v1/scrape/targets/00000000-0000-4000-8000-000000000001" && method === "DELETE") {
       targets = [];
       return { ok: true, status: 204, headers: { get: () => "" }, text: async () => "" };
     }
-    if (path === "/api/v1/sessions/default/summary") {
+    if (path === "/api/v1/summary") {
       return jsonResp(200, {
-        session: { id: "default", included_dpm: 1, captured_series: 0, metric_count: 0 },
+        workspace: { included_dpm: 1, enforce_forwarding: false, started_at: "2026-12-06T12:00:00Z", last_reset_at: null },
         ingest: { active_window_seconds: 1200, cap_reached: false, captured_series: 0, metric_count: 0 },
         prediction: { rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0, reduction_percent: 0, before_billable_series_equiv: 0, alloy_billable_series_equiv: 0, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
       });
     }
-    if (path.startsWith("/api/v1/sessions/default/metrics")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
-    if (path === "/api/v1/sessions/default/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+    if (path.startsWith("/api/v1/metrics")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+    if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
     return jsonResp(404, { error: { code: "not_found", message: "not found" } });
   }
 
@@ -7833,14 +6743,522 @@ function runScenario(scrapeEnabled) {
 	}
 	var sawPostCSRF, sawDelCSRF bool
 	for _, r := range res.Enabled.Requests {
-		if r.Method == "POST" && r.Path == "/api/v1/sessions/default/scrape" && r.CSRF == "1" {
+		if r.Method == "POST" && r.Path == "/api/v1/scrape" && r.CSRF == "1" {
 			sawPostCSRF = true
 		}
-		if r.Method == "DELETE" && strings.HasPrefix(r.Path, "/api/v1/sessions/default/scrape/targets/") && r.CSRF == "1" {
+		if r.Method == "DELETE" && strings.HasPrefix(r.Path, "/api/v1/scrape/targets/") && r.CSRF == "1" {
 			sawDelCSRF = true
 		}
 	}
 	if !sawPostCSRF || !sawDelCSRF {
 		t.Errorf("missing X-Cardiscope-CSRF: 1 on scrape mutations: post=%v del=%v", sawPostCSRF, sawDelCSRF)
+	}
+}
+
+func TestAppJSSingleWorkspaceUI(t *testing.T) {
+	// Static shell: no session picker, Sessions view or session dialogues; a Reset workspace dialogue exists.
+	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:9099"}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	page := rec.Body.String()
+	for _, gone := range []string{"session-selector", "session-badge", "view-sessions", "tab-sessions", "create-session", "session-tokens-modal", "delete-session", "purge-modal", "Purge data"} {
+		if strings.Contains(page, gone) {
+			t.Errorf("index shell still contains session-era markup %q", gone)
+		}
+	}
+	for _, want := range []string{"Reset workspace", `id="reset-modal"`, `id="btn-confirm-reset"`, `id="btn-reset-workspace"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index shell is missing %q", want)
+		}
+	}
+	for _, want := range []string{"rules and settings are kept", "forwarding is turned off"} {
+		if !strings.Contains(strings.ToLower(page), want) {
+			t.Errorf("reset dialog text must say %q", want)
+		}
+	}
+	for _, gone := range []string{"/api/v1/sessions", "session_id", "sessionBase"} {
+		if bytes.Contains(appJSBody, []byte(gone)) {
+			t.Errorf("app.js still references %q", gone)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js single-workspace test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+const fetchLog = [];
+let forwardingActive = false;
+let includedDPM = 1.0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+const prediction = {
+  rules_revision: 0, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2,
+  reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null,
+  alloy_billable_series_equiv: 2, am_projected_series: null, am_projected_dpm: null,
+  am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+};
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  const headers = (opts && opts.headers) || {};
+  fetchLog.push({ path, method, csrf: headers["X-Cardiscope-CSRF"] || "", body: opts && opts.body ? JSON.parse(opts.body) : null });
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: true, scrape_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: includedDPM, enforce_forwarding: forwardingActive, started_at: "2026-12-07T10:00:00Z", last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0, downstream_rejected_batches: 0 },
+      prediction,
+      forwarding: { configured: true, active: forwardingActive, mode: forwardingActive ? "enforce" : "preview", protocol: "auto" }
+    });
+  }
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  if (path === "/api/v1/rules" && method === "GET") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path === "/api/v1/workspace" && method === "PATCH") {
+    const body = JSON.parse(opts.body);
+    if (typeof body.enforce_forwarding === "boolean") forwardingActive = body.enforce_forwarding;
+    if (typeof body.included_dpm === "number") includedDPM = body.included_dpm;
+    return jsonResp(200, { included_dpm: includedDPM, enforce_forwarding: forwardingActive, started_at: "2026-12-07T10:00:00Z", last_reset_at: null });
+  }
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    forwardingActive = false;
+    return jsonResp(200, { reset: true });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://192.0.2.10:8080", reload() {} },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj, document, URLSearchParams, navigator: {}, Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set
+});
+
+vm.runInContext(appCode, context);
+
+function flush() { return new Promise((resolve) => setImmediate(resolve)); }
+async function settle() { for (let i = 0; i < 15; i++) await flush(); }
+
+(async () => {
+  await settle();
+  const alloySnippet = getOrCreate("empty-alloy-snippet").textContent;
+  const toggle = getOrCreate("btn-forwarding-toggle");
+  const toggleHiddenAtLogin = toggle.hidden;
+
+  // Forwarding toggle: any authenticated user.
+  toggle.dispatch("click");
+  await settle();
+
+  // Included DPM form uses the same endpoint.
+  getOrCreate("included-dpm-input").value = "2.5";
+  getOrCreate("included-dpm-form").dispatch("submit");
+  await settle();
+
+  // Reset workspace dialog.
+  const backdrop = getOrCreate("reset-modal-backdrop");
+  backdrop.hidden = true;
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  const openAfterClick = !backdrop.hidden;
+  getOrCreate("btn-cancel-reset").dispatch("click");
+  const hiddenAfterCancel = backdrop.hidden;
+  const resetsAfterCancel = fetchLog.filter((f) => f.path === "/api/v1/workspace/reset").length;
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  const hiddenAfterConfirm = backdrop.hidden;
+
+  process.stdout.write(JSON.stringify({
+    paths: fetchLog.map((f) => f.path),
+    alloySnippet,
+    toggleHiddenAtLogin,
+    patches: fetchLog.filter((f) => f.method === "PATCH"),
+    resets: fetchLog.filter((f) => f.path === "/api/v1/workspace/reset"),
+    openAfterClick,
+    hiddenAfterCancel,
+    resetsAfterCancel,
+    hiddenAfterConfirm
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node single-workspace harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		Paths               []string `json:"paths"`
+		AlloySnippet        string   `json:"alloySnippet"`
+		ToggleHiddenAtLogin bool     `json:"toggleHiddenAtLogin"`
+		Patches             []struct {
+			Path string          `json:"path"`
+			CSRF string          `json:"csrf"`
+			Body json.RawMessage `json:"body"`
+		} `json:"patches"`
+		Resets []struct {
+			CSRF string `json:"csrf"`
+		} `json:"resets"`
+		OpenAfterClick     bool `json:"openAfterClick"`
+		HiddenAfterCancel  bool `json:"hiddenAfterCancel"`
+		ResetsAfterCancel  int  `json:"resetsAfterCancel"`
+		HiddenAfterConfirm bool `json:"hiddenAfterConfirm"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	for _, p := range res.Paths {
+		if strings.Contains(p, "/sessions") || !strings.HasPrefix(p, "/api/v1/") {
+			t.Errorf("unexpected request path %q: every call must be /api/v1/<rest>", p)
+		}
+	}
+	if res.ToggleHiddenAtLogin {
+		t.Error("forwarding toggle must be visible to any authenticated user when forwarding is configured")
+	}
+	if !strings.Contains(res.AlloySnippet, "bearer_token") || strings.Contains(res.AlloySnippet, "username") {
+		t.Errorf("Alloy snippet with auth enabled must use bearer_token, got:\n%s", res.AlloySnippet)
+	}
+	if len(res.Patches) != 2 {
+		t.Fatalf("PATCH count = %d, want 2 (forwarding toggle, included DPM)", len(res.Patches))
+	}
+	for i, p := range res.Patches {
+		if p.Path != "/api/v1/workspace" || p.CSRF != "1" {
+			t.Errorf("PATCH %d = %+v, want /api/v1/workspace with CSRF header", i, p)
+		}
+	}
+	if string(res.Patches[0].Body) != `{"enforce_forwarding":true}` {
+		t.Errorf("forwarding PATCH body = %s", res.Patches[0].Body)
+	}
+	if string(res.Patches[1].Body) != `{"included_dpm":2.5}` {
+		t.Errorf("included DPM PATCH body = %s", res.Patches[1].Body)
+	}
+	if !res.OpenAfterClick {
+		t.Error("Reset workspace button must open the dialog")
+	}
+	if !res.HiddenAfterCancel || res.ResetsAfterCancel != 0 {
+		t.Errorf("Cancel must close the dialog without resetting: hidden=%v resets=%d", res.HiddenAfterCancel, res.ResetsAfterCancel)
+	}
+	if len(res.Resets) != 1 || res.Resets[0].CSRF != "1" {
+		t.Errorf("confirm must POST /api/v1/workspace/reset once with CSRF, got %+v", res.Resets)
+	}
+	if !res.HiddenAfterConfirm {
+		t.Error("dialog must close after a confirmed reset")
+	}
+}
+
+func TestAppJSServerRestartResetsStaleRulesRevision(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js restart test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+const document = {
+  readyState: "complete", hidden: false, activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300, status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+const prediction = {
+  rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0,
+  reduction_percent: 0, before_billable_series_equiv: 0, alloy_projected_dpm: null,
+  alloy_billable_series_equiv: 0, am_projected_series: null, am_projected_dpm: null,
+  am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+};
+
+let startedAt = "2026-12-07T10:00:00Z";
+let rulesRev = 5;
+let ruleset = { schema_version: 1, rules: [
+  { id: "00000000-0000-4000-8000-000000000001", kind: "drop_metric", enabled: true, metric: "old_metric", match_type: "exact" }
+] };
+const puts = [];
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, enforce_forwarding: false, started_at: startedAt, last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 0, overflow_estimated_series: 0, metric_count: 0, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction
+    });
+  }
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  if (path === "/api/v1/rules" && method === "GET") return jsonResp(200, { ruleset, revision: rulesRev });
+  if (path === "/api/v1/rules" && method === "PUT") { puts.push(JSON.parse(opts.body)); return jsonResp(200, { ruleset, revision: rulesRev, prediction }); }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+const windowObj = {
+  document, localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }), fetch: fakeFetch,
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#rules", reload() {} }, addEventListener: () => {}
+};
+const context = vm.createContext({ window: windowObj, document, URLSearchParams, navigator: {}, Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set });
+vm.runInContext(appCode, context);
+function flush() { return new Promise((resolve) => setImmediate(resolve)); }
+async function settle() { for (let i = 0; i < 20; i++) await flush(); }
+function deepText(n) { return (n.textContent || "") + " " + (n._ownText || "") + " " + n.children.map(deepText).join(" "); }
+
+(async () => {
+  await settle();
+  const revBefore = getOrCreate("rules-rev-label").textContent;
+  const rowsBefore = deepText(getOrCreate("rules-list")).includes("old_metric") ? 1 : 0;
+
+  // Server restarts: new workspace incarnation, rules back at revision 0 and empty.
+  startedAt = "2026-12-07T11:00:00Z";
+  rulesRev = 0;
+  ruleset = { schema_version: 1, rules: [] };
+  getOrCreate("btn-refresh").dispatch("click");
+  await settle();
+
+  process.stdout.write(JSON.stringify({
+    revBefore, rowsBefore,
+    revAfter: getOrCreate("rules-rev-label").textContent,
+    rowsAfter: deepText(getOrCreate("rules-list")).includes("old_metric") ? 1 : 0,
+    puts: puts.length
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node restart harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	var res struct {
+		RevBefore  string `json:"revBefore"`
+		RowsBefore int    `json:"rowsBefore"`
+		RevAfter   string `json:"revAfter"`
+		RowsAfter  int    `json:"rowsAfter"`
+		Puts       int    `json:"puts"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	if res.RevBefore != "Revision 5" || res.RowsBefore == 0 {
+		t.Fatalf("setup: revision %q with %d rule rows, want Revision 5 with rows", res.RevBefore, res.RowsBefore)
+	}
+	if res.RevAfter != "Revision 0" || res.RowsAfter != 0 {
+		t.Errorf("after server restart UI shows %q with %d rule rows, want Revision 0 with none (stale rules kept)", res.RevAfter, res.RowsAfter)
+	}
+	if res.Puts != 0 {
+		t.Errorf("unexpected rule PUTs: %d", res.Puts)
 	}
 }

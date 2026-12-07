@@ -386,7 +386,7 @@ func e2eRulesPayload() map[string]any {
 func fetchMetricsMap(t *testing.T, client *http.Client, baseURL string) (map[string]int64, map[string]int64) {
 	t.Helper()
 	var resp apiMetricsResponse
-	mustDoJSON(t, client, http.MethodGet, baseURL+"/api/v1/sessions/default/metrics?limit=200", nil, &resp)
+	mustDoJSON(t, client, http.MethodGet, baseURL+"/api/v1/metrics?limit=200", nil, &resp)
 	active := make(map[string]int64, len(resp.Items))
 	after := make(map[string]int64, len(resp.Items))
 	for _, it := range resp.Items {
@@ -399,7 +399,7 @@ func fetchMetricsMap(t *testing.T, client *http.Client, baseURL string) (map[str
 func fetchLabelsSet(t *testing.T, client *http.Client, baseURL string) map[string]struct{} {
 	t.Helper()
 	var resp apiLabelsResponse
-	mustDoJSON(t, client, http.MethodGet, baseURL+"/api/v1/sessions/default/labels?limit=200", nil, &resp)
+	mustDoJSON(t, client, http.MethodGet, baseURL+"/api/v1/labels?limit=200", nil, &resp)
 	out := make(map[string]struct{}, len(resp.Items))
 	for _, it := range resp.Items {
 		out[it.Name] = struct{}{}
@@ -511,16 +511,16 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 	// Wait for all 16 deterministic baseline series (11 target + 5 scrape health).
 	waitUntilCondition(t, 25*time.Second, "baseline series capture", func() (bool, string) {
 		var sum apiSummaryResponse
-		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &sum)
+		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/summary", nil, &sum)
 		return sum.Ingest.CapturedSeries == expectedBaselineSeriesCount && sum.Ingest.MetricCount == 9,
 			fmt.Sprintf("captured=%d metrics=%d", sum.Ingest.CapturedSeries, sum.Ingest.MetricCount)
 	}, dumpAllLogs)
 
 	// Configure multi-kind ruleset covering drop_metric, drop_series, drop_metric_label, drop_label, replace.
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", e2eRulesPayload(), nil)
+	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", e2eRulesPayload(), nil)
 
 	var preReloadSummary apiSummaryResponse
-	mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &preReloadSummary)
+	mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/summary", nil, &preReloadSummary)
 	if preReloadSummary.Prediction.BeforeSeries != expectedBaselineSeriesCount {
 		t.Fatalf("prediction before_series = %d, want %d", preReloadSummary.Prediction.BeforeSeries, expectedBaselineSeriesCount)
 	}
@@ -544,7 +544,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 
 	// Emit Alloy relabel block via API and validate with alloy fmt + alloy validate.
 	var emitResp apiAlloyEmitResponse
-	emitURL := cardiscopeURL + "/api/v1/sessions/default/emit/alloy?forward_to=prometheus.remote_write.target.receiver&component_label=cardiscope_preview"
+	emitURL := cardiscopeURL + "/api/v1/emit/alloy?forward_to=prometheus.remote_write.target.receiver&component_label=cardiscope_preview"
 	mustDoJSON(t, client, http.MethodGet, emitURL, nil, &emitResp)
 	assertAlloyFmtZeroDiff(t, alloyBin, emitResp.Content)
 
@@ -584,10 +584,10 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 		return hasRegionTier, fmt.Sprintf("scrapes=%d has_region_tier=%v", cur, hasRegionTier)
 	}, dumpAllLogs)
 
-	// Clear rules and purge cardiscope, then verify post-reload relabelled scrapes match predictions.
+	// Clear rules and reset the cardiscope workspace, then verify post-reload relabelled scrapes match predictions.
 	emptyRules := map[string]any{"schema_version": 1, "rules": []any{}}
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", emptyRules, nil)
-	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/purge", nil, nil)
+	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", emptyRules, nil)
+	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/workspace/reset", nil, nil)
 
 	scrapesAtPurge := scrapeCount.Load()
 	verifyPostReloadMatch := func() (bool, string) {
@@ -596,7 +596,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 			return false, fmt.Sprintf("scrapes=%d target=%d", cur, scrapesAtPurge+2)
 		}
 		var sum apiSummaryResponse
-		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/sessions/default/summary", nil, &sum)
+		mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/summary", nil, &sum)
 		if sum.Ingest.CapturedSeries != preReloadSummary.Prediction.AfterSeries {
 			return false, fmt.Sprintf("captured=%d want=%d", sum.Ingest.CapturedSeries, preReloadSummary.Prediction.AfterSeries)
 		}
@@ -1085,7 +1085,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 			"query": {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
 			"time":  {strconv.FormatInt(now.Unix(), 10)},
 		}
-		req, err := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query", strings.NewReader(form.Encode()))
+		req, err := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/prom/api/v1/query", strings.NewReader(form.Encode()))
 		if err != nil {
 			return false, err.Error()
 		}
@@ -1109,7 +1109,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 			"start": {strconv.FormatInt(now.Add(-5*time.Minute).Unix(), 10)},
 			"end":   {strconv.FormatInt(now.Add(5*time.Second).Unix(), 10)},
 		}
-		exReq, _ := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", strings.NewReader(exForm.Encode()))
+		exReq, _ := http.NewRequest(http.MethodPost, cardiscopeURL+"/api/v1/prom/api/v1/query_exemplars", strings.NewReader(exForm.Encode()))
 		exReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		exHTTP, err := client.Do(exReq)
 		if err != nil {
@@ -1160,7 +1160,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 			},
 		},
 	}
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", rulesPayload, nil)
+	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", rulesPayload, nil)
 
 	queryNow := time.Now().UTC()
 	startParam := strconv.FormatInt(queryNow.Add(-2*time.Minute).Unix(), 10)
@@ -1176,7 +1176,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		{mode: "after", wantDebugShard: false, wantDebugCount: 0},
 	} {
 		var nhMat promMatrixEnvelope
-		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query_range", url.Values{
 			"query":     {"cardiscope_e2e_request_duration_seconds"},
 			"start":     {startParam},
 			"end":       {endParam},
@@ -1200,7 +1200,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		}
 
 		var dbgMat promMatrixEnvelope
-		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query_range", url.Values{
 			"query":     {"cardiscope_e2e_debug_counter_total"},
 			"start":     {startParam},
 			"end":       {endParam},
@@ -1221,7 +1221,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		{mode: "after", wantDebugShard: false},
 	} {
 		var qVec promVectorEnvelope
-		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query", url.Values{
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query", url.Values{
 			"query":     {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
 			"time":      {strconv.FormatInt(queryNow.Unix(), 10)},
 			"rule_mode": {tc.mode},
@@ -1248,7 +1248,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		}
 
 		var qMat promMatrixEnvelope
-		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_range", url.Values{
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query_range", url.Values{
 			"query":     {"histogram_quantile(0.95, rate(cardiscope_e2e_request_duration_seconds[5m]))"},
 			"start":     {startParam},
 			"end":       {endParam},
@@ -1274,7 +1274,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		{mode: "after", wantDebugShard: false},
 	} {
 		var exResp promExemplarsEnvelope
-		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", url.Values{
+		mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query_exemplars", url.Values{
 			"query":     {"cardiscope_e2e_request_duration_seconds"},
 			"start":     {startParam},
 			"end":       {endParam},
@@ -1298,7 +1298,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 	}
 
 	var ctrExResp promExemplarsEnvelope
-	mustDoPromForm(t, client, cardiscopeURL+"/api/v1/sessions/default/prom/api/v1/query_exemplars", url.Values{
+	mustDoPromForm(t, client, cardiscopeURL+"/api/v1/prom/api/v1/query_exemplars", url.Values{
 		"query": {"cardiscope_e2e_requests_total"},
 		"start": {startParam},
 		"end":   {endParam},
@@ -1315,7 +1315,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		t.Fatalf("query_exemplars missing counter exemplar trace_id=e2e-counter-1 in %+v", ctrExResp.Data)
 	}
 
-	// 4. POST /api/v1/sessions/default/history/series verifies latest_histogram, latest_exemplar, active_in_catalogue.
+	// 4. POST /api/v1/history/series verifies latest_histogram, latest_exemplar, active_in_catalogue.
 	for _, tc := range []struct {
 		mode           string
 		wantDebugShard bool
@@ -1324,7 +1324,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 		{mode: "after", wantDebugShard: false},
 	} {
 		var hsResp historySeriesEnvelope
-		mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/history/series", map[string]any{
+		mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/history/series", map[string]any{
 			"metric":    "cardiscope_e2e_request_duration_seconds",
 			"rule_mode": tc.mode,
 			"page":      1,
@@ -1364,7 +1364,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 	}
 
 	var ctrHS historySeriesEnvelope
-	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/sessions/default/history/series", map[string]any{
+	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/history/series", map[string]any{
 		"metric":    "cardiscope_e2e_requests_total",
 		"rule_mode": "before",
 		"page":      1,
@@ -1560,7 +1560,7 @@ prometheus.remote_write "cardiscope" {
 	deadline := time.Now().Add(20 * time.Second)
 	capturedMetrics := 0
 	for time.Now().Before(deadline) {
-		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/sessions/default/summary")
+		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/summary")
 		if reqErr == nil {
 			var sum struct {
 				Ingest struct {
@@ -1589,7 +1589,7 @@ prometheus.remote_write "cardiscope" {
 		`{"id":"r-drop","kind":"drop_metric","enabled":true,"metric":"e2e_drop_total","match_type":"exact"},` +
 		`{"id":"r-lbl","kind":"drop_label","enabled":true,"regex":"noisy_pod"}` +
 		`]}`
-	reqRules, _ := http.NewRequest(http.MethodPut, cardiscopeURL+"/api/v1/sessions/default/rules", strings.NewReader(rulePayload))
+	reqRules, _ := http.NewRequest(http.MethodPut, cardiscopeURL+"/api/v1/rules", strings.NewReader(rulePayload))
 	reqRules.Header.Set("Content-Type", "application/json")
 	reqRules.Header.Set("X-Cardiscope-CSRF", "1")
 	respRules, err := client.Do(reqRules)
@@ -1598,7 +1598,7 @@ prometheus.remote_write "cardiscope" {
 	}
 	respRules.Body.Close()
 
-	reqPatch, _ := http.NewRequest(http.MethodPatch, cardiscopeURL+"/api/v1/sessions/default", strings.NewReader(`{"enforce_forwarding":true}`))
+	reqPatch, _ := http.NewRequest(http.MethodPatch, cardiscopeURL+"/api/v1/workspace", strings.NewReader(`{"enforce_forwarding":true}`))
 	reqPatch.Header.Set("Content-Type", "application/json")
 	reqPatch.Header.Set("X-Cardiscope-CSRF", "1")
 	respPatch, err := client.Do(reqPatch)
@@ -1637,7 +1637,7 @@ prometheus.remote_write "cardiscope" {
 	deadline = time.Now().Add(20 * time.Second)
 	var rejectedBatches uint64
 	for time.Now().Before(deadline) {
-		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/sessions/default/summary")
+		resp, reqErr := client.Get(cardiscopeURL + "/api/v1/summary")
 		if reqErr == nil {
 			var sum struct {
 				Ingest struct {

@@ -32,7 +32,6 @@ func TestEmitSummaryGoldenAndEdgeCases(t *testing.T) {
 		}
 
 		in := emit.SummaryInput{
-			SessionID:             "default",
 			GeneratedAt:           time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC),
 			ActiveWindow:          20 * time.Minute,
 			IncludedDPM:           1.0,
@@ -88,7 +87,6 @@ func TestEmitSummaryGoldenAndEdgeCases(t *testing.T) {
 		}
 
 		in := emit.SummaryInput{
-			SessionID:               "staging",
 			ActiveWindow:            15 * time.Minute,
 			IncludedDPM:             1.0,
 			CapturedSeries:          2500,
@@ -149,7 +147,6 @@ func TestEmitSummaryGoldenAndEdgeCases(t *testing.T) {
 			{Metric: evilMetric, Drop: true},
 		}
 		in := emit.SummaryInput{
-			SessionID:      "default",
 			CapturedSeries: 1,
 			MetricCount:    1,
 			BaselineSeries: 1,
