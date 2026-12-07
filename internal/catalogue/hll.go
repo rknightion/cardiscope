@@ -5,7 +5,6 @@ package catalogue
 import (
 	"math"
 	"math/bits"
-	"sync"
 	"time"
 )
 
@@ -27,9 +26,9 @@ type hllBucket struct {
 // hllRing tracks overflow series cardinality with four rotating dense 12-bit
 // HyperLogLog buckets, each spanning activeWindow / 4. Expired buckets are
 // cleared on rotation and ignored on read so overflow estimates decay over
-// the configured active window.
+// the configured active window. It has no lock of its own: overflowTable.mu
+// serialises every access (#19).
 type hllRing struct {
-	mu           sync.Mutex
 	span         time.Duration
 	hasAnchor    bool
 	anchor       time.Time
@@ -73,9 +72,6 @@ func (r *hllRing) expireLocked(refEpoch int64) {
 
 // add records a 64-bit series hash into the bucket corresponding to at.
 func (r *hllRing) add(hash uint64, at time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if !r.hasAnchor {
 		r.hasAnchor = true
 		r.anchor = at
@@ -111,9 +107,6 @@ func (r *hllRing) add(hash uint64, at time.Time) {
 
 // rotate advances the ring to now and clears any expired buckets.
 func (r *hllRing) rotate(now time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if !r.hasAnchor {
 		return
 	}
@@ -128,9 +121,7 @@ func (r *hllRing) rotate(now time.Time) {
 // and computes the HyperLogLog cardinality estimate with linear counting for
 // small ranges.
 func (r *hllRing) estimate(now time.Time) int64 {
-	r.mu.Lock()
 	if !r.hasAnchor {
-		r.mu.Unlock()
 		return 0
 	}
 	refEpoch := r.currentEpoch
@@ -153,7 +144,6 @@ func (r *hllRing) estimate(now time.Time) int64 {
 			}
 		}
 	}
-	r.mu.Unlock()
 
 	if !anyActive {
 		return 0
@@ -182,9 +172,6 @@ func (r *hllRing) estimate(now time.Time) int64 {
 
 // clear zeroes all buckets and resets the ring epoch anchor.
 func (r *hllRing) clear() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	r.hasAnchor = false
 	r.anchor = time.Time{}
 	r.currentEpoch = 0
