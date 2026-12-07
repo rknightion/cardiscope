@@ -114,7 +114,8 @@ type spoolMetricIndex struct {
 
 // spoolIndex is the index of one spool. The writer adds to it once per
 // batch under mu, after the batch is flushed; queries read it under mu.RLock
-// and only use runs that end at or before their snapshot's decoded offset.
+// and use only the runs that start before their snapshot's decoded offset,
+// cut at that offset.
 type spoolIndex struct {
 	limit int64
 	bytes atomic.Int64
