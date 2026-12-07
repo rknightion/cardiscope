@@ -135,6 +135,26 @@ func TestMainSoakShapesSumTo1M(t *testing.T) {
 	}
 }
 
+// TestHasTmpfsWarnNeedsOneTmpfsWARNLine proves the fault #2 check needs one
+// WARN line about tmpfs: a WARN about something else (the GOMEMLIMIT sizing
+// warning a 512 MiB container logs at the 1M default) beside a non-WARN line
+// that mentions tmpfs must not pass it.
+func TestHasTmpfsWarnNeedsOneTmpfsWARNLine(t *testing.T) {
+	t.Parallel()
+
+	unrelated := `{"level":"WARN","msg":"GOMEMLIMIT is below the memory the -max-series cap is sized for"}
+{"level":"INFO","msg":"history scratch on tmpfs-backed filesystem","cap_bytes":52428800}
+`
+	if hasTmpfsWarn(unrelated) {
+		t.Error("a non-tmpfs WARN beside an INFO tmpfs line passed the tmpfs WARN check")
+	}
+	if !hasTmpfsWarn(`{"level":"INFO","msg":"listening"}
+{"level":"WARN","msg":"history scratch directory is on tmpfs; clamping the disk cap"}
+`) {
+		t.Error("a tmpfs WARN line failed the tmpfs WARN check")
+	}
+}
+
 func TestSizeSynthkitBlueprintCalibration(t *testing.T) {
 	t.Parallel()
 
