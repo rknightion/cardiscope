@@ -34,16 +34,15 @@ const (
 // poolLease tracks resident BytePool bytes acquired during one query or querier
 // and releases them deterministically on release().
 type poolLease struct {
-	pool      *limit.BytePool
-	sessionID string
-	held      int64
+	pool *limit.BytePool
+	held int64
 }
 
 func (l *poolLease) acquire(n int64) error {
 	if l == nil || l.pool == nil || n <= 0 {
 		return nil
 	}
-	if err := l.pool.TryAcquire(l.sessionID, n); err != nil {
+	if err := l.pool.TryAcquire(n); err != nil {
 		return err
 	}
 	l.held += n
@@ -55,7 +54,7 @@ func (l *poolLease) releasePartial(delta int64) {
 		return
 	}
 	d := min(delta, l.held)
-	l.pool.ReleasePartial(l.sessionID, d)
+	l.pool.ReleasePartial(d)
 	l.held -= d
 }
 
@@ -63,7 +62,7 @@ func (l *poolLease) release() {
 	if l == nil || l.pool == nil || l.held <= 0 {
 		return
 	}
-	l.pool.Release(l.sessionID, l.held)
+	l.pool.Release(l.held)
 	l.held = 0
 }
 
@@ -226,11 +225,9 @@ func buildPushdownScanRequest(
 	compiled *rules.CompiledRuleSet,
 	queryMatchers []*labels.Matcher,
 	mem *limit.BytePool,
-	sessionID string,
 ) (req history.ScanRequest, impossible bool, err error) {
 	req = history.ScanRequest{
-		Mem:       mem,
-		SessionID: sessionID,
+		Mem: mem,
 	}
 
 	applyRules := ruleMode == RuleModeAfter && compiled != nil && compiled.StepCount() > 0
@@ -323,7 +320,6 @@ func hasExactMetricMatcher(matchers []*labels.Matcher) bool {
 // history.SessionStore with optional before/after relabel rule projection.
 type ruleOverlayQueryable struct {
 	store            *history.SessionStore
-	sessionID        string
 	ruleMode         string
 	compiled         *rules.CompiledRuleSet
 	mem              *limit.BytePool
@@ -351,7 +347,7 @@ func (q *ruleOverlayQueryable) Querier(mint, maxt int64) (storage.Querier, error
 		snap:        snap,
 		effMint:     effMint,
 		effMaxt:     maxt,
-		lease:       poolLease{pool: q.mem, sessionID: q.sessionID},
+		lease:       poolLease{pool: q.mem},
 		activeIters: make(map[closableIterator]struct{}),
 	}, nil
 }
@@ -407,7 +403,7 @@ func (q *ruleOverlayQuerier) Close() error {
 		it.close()
 	}
 	if held > 0 && q.lease.pool != nil {
-		q.lease.pool.Release(q.lease.sessionID, held)
+		q.lease.pool.Release(held)
 	}
 	if q.snap != nil {
 		q.snap.Release()
@@ -436,7 +432,7 @@ func (q *ruleOverlayQuerier) Select(
 	}
 
 	p := q.parent
-	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, matchers, p.mem, p.sessionID)
+	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, matchers, p.mem)
 	if err != nil {
 		return storage.ErrSeriesSet(err)
 	}
@@ -454,7 +450,7 @@ func (q *ruleOverlayQuerier) Select(
 		series       []matchedSeries
 		byPostKey    map[string]int
 		preSurviving int
-		localLease   = poolLease{pool: p.mem, sessionID: p.sessionID}
+		localLease   = poolLease{pool: p.mem}
 	)
 	if applyRules {
 		ws = p.compiled.NewEvalWorkspace()
@@ -611,7 +607,7 @@ func (q *ruleOverlayQuerier) collectLabelNamesInto(
 		return err
 	}
 	p := q.parent
-	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, matchers, p.mem, p.sessionID)
+	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, matchers, p.mem)
 	if err != nil {
 		return err
 	}
@@ -659,7 +655,7 @@ func (q *ruleOverlayQuerier) LabelNames(
 	matchers ...*labels.Matcher,
 ) ([]string, annotations.Annotations, error) {
 	p := q.parent
-	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
+	lease := poolLease{pool: p.mem}
 	defer lease.release()
 
 	nameSet := make(map[string]struct{})
@@ -703,7 +699,7 @@ func (q *ruleOverlayQuerier) collectLabelValuesInto(
 		if err != nil {
 			return err
 		}
-		vals, err := q.snap.MetricNames(ctx, hms, p.mem, p.sessionID)
+		vals, err := q.snap.MetricNames(ctx, hms, p.mem)
 		if err != nil {
 			return err
 		}
@@ -729,7 +725,7 @@ func (q *ruleOverlayQuerier) collectLabelValuesInto(
 		}
 	}
 
-	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, effMatchers, p.mem, p.sessionID)
+	scanReq, impossible, err := buildPushdownScanRequest(p.ruleMode, p.compiled, effMatchers, p.mem)
 	if err != nil {
 		return err
 	}
@@ -787,7 +783,7 @@ func (q *ruleOverlayQuerier) LabelValues(
 	matchers ...*labels.Matcher,
 ) ([]string, annotations.Annotations, error) {
 	p := q.parent
-	lease := poolLease{pool: p.mem, sessionID: p.sessionID}
+	lease := poolLease{pool: p.mem}
 	defer lease.release()
 
 	valSet := make(map[string]struct{})
@@ -866,7 +862,6 @@ func (s *overlaySeries) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 			q.snap,
 			s.entry.contribs[0].ref,
 			p.mem,
-			p.sessionID,
 			q.effMint,
 			q.effMaxt,
 			p.bucketCount,
@@ -883,7 +878,6 @@ func (s *overlaySeries) Iterator(reuse chunkenc.Iterator) chunkenc.Iterator {
 			q.snap,
 			c.ref,
 			p.mem,
-			p.sessionID,
 			q.effMint,
 			q.effMaxt,
 			p.bucketCount,

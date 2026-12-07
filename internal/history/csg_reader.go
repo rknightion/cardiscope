@@ -126,14 +126,14 @@ func validateSectionRange(name string, off uint64, length uint32, minOff, maxEnd
 	return nil
 }
 
-func makeMemRelease(mem *limit.BytePool, sessionID string, n int64) func() {
+func makeMemRelease(mem *limit.BytePool, n int64) func() {
 	if mem == nil || n <= 0 {
 		return func() {}
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			mem.Release(sessionID, n)
+			mem.Release(n)
 		})
 	}
 }
@@ -149,16 +149,15 @@ func mulInt64Checked(a, b uint64) (int64, error) {
 }
 
 type poolReservation struct {
-	pool      *limit.BytePool
-	sessionID string
-	held      int64
+	pool *limit.BytePool
+	held int64
 }
 
 func (r *poolReservation) reserve(n int64) error {
 	if r == nil || r.pool == nil || n <= 0 {
 		return nil
 	}
-	if err := r.pool.TryAcquire(r.sessionID, n); err != nil {
+	if err := r.pool.TryAcquire(n); err != nil {
 		return err
 	}
 	r.held += n
@@ -185,7 +184,7 @@ func (r *poolReservation) reserveString(n uint32) error {
 
 func (r *poolReservation) release() {
 	if r != nil && r.pool != nil && r.held > 0 {
-		r.pool.Release(r.sessionID, r.held)
+		r.pool.Release(r.held)
 		r.held = 0
 	}
 }
@@ -195,10 +194,9 @@ func (r *poolReservation) releaseFunc() func() {
 		return func() {}
 	}
 	pool := r.pool
-	sessionID := r.sessionID
 	held := r.held
 	r.held = 0
-	return makeMemRelease(pool, sessionID, held)
+	return makeMemRelease(pool, held)
 }
 
 func readAndDecodeSection(
@@ -211,7 +209,6 @@ func readAndDecodeSection(
 	maxDecoded int,
 	pool *zstdCodecPool,
 	mem *limit.BytePool,
-	sessionID string,
 ) ([]byte, func(), error) {
 	if maxDecoded < 0 {
 		return nil, nil, fmt.Errorf("%w: negative max decoded limit %d", errCorruptSegment, maxDecoded)
@@ -231,27 +228,27 @@ func readAndDecodeSection(
 
 	compBytes := int64(length)
 	if mem != nil {
-		if err := mem.TryAcquire(sessionID, compBytes); err != nil {
+		if err := mem.TryAcquire(compBytes); err != nil {
 			return nil, nil, err
 		}
 	}
 	comp := make([]byte, length)
 	if err := readRange(comp, readOff); err != nil {
 		if mem != nil {
-			mem.Release(sessionID, compBytes)
+			mem.Release(compBytes)
 		}
 		return nil, nil, err
 	}
 	if crc32.Checksum(comp, csgCRC32CTable) != expectedCRC {
 		if mem != nil {
-			mem.Release(sessionID, compBytes)
+			mem.Release(compBytes)
 		}
 		return nil, nil, fmt.Errorf("%w: %s crc32c mismatch", errCorruptSegment, name)
 	}
 
-	raw, decRelease, err := pool.decodeBounded(comp, maxDecoded, mem, sessionID)
+	raw, decRelease, err := pool.decodeBounded(comp, maxDecoded, mem)
 	if mem != nil {
-		mem.Release(sessionID, compBytes)
+		mem.Release(compBytes)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -350,10 +347,10 @@ func checkSliceCount(count uint32, minEntryBytes uint64, remaining int) error {
 
 // readTOC lazily reads, CRC32C-verifies, Zstd-decompresses (<= 4 MiB), and
 // validates the Metric Directory TOC of a .csg v1 segment via io.ReaderAt.
-func readTOC(r io.ReaderAt, env csgEnvelope, pool *zstdCodecPool, mem *limit.BytePool, sessionID string) (*csgTOC, func(), error) {
+func readTOC(r io.ReaderAt, env csgEnvelope, pool *zstdCodecPool, mem *limit.BytePool) (*csgTOC, func(), error) {
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return readFullAt(r, dst, off)
-	}, env, pool, mem, sessionID)
+	}, env, pool, mem)
 }
 
 func readTOCWithReader(
@@ -361,18 +358,17 @@ func readTOCWithReader(
 	env csgEnvelope,
 	pool *zstdCodecPool,
 	mem *limit.BytePool,
-	sessionID string,
 ) (*csgTOC, func(), error) {
 	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "toc",
 		env.tocOff, env.tocLen, env.tocCRC,
-		csgMaxSectionReadBytes, pool, mem, sessionID,
+		csgMaxSectionReadBytes, pool, mem,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	res := poolReservation{pool: mem, sessionID: sessionID}
+	res := poolReservation{pool: mem}
 	toc, err := parseTOC(raw, env, &res)
 	rawRelease()
 	if err != nil {
@@ -511,10 +507,10 @@ func parseTOC(raw []byte, env csgEnvelope, res *poolReservation) (*csgTOC, error
 // and validates the Tier-1 inverted postings section via io.ReaderAt.
 // Pass metricCount >= 0 when the segment's exact metric count is known (0
 // validates that no metric ordinals appear), or < 0 when unknown.
-func readPostings(r io.ReaderAt, env csgEnvelope, metricCount int, pool *zstdCodecPool, mem *limit.BytePool, sessionID string) (*csgPostings, func(), error) {
+func readPostings(r io.ReaderAt, env csgEnvelope, metricCount int, pool *zstdCodecPool, mem *limit.BytePool) (*csgPostings, func(), error) {
 	return readPostingsWithReader(func(dst []byte, off int64) error {
 		return readFullAt(r, dst, off)
-	}, env, metricCount, pool, mem, sessionID)
+	}, env, metricCount, pool, mem)
 }
 
 func readPostingsWithReader(
@@ -523,18 +519,17 @@ func readPostingsWithReader(
 	metricCount int,
 	pool *zstdCodecPool,
 	mem *limit.BytePool,
-	sessionID string,
 ) (*csgPostings, func(), error) {
 	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "postings",
 		env.postOff, env.postLen, env.postCRC,
-		csgMaxSectionReadBytes, pool, mem, sessionID,
+		csgMaxSectionReadBytes, pool, mem,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	res := poolReservation{pool: mem, sessionID: sessionID}
+	res := poolReservation{pool: mem}
 	postings, err := parsePostings(raw, metricCount, &res)
 	rawRelease()
 	if err != nil {
@@ -707,10 +702,10 @@ func parsePostings(raw []byte, metricCount int, res *poolReservation) (*csgPosti
 
 // readSubIndex lazily reads, CRC32C-verifies, Zstd-decompresses (<= 4 MiB),
 // and validates one metric sub-block's symbol table and series descriptors.
-func readSubIndex(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, pool *zstdCodecPool, mem *limit.BytePool, sessionID string) (*csgSubIndex, func(), error) {
+func readSubIndex(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, pool *zstdCodecPool, mem *limit.BytePool) (*csgSubIndex, func(), error) {
 	return readSubIndexWithReader(func(dst []byte, off int64) error {
 		return readFullAt(r, dst, off)
-	}, env, ref, pool, mem, sessionID)
+	}, env, ref, pool, mem)
 }
 
 func readSubIndexWithReader(
@@ -719,7 +714,6 @@ func readSubIndexWithReader(
 	ref csgSubBlockRef,
 	pool *zstdCodecPool,
 	mem *limit.BytePool,
-	sessionID string,
 ) (*csgSubIndex, func(), error) {
 	if ref.chunksOff < csgHeaderSize || ref.chunksOff > env.postOff || ref.chunksLen > env.postOff-ref.chunksOff {
 		return nil, nil, fmt.Errorf("%w: sub-block chunks range out of bounds", errCorruptSegment)
@@ -731,13 +725,13 @@ func readSubIndexWithReader(
 	raw, rawRelease, err := readAndDecodeSection(
 		readRange, env.fileSize, "sub-index",
 		ref.subIdxOff, ref.subIdxLen, ref.subIdxCRC,
-		csgMaxSectionReadBytes, pool, mem, sessionID,
+		csgMaxSectionReadBytes, pool, mem,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	res := poolReservation{pool: mem, sessionID: sessionID}
+	res := poolReservation{pool: mem}
 	subIdx, err := parseSubIndex(raw, ref, &res)
 	rawRelease()
 	if err != nil {
@@ -1037,10 +1031,10 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef, res *poolReservation) (*csgSu
 
 // readChunkBytes reads one raw chunkenc payload via io.ReaderAt with optional
 // BytePool accounting.
-func readChunkBytes(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
+func readChunkBytes(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool) ([]byte, func(), error) {
 	return readChunkBytesWithReader(func(dst []byte, off int64) error {
 		return readFullAt(r, dst, off)
-	}, env, ref, desc, mem, sessionID)
+	}, env, ref, desc, mem)
 }
 
 func readChunkBytesWithReader(
@@ -1049,7 +1043,6 @@ func readChunkBytesWithReader(
 	ref csgSubBlockRef,
 	desc csgChunkDesc,
 	mem *limit.BytePool,
-	sessionID string,
 ) ([]byte, func(), error) {
 	readOff, _, err := validateChunkRange(env, ref, desc)
 	if err != nil {
@@ -1058,18 +1051,18 @@ func readChunkBytesWithReader(
 
 	nBytes := int64(desc.len)
 	if mem != nil {
-		if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+		if err := mem.TryAcquire(nBytes); err != nil {
 			return nil, nil, err
 		}
 	}
 	buf := make([]byte, desc.len)
 	if err := readRange(buf, readOff); err != nil {
 		if mem != nil {
-			mem.Release(sessionID, nBytes)
+			mem.Release(nBytes)
 		}
 		return nil, nil, err
 	}
-	return buf, makeMemRelease(mem, sessionID, nBytes), nil
+	return buf, makeMemRelease(mem, nBytes), nil
 }
 
 // validateChunkRange checks one chunk descriptor against its sub-block and the
@@ -1169,7 +1162,6 @@ type segmentReader struct {
 	maxOpenFDs int
 	zstdPool   *zstdCodecPool
 	mem        *limit.BytePool
-	sessionID  string
 
 	entries   []openCSGEntry // LRU at index 0, MRU at back; len <= maxOpenFDs
 	openCount int
@@ -1182,7 +1174,7 @@ type segmentReader struct {
 	windows          map[uint64]*chunkWindow // keyed by csgSegmentSource.id
 }
 
-func newSegmentReader(maxOpenFDs int, zstdPool *zstdCodecPool, mem *limit.BytePool, sessionID string) *segmentReader {
+func newSegmentReader(maxOpenFDs int, zstdPool *zstdCodecPool, mem *limit.BytePool) *segmentReader {
 	if maxOpenFDs <= 0 {
 		maxOpenFDs = config.QueryMaxOpenFDs
 	}
@@ -1193,7 +1185,6 @@ func newSegmentReader(maxOpenFDs int, zstdPool *zstdCodecPool, mem *limit.BytePo
 		maxOpenFDs: maxOpenFDs,
 		zstdPool:   zstdPool,
 		mem:        mem,
-		sessionID:  sessionID,
 		entries:    make([]openCSGEntry, 0, maxOpenFDs),
 	}
 }
@@ -1270,73 +1261,73 @@ func (sr *segmentReader) readEnvelope(src csgSegmentSource) (csgEnvelope, error)
 }
 
 func (sr *segmentReader) readTOC(src csgSegmentSource) (*csgTOC, func(), error) {
-	return sr.readTOCWithMem(src, sr.mem, sr.sessionID)
+	return sr.readTOCWithMem(src, sr.mem)
 }
 
-func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePool, sessionID string) (*csgTOC, func(), error) {
+func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePool) (*csgTOC, func(), error) {
 	sr.countDecode()
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, sr.zstdPool, mem, sessionID)
+	}, src.env, sr.zstdPool, mem)
 }
 
 func (sr *segmentReader) readPostings(src csgSegmentSource, metricCount int) (*csgPostings, func(), error) {
-	return sr.readPostingsWithMem(src, metricCount, sr.mem, sr.sessionID)
+	return sr.readPostingsWithMem(src, metricCount, sr.mem)
 }
 
-func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool, sessionID string) (*csgPostings, func(), error) {
+func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool) (*csgPostings, func(), error) {
 	sr.countDecode()
 	return readPostingsWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, metricCount, sr.zstdPool, mem, sessionID)
+	}, src.env, metricCount, sr.zstdPool, mem)
 }
 
 func (sr *segmentReader) readSubIndex(src csgSegmentSource, ref csgSubBlockRef) (*csgSubIndex, func(), error) {
-	return sr.readSubIndexWithMem(src, ref, sr.mem, sr.sessionID)
+	return sr.readSubIndexWithMem(src, ref, sr.mem)
 }
 
-func (sr *segmentReader) readSubIndexWithMem(src csgSegmentSource, ref csgSubBlockRef, mem *limit.BytePool, sessionID string) (*csgSubIndex, func(), error) {
+func (sr *segmentReader) readSubIndexWithMem(src csgSegmentSource, ref csgSubBlockRef, mem *limit.BytePool) (*csgSubIndex, func(), error) {
 	sr.countDecode()
 	return readSubIndexWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
-	}, src.env, ref, sr.zstdPool, mem, sessionID)
+	}, src.env, ref, sr.zstdPool, mem)
 }
 
 func (sr *segmentReader) readChunkBytes(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc) ([]byte, func(), error) {
-	return sr.readChunkBytesWithMem(src, ref, desc, sr.mem, sr.sessionID)
+	return sr.readChunkBytesWithMem(src, ref, desc, sr.mem)
 }
 
 // readChunkBytesWithMem reads one raw chunk payload into a freshly allocated
 // buffer charged to mem. With a non-nil mem and read-ahead enabled, the bytes
 // come from the segment's read-ahead window (refilled as needed) rather than a
 // dedicated pread; without mem no unaccounted window is ever held.
-func (sr *segmentReader) readChunkBytesWithMem(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool, sessionID string) ([]byte, func(), error) {
+func (sr *segmentReader) readChunkBytesWithMem(src csgSegmentSource, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool) ([]byte, func(), error) {
 	if mem == nil {
 		return readChunkBytesWithReader(func(dst []byte, off int64) error {
 			return sr.readAt(src, dst, off)
-		}, src.env, ref, desc, mem, sessionID)
+		}, src.env, ref, desc, mem)
 	}
 	readOff, chunksEnd, err := validateChunkRange(src.env, ref, desc)
 	if err != nil {
 		return nil, nil, err
 	}
 	nBytes := int64(desc.len)
-	if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+	if err := mem.TryAcquire(nBytes); err != nil {
 		// Read-ahead is opportunistic: give its bytes back before failing
 		// a read that the pool could otherwise satisfy.
 		if !sr.dropChunkWindows() {
 			return nil, nil, err
 		}
-		if err := mem.TryAcquire(sessionID, nBytes); err != nil {
+		if err := mem.TryAcquire(nBytes); err != nil {
 			return nil, nil, err
 		}
 	}
 	buf := make([]byte, desc.len)
-	if err := sr.readChunkInto(src, buf, readOff, chunksEnd, mem, sessionID); err != nil {
-		mem.Release(sessionID, nBytes)
+	if err := sr.readChunkInto(src, buf, readOff, chunksEnd, mem); err != nil {
+		mem.Release(nBytes)
 		return nil, nil, err
 	}
-	return buf, makeMemRelease(mem, sessionID, nBytes), nil
+	return buf, makeMemRelease(mem, nBytes), nil
 }
 
 // readChunkInto fills dst from the absolute offset readOff, serving it from
@@ -1344,7 +1335,7 @@ func (sr *segmentReader) readChunkBytesWithMem(src csgSegmentSource, ref csgSubB
 // refilling the window with up to chunkWindowBytes of the sub-block's chunk
 // section (never past chunksEnd). When the window cannot be charged to mem,
 // it falls back to a direct pread.
-func (sr *segmentReader) readChunkInto(src csgSegmentSource, dst []byte, readOff, chunksEnd int64, mem *limit.BytePool, sessionID string) error {
+func (sr *segmentReader) readChunkInto(src csgSegmentSource, dst []byte, readOff, chunksEnd int64, mem *limit.BytePool) error {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 
@@ -1367,18 +1358,18 @@ func (sr *segmentReader) readChunkInto(src csgSegmentSource, dst []byte, readOff
 		delete(sr.windows, src.id)
 		old.release()
 	}
-	if err := mem.TryAcquire(sessionID, winLen); err != nil {
+	if err := mem.TryAcquire(winLen); err != nil {
 		return readFullAt(f, dst, readOff)
 	}
 	win := make([]byte, winLen)
 	if err := readFullAt(f, win, readOff); err != nil {
-		mem.Release(sessionID, winLen)
+		mem.Release(winLen)
 		return err
 	}
 	if sr.windows == nil {
 		sr.windows = make(map[uint64]*chunkWindow)
 	}
-	sr.windows[src.id] = &chunkWindow{off: readOff, buf: win, release: makeMemRelease(mem, sessionID, winLen)}
+	sr.windows[src.id] = &chunkWindow{off: readOff, buf: win, release: makeMemRelease(mem, winLen)}
 	copy(dst, win)
 	return nil
 }

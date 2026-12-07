@@ -114,7 +114,7 @@ func BenchmarkIngestPRW2(b *testing.B) {
 	compressed, samplesPerBatch := buildBenchPRW2Payload(numMetrics, seriesPerMetric)
 
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
+	cfg.MaxSeriesGlobal = 100_000
 	budget := catalogue.NewGlobalBudget(cfg)
 	cat := catalogue.New(catalogue.Options{
 		ActiveWindow: 20 * time.Minute,

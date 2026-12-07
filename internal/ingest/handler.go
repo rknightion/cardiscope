@@ -75,11 +75,6 @@ func (s StaticResolver) ResolveIngest(_ *http.Request) (Target, error) {
 	return Target{Recorder: s.Recorder}, nil
 }
 
-// poolKey is the one byte-pool key the workspace charges. limit.BytePool
-// still has a per-key sub-cap until #117-B; with a single key and the sub-cap
-// equal to the global cap, it never binds below the global cap.
-const poolKey = ""
-
 // Options configures a remote-write Handler.
 type Options struct {
 	Readiness     *selfobs.Readiness
@@ -240,7 +235,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var poolBHeld int64
 	defer func() {
 		if poolBHeld > 0 {
-			h.limiter.PoolB.Release(poolKey, poolBHeld)
+			h.limiter.PoolB.Release(poolBHeld)
 		}
 	}()
 
@@ -360,7 +355,7 @@ func (h *Handler) admitAndDecode(
 		RetainSamples: h.retainSamples,
 		MaxBatchBytes: config.MaxBatchBytes,
 		ReserveExtra: func(delta int64) error {
-			if err := h.limiter.PoolB.TryAcquire(poolKey, delta); err != nil {
+			if err := h.limiter.PoolB.TryAcquire(delta); err != nil {
 				return err
 			}
 			*poolBHeld += delta
@@ -392,7 +387,7 @@ func (h *Handler) admitAndDecode(
 	// to the estimated Go-heap footprint retained on Batch while Stage 3-5 run.
 	targetHeld := max(res.EstBatchBytes, 0)
 	if targetHeld < *poolBHeld {
-		h.limiter.PoolB.ReleasePartial(poolKey, *poolBHeld-targetHeld)
+		h.limiter.PoolB.ReleasePartial(*poolBHeld - targetHeld)
 		*poolBHeld = targetHeld
 	}
 	return res, 0, ""
@@ -406,7 +401,7 @@ func (h *Handler) readAndDecompress(r *http.Request, poolBHeld *int64) ([]byte, 
 	var poolAHeld int64
 	defer func() {
 		if poolAHeld > 0 {
-			h.limiter.PoolA.Release(poolKey, poolAHeld)
+			h.limiter.PoolA.Release(poolAHeld)
 		}
 	}()
 
@@ -424,7 +419,7 @@ func (h *Handler) readAndDecompress(r *http.Request, poolBHeld *int64) ([]byte, 
 	}
 
 	if decodedLen > 0 {
-		if acqErr := h.limiter.PoolB.Acquire(r.Context(), poolKey, int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
+		if acqErr := h.limiter.PoolB.Acquire(r.Context(), int64(decodedLen), h.limiter.WaitTimeout); acqErr != nil {
 			return nil, http.StatusTooManyRequests, "too many requests\n"
 		}
 		*poolBHeld = int64(decodedLen)
@@ -472,7 +467,7 @@ func (h *Handler) readCompressedBody(r *http.Request, poolAHeld *int64) ([]byte,
 		}
 		n, err := r.Body.Read(readBuf)
 		if n > 0 {
-			if acqErr := h.limiter.PoolA.Acquire(r.Context(), poolKey, int64(n), h.limiter.WaitTimeout); acqErr != nil {
+			if acqErr := h.limiter.PoolA.Acquire(r.Context(), int64(n), h.limiter.WaitTimeout); acqErr != nil {
 				return nil, http.StatusTooManyRequests, "too many requests\n"
 			}
 			*poolAHeld += int64(n)

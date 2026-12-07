@@ -31,8 +31,6 @@ func buildStandard100kCatalogue(tb testing.TB, now time.Time) *catalogue.Catalog
 	tb.Helper()
 
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSessions = 1
-	cfg.MaxSeriesPerSession = budgetStandardSeriesCount
 	cfg.MaxSeriesGlobal = budgetStandardSeriesCount
 	budget := catalogue.NewGlobalBudget(cfg)
 
@@ -267,15 +265,14 @@ func TestBudget100k(t *testing.T) {
 	})
 
 	t.Run("adversarial_128_label_max_label_pairs_global", func(t *testing.T) {
+		// max_series=250,000 gives the 4,000,000-pair cap (16 per series)
+		// this adversarial shape was sized for; the series cap does not bind.
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
-		cfg.MaxSeriesPerSession = 100_000
-		cfg.MaxSeriesGlobal = 100_000
+		cfg.MaxSeriesGlobal = 250_000
 		budget := catalogue.NewGlobalBudget(cfg)
 
 		cat := catalogue.New(catalogue.Options{
 			ActiveWindow: 20 * time.Minute,
-			MaxSeries:    100_000,
 			Budget:       budget,
 		})
 		defer cat.Close()
@@ -335,15 +332,16 @@ func TestBudget100k(t *testing.T) {
 
 		summary := cat.Summary(now)
 		stats := budget.Stats()
-		wantCaptured := int64(config.MaxLabelPairsGlobal) / int64(labelsPerSeries)
+		maxLabelPairs := config.LabelPairsPerSeries * int64(cfg.MaxSeriesGlobal)
+		wantCaptured := maxLabelPairs / int64(labelsPerSeries)
 		if summary.CapturedSeries != wantCaptured {
 			t.Fatalf("CapturedSeries = %d, want %d (CapReason=%q)", summary.CapturedSeries, wantCaptured, summary.CapReason)
 		}
 		if !summary.CapReached || summary.CapReason != "label_pair_limit" {
 			t.Fatalf("CapReached=%v CapReason=%q, want true / label_pair_limit", summary.CapReached, summary.CapReason)
 		}
-		if stats.LabelPairsUsed != config.MaxLabelPairsGlobal {
-			t.Fatalf("LabelPairsUsed = %d, want %d", stats.LabelPairsUsed, config.MaxLabelPairsGlobal)
+		if stats.LabelPairsUsed != maxLabelPairs {
+			t.Fatalf("LabelPairsUsed = %d, want %d", stats.LabelPairsUsed, maxLabelPairs)
 		}
 		if summary.OverflowEstimatedSeries == 0 {
 			t.Fatal("expected OverflowEstimatedSeries > 0 after label_pair_limit cap")
@@ -362,7 +360,7 @@ func TestBudget100k(t *testing.T) {
 
 	t.Run("adversarial_10k_metrics_cap", func(t *testing.T) {
 		cfg := catalogue.DefaultBudgetConfig()
-		cfg.MaxSessions = 1
+		cfg.MaxSeriesGlobal = 100_000
 		budget := catalogue.NewGlobalBudget(cfg)
 
 		cat := catalogue.New(catalogue.Options{
@@ -372,7 +370,7 @@ func TestBudget100k(t *testing.T) {
 		})
 		defer cat.Close()
 
-		const totalMetrics = config.MaxMetricsPerSession + 2_000
+		const totalMetrics = config.MaxMetricsGlobal + 2_000
 		const batchSize = 500
 		ctx := context.Background()
 		fwd := pipeline.ForwardResult{Accepted: true}
@@ -407,11 +405,11 @@ func TestBudget100k(t *testing.T) {
 		}
 
 		summary := cat.Summary(now)
-		if summary.MetricCount != config.MaxMetricsPerSession {
-			t.Fatalf("MetricCount = %d, want %d", summary.MetricCount, config.MaxMetricsPerSession)
+		if summary.MetricCount != config.MaxMetricsGlobal {
+			t.Fatalf("MetricCount = %d, want %d", summary.MetricCount, config.MaxMetricsGlobal)
 		}
-		if summary.CapturedSeries != config.MaxMetricsPerSession {
-			t.Fatalf("CapturedSeries = %d, want %d", summary.CapturedSeries, config.MaxMetricsPerSession)
+		if summary.CapturedSeries != config.MaxMetricsGlobal {
+			t.Fatalf("CapturedSeries = %d, want %d", summary.CapturedSeries, config.MaxMetricsGlobal)
 		}
 		if !summary.CapReached || summary.CapReason != "metric_limit" {
 			t.Fatalf("CapReached=%v CapReason=%q, want true / metric_limit", summary.CapReached, summary.CapReason)

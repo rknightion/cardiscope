@@ -156,7 +156,7 @@ type decodedCSGSeries struct {
 
 func readAllCSGSeries(t *testing.T, root *os.Root, metas []sealedSegmentMeta) []decodedCSGSeries {
 	t.Helper()
-	sr := newSegmentReader(config.QueryMaxOpenFDs, defaultZstdPool, nil, "")
+	sr := newSegmentReader(config.QueryMaxOpenFDs, defaultZstdPool, nil)
 	defer func() { _ = sr.Close() }()
 
 	var all []decodedCSGSeries
@@ -444,13 +444,12 @@ func TestActiveSpoolAndSealLosslessRoundTrip(t *testing.T) {
 	}
 
 	// 1. Live scanSpool BEFORE closeForSeal with BytePool accounting!
-	memPool := limit.NewBytePool(8<<20, 4<<20)
+	memPool := limit.NewBytePool(4 << 20)
 	liveSeries, relLive, err := scanSpool(context.Background(), scanSpoolOptions{
 		Root:            root,
 		RelPath:         spool.relPath,
 		PublishedOffset: spool.publishedOffsetBytes(),
 		Mem:             memPool,
-		SessionID:       "sess-a",
 	})
 	if err != nil {
 		t.Fatalf("live scanSpool: %v", err)
@@ -741,13 +740,12 @@ func TestActiveSpoolWindowFilteringAndBytePoolLimit(t *testing.T) {
 	}
 
 	// Verify scanSpool rejects cleanly and leaks 0 bytes when BytePool is too small.
-	tinyPool := limit.NewBytePool(32<<10, 32<<10)
+	tinyPool := limit.NewBytePool(32 << 10)
 	_, _, err = scanSpool(context.Background(), scanSpoolOptions{
 		Root:            root,
 		RelPath:         spool.relPath,
 		PublishedOffset: spool.publishedOffsetBytes(),
 		Mem:             tinyPool,
-		SessionID:       "sess-w",
 	})
 	if !errors.Is(err, limit.ErrPoolLimitExceeded) && !errors.Is(err, limit.ErrPoolExhausted) {
 		t.Fatalf("expected BytePool error, got %v", err)
@@ -1769,13 +1767,12 @@ func TestScanSpoolBytePoolPreAllocAndExactRetainedFootprint(t *testing.T) {
 	}
 
 	// 1. Generous BytePool: verify exact retained Go-heap footprint on return and 0 after release.
-	generous := limit.NewBytePool(4<<20, 4<<20)
+	generous := limit.NewBytePool(4 << 20)
 	series, rel, err := scanSpool(context.Background(), scanSpoolOptions{
 		Root:            root,
 		RelPath:         spool.relPath,
 		PublishedOffset: spool.publishedOffsetBytes(),
 		Mem:             generous,
-		SessionID:       "sess-mem",
 	})
 	if err != nil {
 		t.Fatalf("scanSpool generous: %v", err)
@@ -1797,13 +1794,12 @@ func TestScanSpoolBytePoolPreAllocAndExactRetainedFootprint(t *testing.T) {
 	rejectedCount := 0
 	for extra := int64(32); extra <= wantRetained; extra += 384 {
 		capBytes := readerScratch + extra
-		tight := limit.NewBytePool(capBytes, capBytes)
+		tight := limit.NewBytePool(capBytes)
 		_, _, err := scanSpool(context.Background(), scanSpoolOptions{
 			Root:            root,
 			RelPath:         spool.relPath,
 			PublishedOffset: spool.publishedOffsetBytes(),
 			Mem:             tight,
-			SessionID:       "sess-mem",
 		})
 		if err != nil {
 			if !errors.Is(err, limit.ErrPoolExhausted) && !errors.Is(err, limit.ErrPoolLimitExceeded) {
@@ -1837,7 +1833,6 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 			RelPath:         relPath,
 			PublishedOffset: offset,
 			Mem:             mem,
-			SessionID:       "sess-corrupt",
 		})
 		if !errors.Is(err, errCorruptSpool) {
 			t.Fatalf("expected errCorruptSpool for %s, got %v", relPath, err)
@@ -1854,7 +1849,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 		}
 		n, _ := f.Write([]byte("definitely-not-an-s2-framed-stream-payload"))
 		_ = f.Close()
-		assertCorrupt(t, "bad-s2.s2", int64(n), limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, "bad-s2.s2", int64(n), limit.NewBytePool(1<<20))
 	})
 
 	t.Run("truncated PublishedOffset", func(t *testing.T) {
@@ -1880,20 +1875,20 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 		_ = spool.closeForSeal()
 		fullOff := spool.publishedOffsetBytes()
 		// Mid-stream-header truncation (5 B) and mid-block truncation (fullOff - 3).
-		assertCorrupt(t, spool.relPath, 5, limit.NewBytePool(1<<20, 1<<20))
-		assertCorrupt(t, spool.relPath, fullOff-3, limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, spool.relPath, 5, limit.NewBytePool(1<<20))
+		assertCorrupt(t, spool.relPath, fullOff-3, limit.NewBytePool(1<<20))
 	})
 
 	t.Run("unknown frame tag", func(t *testing.T) {
 		raw := []byte{99, 0, 0, 0, 0}
 		off := writeRawS2Spool(t, root, "bad-tag.s2", raw)
-		assertCorrupt(t, "bad-tag.s2", off, limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, "bad-tag.s2", off, limit.NewBytePool(1<<20))
 	})
 
 	t.Run("unknown localID", func(t *testing.T) {
 		raw := appendFloatFrame(nil, 42, pipeline.FloatSample{TimestampMs: 1000, Value: 1.0})
 		off := writeRawS2Spool(t, root, "bad-localid.s2", raw)
-		assertCorrupt(t, "bad-localid.s2", off, limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, "bad-localid.s2", off, limit.NewBytePool(1<<20))
 	})
 
 	t.Run("non-canonical labels in SERIES_DEF", func(t *testing.T) {
@@ -1906,7 +1901,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 			t.Fatalf("appendSeriesDefFrame: %v", err)
 		}
 		off := writeRawS2Spool(t, root, "bad-unsorted.s2", raw)
-		assertCorrupt(t, "bad-unsorted.s2", off, limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, "bad-unsorted.s2", off, limit.NewBytePool(1<<20))
 
 		// Missing __name__.
 		rawNoName, err := appendSeriesDefFrame(nil, 0, []pipeline.LabelPair{
@@ -1916,7 +1911,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 			t.Fatalf("appendSeriesDefFrame no name: %v", err)
 		}
 		offNoName := writeRawS2Spool(t, root, "bad-noname.s2", rawNoName)
-		assertCorrupt(t, "bad-noname.s2", offNoName, limit.NewBytePool(1<<20, 1<<20))
+		assertCorrupt(t, "bad-noname.s2", offNoName, limit.NewBytePool(1<<20))
 	})
 
 	// Tight pool sized ONLY for reader scratch + 64 bytes: if corrupt count
@@ -1930,14 +1925,14 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 		raw = binary.LittleEndian.AppendUint32(raw, 0)
 		raw = binary.LittleEndian.AppendUint16(raw, config.MaxLabelsPerSeries+1)
 		off := writeRawS2Spool(t, root, "bad-series-labels.s2", raw)
-		assertCorrupt(t, "bad-series-labels.s2", off, limit.NewBytePool(tightCap, tightCap))
+		assertCorrupt(t, "bad-series-labels.s2", off, limit.NewBytePool(tightCap))
 
 		var rawZero []byte
 		rawZero = append(rawZero, spoolTagSeriesDef)
 		rawZero = binary.LittleEndian.AppendUint32(rawZero, 0)
 		rawZero = binary.LittleEndian.AppendUint16(rawZero, 0)
 		offZero := writeRawS2Spool(t, root, "bad-series-zero-labels.s2", rawZero)
-		assertCorrupt(t, "bad-series-zero-labels.s2", offZero, limit.NewBytePool(tightCap, tightCap))
+		assertCorrupt(t, "bad-series-zero-labels.s2", offZero, limit.NewBytePool(tightCap))
 	})
 
 	t.Run("oversized EXEMPLAR label count rejected before BytePool", func(t *testing.T) {
@@ -1949,7 +1944,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 		raw = binary.LittleEndian.AppendUint16(raw, config.MaxExemplarLabels+1)
 		off := writeRawS2Spool(t, root, "bad-ex-labels.s2", raw)
 		// Pool allows reader + SERIES_DEF + 64 B (well below 33 * sizeof(LabelPair) = 1056 B).
-		mem := limit.NewBytePool(tightCap+512, tightCap+512)
+		mem := limit.NewBytePool(tightCap + 512)
 		assertCorrupt(t, "bad-ex-labels.s2", off, mem)
 	})
 
@@ -1994,7 +1989,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 			off := writeRawS2Spool(t, root, rel, tc.raw)
 			// Small pool: enough for SERIES_DEF (and 600*8=4800 B for combinedBuckets)
 			// but far below the oversized cap that should fail before reserving.
-			mem := limit.NewBytePool(tightCap+6144, tightCap+6144)
+			mem := limit.NewBytePool(tightCap + 6144)
 			assertCorrupt(t, rel, off, mem)
 		}
 	})

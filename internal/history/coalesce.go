@@ -333,7 +333,7 @@ func coalesceSegments(ctx context.Context, opts coalesceOptions) ([]*sealedSegme
 		wallSealedMs = maxWallSealedMs
 	}
 
-	sr := newSegmentReader(coalesceMaxFanIn, zstdPool, nil, "")
+	sr := newSegmentReader(coalesceMaxFanIn, zstdPool, nil)
 	defer func() { _ = sr.Close() }()
 
 	defer func() {

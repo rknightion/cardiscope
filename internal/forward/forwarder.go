@@ -179,10 +179,10 @@ func New(opts Options) (*RemoteWriteForwarder, error) {
 		waitTimeout:     config.SemaphoreWaitTimeout,
 		maxDecodedBytes: config.MaxForwardDecodedBytes,
 		maxBodyBytes:    config.MaxForwardBodyBytes,
-		inflightPool:    limit.NewBytePool(config.MaxInflightForwards, config.MaxInflightForwardsPerSession),
+		inflightPool:    limit.NewBytePool(config.MaxInflightForwards),
 		encodeSem:       limit.NewCountSemaphore(config.MaxConcurrentForwardEncodes),
-		encodePool:      limit.NewBytePool(config.ForwardEncodePoolBytes, config.ForwardEncodePoolBytes),
-		wirePool:        limit.NewBytePool(config.ForwardWirePoolGlobalBytes, config.ForwardWirePoolSessionBytes),
+		encodePool:      limit.NewBytePool(config.ForwardEncodePoolBytes),
+		wirePool:        limit.NewBytePool(config.ForwardWirePoolGlobalBytes),
 	}, nil
 }
 
@@ -351,10 +351,10 @@ func (f *RemoteWriteForwarder) Forward(
 	}
 
 	// Admission 1: in-flight forwarding concurrency.
-	if err := f.inflightPool.Acquire(ctx, poolKey, 1, f.waitTimeout); err != nil {
+	if err := f.inflightPool.Acquire(ctx, 1, f.waitTimeout); err != nil {
 		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
-	defer f.inflightPool.Release(poolKey, 1)
+	defer f.inflightPool.Release(1)
 	f.inflight.Add(1)
 	defer f.inflight.Add(-1)
 
@@ -377,14 +377,14 @@ func (f *RemoteWriteForwarder) Forward(
 		upper = 0
 	}
 	encodePermit := upper + int64(snappy.MaxEncodedLen(int(upper)))
-	if err := f.encodePool.Acquire(ctx, poolKey, encodePermit, f.waitTimeout); err != nil {
+	if err := f.encodePool.Acquire(ctx, encodePermit, f.waitTimeout); err != nil {
 		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
 	encodePoolHeld := true
 	releaseEncodePool := func() {
 		if encodePoolHeld {
 			encodePoolHeld = false
-			f.encodePool.Release(poolKey, encodePermit)
+			f.encodePool.Release(encodePermit)
 		}
 	}
 	defer releaseEncodePool()
@@ -462,12 +462,12 @@ func (f *RemoteWriteForwarder) Forward(
 
 	// Admission 3: Wire body pool held across http.Client.Do.
 	wireBytes := int64(len(compressed))
-	if err := f.wirePool.Acquire(ctx, poolKey, wireBytes, f.waitTimeout); err != nil {
+	if err := f.wirePool.Acquire(ctx, wireBytes, f.waitTimeout); err != nil {
 		releaseEncodePool()
 		releaseEncodeSem()
 		return f.handleAdmissionErr(ctx, err, protoLabel, start, inv), nil
 	}
-	defer f.wirePool.Release(poolKey, wireBytes)
+	defer f.wirePool.Release(wireBytes)
 
 	// Release encode pool and encode semaphore BEFORE network I/O.
 	releaseEncodePool()
@@ -572,10 +572,6 @@ func (f *RemoteWriteForwarder) Forward(
 
 	return f.mapDownstreamResponse(resp, outboundProto, protoLabel, dur, len(batch.Series), inv), nil
 }
-
-// poolKey is the one byte-pool key the workspace charges. limit.BytePool
-// keeps a per-key sub-cap until #117-B; it equals the global cap meanwhile.
-const poolKey = ""
 
 func (f *RemoteWriteForwarder) handleAdmissionErr(
 	ctx context.Context,

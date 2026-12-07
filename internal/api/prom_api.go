@@ -105,7 +105,6 @@ func (h *Handler) routeHistorySeries(w http.ResponseWriter, r *http.Request) {
 
 	compiled, rulesRev := sess.CompiledRules()
 	res, err := h.query.HistorySeries(r.Context(), query.HistorySeriesRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		CompiledRules: compiled,
 		RulesRevision: rulesRev,
@@ -189,7 +188,6 @@ func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.InstantQuery(r.Context(), query.InstantQueryRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -253,7 +251,6 @@ func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.RangeQuery(r.Context(), query.RangeQueryRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -308,7 +305,6 @@ func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Series(r.Context(), query.SeriesRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -366,7 +362,6 @@ func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelNames(r.Context(), query.LabelNamesRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -424,7 +419,6 @@ func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelValues(r.Context(), query.LabelValuesRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -483,7 +477,6 @@ func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request
 	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Exemplars(r.Context(), query.ExemplarsRequest{
-		SessionID:     queryPoolKey,
 		Store:         sess.History,
 		RuleMode:      ruleMode,
 		CompiledRules: compiled,
@@ -573,10 +566,6 @@ func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
 
 	writePromSuccess(w, data, nil)
 }
-
-// queryPoolKey is the one query memory-pool key the workspace charges
-// (limit.BytePool loses keys in #117-B).
-const queryPoolKey = ""
 
 // lookupSessionForProm enforces the cohesive /prom/ auth, CSRF, and origin
 // guard and formats all rejections as Prometheus JSON envelopes.

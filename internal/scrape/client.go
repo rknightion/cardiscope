@@ -178,7 +178,7 @@ func newClientWithOverrides(opts ClientOptions, ov clientTestOverrides) *Client 
 	}
 	scrapePoolA := opts.ScrapePoolA
 	if scrapePoolA == nil {
-		scrapePoolA = limit.NewBytePool(config.ScrapePoolABytes, config.ScrapePoolABytes)
+		scrapePoolA = limit.NewBytePool(config.ScrapePoolABytes)
 	}
 	resolver := opts.Resolver
 	if resolver == nil {

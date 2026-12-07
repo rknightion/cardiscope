@@ -246,13 +246,13 @@ func runFaninQuery(ctx context.Context, fx *faninFixture, mem *limit.BytePool, m
 	st.segments = len(snap.segments)
 
 	notePeak := func(dst *int64) {
-		if used := mem.SessionUsed(faninSessionID); used > *dst {
+		if used := mem.GlobalUsed(); used > *dst {
 			*dst = used
 		}
 	}
 	var refs []ChunkRef
 	for _, metric := range metrics {
-		err := snap.ScanSeries(ctx, ScanRequest{Metric: metric, Mem: mem, SessionID: faninSessionID}, func(_ SeriesHeader, ref ChunkRef) error {
+		err := snap.ScanSeries(ctx, ScanRequest{Metric: metric, Mem: mem}, func(_ SeriesHeader, ref ChunkRef) error {
 			notePeak(&st.peakScanMem)
 			refs = append(refs, ref)
 			return nil
@@ -264,7 +264,7 @@ func runFaninQuery(ctx context.Context, fx *faninFixture, mem *limit.BytePool, m
 	st.series = len(refs)
 	st.peakQueryMem = st.peakScanMem
 	for _, ref := range refs {
-		chunks, err := snap.ReadChunks(ctx, ref, mem, faninSessionID)
+		chunks, err := snap.ReadChunks(ctx, ref, mem)
 		if err != nil {
 			return st, err
 		}
@@ -291,7 +291,7 @@ func runFaninQuery(ctx context.Context, fx *faninFixture, mem *limit.BytePool, m
 }
 
 func newFaninPool() *limit.BytePool {
-	return limit.NewBytePool(config.QueryMemPoolGlobalBytes, config.QueryMemPoolSessionBytes)
+	return limit.NewBytePool(config.QueryMemPoolGlobalBytes)
 }
 
 func (st faninQueryStats) String() string {
@@ -336,7 +336,7 @@ func TestFanin96SegmentQueryBounds(t *testing.T) {
 			t.Fatalf("fd opens = %d for %d series across %d segments, want <= %d (no per-series reopen churn)",
 				st.fdOpens, st.series, st.segments, limit)
 		}
-		if got := mem.SessionUsed(faninSessionID); got != 0 {
+		if got := mem.GlobalUsed(); got != 0 {
 			t.Fatalf("pool leaked %d bytes after query", got)
 		}
 	})
@@ -354,14 +354,13 @@ func TestFanin96SegmentQueryBounds(t *testing.T) {
 		if want := faninWideSeries * faninBlocks * faninSamplesPerBlock; st.samples != want {
 			t.Fatalf("samples = %d, want %d", st.samples, want)
 		}
-		// Pinned cursor memory must stay within a fixed share of the 24 MiB
-		// session query pool (4 MiB plus one sub-block of slack for the
-		// cursor being refilled), not scale with segments x sub-index size
-		// (~96 x 128 KiB).
-		if limit := config.QueryMemPoolSessionBytes/6 + 2*config.HistorySubBlockMaxBytes; st.peakScanMem > limit {
+		// Pinned cursor memory must stay within the fixed 4 MiB scan cursor
+		// budget (plus one sub-block of slack for the cursor being refilled),
+		// not scale with segments x sub-index size (~96 x 128 KiB).
+		if limit := int64(scanCursorBudgetBytes + 2*config.HistorySubBlockMaxBytes); st.peakScanMem > limit {
 			t.Fatalf("peak pinned ScanSeries memory = %d bytes across %d segments, want <= %d", st.peakScanMem, st.segments, limit)
 		}
-		if got := mem.SessionUsed(faninSessionID); got != 0 {
+		if got := mem.GlobalUsed(); got != 0 {
 			t.Fatalf("pool leaked %d bytes after query", got)
 		}
 	})

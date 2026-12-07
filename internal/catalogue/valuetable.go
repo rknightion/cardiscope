@@ -30,25 +30,23 @@ type valueShard struct {
 // label values deduplicate across series shards and reclaim memory in O(1)
 // the moment their reference count reaches zero.
 //
-// Lock ordering: valueTable shard locks are strictly leaf locks (above only
-// tieredPool.mu). When multiple valueTable shard locks are held simultaneously
+// Lock ordering: valueTable shard locks are strictly leaf locks (the string
+// counter is a lock-free atomic). When multiple valueTable shard locks are held simultaneously
 // (via rlockAll), they must be acquired strictly in ascending shard index order
 // (0..numValueShards-1) and no outer lock (seriesShard or metaMu) may be
 // acquired while any valueTable shard lock is held. Callers holding a
 // seriesShard RLock must copy immutable Go string values before unlocking to
 // prevent ABA slot reuse.
 type valueTable struct {
-	seed        maphash.Seed
-	stringPool  *tieredPool
-	stringQuota *sessionQuota
-	shards      [numValueShards]valueShard
+	seed    maphash.Seed
+	strings *capCounter
+	shards  [numValueShards]valueShard
 }
 
-func newValueTable(seed maphash.Seed, pool *tieredPool, quota *sessionQuota) *valueTable {
+func newValueTable(seed maphash.Seed, strings *capCounter) *valueTable {
 	return &valueTable{
-		seed:        seed,
-		stringPool:  pool,
-		stringQuota: quota,
+		seed:    seed,
+		strings: strings,
 	}
 }
 
@@ -68,7 +66,7 @@ func (vt *valueTable) intern(val string) (uint32, bool) {
 		return id, true
 	}
 
-	if !vt.stringPool.tryAcquire(vt.stringQuota, int64(len(val))) {
+	if !vt.strings.tryAcquire(int64(len(val))) {
 		s.mu.Unlock()
 		return 0, false
 	}
@@ -84,7 +82,7 @@ func (vt *valueTable) intern(val string) (uint32, bool) {
 	} else {
 		if uint64(len(s.slots)) >= uint64(valueSlotMask) {
 			s.mu.Unlock()
-			vt.stringPool.release(vt.stringQuota, int64(len(val)))
+			vt.strings.release(int64(len(val)))
 			return 0, false
 		}
 		slotIdx = uint32(len(s.slots)) //nolint:gosec // bounded strictly below valueSlotMask above
@@ -126,7 +124,7 @@ func (vt *valueTable) release(id uint32) {
 		s.slots[slotIdx] = valueSlot{}
 		s.freeList = append(s.freeList, slotIdx)
 		s.mu.Unlock()
-		vt.stringPool.release(vt.stringQuota, int64(len(val)))
+		vt.strings.release(int64(len(val)))
 		return
 	}
 	s.mu.Unlock()
@@ -198,8 +196,8 @@ func (vt *valueTable) getLocked(id uint32) string {
 	return ""
 }
 
-// clear drops all shards without touching stringPool counters; callers must
-// hold Catalogue.purgeMu.Lock() and reset stringQuota separately.
+// clear drops all shards without touching the string counter; callers must
+// hold Catalogue.purgeMu.Lock() and reset the counter separately.
 func (vt *valueTable) clear() {
 	for i := range vt.shards {
 		vt.shards[i].byVal = nil

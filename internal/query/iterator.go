@@ -169,7 +169,6 @@ type chunkStreamIterator struct {
 	snap        *history.ReadSnapshot
 	ref         history.ChunkRef
 	mem         *limit.BytePool
-	sessionID   string
 	mint        int64
 	maxt        int64
 	bucketCount *atomic.Int64
@@ -204,7 +203,6 @@ func newChunkStreamIterator(
 	snap *history.ReadSnapshot,
 	ref history.ChunkRef,
 	mem *limit.BytePool,
-	sessionID string,
 	mint, maxt int64,
 	bucketCount *atomic.Int64,
 	maxBuckets int64,
@@ -214,7 +212,6 @@ func newChunkStreamIterator(
 		snap:        snap,
 		ref:         ref,
 		mem:         mem,
-		sessionID:   sessionID,
 		mint:        mint,
 		maxt:        maxt,
 		bucketCount: bucketCount,
@@ -285,7 +282,7 @@ func (it *chunkStreamIterator) init(firstTarget int64) error {
 		return newError(ErrLimitExceeded, "query histogram bucket limit exceeded")
 	}
 
-	rawChunks, err := it.snap.ReadChunks(it.ctx, it.ref, it.mem, it.sessionID)
+	rawChunks, err := it.snap.ReadChunks(it.ctx, it.ref, it.mem)
 	if err != nil {
 		return err
 	}

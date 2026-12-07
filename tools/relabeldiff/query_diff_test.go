@@ -454,10 +454,9 @@ func TestPromQLDifferentialFloatsCounterResetsAndSpecials(t *testing.T) {
 			}
 
 			gotRes, err := ourEng.InstantQuery(context.Background(), query.InstantQueryRequest{
-				SessionID: "diff-sess",
-				Store:     store,
-				Query:     expr,
-				Time:      evalTime,
+				Store: store,
+				Query: expr,
+				Time:  evalTime,
 			})
 			if err != nil {
 				refQ.Close()
@@ -483,12 +482,11 @@ func TestPromQLDifferentialFloatsCounterResetsAndSpecials(t *testing.T) {
 			}
 
 			gotRRes, err := ourEng.RangeQuery(context.Background(), query.RangeQueryRequest{
-				SessionID: "diff-sess",
-				Store:     store,
-				Query:     expr,
-				Start:     rangeStart,
-				End:       rangeEnd,
-				Step:      rangeStep,
+				Store: store,
+				Query: expr,
+				Start: rangeStart,
+				End:   rangeEnd,
+				Step:  rangeStep,
 			})
 			if err != nil {
 				refRQ.Close()
@@ -617,10 +615,9 @@ func TestPromQLDifferentialNativeHistogramsAndMixedSeries(t *testing.T) {
 			}
 
 			gotRes, err := ourEng.InstantQuery(context.Background(), query.InstantQueryRequest{
-				SessionID: "diff-sess",
-				Store:     store,
-				Query:     expr,
-				Time:      evalTime,
+				Store: store,
+				Query: expr,
+				Time:  evalTime,
 			})
 			if err != nil {
 				refQ.Close()
@@ -645,12 +642,11 @@ func TestPromQLDifferentialNativeHistogramsAndMixedSeries(t *testing.T) {
 			}
 
 			gotRRes, err := ourEng.RangeQuery(context.Background(), query.RangeQueryRequest{
-				SessionID: "diff-sess",
-				Store:     store,
-				Query:     expr,
-				Start:     rangeStart,
-				End:       rangeEnd,
-				Step:      rangeStep,
+				Store: store,
+				Query: expr,
+				Start: rangeStart,
+				End:   rangeEnd,
+				Step:  rangeStep,
 			})
 			if err != nil {
 				refRQ.Close()
@@ -906,7 +902,6 @@ func TestPromQLDifferentialRuleModeAfter(t *testing.T) {
 				}
 
 				gotRes, err := ourEng.InstantQuery(context.Background(), query.InstantQueryRequest{
-					SessionID:     "diff-sess",
 					Store:         store,
 					RuleMode:      query.RuleModeAfter,
 					CompiledRules: compiled,
@@ -936,7 +931,6 @@ func TestPromQLDifferentialRuleModeAfter(t *testing.T) {
 				}
 
 				gotRRes, err := ourEng.RangeQuery(context.Background(), query.RangeQueryRequest{
-					SessionID:     "diff-sess",
 					Store:         store,
 					RuleMode:      query.RuleModeAfter,
 					CompiledRules: compiled,

@@ -669,7 +669,7 @@ func TestForwardPoolSaturationAndEncodedCaps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		fwd.inflightPool = limit.NewBytePool(1, 1)
+		fwd.inflightPool = limit.NewBytePool(1)
 		fwd.waitTimeout = 15 * time.Millisecond
 
 		var wg sync.WaitGroup

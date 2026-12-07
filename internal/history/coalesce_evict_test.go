@@ -696,7 +696,7 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 				},
 			},
 		})
-		sr := newSegmentReader(2, defaultZstdPool, nil, "")
+		sr := newSegmentReader(2, defaultZstdPool, nil)
 		defer func() { _ = sr.Close() }()
 		src := csgSegmentSource{id: 1, root: root, relPath: seg.relPath, env: seg.envelope}
 		toc, relTOC, err := sr.readTOC(src)
@@ -754,8 +754,8 @@ func TestCoalesceMemorySafetyAndEmptyInputs(t *testing.T) {
 				},
 			},
 		})
-		pool := limit.NewBytePool(1<<20, 1<<20)
-		sr := newSegmentReader(2, defaultZstdPool, pool, "s")
+		pool := limit.NewBytePool(1 << 20)
+		sr := newSegmentReader(2, defaultZstdPool, pool)
 		defer func() { _ = sr.Close() }()
 
 		src := csgSegmentSource{id: 1, root: root, relPath: seg.relPath, env: seg.envelope}

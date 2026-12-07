@@ -355,10 +355,9 @@ func TestContentFreeErrorsAndDisabledHistory(t *testing.T) {
 	for _, tc := range errorQueries {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-				SessionID: "sess-1",
-				Store:     store,
-				Query:     tc.query,
-				Time:      time.UnixMilli(baseMs),
+				Store: store,
+				Query: tc.query,
+				Time:  time.UnixMilli(baseMs),
 			})
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.want)
@@ -373,19 +372,19 @@ func TestContentFreeErrorsAndDisabledHistory(t *testing.T) {
 
 	// RangeQuery validation: step <= 0, start > end, steps > QueryMaxSteps.
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "app_requests_total",
+		Store: store, Query: "app_requests_total",
 		Start: now.Add(-time.Minute), End: now, Step: 0,
 	}); !errors.Is(err, ErrBadData) {
 		t.Errorf("step=0 err = %v, want ErrBadData", err)
 	}
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "app_requests_total",
+		Store: store, Query: "app_requests_total",
 		Start: now, End: now.Add(-time.Minute), Step: time.Second,
 	}); !errors.Is(err, ErrBadData) {
 		t.Errorf("start>end err = %v, want ErrBadData", err)
 	}
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "app_requests_total",
+		Store: store, Query: "app_requests_total",
 		Start: now.Add(-1200 * time.Second), End: now, Step: time.Second, // 1201 steps > 1200
 	}); !errors.Is(err, ErrBadData) {
 		t.Errorf("1201 steps err = %v, want ErrBadData", err)
@@ -435,10 +434,9 @@ func TestConcurrencyTimeoutCancelAndMemPool(t *testing.T) {
 
 	// 5th concurrent query must fail immediately with ErrTooManyConcurrent.
 	if _, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1",
-		Store:     store,
-		Query:     "metric_a",
-		Time:      time.UnixMilli(baseMs),
+		Store: store,
+		Query: "metric_a",
+		Time:  time.UnixMilli(baseMs),
 	}); !errors.Is(err, ErrTooManyConcurrent) {
 		t.Fatalf("5th concurrent query err = %v, want ErrTooManyConcurrent", err)
 	}
@@ -456,7 +454,7 @@ func TestConcurrencyTimeoutCancelAndMemPool(t *testing.T) {
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := eng.InstantQuery(cctx, InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "metric_a", Time: time.UnixMilli(baseMs),
+		Store: store, Query: "metric_a", Time: time.UnixMilli(baseMs),
 	}); !errors.Is(err, ErrCanceled) {
 		t.Errorf("cancelled ctx err = %v, want ErrCanceled", err)
 	}
@@ -479,14 +477,14 @@ func TestConcurrencyTimeoutCancelAndMemPool(t *testing.T) {
 	// Tight BytePool -> ErrLimitExceeded with zero leak.
 	tightEng := NewEngine(nil)
 	defer func() { _ = tightEng.Close() }()
-	tightEng.mem = limit.NewBytePool(16, 16)
+	tightEng.mem = limit.NewBytePool(16)
 	if _, err := tightEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "metric_a", Time: time.UnixMilli(baseMs),
+		Store: store, Query: "metric_a", Time: time.UnixMilli(baseMs),
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Errorf("tight BytePool err = %v, want ErrLimitExceeded", err)
 	}
-	if tightEng.mem.GlobalUsed() != 0 || tightEng.mem.SessionUsed("sess-1") != 0 {
-		t.Errorf("tight BytePool leaked: global=%d session=%d", tightEng.mem.GlobalUsed(), tightEng.mem.SessionUsed("sess-1"))
+	if tightEng.mem.GlobalUsed() != 0 {
+		t.Errorf("tight BytePool leaked: used=%d", tightEng.mem.GlobalUsed())
 	}
 }
 
@@ -516,7 +514,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 
 	// 1. Default limit (0 -> 50) on 12 raw histogram series exceeds 10-series cap.
 	_, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000),
+		Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000),
 	})
 	if !errors.Is(err, ErrLimitExceeded) || !strings.Contains(err.Error(), "histogram_quantile()") {
 		t.Fatalf("12 raw hist series err = %v, want ErrLimitExceeded with histogram_quantile() guidance", err)
@@ -524,7 +522,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 
 	// 2. Explicit limit=11 still fails.
 	_, err = eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000), Limit: 11,
+		Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000), Limit: 11,
 	})
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("limit=11 raw hist err = %v, want ErrLimitExceeded", err)
@@ -532,7 +530,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 
 	// 3. Explicit limit=5 (<= 10) applied FIRST -> succeeds with truncation warning!
 	res, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000), Limit: 5,
+		Store: store, Query: "http_dur", Time: time.UnixMilli(baseMs + 60_000), Limit: 5,
 	})
 	if err != nil {
 		t.Fatalf("limit=5 raw hist failed: %v", err)
@@ -546,7 +544,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 
 	// 4. Scalar histogram_quantile() on all 12 series succeeds with Limit=0.
 	qRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "histogram_quantile(0.95, http_dur)", Time: time.UnixMilli(baseMs + 60_000),
+		Store: store, Query: "histogram_quantile(0.95, http_dur)", Time: time.UnixMilli(baseMs + 60_000),
 	})
 	if err != nil {
 		t.Fatalf("histogram_quantile on 12 series failed: %v", err)
@@ -557,14 +555,14 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 
 	// 5. RangeQuery raw histogram step guardrail: 121 steps -> ErrLimitExceeded; 120 steps -> OK; float 200 steps -> OK.
 	_, err = eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `http_dur{route="r00"}`,
+		Store: store, Query: `http_dur{route="r00"}`,
 		Start: time.UnixMilli(baseMs), End: time.UnixMilli(baseMs + 120*1000), Step: time.Second, // 121 steps
 	})
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("121-step raw histogram range err = %v, want ErrLimitExceeded", err)
 	}
 	rRes, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `http_dur{route="r00"}`,
+		Store: store, Query: `http_dur{route="r00"}`,
 		Start: time.UnixMilli(baseMs), End: time.UnixMilli(baseMs + 119*1000), Step: time.Second, // 120 steps
 	})
 	if err != nil {
@@ -574,7 +572,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 		t.Fatalf("120-step raw histogram range empty: %+v", rRes)
 	}
 	fRange, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `histogram_sum(http_dur{route="r00"})`,
+		Store: store, Query: `histogram_sum(http_dur{route="r00"})`,
 		Start: time.UnixMilli(baseMs), End: time.UnixMilli(baseMs + 199*1000), Step: time.Second, // 200 steps
 	})
 	if err != nil || len(fRange.Matrix) != 1 {
@@ -586,7 +584,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 	defer func() { _ = bktEng.Close() }()
 	bktEng.maxHistogramBuckets = 15
 	_, err = bktEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `http_dur{route="r00"}`, Time: time.UnixMilli(baseMs),
+		Store: store, Query: `http_dur{route="r00"}`, Time: time.UnixMilli(baseMs),
 	})
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("single-sample bucket cap err = %v, want ErrLimitExceeded", err)
@@ -600,7 +598,7 @@ func TestHistogramBucketGuardAndRawResponseGuardrails(t *testing.T) {
 	defer func() { _ = sizeEng.Close() }()
 	sizeEng.maxHistogramRespBytes = 128
 	_, err = sizeEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `http_dur{route="r00"}`, Time: time.UnixMilli(baseMs),
+		Store: store, Query: `http_dur{route="r00"}`, Time: time.UnixMilli(baseMs),
 	})
 	if !errors.Is(err, ErrLimitExceeded) || !strings.Contains(err.Error(), "histogram_quantile()") {
 		t.Fatalf("tight JSON size cap err = %v, want ErrLimitExceeded", err)
@@ -633,7 +631,7 @@ func TestMultiMetricOrderingTopKAndRetentionClipping(t *testing.T) {
 
 	// Default order must be strict labels.Compare: {A_first="1", __name__="mid_metric"} < {Zone="eu", __name__="zeta_metric"} < {__name__="alpha_metric", env="prod"}
 	res, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `{__name__=~".+_metric"}`, Time: time.UnixMilli(baseMs),
+		Store: store, Query: `{__name__=~".+_metric"}`, Time: time.UnixMilli(baseMs),
 	})
 	if err != nil {
 		t.Fatalf("multi-metric query: %v", err)
@@ -653,7 +651,7 @@ func TestMultiMetricOrderingTopKAndRetentionClipping(t *testing.T) {
 
 	// topk() must preserve value order (50, 30) rather than re-sorting by labels.Compare!
 	topRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: `topk(2, {__name__=~".+_metric"})`, Time: time.UnixMilli(baseMs),
+		Store: store, Query: `topk(2, {__name__=~".+_metric"})`, Time: time.UnixMilli(baseMs),
 	})
 	if err != nil {
 		t.Fatalf("topk query: %v", err)
@@ -664,7 +662,7 @@ func TestMultiMetricOrderingTopKAndRetentionClipping(t *testing.T) {
 
 	// RangeQuery with end < effective_retention_start_ms returns empty matrix.
 	emptyRange, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "alpha_metric",
+		Store: store, Query: "alpha_metric",
 		Start: now.Add(-30 * time.Minute), End: now.Add(-20 * time.Minute), Step: time.Minute,
 	})
 	if err != nil {
@@ -731,7 +729,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 	// - at t1, pod="a" (value 100) wins over pod="b" (value 200) because `{__name__="http_reqs", env="prod", pod="a"}` < `{...pod="b"}`!
 	// - negative matcher pod="" matches post-rule series even though pre-rule series had pod="a"/"b"!
 	res, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Query: `http_reqs{pod=""}`, Time: time.UnixMilli(t1),
 	})
 	if err != nil {
@@ -747,7 +745,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 
 	// RangeQuery [t1, t2] merges t1 (100 from pod="a") and t2 (250 from pod="b").
 	rRes, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Query: `http_reqs{pod!="b"}`, Start: time.UnixMilli(t1), End: time.UnixMilli(t2), Step: time.Minute,
 	})
 	if err != nil {
@@ -766,7 +764,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 	fanEng.maxCollapseFanIn = 1
 
 	if _, err := fanEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Query: "http_reqs", Time: time.UnixMilli(t1),
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("collapse fan-in exceeded err = %v, want ErrLimitExceeded", err)
@@ -774,7 +772,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 
 	// Series, LabelNames, LabelValues, Exemplars, HistorySeries are EXEMPT from QueryMaxCollapseFanIn!
 	serRes, err := fanEng.Series(context.Background(), SeriesRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Match: []string{`{env="prod"}`},
 	})
 	if err != nil || len(serRes.Series) != 1 || serRes.Series[0]["pod"] != "" {
@@ -782,14 +780,14 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 	}
 
 	lnRes, err := fanEng.LabelNames(context.Background(), LabelNamesRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 	})
 	if err != nil || !slices.Equal(lnRes.Names, []string{"__name__", "env"}) {
 		t.Fatalf("LabelNames after = %+v, err=%v, want [__name__ env]", lnRes, err)
 	}
 
 	lvRes, err := fanEng.LabelValues(context.Background(), LabelValuesRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Name: "pod",
 	})
 	if err != nil || len(lvRes.Values) != 0 {
@@ -798,7 +796,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 
 	// Exemplars: highest TimestampMs (t2, trace-new) wins on collapse, and exemplar label "pod" is NOT dropped!
 	exRes, err := fanEng.Exemplars(context.Background(), ExemplarsRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
 		Query: "rate(http_reqs[5m])",
 	})
 	if err != nil || len(exRes.Series) != 1 || len(exRes.Series[0].Exemplars) != 1 {
@@ -828,7 +826,7 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 		t.Fatalf("expected MutatesAllLabels() == true")
 	}
 	dynRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, RuleMode: RuleModeAfter, CompiledRules: dynRules,
+		Store: store, RuleMode: RuleModeAfter, CompiledRules: dynRules,
 		Query: `http_reqs{dyn_prod="yes"}`, Time: time.UnixMilli(t1),
 	})
 	if err != nil || len(dynRes.Vector) != 2 {
@@ -846,7 +844,7 @@ func TestHistorySeriesPaginationAndBucketBudget(t *testing.T) {
 
 	// Empty session with StartMs == nil -> Total 0, Items [].
 	emptyRes, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, RulesRevision: 7,
+		Store: store, RulesRevision: 7,
 	})
 	if err != nil || emptyRes.Total != 0 || len(emptyRes.Items) != 0 || emptyRes.RulesRevision != 7 {
 		t.Fatalf("empty HistorySeries = %+v, err=%v", emptyRes, err)
@@ -892,7 +890,7 @@ func TestHistorySeriesPaginationAndBucketBudget(t *testing.T) {
 
 	// rule_mode="before", page 1, limit 3: sees a_gauge(p1), a_gauge(p2), b_drop with outcomes mutated, mutated, dropped.
 	p1, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, CompiledRules: compiled, RulesRevision: 3, HasSeries: hasSeries,
+		Store: store, CompiledRules: compiled, RulesRevision: 3, HasSeries: hasSeries,
 		RuleMode: RuleModeBefore, Page: intPtr(1), Limit: intPtr(3),
 	})
 	if err != nil {
@@ -917,7 +915,7 @@ func TestHistorySeriesPaginationAndBucketBudget(t *testing.T) {
 
 	// rule_mode="after": b_drop omitted, a_gauge p1+p2 collapse to 1 with CollapsedSeriesCount=1 and ActiveInCatalogue=true (because p2 is active)!
 	afterRes, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, CompiledRules: compiled, RulesRevision: 3, HasSeries: hasSeries,
+		Store: store, CompiledRules: compiled, RulesRevision: 3, HasSeries: hasSeries,
 		RuleMode: RuleModeAfter,
 	})
 	if err != nil {
@@ -940,7 +938,7 @@ func TestHistorySeriesPaginationAndBucketBudget(t *testing.T) {
 	bktEng.historySeriesMaxPageBuckets = 30
 
 	hPage, err := bktEng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, Metric: "c_hist", Matchers: []string{`idx=~"[0-2]"`},
+		Store: store, Metric: "c_hist", Matchers: []string{`idx=~"[0-2]"`},
 		StartMs: i64Ptr(t1), EndMs: i64Ptr(t2),
 	})
 	if err != nil {
@@ -990,7 +988,7 @@ func TestOverlappingCrossSegmentLWWAndStaleNaN(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	r1, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "overlap_metric", Time: time.UnixMilli(t1),
+		Store: store, Query: "overlap_metric", Time: time.UnixMilli(t1),
 	})
 	if err != nil || len(r1.Vector) != 1 || r1.Vector[0].Float.Value != 99 {
 		t.Fatalf("LWW at t1 = %+v, err=%v, want 99", r1, err)
@@ -998,7 +996,7 @@ func TestOverlappingCrossSegmentLWWAndStaleNaN(t *testing.T) {
 
 	// At t2, StaleNaN from newer segment overrides 20 from older segment -> series is stale (empty vector)!
 	r2, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "overlap_metric", Time: time.UnixMilli(t2),
+		Store: store, Query: "overlap_metric", Time: time.UnixMilli(t2),
 	})
 	if err != nil || len(r2.Vector) != 0 {
 		t.Fatalf("StaleNaN LWW at t2 = %+v, err=%v, want empty vector", r2, err)
@@ -1043,23 +1041,23 @@ func TestConcurrentQueriesAndIngestRace(t *testing.T) {
 			defer wg.Done()
 			for range 10 {
 				_, _ = eng.InstantQuery(context.Background(), InstantQueryRequest{
-					SessionID: "sess-1", Store: store, Query: "race_metric", Time: time.UnixMilli(baseMs + 20_000),
+					Store: store, Query: "race_metric", Time: time.UnixMilli(baseMs + 20_000),
 				})
 				_, _ = eng.RangeQuery(context.Background(), RangeQueryRequest{
-					SessionID: "sess-1", Store: store, Query: "rate(race_metric[1m])",
+					Store: store, Query: "rate(race_metric[1m])",
 					Start: time.UnixMilli(baseMs), End: time.UnixMilli(baseMs + 20_000), Step: 5 * time.Second,
 				})
 				_, _ = eng.Series(context.Background(), SeriesRequest{
-					SessionID: "sess-1", Store: store, Match: []string{"race_metric"},
+					Store: store, Match: []string{"race_metric"},
 				})
 				_, _ = eng.LabelNames(context.Background(), LabelNamesRequest{
-					SessionID: "sess-1", Store: store,
+					Store: store,
 				})
 				_, _ = eng.LabelValues(context.Background(), LabelValuesRequest{
-					SessionID: "sess-1", Store: store, Name: "env",
+					Store: store, Name: "env",
 				})
 				_, _ = eng.HistorySeries(context.Background(), HistorySeriesRequest{
-					SessionID: "sess-1", Store: store,
+					Store: store,
 				})
 			}
 		}()
@@ -1093,7 +1091,7 @@ func TestPrometheusDataJSONFormats(t *testing.T) {
 
 	// Scalar DataJSON
 	scRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "1 + 2", Time: time.UnixMilli(t1),
+		Store: store, Query: "1 + 2", Time: time.UnixMilli(t1),
 	})
 	if err != nil {
 		t.Fatalf("scalar query: %v", err)
@@ -1108,7 +1106,7 @@ func TestPrometheusDataJSONFormats(t *testing.T) {
 
 	// Vector with +Inf float -> "value": [ts, "+Inf"]
 	fRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "f_metric", Time: time.UnixMilli(t1),
+		Store: store, Query: "f_metric", Time: time.UnixMilli(t1),
 	})
 	if err != nil {
 		t.Fatalf("float query: %v", err)
@@ -1119,7 +1117,7 @@ func TestPrometheusDataJSONFormats(t *testing.T) {
 
 	// Vector with native histogram -> "histogram": [ts, {"count":..., "sum":..., "buckets":[[...]]}]
 	hRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "h_metric", Time: time.UnixMilli(t1),
+		Store: store, Query: "h_metric", Time: time.UnixMilli(t1),
 	})
 	if err != nil {
 		t.Fatalf("hist query: %v", err)
@@ -1176,36 +1174,36 @@ func TestMultiMatchDiscoveryRespectsQueryMemPool(t *testing.T) {
 
 	eng := NewEngine(nil)
 	defer func() { _ = eng.Close() }()
-	eng.mem = limit.NewBytePool(48<<10, 48<<10)
+	eng.mem = limit.NewBytePool(48 << 10)
 
 	allMatches := []string{"um_0", "um_1", "um_2", "um_3", "um_4", "um_5", "um_6", "um_7"}
 
 	if _, err := eng.LabelNames(context.Background(), LabelNamesRequest{
-		SessionID: "sess-1", Store: bigStore, Match: []string{"um_0"},
+		Store: bigStore, Match: []string{"um_0"},
 	}); err != nil {
 		t.Fatalf("single-match LabelNames unexpectedly failed: %v", err)
 	}
 	if _, err := eng.LabelNames(context.Background(), LabelNamesRequest{
-		SessionID: "sess-1", Store: bigStore, Match: allMatches,
+		Store: bigStore, Match: allMatches,
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("multi-match LabelNames err = %v, want ErrLimitExceeded", err)
 	}
-	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
-		t.Errorf("LabelNames BytePool leaked: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	if eng.mem.GlobalUsed() != 0 {
+		t.Errorf("LabelNames BytePool leaked: used=%d", eng.mem.GlobalUsed())
 	}
 
 	if _, err := eng.LabelValues(context.Background(), LabelValuesRequest{
-		SessionID: "sess-1", Store: bigStore, Name: "shared_tag", Match: []string{"um_0"},
+		Store: bigStore, Name: "shared_tag", Match: []string{"um_0"},
 	}); err != nil {
 		t.Fatalf("single-match LabelValues unexpectedly failed: %v", err)
 	}
 	if _, err := eng.LabelValues(context.Background(), LabelValuesRequest{
-		SessionID: "sess-1", Store: bigStore, Name: "shared_tag", Match: allMatches,
+		Store: bigStore, Name: "shared_tag", Match: allMatches,
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("multi-match LabelValues err = %v, want ErrLimitExceeded", err)
 	}
-	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
-		t.Errorf("LabelValues BytePool leaked: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	if eng.mem.GlobalUsed() != 0 {
+		t.Errorf("LabelValues BytePool leaked: used=%d", eng.mem.GlobalUsed())
 	}
 }
 
@@ -1221,7 +1219,7 @@ func TestComputeRangeStepsOverflowAndSubMillisecondBoundaries(t *testing.T) {
 	wideStart := time.Unix(-5e15, 0).UTC()
 	wideEnd := time.Unix(5e15, 0).UTC()
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "up",
+		Store: store, Query: "up",
 		Start: wideStart, End: wideEnd, Step: time.Second,
 	}); !errors.Is(err, ErrBadData) {
 		t.Fatalf("extreme wide range (±5e15s) err = %v, want ErrBadData", err)
@@ -1232,7 +1230,7 @@ func TestComputeRangeStepsOverflowAndSubMillisecondBoundaries(t *testing.T) {
 	subStart := time.Unix(1700000000, 900_000).UTC() // 1700000000000 ms
 	subEnd := time.Unix(1700001200, 100_000).UTC()   // 1700001200000 ms -> 1201 steps at 1s
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "up",
+		Store: store, Query: "up",
 		Start: subStart, End: subEnd, Step: time.Second,
 	}); !errors.Is(err, ErrBadData) {
 		t.Fatalf("sub-ms 1201-step boundary err = %v, want ErrBadData", err)
@@ -1241,7 +1239,7 @@ func TestComputeRangeStepsOverflowAndSubMillisecondBoundaries(t *testing.T) {
 	// Exactly 1200 steps on ms grid (1199s span) must NOT fail step validation.
 	okEnd := time.Unix(1700001199, 100_000).UTC()
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "up",
+		Store: store, Query: "up",
 		Start: subStart, End: okEnd, Step: time.Second,
 	}); err != nil {
 		t.Fatalf("1200-step ms grid unexpectedly failed: %v", err)
@@ -1249,7 +1247,7 @@ func TestComputeRangeStepsOverflowAndSubMillisecondBoundaries(t *testing.T) {
 
 	// 3. Sub-millisecond step (500µs) must be rejected with ErrBadData.
 	if _, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "up",
+		Store: store, Query: "up",
 		Start: now.Add(-time.Second), End: now, Step: 500 * time.Microsecond,
 	}); !errors.Is(err, ErrBadData) {
 		t.Fatalf("500us step err = %v, want ErrBadData", err)
@@ -1292,7 +1290,7 @@ func TestHistorySeriesAfterCollapseExemplarOnlyWinnerPreservesSample(t *testing.
 	defer func() { _ = eng.Close() }()
 
 	res, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, CompiledRules: compiled, RuleMode: RuleModeAfter,
+		Store: store, CompiledRules: compiled, RuleMode: RuleModeAfter,
 	})
 	if err != nil {
 		t.Fatalf("HistorySeries after: %v", err)
@@ -1338,7 +1336,7 @@ func TestHistorySeriesAfterCollapseExemplarOnlyWinnerPreservesSample(t *testing.
 		},
 	})
 	resB, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID: "sess-1", Store: store, Metric: "ex_collapse_ambig", CompiledRules: compiledB, RuleMode: RuleModeAfter,
+		Store: store, Metric: "ex_collapse_ambig", CompiledRules: compiledB, RuleMode: RuleModeAfter,
 	})
 	if err != nil {
 		t.Fatalf("HistorySeries after (ambiguous): %v", err)
@@ -1395,7 +1393,6 @@ func TestHistorySeriesAfterCollapseMidChunkEndMsPicksTrueLatestSample(t *testing
 	defer func() { _ = eng.Close() }()
 
 	res, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-		SessionID:     "sess-1",
 		Store:         store,
 		CompiledRules: compiled,
 		RuleMode:      RuleModeAfter,
@@ -1473,7 +1470,7 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 	for _, mode := range []string{RuleModeBefore, RuleModeAfter} {
 		// 1. Series must keep both series distinct.
 		serRes, err := eng.Series(context.Background(), SeriesRequest{
-			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Store: store, RuleMode: mode, CompiledRules: compiled,
 			Match: []string{"nul_m"},
 		})
 		if err != nil {
@@ -1485,7 +1482,7 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 
 		// 2. InstantQuery must return both series with distinct values and zero collapse warnings.
 		iqRes, err := eng.InstantQuery(context.Background(), InstantQueryRequest{
-			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Store: store, RuleMode: mode, CompiledRules: compiled,
 			Query: "nul_m", Time: time.UnixMilli(t2),
 		})
 		if err != nil {
@@ -1500,7 +1497,7 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 
 		// 3. RangeQuery must return both series.
 		rqRes, err := eng.RangeQuery(context.Background(), RangeQueryRequest{
-			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Store: store, RuleMode: mode, CompiledRules: compiled,
 			Query: "nul_m", Start: time.UnixMilli(t1), End: time.UnixMilli(t2), Step: time.Minute,
 		})
 		if err != nil {
@@ -1512,7 +1509,7 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 
 		// 4. Exemplars must keep both series distinct.
 		exRes, err := eng.Exemplars(context.Background(), ExemplarsRequest{
-			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Store: store, RuleMode: mode, CompiledRules: compiled,
 			Query: "nul_m",
 		})
 		if err != nil {
@@ -1524,7 +1521,7 @@ func TestNulByteLabelValuesDoNotCollide(t *testing.T) {
 
 		// 5. HistorySeries must keep both series distinct with CollapsedSeriesCount == 0.
 		hsRes, err := eng.HistorySeries(context.Background(), HistorySeriesRequest{
-			SessionID: "sess-1", Store: store, RuleMode: mode, CompiledRules: compiled,
+			Store: store, RuleMode: mode, CompiledRules: compiled,
 			Metric: "nul_m",
 		})
 		if err != nil {
@@ -1572,7 +1569,6 @@ func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
 
 	qable := &ruleOverlayQueryable{
 		store:            store,
-		sessionID:        "sess-1",
 		ruleMode:         RuleModeBefore,
 		mem:              eng.mem,
 		maxCollapseFanIn: config.QueryMaxCollapseFanIn,
@@ -1599,8 +1595,8 @@ func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
 	if err := qr.Close(); err != nil {
 		t.Fatalf("Querier.Close: %v", err)
 	}
-	if eng.mem.GlobalUsed() != 0 || eng.mem.SessionUsed("sess-1") != 0 {
-		t.Fatalf("QueryMemPool leaked after Querier.Close: global=%d session=%d", eng.mem.GlobalUsed(), eng.mem.SessionUsed("sess-1"))
+	if eng.mem.GlobalUsed() != 0 {
+		t.Fatalf("QueryMemPool leaked after Querier.Close: used=%d", eng.mem.GlobalUsed())
 	}
 
 	// 2. Multi-selector InstantQuery under a BytePool that fits one selector's
@@ -1610,10 +1606,10 @@ func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
 	// and leak 0 bytes).
 	tightEng := NewEngine(nil)
 	defer func() { _ = tightEng.Close() }()
-	tightEng.mem = limit.NewBytePool(960<<10, 960<<10)
+	tightEng.mem = limit.NewBytePool(960 << 10)
 
 	if _, err := tightEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store, Query: "histogram_sum(spool_hist_a)",
+		Store: store, Query: "histogram_sum(spool_hist_a)",
 		Time: time.UnixMilli(base + 31_000),
 	}); err != nil {
 		t.Fatalf("single-selector live-spool query unexpectedly failed: %v", err)
@@ -1623,14 +1619,14 @@ func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
 	}
 
 	if _, err := tightEng.InstantQuery(context.Background(), InstantQueryRequest{
-		SessionID: "sess-1", Store: store,
+		Store: store,
 		Query: "histogram_sum(spool_hist_a) + on(idx) histogram_sum(spool_hist_b) + on(idx) histogram_sum(spool_hist_c)",
 		Time:  time.UnixMilli(base + 31_000),
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("3-selector live-spool query err = %v, want ErrLimitExceeded", err)
 	}
-	if tightEng.mem.GlobalUsed() != 0 || tightEng.mem.SessionUsed("sess-1") != 0 {
-		t.Fatalf("3-selector query leaked BytePool: global=%d session=%d", tightEng.mem.GlobalUsed(), tightEng.mem.SessionUsed("sess-1"))
+	if tightEng.mem.GlobalUsed() != 0 {
+		t.Fatalf("3-selector query leaked BytePool: used=%d", tightEng.mem.GlobalUsed())
 	}
 
 	// 3. HistorySeries (rule_mode=before & rule_mode=after) must also charge
@@ -1644,15 +1640,14 @@ func TestRetainedSpoolChunkRefPayloadsChargedToQueryMemPool(t *testing.T) {
 	// pageSlice/allPost ChunkRefs (> 1.1 MiB cap) -> must fail with ErrLimitExceeded!
 	for _, mode := range []string{RuleModeBefore, RuleModeAfter} {
 		if _, err := tightEng.HistorySeries(context.Background(), HistorySeriesRequest{
-			SessionID:     "sess-1",
 			Store:         store,
 			CompiledRules: compiled,
 			RuleMode:      mode,
 		}); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("[%s] HistorySeries over live-spool histograms err = %v, want ErrLimitExceeded", mode, err)
 		}
-		if tightEng.mem.GlobalUsed() != 0 || tightEng.mem.SessionUsed("sess-1") != 0 {
-			t.Fatalf("[%s] HistorySeries leaked BytePool: global=%d session=%d", mode, tightEng.mem.GlobalUsed(), tightEng.mem.SessionUsed("sess-1"))
+		if tightEng.mem.GlobalUsed() != 0 {
+			t.Fatalf("[%s] HistorySeries leaked BytePool: used=%d", mode, tightEng.mem.GlobalUsed())
 		}
 	}
 }

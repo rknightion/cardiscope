@@ -1189,13 +1189,13 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		}, false)
 		compressed := snappy.Encode(nil, payload)
 
-		// Saturate Pool A per-session budget.
+		// Saturate Pool A.
 		limA := NewLimiter()
 		limA.WaitTimeout = 20 * time.Millisecond
-		if err := limA.PoolA.Acquire(context.Background(), poolKey, config.CompressedPoolPerSession, time.Second); err != nil {
+		if err := limA.PoolA.Acquire(context.Background(), config.CompressedPoolGlobal, time.Second); err != nil {
 			t.Fatalf("pre-acquire PoolA: %v", err)
 		}
-		defer limA.PoolA.Release(poolKey, config.CompressedPoolPerSession)
+		defer limA.PoolA.Release(config.CompressedPoolGlobal)
 
 		hA := NewHandler(Options{Limiter: limA, Resolver: NewStaticResolver(pipeline.NopRecorder{})})
 		reqA := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressed))
@@ -1208,13 +1208,13 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 		}
 		assertWrittenHeaders(t, recA.Header(), "0", "0", "0")
 
-		// Saturate Pool B per-session budget.
+		// Saturate Pool B.
 		limB := NewLimiter()
 		limB.WaitTimeout = 20 * time.Millisecond
-		if err := limB.PoolB.Acquire(context.Background(), poolKey, config.DecodedPoolPerSession, time.Second); err != nil {
+		if err := limB.PoolB.Acquire(context.Background(), config.DecodedPoolGlobal, time.Second); err != nil {
 			t.Fatalf("pre-acquire PoolB: %v", err)
 		}
-		defer limB.PoolB.Release(poolKey, config.DecodedPoolPerSession)
+		defer limB.PoolB.Release(config.DecodedPoolGlobal)
 
 		hB := NewHandler(Options{Limiter: limB, Resolver: NewStaticResolver(pipeline.NopRecorder{})})
 		reqB := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(compressed))
@@ -1299,8 +1299,8 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 	t.Run("global count semaphore exhaustion returns 429 pre-negotiation without Written headers", func(t *testing.T) {
 		lim := &Limiter{
 			Inflight:    limit.NewCountSemaphore(1),
-			PoolA:       limit.NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
-			PoolB:       limit.NewBytePool(config.DecodedPoolGlobal, config.DecodedPoolPerSession),
+			PoolA:       limit.NewBytePool(config.CompressedPoolGlobal),
+			PoolB:       limit.NewBytePool(config.DecodedPoolGlobal),
 			WaitTimeout: 20 * time.Millisecond,
 		}
 		if err := lim.Inflight.Acquire(context.Background(), time.Second); err != nil {
@@ -1323,25 +1323,22 @@ func TestTwoPoolSemaphoresValid32MiBAndLimits(t *testing.T) {
 }
 
 func TestBytePoolConcurrentAcquireRelease(t *testing.T) {
-	pool := limit.NewBytePool(1024, 512)
+	pool := limit.NewBytePool(1024)
 	const workers = 16
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
 
-	for i := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			session := fmt.Sprintf("sess-%d", id%4)
+	for range workers {
+		wg.Go(func() {
 			for range 20 {
-				if err := pool.Acquire(context.Background(), session, 256, 2*time.Second); err != nil {
+				if err := pool.Acquire(context.Background(), 256, 2*time.Second); err != nil {
 					errCh <- err
 					return
 				}
 				time.Sleep(time.Millisecond)
-				pool.Release(session, 256)
+				pool.Release(256)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -1351,8 +1348,8 @@ func TestBytePoolConcurrentAcquireRelease(t *testing.T) {
 	if used := pool.GlobalUsed(); used != 0 {
 		t.Errorf("GlobalUsed after all releases = %d, want 0", used)
 	}
-	if err := pool.Acquire(context.Background(), "s1", 513, time.Second); !errors.Is(err, limit.ErrPoolLimitExceeded) {
-		t.Errorf("Acquire(>sessionLimit) err = %v, want ErrPoolLimitExceeded", err)
+	if err := pool.Acquire(context.Background(), 1025, time.Second); !errors.Is(err, limit.ErrPoolLimitExceeded) {
+		t.Errorf("Acquire(>limit) err = %v, want ErrPoolLimitExceeded", err)
 	}
 }
 
@@ -1689,8 +1686,8 @@ func TestM9MaxBatchBytes413AndReserveExtra429(t *testing.T) {
 
 		lim := &Limiter{
 			Inflight:    limit.NewCountSemaphore(config.MaxInflightWrites),
-			PoolA:       limit.NewBytePool(config.CompressedPoolGlobal, config.CompressedPoolPerSession),
-			PoolB:       limit.NewBytePool(poolBCap, poolBCap),
+			PoolA:       limit.NewBytePool(config.CompressedPoolGlobal),
+			PoolB:       limit.NewBytePool(poolBCap),
 			WaitTimeout: 50 * time.Millisecond,
 		}
 		h := NewHandler(Options{
