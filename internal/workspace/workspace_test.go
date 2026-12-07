@@ -382,6 +382,128 @@ func TestWorkspaceAdaptiveMetricsCacheAndDPMRecompute(t *testing.T) {
 	}
 }
 
+// TestWorkspaceAdaptiveMetricsChurnInterval checks the #117 churn interval on
+// the Adaptive Metrics cache: new series of existing metrics are served from
+// the cache until it is config.PredictionChurnInterval old, while a rule edit
+// recomputes at once.
+func TestWorkspaceAdaptiveMetricsChurnInterval(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	ws := New(Options{Config: config.Defaults(), Now: func() time.Time { return t0 }})
+	defer ws.Close()
+
+	ingest := func(at time.Time, name, pod string, mtype pipeline.MetricType) {
+		t.Helper()
+		batch := &pipeline.Batch{
+			Protocol:   pipeline.ProtocolPRW2,
+			ReceivedAt: at,
+			Series: []pipeline.SeriesRecord{{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: name}, {Name: "pod", Value: pod}},
+				Metadata:    &pipeline.MetricMetadata{Type: mtype},
+				SampleCount: 1,
+				HasNonStale: true,
+			}},
+		}
+		if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), batch, ws.Recorder()); err != nil {
+			t.Fatalf("record: %v", err)
+		}
+	}
+	dropPod := func(metric string) rules.RuleSet {
+		return rules.RuleSet{SchemaVersion: rules.SchemaVersion, Rules: []rules.Rule{{
+			Kind: rules.KindDropMetricLabel, Enabled: true, Metric: metric, MatchType: rules.MatchExact, Label: "pod",
+		}}}
+	}
+
+	ingest(t0, "req_total", "p1", pipeline.MetricTypeCounter)
+	ingest(t0, "req_total", "p2", pipeline.MetricTypeCounter)
+	ingest(t0, "temp_gauge", "p1", pipeline.MetricTypeGauge)
+	if _, _, _, err := ws.SetRules(dropPod("req_total"), t0); err != nil {
+		t.Fatalf("SetRules: %v", err)
+	}
+	if _, _, proj := ws.AdaptiveMetrics(t0); proj.ProjectedSeries != 2 {
+		t.Fatalf("cold projection = %d series, want 2 (req_total aggregated to 1, temp_gauge 1)", proj.ProjectedSeries)
+	}
+
+	// A new series of an existing metric moves the generation only.
+	ingest(t0.Add(time.Second), "temp_gauge", "p2", pipeline.MetricTypeGauge)
+	if _, _, proj := ws.AdaptiveMetrics(t0.Add(config.PredictionChurnInterval - time.Nanosecond)); proj.ProjectedSeries != 2 {
+		t.Fatalf("projection inside the churn interval = %d series, want the cached 2", proj.ProjectedSeries)
+	}
+	if _, _, proj := ws.AdaptiveMetrics(t0.Add(config.PredictionChurnInterval)); proj.ProjectedSeries != 3 {
+		t.Fatalf("projection at the churn interval = %d series, want 3", proj.ProjectedSeries)
+	}
+
+	// A rule edit recomputes at once, even inside the interval.
+	cachedAt := t0.Add(config.PredictionChurnInterval)
+	ingest(cachedAt.Add(time.Second), "req_total", "p3", pipeline.MetricTypeCounter)
+	if _, _, _, err := ws.SetRules(rules.RuleSet{SchemaVersion: rules.SchemaVersion}, cachedAt.Add(2*time.Second)); err != nil {
+		t.Fatalf("SetRules: %v", err)
+	}
+	if _, _, proj := ws.AdaptiveMetrics(cachedAt.Add(2 * time.Second)); proj.ProjectedSeries != 5 {
+		t.Fatalf("projection after a rule edit = %d series, want all 5 (no rules)", proj.ProjectedSeries)
+	}
+}
+
+// TestWorkspaceDryRunSlots checks that at most config.MaxConcurrentDryRuns
+// dry runs hold a slot at once: a further one waits until a slot is released,
+// and one whose context ends while waiting gives up with the context error.
+func TestWorkspaceDryRunSlots(t *testing.T) {
+	ws := New(Options{Config: config.Defaults()})
+	defer ws.Close()
+
+	releases := make([]func(), 0, config.MaxConcurrentDryRuns)
+	for range config.MaxConcurrentDryRuns {
+		release, err := ws.AcquireDryRun(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireDryRun with a free slot: %v", err)
+		}
+		releases = append(releases, release)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := ws.AcquireDryRun(ctx)
+		cancelled <- err
+	}()
+	cancel()
+	select {
+	case err := <-cancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("AcquireDryRun after cancel err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcquireDryRun did not return after its context was cancelled")
+	}
+
+	acquired := make(chan func(), 1)
+	go func() {
+		release, err := ws.AcquireDryRun(context.Background())
+		if err != nil {
+			t.Errorf("waiting AcquireDryRun: %v", err)
+			close(acquired)
+			return
+		}
+		acquired <- release
+	}()
+	select {
+	case <-acquired:
+		t.Fatalf("a dry run beyond %d got a slot while all were held", config.MaxConcurrentDryRuns)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releases[0]()
+	select {
+	case release := <-acquired:
+		if release == nil {
+			t.Fatal("waiting AcquireDryRun failed")
+		}
+		release()
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting dry run did not get the released slot")
+	}
+	releases[1]()
+}
+
 func TestWorkspaceAdaptiveMetricsRecomputesOnMetadataBackfill(t *testing.T) {
 	t0 := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
 	ws := New(Options{
@@ -935,16 +1057,26 @@ func TestWorkspaceResetKeepsWorkAndClearsData(t *testing.T) {
 	if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), batch, ws.Recorder()); err != nil {
 		t.Fatalf("record: %v", err)
 	}
+	// SetRules cached a prediction of the empty catalogue; once that is
+	// PredictionChurnInterval old the new series are predicted.
+	nowMu.Lock()
+	now = now.Add(config.PredictionChurnInterval)
+	nowMu.Unlock()
 	before := ws.Predict(nowFn())
 	if before.BeforeSeries != 2 || before.AfterSeries != 1 {
 		t.Fatalf("prediction before reset = before %d after %d, want 2 and 1", before.BeforeSeries, before.AfterSeries)
 	}
-	if got := len(ws.Catalogue.LabelList()); got != 0 {
+	if _, _, proj := ws.AdaptiveMetrics(nowFn()); proj.ProjectedSeries == 0 {
+		t.Fatal("adaptive metrics projection before reset = 0 series, want the captured series")
+	}
+	if got := len(ws.Catalogue.LabelList(nowFn())); got != 0 {
 		t.Fatalf("LabelList before reset has %d labels, want 0 (only __name__)", got)
 	}
 
+	// Reset inside the churn interval, so only invalidation explains fresh
+	// results below.
 	nowMu.Lock()
-	now = now.Add(time.Minute)
+	now = now.Add(time.Second)
 	resetAt := now
 	nowMu.Unlock()
 	ws.Reset()
