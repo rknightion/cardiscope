@@ -7844,3 +7844,319 @@ function runScenario(scrapeEnabled) {
 		t.Errorf("missing X-Cardiscope-CSRF: 1 on scrape mutations: post=%v del=%v", sawPostCSRF, sawDelCSRF)
 	}
 }
+
+func TestAppJSSingleWorkspaceUI(t *testing.T) {
+	// Static shell: no session picker, Sessions view or session dialogs; a Reset workspace dialog exists.
+	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:9099"}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	page := rec.Body.String()
+	for _, gone := range []string{"session-selector", "session-badge", "view-sessions", "tab-sessions", "create-session", "session-tokens-modal", "delete-session", "purge-modal", "Purge data"} {
+		if strings.Contains(page, gone) {
+			t.Errorf("index shell still contains session-era markup %q", gone)
+		}
+	}
+	for _, want := range []string{"Reset workspace", `id="reset-modal"`, `id="btn-confirm-reset"`, `id="btn-reset-workspace"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index shell is missing %q", want)
+		}
+	}
+	for _, gone := range []string{"/api/v1/sessions", "session_id", "sessionBase"} {
+		if bytes.Contains(appJSBody, []byte(gone)) {
+			t.Errorf("app.js still references %q", gone)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js single-workspace test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = `
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(0, "utf8");
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.id = id || "";
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.type = "";
+    this.title = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.attrs = Object.create(null);
+    this.children = [];
+    this.listeners = Object.create(null);
+    this.classList = {
+      add: (c) => { this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((p) => p && p !== c).join(" "); }
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener(ev, fn) {
+    if (!this.listeners[ev]) this.listeners[ev] = [];
+    this.listeners[ev].push(fn);
+  }
+  dispatch(ev, payload) {
+    const list = this.listeners[ev] || [];
+    for (const fn of list) fn(payload || { target: this, preventDefault() {} });
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.textContent += n;
+      else if (n) this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.textContent = "";
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (!target) return false;
+    if (this === target) return true;
+    for (const ch of this.children) {
+      if (ch && typeof ch.contains === "function" && ch.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+        else if (sel === "input" && ch.tagName === "INPUT") out.push(ch);
+        else if (sel === "a" && ch.tagName === "A") out.push(ch);
+        else if (sel === ".tab-btn" && ch.className.split(" ").includes("tab-btn")) out.push(ch);
+        else if (sel === "input[data-keep-label]" && ch.tagName === "INPUT" && ch.getAttribute("data-keep-label") !== null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+
+const byIdMap = new Map();
+function getOrCreate(id) {
+  if (!byIdMap.has(id)) byIdMap.set(id, new FakeElement("div", id));
+  return byIdMap.get(id);
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  activeElement: null,
+  documentElement: new FakeElement("html", "root"),
+  getElementById: (id) => getOrCreate(id),
+  createElement: (tag) => new FakeElement(tag),
+  querySelectorAll: () => [],
+  addEventListener: () => {}
+};
+
+const fetchLog = [];
+let forwardingActive = false;
+let includedDPM = 1.0;
+
+function jsonResp(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+const prediction = {
+  rules_revision: 0, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2,
+  reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null,
+  alloy_billable_series_equiv: 2, am_projected_series: null, am_projected_dpm: null,
+  am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+};
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  const headers = (opts && opts.headers) || {};
+  fetchLog.push({ path, method, csrf: headers["X-Cardiscope-CSRF"] || "", body: opts && opts.body ? JSON.parse(opts.body) : null });
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: true, scrape_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: includedDPM, enforce_forwarding: forwardingActive, started_at: "2026-12-07T10:00:00Z", last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0, downstream_rejected_batches: 0 },
+      prediction,
+      forwarding: { configured: true, active: forwardingActive, mode: forwardingActive ? "enforce" : "preview", protocol: "auto" }
+    });
+  }
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
+  if (path === "/api/v1/rules" && method === "GET") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path === "/api/v1/workspace" && method === "PATCH") {
+    const body = JSON.parse(opts.body);
+    if (typeof body.enforce_forwarding === "boolean") forwardingActive = body.enforce_forwarding;
+    if (typeof body.included_dpm === "number") includedDPM = body.included_dpm;
+    return jsonResp(200, { included_dpm: includedDPM, enforce_forwarding: forwardingActive, started_at: "2026-12-07T10:00:00Z", last_reset_at: null });
+  }
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    forwardingActive = false;
+    return jsonResp(200, { reset: true });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://192.0.2.10:8080", reload() {} },
+  addEventListener: () => {}
+};
+const context = vm.createContext({
+  window: windowObj, document, URLSearchParams, navigator: {}, Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set
+});
+
+vm.runInContext(appCode, context);
+
+function flush() { return new Promise((resolve) => setImmediate(resolve)); }
+async function settle() { for (let i = 0; i < 15; i++) await flush(); }
+
+(async () => {
+  await settle();
+  const alloySnippet = getOrCreate("empty-alloy-snippet").textContent;
+  const toggle = getOrCreate("btn-forwarding-toggle");
+  const toggleHiddenAtLogin = toggle.hidden;
+
+  // Forwarding toggle: any authenticated user.
+  toggle.dispatch("click");
+  await settle();
+
+  // Included DPM form uses the same endpoint.
+  getOrCreate("included-dpm-input").value = "2.5";
+  getOrCreate("included-dpm-form").dispatch("submit");
+  await settle();
+
+  // Reset workspace dialog.
+  const backdrop = getOrCreate("reset-modal-backdrop");
+  backdrop.hidden = true;
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  const openAfterClick = !backdrop.hidden;
+  const desc = getOrCreate("reset-modal-desc").textContent;
+  getOrCreate("btn-cancel-reset").dispatch("click");
+  const hiddenAfterCancel = backdrop.hidden;
+  const resetsAfterCancel = fetchLog.filter((f) => f.path === "/api/v1/workspace/reset").length;
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  const hiddenAfterConfirm = backdrop.hidden;
+
+  process.stdout.write(JSON.stringify({
+    paths: fetchLog.map((f) => f.path),
+    alloySnippet,
+    toggleHiddenAtLogin,
+    patches: fetchLog.filter((f) => f.method === "PATCH"),
+    resets: fetchLog.filter((f) => f.path === "/api/v1/workspace/reset"),
+    openAfterClick,
+    desc,
+    hiddenAfterCancel,
+    resetsAfterCancel,
+    hiddenAfterConfirm
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node single-workspace harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		Paths               []string `json:"paths"`
+		AlloySnippet        string   `json:"alloySnippet"`
+		ToggleHiddenAtLogin bool     `json:"toggleHiddenAtLogin"`
+		Patches             []struct {
+			Path string          `json:"path"`
+			CSRF string          `json:"csrf"`
+			Body json.RawMessage `json:"body"`
+		} `json:"patches"`
+		Resets []struct {
+			CSRF string `json:"csrf"`
+		} `json:"resets"`
+		OpenAfterClick     bool   `json:"openAfterClick"`
+		Desc               string `json:"desc"`
+		HiddenAfterCancel  bool   `json:"hiddenAfterCancel"`
+		ResetsAfterCancel  int    `json:"resetsAfterCancel"`
+		HiddenAfterConfirm bool   `json:"hiddenAfterConfirm"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	for _, p := range res.Paths {
+		if strings.Contains(p, "/sessions") || !strings.HasPrefix(p, "/api/v1/") {
+			t.Errorf("unexpected request path %q: every call must be /api/v1/<rest>", p)
+		}
+	}
+	if res.ToggleHiddenAtLogin {
+		t.Error("forwarding toggle must be visible to any authenticated user when forwarding is configured")
+	}
+	if !strings.Contains(res.AlloySnippet, "bearer_token") || strings.Contains(res.AlloySnippet, "username") {
+		t.Errorf("Alloy snippet with auth enabled must use bearer_token, got:\n%s", res.AlloySnippet)
+	}
+	if len(res.Patches) != 2 {
+		t.Fatalf("PATCH count = %d, want 2 (forwarding toggle, included DPM)", len(res.Patches))
+	}
+	for i, p := range res.Patches {
+		if p.Path != "/api/v1/workspace" || p.CSRF != "1" {
+			t.Errorf("PATCH %d = %+v, want /api/v1/workspace with CSRF header", i, p)
+		}
+	}
+	if string(res.Patches[0].Body) != `{"enforce_forwarding":true}` {
+		t.Errorf("forwarding PATCH body = %s", res.Patches[0].Body)
+	}
+	if string(res.Patches[1].Body) != `{"included_dpm":2.5}` {
+		t.Errorf("included DPM PATCH body = %s", res.Patches[1].Body)
+	}
+	if !res.OpenAfterClick {
+		t.Error("Reset workspace button must open the dialog")
+	}
+	for _, want := range []string{"rules and settings are kept", "forwarding is turned off"} {
+		if !strings.Contains(strings.ToLower(res.Desc), want) {
+			t.Errorf("reset dialog text %q must say %q", res.Desc, want)
+		}
+	}
+	if !res.HiddenAfterCancel || res.ResetsAfterCancel != 0 {
+		t.Errorf("Cancel must close the dialog without resetting: hidden=%v resets=%d", res.HiddenAfterCancel, res.ResetsAfterCancel)
+	}
+	if len(res.Resets) != 1 || res.Resets[0].CSRF != "1" {
+		t.Errorf("confirm must POST /api/v1/workspace/reset once with CSRF, got %+v", res.Resets)
+	}
+	if !res.HiddenAfterConfirm {
+		t.Error("dialog must close after a confirmed reset")
+	}
+}
