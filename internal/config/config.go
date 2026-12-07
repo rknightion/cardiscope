@@ -219,6 +219,9 @@ type Config struct {
 	// MaxSeriesGlobal is -max-series: the workspace's active series budget.
 	MaxSeriesGlobal int
 	ActiveWindow    time.Duration
+	// MaxSeriesPerMetricPercent is -max-series-per-metric-percent (#19): no
+	// metric holds more than this share of -max-series; 100 turns it off.
+	MaxSeriesPerMetricPercent int
 	// The four mutually exclusive shared-token sources.
 	AuthToken                    string // -auth-token
 	AuthTokenFile                string // -auth-token-file

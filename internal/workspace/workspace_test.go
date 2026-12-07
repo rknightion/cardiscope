@@ -952,6 +952,82 @@ func TestWorkspaceSeriesCapIsMaxSeries(t *testing.T) {
 	}
 }
 
+// TestWorkspacePerMetricCapDefault is the #19 PR 3 red-first check: at the
+// default -max-series-per-metric-percent (50) a -max-series=150 workspace
+// caps a flooding metric at 75 series, so a metric that arrives later is
+// still captured; 100 turns the per-metric cap off.
+func TestWorkspacePerMetricCapDefault(t *testing.T) {
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	record := func(t *testing.T, ws *Workspace, metric string, n int) {
+		t.Helper()
+		series := make([]pipeline.SeriesRecord, 0, n)
+		for i := range n {
+			series = append(series, pipeline.SeriesRecord{
+				Labels:      []pipeline.LabelPair{{Name: "__name__", Value: metric}, {Name: "i", Value: fmt.Sprint(i)}},
+				SampleCount: 1,
+				HasNonStale: true,
+			})
+		}
+		batch := &pipeline.Batch{Protocol: pipeline.ProtocolPRW2, ReceivedAt: now, Series: series}
+		if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), batch, ws.Recorder()); err != nil {
+			t.Fatalf("record %s: %v", metric, err)
+		}
+	}
+	activeSeries := func(t *testing.T, ws *Workspace, metric string) int64 {
+		t.Helper()
+		for _, m := range ws.Catalogue.Metrics(now) {
+			if m.Name == metric {
+				return m.ActiveSeries
+			}
+		}
+		return 0
+	}
+
+	t.Run("default 50 percent", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.MaxSeriesGlobal = 150
+		ws := New(Options{Config: cfg, Now: func() time.Time { return now }})
+		defer ws.Close()
+		record(t, ws, "flood_total", 200)
+		record(t, ws, "later_total", 60)
+
+		if got := activeSeries(t, ws, "flood_total"); got != 75 {
+			t.Errorf("flood_total captured %d series, want 75 (half of -max-series=150)", got)
+		}
+		if got := activeSeries(t, ws, "later_total"); got != 60 {
+			t.Errorf("later_total captured %d series, want all 60", got)
+		}
+		snap := ws.Catalogue.Summary(now)
+		if snap.CapturedSeries != 135 || snap.CapReached {
+			t.Errorf("captured_series = %d, cap_reached = %v (%q); want 135 and the workspace cap untouched", snap.CapturedSeries, snap.CapReached, snap.CapReason)
+		}
+		if snap.Overflow.MaxSeriesPerMetric != 75 {
+			t.Errorf("max_series_per_metric = %d, want 75", snap.Overflow.MaxSeriesPerMetric)
+		}
+		if len(snap.Overflow.Top) != 1 || snap.Overflow.Top[0].Name != "flood_total" || snap.Overflow.Top[0].Reason != "metric_series_limit" {
+			t.Errorf("overflow top = %+v, want flood_total refused by metric_series_limit", snap.Overflow.Top)
+		}
+	})
+
+	t.Run("100 turns the per-metric cap off", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.MaxSeriesGlobal = 150
+		cfg.MaxSeriesPerMetricPercent = 100
+		ws := New(Options{Config: cfg, Now: func() time.Time { return now }})
+		defer ws.Close()
+		record(t, ws, "flood_total", 200)
+		record(t, ws, "later_total", 60)
+
+		if got := activeSeries(t, ws, "flood_total"); got != 150 {
+			t.Errorf("flood_total captured %d series, want 150 (the whole workspace)", got)
+		}
+		snap := ws.Catalogue.Summary(now)
+		if !snap.CapReached || snap.CapReason != "series_limit" || snap.Overflow.MaxSeriesPerMetric != 150 {
+			t.Errorf("cap_reached = %v (%q), max_series_per_metric = %d; want true, series_limit, 150", snap.CapReached, snap.CapReason, snap.Overflow.MaxSeriesPerMetric)
+		}
+	})
+}
+
 func TestWorkspaceSweepTickerEvictsExpiredSeries(t *testing.T) {
 	var (
 		clockMu sync.Mutex

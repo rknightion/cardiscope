@@ -780,6 +780,17 @@ func (c *Catalogue) OverflowRecordsByReason() map[string]uint64 {
 	return out
 }
 
+// OverflowMetricsAtSweep returns how many metrics were overflowing at the
+// last Sweep, 0 after a reset until the next Sweep.
+func (c *Catalogue) OverflowMetricsAtSweep() int {
+	return 0
+}
+
+// OverflowSketchesInUse returns how many overflow sketch slots are in use.
+func (c *Catalogue) OverflowSketchesInUse() int {
+	return 0
+}
+
 // isOverflowing reports whether a series refused at last is recent enough
 // that its bucket is still in every overflow ring: within 3 * (activeWindow /
 // 4), the window of the overflowing flags.

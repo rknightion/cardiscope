@@ -47,6 +47,14 @@ type MetricsOptions struct {
 	ForwardInflight          func() int
 	ScrapeTargetsActive      func() int
 	ScrapeInflight           func() int
+	// CatalogueOverflowRecords returns refused series records by overflow
+	// reason since start; only the fixed reasons are rendered.
+	CatalogueOverflowRecords func() map[string]uint64
+	// CatalogueOverflowMetrics returns the metrics overflowing at the last
+	// catalogue sweep.
+	CatalogueOverflowMetrics func() int
+	// CatalogueOverflowSketches returns the overflow sketch slots in use.
+	CatalogueOverflowSketches func() int
 }
 
 type requestKey struct {
