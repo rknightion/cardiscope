@@ -476,6 +476,7 @@ type Catalogue struct {
 
 	labelListMu    sync.Mutex
 	labelListGen   uint64
+	labelListAt    time.Time
 	labelListValid bool
 	labelListCache []LabelSummary
 }
@@ -1678,11 +1679,187 @@ var visitScratchPool = sync.Pool{
 	},
 }
 
+// visitLabelNames caches immutable label names by label ID for one visit.
+// Label IDs are monotonic and never reused while the catalogue holds them, so
+// a name synced once stays valid for the rest of the visit.
+type visitLabelNames struct {
+	flat   []string
+	sparse map[uint32]string
+	synced uint32
+}
+
+// syncLocked refreshes the cache from c.labelsByID. The caller holds
+// c.metaMu for reading.
+func (n *visitLabelNames) syncLocked(c *Catalogue) {
+	if c.nextLabelID == n.synced {
+		return
+	}
+	needFlat := maxFlatVisitLabelID
+	if c.nextLabelID < maxFlatVisitLabelID {
+		needFlat = int(c.nextLabelID)
+	}
+	if needFlat > len(n.flat) {
+		next := make([]string, needFlat)
+		copy(next, n.flat)
+		n.flat = next
+	}
+	for id, le := range c.labelsByID {
+		if id < uint32(len(n.flat)) { //nolint:gosec // len(n.flat) <= maxFlatVisitLabelID
+			n.flat[id] = le.name
+		} else {
+			if n.sparse == nil {
+				n.sparse = make(map[uint32]string)
+			}
+			n.sparse[id] = le.name
+		}
+	}
+	n.synced = c.nextLabelID
+}
+
+func getVisitScratch() *visitSeriesScratch {
+	scratch, _ := visitScratchPool.Get().(*visitSeriesScratch)
+	if scratch == nil {
+		scratch = &visitSeriesScratch{}
+	}
+	return scratch
+}
+
+func putVisitScratch(s *visitSeriesScratch) {
+	// Zero string-bearing buffers before returning to sync.Pool so
+	// evicted or purged strings are never retained across calls.
+	clear(s.batch[:cap(s.batch)])
+	clear(s.pairsBuf[:cap(s.pairsBuf)])
+	if cap(s.batch) <= maxPooledVisitBatchCap && cap(s.pairsBuf) <= maxPooledVisitPairsCap {
+		s.batch = s.batch[:0]
+		s.pairsBuf = s.pairsBuf[:0]
+		s.idsBuf = s.idsBuf[:0]
+		visitScratchPool.Put(s)
+	}
+}
+
+// copyShard copies shard i's active series (metric IDs, immutable metric
+// names, sorted label pairs including __name__, and label IDs) into s under
+// purgeMu, shard, and valueTable read locks, releasing every lock before it
+// returns. It reports false when the catalogue is closed.
+func (c *Catalogue) copyShard(i int, s *visitSeriesScratch, names *visitLabelNames) bool {
+	c.purgeMu.RLock()
+	defer c.purgeMu.RUnlock()
+	if c.closed {
+		return false
+	}
+
+	shard := &c.shards[i]
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+
+	batch := s.batch[:0]
+	pairsBuf := s.pairsBuf[:0]
+	idsBuf := s.idsBuf[:0]
+
+	entries := shard.entries
+	if len(entries) > 0 {
+		// Sync immutable label names under metaMu.RLock() BEFORE acquiring
+		// valueTable locks so lock ordering stays strictly acyclic
+		// (seriesShard -> metaMu, then seriesShard -> valueShard[0..15]).
+		c.metaMu.RLock()
+		names.syncLocked(c)
+		c.metaMu.RUnlock()
+
+		// Pre-size reusable shard buffers once with modest shard-skew headroom.
+		targetSeriesCap := len(entries) + len(entries)/16
+		if cap(batch) < len(entries) {
+			batch = make([]seriesVisitItem, 0, targetSeriesCap)
+		}
+		if cap(pairsBuf) == 0 {
+			labelHint := max(len(entries[0].labels), 8)
+			initPairsCap := targetSeriesCap * labelHint
+			pairsBuf = make([]pipeline.LabelPair, 0, initPairsCap)
+			idsBuf = make([]uint32, 0, initPairsCap)
+		}
+
+		labelNamesFlat := names.flat
+		labelNamesMap := names.sparse
+		flatLen := uint32(len(labelNamesFlat)) //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
+
+		// Acquire all 16 value shard read locks once in ascending index order
+		// instead of locking/unlocking per label pair.
+		vt := c.values
+		vt.rlockAll()
+		for _, entry := range entries {
+			lbls := entry.labels
+			n := len(lbls)
+			start := len(pairsBuf)
+			end := start + n
+			if end > cap(pairsBuf) {
+				newCap := max(cap(pairsBuf)*2, end)
+				nextPairs := make([]pipeline.LabelPair, end, newCap)
+				copy(nextPairs, pairsBuf)
+				pairsBuf = nextPairs
+				nextIDs := make([]uint32, end, newCap)
+				copy(nextIDs, idsBuf)
+				idsBuf = nextIDs
+			} else {
+				pairsBuf = pairsBuf[:end]
+				idsBuf = idsBuf[:end]
+			}
+			dstPairs := pairsBuf[start:end]
+			dstIDs := idsBuf[start:end]
+			for j, lp := range lbls {
+				var name string
+				if lp.labelID < flatLen {
+					name = labelNamesFlat[lp.labelID]
+				} else if labelNamesMap != nil {
+					name = labelNamesMap[lp.labelID]
+				}
+				dstPairs[j] = pipeline.LabelPair{
+					Name:  name,
+					Value: vt.getLocked(lp.valueID),
+				}
+				dstIDs[j] = lp.labelID
+			}
+			batch = append(batch, seriesVisitItem{
+				metricID:   entry.metric.id,
+				metricName: entry.metric.name,
+				start:      start,
+				length:     n,
+			})
+		}
+		vt.runlockAll()
+	}
+
+	s.batch = batch
+	s.pairsBuf = pairsBuf
+	s.idsBuf = idsBuf
+	return true
+}
+
+// emitShard invokes fn for every series copied into s, in shard entry order,
+// and reports false when fn stopped the iteration.
+func emitShard(s *visitSeriesScratch, fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) bool {
+	for _, item := range s.batch {
+		end := item.start + item.length
+		if !fn(item.metricID, item.metricName, s.pairsBuf[item.start:end:end], s.idsBuf[item.start:end:end]) {
+			return false
+		}
+	}
+	return true
+}
+
+// NumShards returns the number of series shards; VisitShard accepts shard
+// indexes 0 to NumShards()-1.
+func (c *Catalogue) NumShards() int {
+	return numSeriesShards
+}
+
 // VisitSeries iterates every active series across all 16 shards, copying
 // immutable metric names, sorted label pairs (including __name__), and label
 // IDs under purgeMu, shard, and valueTable read locks before releasing ALL
 // locks (including purgeMu) and invoking fn. Iteration stops early if fn
 // returns false.
+//
+// Shards are visited in index order and each shard's series in its entry
+// order, so VisitSeries visits series in the same order as calling VisitShard
+// for shards 0 to NumShards()-1 in turn.
 //
 // The labels and labelIDs slices passed to fn are backed by reusable per-shard
 // buffers and are valid only until fn returns; callers that need to retain them
@@ -1692,143 +1869,52 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 		return
 	}
 
-	scratch, _ := visitScratchPool.Get().(*visitSeriesScratch)
-	if scratch == nil {
-		scratch = &visitSeriesScratch{}
-	}
-	batch := scratch.batch
-	pairsBuf := scratch.pairsBuf
-	idsBuf := scratch.idsBuf
-	defer func() {
-		// Zero string-bearing buffers before returning to sync.Pool so
-		// evicted or purged strings are never retained across calls.
-		clear(batch[:cap(batch)])
-		clear(pairsBuf[:cap(pairsBuf)])
-		if cap(batch) <= maxPooledVisitBatchCap && cap(pairsBuf) <= maxPooledVisitPairsCap {
-			scratch.batch = batch[:0]
-			scratch.pairsBuf = pairsBuf[:0]
-			scratch.idsBuf = idsBuf[:0]
-			visitScratchPool.Put(scratch)
-		}
-	}()
+	scratch := getVisitScratch()
+	defer putVisitScratch(scratch)
 
-	var (
-		labelNamesFlat []string
-		labelNamesMap  map[uint32]string
-		syncedLabelID  uint32
-	)
-
-	vt := c.values
+	var names visitLabelNames
 	for i := range c.shards {
-		c.purgeMu.RLock()
-		if c.closed {
-			c.purgeMu.RUnlock()
+		if !c.copyShard(i, scratch, &names) {
 			return
 		}
-
-		shard := &c.shards[i]
-		shard.mu.RLock()
-		batch = batch[:0]
-		pairsBuf = pairsBuf[:0]
-		idsBuf = idsBuf[:0]
-
-		entries := shard.entries
-		if len(entries) > 0 {
-			// Sync immutable label names under metaMu.RLock() BEFORE acquiring
-			// valueTable locks so lock ordering stays strictly acyclic
-			// (seriesShard -> metaMu, then seriesShard -> valueShard[0..15]).
-			c.metaMu.RLock()
-			if c.nextLabelID != syncedLabelID {
-				needFlat := maxFlatVisitLabelID
-				if c.nextLabelID < maxFlatVisitLabelID {
-					needFlat = int(c.nextLabelID)
-				}
-				if needFlat > len(labelNamesFlat) {
-					next := make([]string, needFlat)
-					copy(next, labelNamesFlat)
-					labelNamesFlat = next
-				}
-				for id, le := range c.labelsByID {
-					if id < uint32(len(labelNamesFlat)) { //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
-						labelNamesFlat[id] = le.name
-					} else {
-						if labelNamesMap == nil {
-							labelNamesMap = make(map[uint32]string)
-						}
-						labelNamesMap[id] = le.name
-					}
-				}
-				syncedLabelID = c.nextLabelID
-			}
-			c.metaMu.RUnlock()
-
-			// Pre-size reusable shard buffers once with modest shard-skew headroom.
-			targetSeriesCap := len(entries) + len(entries)/16
-			if cap(batch) < len(entries) {
-				batch = make([]seriesVisitItem, 0, targetSeriesCap)
-			}
-			if cap(pairsBuf) == 0 {
-				labelHint := max(len(entries[0].labels), 8)
-				initPairsCap := targetSeriesCap * labelHint
-				pairsBuf = make([]pipeline.LabelPair, 0, initPairsCap)
-				idsBuf = make([]uint32, 0, initPairsCap)
-			}
-
-			flatLen := uint32(len(labelNamesFlat)) //nolint:gosec // len(labelNamesFlat) <= maxFlatVisitLabelID
-
-			// Acquire all 16 value shard read locks once in ascending index order
-			// instead of locking/unlocking per label pair.
-			vt.rlockAll()
-			for _, entry := range entries {
-				lbls := entry.labels
-				n := len(lbls)
-				start := len(pairsBuf)
-				end := start + n
-				if end > cap(pairsBuf) {
-					newCap := max(cap(pairsBuf)*2, end)
-					nextPairs := make([]pipeline.LabelPair, end, newCap)
-					copy(nextPairs, pairsBuf)
-					pairsBuf = nextPairs
-					nextIDs := make([]uint32, end, newCap)
-					copy(nextIDs, idsBuf)
-					idsBuf = nextIDs
-				} else {
-					pairsBuf = pairsBuf[:end]
-					idsBuf = idsBuf[:end]
-				}
-				dstPairs := pairsBuf[start:end]
-				dstIDs := idsBuf[start:end]
-				for j, lp := range lbls {
-					var name string
-					if lp.labelID < flatLen {
-						name = labelNamesFlat[lp.labelID]
-					} else if labelNamesMap != nil {
-						name = labelNamesMap[lp.labelID]
-					}
-					dstPairs[j] = pipeline.LabelPair{
-						Name:  name,
-						Value: vt.getLocked(lp.valueID),
-					}
-					dstIDs[j] = lp.labelID
-				}
-				batch = append(batch, seriesVisitItem{
-					metricID:   entry.metric.id,
-					metricName: entry.metric.name,
-					start:      start,
-					length:     n,
-				})
-			}
-			vt.runlockAll()
+		if !emitShard(scratch, fn) {
+			return
 		}
+	}
+}
 
-		shard.mu.RUnlock()
-		c.purgeMu.RUnlock()
+// VisitShards visits whole shards for one worker goroutine: it calls next
+// for a shard index until next reports false, and visits each shard exactly
+// as VisitSeries does for that shard (copied under read locks that are all
+// released before fn runs, series in shard entry order), passing the shard
+// index to fn. One copy buffer is reused across the shards of one call, so a
+// worker that takes several shards allocates it once. Different goroutines
+// may call VisitShards at once for different shards. Indexes outside 0 to
+// NumShards()-1 visit nothing. Iteration stops early if fn returns false.
+func (c *Catalogue) VisitShards(next func() (int, bool), fn func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	if next == nil || fn == nil {
+		return
+	}
 
-		for _, item := range batch {
-			end := item.start + item.length
-			if !fn(item.metricID, item.metricName, pairsBuf[item.start:end:end], idsBuf[item.start:end:end]) {
-				return
-			}
+	scratch := getVisitScratch()
+	defer putVisitScratch(scratch)
+
+	var names visitLabelNames
+	for {
+		shard, ok := next()
+		if !ok {
+			return
+		}
+		if shard < 0 || shard >= numSeriesShards {
+			continue
+		}
+		if !c.copyShard(shard, scratch, &names) {
+			return
+		}
+		if !emitShard(scratch, func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			return fn(shard, metricID, metricName, labels, labelIDs)
+		}) {
+			return
 		}
 	}
 }
@@ -2100,10 +2186,16 @@ func rankTopValues(vals map[string]int64, topK int) []ValueCount {
 	return all
 }
 
-// LabelList returns the generation-memoised aggregate label summary slice
-// excluding __name__. Each call returns a fresh slice copy so callers may sort
-// or filter without mutating the cache.
-func (c *Catalogue) LabelList() []LabelSummary {
+// LabelList returns the memoised aggregate label summary slice excluding
+// __name__. Each call returns a fresh slice copy so callers may sort or filter
+// without mutating the cache.
+//
+// The cache is keyed by the series-set generation. A change in the generation
+// alone recomputes only when the cached result is at least
+// config.PredictionChurnInterval older than now, so polling under steady
+// series churn does not rescan every active series on each call; a now before
+// the cached time also recomputes. Purge and Close always invalidate the cache.
+func (c *Catalogue) LabelList(now time.Time) []LabelSummary {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
@@ -2114,8 +2206,11 @@ func (c *Catalogue) LabelList() []LabelSummary {
 	defer c.labelListMu.Unlock()
 
 	gen := c.seriesSetGen.Load()
-	if c.labelListValid && c.labelListGen == gen {
-		return append([]LabelSummary(nil), c.labelListCache...)
+	if c.labelListValid {
+		age := now.Sub(c.labelListAt)
+		if c.labelListGen == gen || (age >= 0 && age < config.PredictionChurnInterval) {
+			return append([]LabelSummary(nil), c.labelListCache...)
+		}
 	}
 
 	type labelAcc struct {
@@ -2190,6 +2285,7 @@ func (c *Catalogue) LabelList() []LabelSummary {
 
 	c.labelListCache = out
 	c.labelListGen = gen
+	c.labelListAt = now
 	c.labelListValid = true
 	return append([]LabelSummary(nil), out...)
 }
@@ -2391,6 +2487,7 @@ func (c *Catalogue) clearContentsLocked() {
 	c.labelListCache = nil
 	c.labelListValid = false
 	c.labelListGen = 0
+	c.labelListAt = time.Time{}
 
 	c.budget.reset()
 }

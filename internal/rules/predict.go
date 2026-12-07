@@ -8,8 +8,10 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
@@ -50,6 +52,19 @@ type CatalogueReader interface {
 	IngestDPM(now time.Time) (totalSeries int64, estimatedDPM *float64)
 	VisitSeries(fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool)
 	VisitMetrics(now time.Time, fn func(metricID uint32, name string, mtype pipeline.MetricType, activeSeries int64, estimatedDPM *float64) bool)
+}
+
+// ShardedCatalogueReader is a CatalogueReader whose series can also be visited
+// shard by shard, so Predict can evaluate shards in parallel. VisitShards
+// calls next for shard indexes until it reports false and visits each shard's
+// series, passing the shard index to fn. Visiting shards 0 to NumShards()-1 in
+// turn must visit the same series in the same order as VisitSeries, and
+// VisitShards must be safe to call from several goroutines at once for
+// different shards. *catalogue.Catalogue implements it directly.
+type ShardedCatalogueReader interface {
+	CatalogueReader
+	NumShards() int
+	VisitShards(next func() (int, bool), fn func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool)
 }
 
 // CollisionWarning reports a content-free summary of post-rule series identity
@@ -364,9 +379,18 @@ func materialiseAffectingRules(steps []CompiledStep, dropped, collapsed, mutated
 	return refs
 }
 
-// PredictCompiled executes a single deterministic pass over cat against an
+// PredictCompiled executes one deterministic pass over cat against an
 // already-compiled rule chain, applying per-pass interned-ID predicate
 // memoisation and recording duration on obs when non-nil.
+//
+// The pass runs in two phases (#117). Phase 1 evaluates the rule chain for
+// every series: when cat is a ShardedCatalogueReader, shards are evaluated in
+// parallel on up to config.PredictMaxWorkers goroutines (bounded by
+// GOMAXPROCS), one shard per task, each worker with its own pass memo and eval
+// workspace; any other reader is evaluated as one task over VisitSeries. Each
+// task writes one compact record per series. Phase 2 folds the records on one
+// goroutine in shard order through the serial accounting, so the result
+// equals that of a serial pass over VisitSeries.
 func PredictCompiled(
 	cat CatalogueReader,
 	compiled *CompiledRuleSet,
@@ -406,157 +430,151 @@ func PredictCompiled(
 		seenCap = int(min(totalSeriesHint, maxPredictSeenPrealloc))
 	}
 
+	hashSeed := maphash.MakeSeed()
+	tasks := evaluatePredictTasks(cat, steps, hashSeed, totalSeriesHint)
+
 	seen := acquireSeenTable(seenCap)
 	defer releaseSeenTable(seen)
 
 	var (
-		memo           = newPassMemo(steps)
-		ws             evalWorkspace
-		hashSeed       = maphash.MakeSeed()
-		hashBuf        = make([]byte, 0, 256)
 		collisions     = make(map[string]*collisionAccum)
 		droppedIntern  droppedSetInterner
-		diffScratch    []string
 		metricFlat     []metricAccum
 		metricFlatIDs  []uint32
 		metricOverflow map[uint32]*metricAccum
 	)
 
-	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
-		pred.BeforeSeries++
+	// Phase 2: fold the per-shard records in shard order, and each shard's
+	// records in visit order, on this goroutine. The fold sees the series in
+	// the order a serial VisitSeries pass would, so the order-dependent
+	// collapse accounting below gives the serial result.
+	for ti := range tasks {
+		task := &tasks[ti]
+		pw := task.worker
+		for ri := range task.records {
+			rec := &task.records[ri]
+			metricID := rec.metricID
+			pred.BeforeSeries++
 
-		var acc *metricAccum
-		if metricID < maxFlatMemoID {
-			idx := int(metricID)
-			if idx >= len(metricFlat) {
-				newLen := min(max(len(metricFlat)*2, idx+1, 256), maxFlatMemoID)
-				next := make([]metricAccum, newLen)
-				copy(next, metricFlat)
-				metricFlat = next
-			}
-			acc = &metricFlat[idx]
-			if acc.pred.ActiveSeries == 0 {
-				acc.pred.MetricID = metricID
-				acc.pred.MetricName = metricName
-				metricFlatIDs = append(metricFlatIDs, metricID)
-			}
-		} else {
-			if metricOverflow == nil {
-				metricOverflow = make(map[uint32]*metricAccum)
-			}
-			acc = metricOverflow[metricID]
-			if acc == nil {
-				acc = &metricAccum{
-					pred: MetricPrediction{
-						MetricID:   metricID,
-						MetricName: metricName,
-					},
+			var acc *metricAccum
+			if metricID < maxFlatMemoID {
+				idx := int(metricID)
+				if idx >= len(metricFlat) {
+					newLen := min(max(len(metricFlat)*2, idx+1, 256), maxFlatMemoID)
+					next := make([]metricAccum, newLen)
+					copy(next, metricFlat)
+					metricFlat = next
 				}
-				metricOverflow[metricID] = acc
-			}
-		}
-		mp := &acc.pred
-		mp.ActiveSeries++
-
-		outcome := ws.eval(labels, labelIDs, metricID, metricName, true, steps, memo)
-		if !outcome.keep {
-			pred.DroppedSeries++
-			mp.DroppedSeries++
-			if outcome.droppedStep != 0 {
-				setStepBit(&acc.droppedSteps, int(outcome.droppedStep-1))
-			}
-			if outcome.droppedByRuleID != "" {
-				pred.DroppedByRule[outcome.droppedByRuleID]++
-			}
-			if outcome.clearedMetricName {
-				pred.ClearedNameWarnings++
-				if pred.ClearedNameByRule == nil {
-					pred.ClearedNameByRule = make(map[string]int64)
+				acc = &metricFlat[idx]
+				if acc.pred.ActiveSeries == 0 {
+					acc.pred.MetricID = metricID
+					acc.pred.MetricName = pw.metricNames[metricID]
+					metricFlatIDs = append(metricFlatIDs, metricID)
 				}
-				if outcome.droppedByRuleID != "" {
-					pred.ClearedNameByRule[outcome.droppedByRuleID]++
-				}
-			}
-			return true
-		}
-
-		mp.SurvivingPreCollapse++
-		if outcome.mutated {
-			acc.mutatedSteps[0] |= outcome.mutatedSteps[0]
-			acc.mutatedSteps[1] |= outcome.mutatedSteps[1]
-			acc.mutatedSteps[2] |= outcome.mutatedSteps[2]
-			acc.mutatedSteps[3] |= outcome.mutatedSteps[3]
-		}
-
-		var droppedSetID uint32
-		if outcome.droppedFallback {
-			diffScratch = diffDroppedLabels(labels, ws.work, diffScratch[:0])
-			droppedSetID = droppedIntern.internSlice(diffScratch)
-		} else if mask := outcome.droppedMask; mask != 0 {
-			if mask&(mask-1) == 0 {
-				droppedSetID = droppedIntern.internSingle(labels[bits.TrailingZeros64(mask)].Name)
 			} else {
-				diffScratch = diffScratch[:0]
-				for m := mask; m != 0; m &= m - 1 {
-					diffScratch = append(diffScratch, labels[bits.TrailingZeros64(m)].Name)
+				if metricOverflow == nil {
+					metricOverflow = make(map[uint32]*metricAccum)
 				}
-				droppedSetID = droppedIntern.internSlice(diffScratch)
+				acc = metricOverflow[metricID]
+				if acc == nil {
+					acc = &metricAccum{
+						pred: MetricPrediction{
+							MetricID:   metricID,
+							MetricName: pw.metricNames[metricID],
+						},
+					}
+					metricOverflow[metricID] = acc
+				}
+			}
+			mp := &acc.pred
+			mp.ActiveSeries++
+
+			if rec.flags&recordKeep == 0 {
+				pred.DroppedSeries++
+				mp.DroppedSeries++
+				var droppedByRuleID string
+				if rec.step != 0 {
+					stepIdx := int(rec.step - 1)
+					setStepBit(&acc.droppedSteps, stepIdx)
+					droppedByRuleID = steps[stepIdx].RuleID
+				}
+				if droppedByRuleID != "" {
+					pred.DroppedByRule[droppedByRuleID]++
+				}
+				if rec.flags&recordClearedName != 0 {
+					pred.ClearedNameWarnings++
+					if pred.ClearedNameByRule == nil {
+						pred.ClearedNameByRule = make(map[string]int64)
+					}
+					if droppedByRuleID != "" {
+						pred.ClearedNameByRule[droppedByRuleID]++
+					}
+				}
+				continue
+			}
+
+			mp.SurvivingPreCollapse++
+			if rec.mutSet != 0 {
+				ms := &pw.mutSets[rec.mutSet-1]
+				acc.mutatedSteps[0] |= ms[0]
+				acc.mutatedSteps[1] |= ms[1]
+				acc.mutatedSteps[2] |= ms[2]
+				acc.mutatedSteps[3] |= ms[3]
+			}
+
+			droppedSetID := pw.globalDroppedSet(&droppedIntern, rec.droppedSet)
+			if existing, collided := seen.lookupOrInsert(rec.fp, seenSeriesEntry{
+				lastMutatingStep: rec.step,
+				droppedSetID:     droppedSetID,
+			}); collided {
+				pred.CollapsedSeries++
+
+				// Attribute collapse to the colliding series' lastMutatingStep,
+				// falling back to the existing entry's lastMutatingStep when the
+				// colliding series was unmutated.
+				attrStep := rec.step
+				if attrStep == 0 {
+					attrStep = existing.lastMutatingStep
+				} else if existing.lastMutatingStep == 0 {
+					// Backfill existing entry in place so a third unmutated series
+					// also attributes consistently regardless of visit order.
+					existing.lastMutatingStep = attrStep
+				}
+				if attrStep != 0 {
+					stepIdx := int(attrStep - 1)
+					setStepBit(&acc.collapsedSteps, stepIdx)
+					if rid := steps[stepIdx].RuleID; rid != "" {
+						pred.CollapsedByRule[rid]++
+					}
+				}
+
+				postMetric := mp.MetricName
+				if rec.postName != 0 {
+					postMetric = pw.postNames[rec.postName-1]
+				}
+				cAcc := collisions[postMetric]
+				if cAcc == nil {
+					cAcc = &collisionAccum{
+						metric:        postMetric,
+						droppedLabels: make(map[string]struct{}),
+					}
+					collisions[postMetric] = cAcc
+				}
+				cAcc.seriesCount++
+				for _, ln := range droppedIntern.get(existing.droppedSetID) {
+					cAcc.droppedLabels[ln] = struct{}{}
+				}
+				for _, ln := range droppedIntern.get(droppedSetID) {
+					cAcc.droppedLabels[ln] = struct{}{}
+				}
+			} else {
+				pred.AfterSeries++
+				mp.AfterSeries++
 			}
 		}
-
-		var fp uint64
-		fp, hashBuf = fingerprintWorkLabels(hashSeed, ws.work, hashBuf)
-		if existing, collided := seen.lookupOrInsert(fp, seenSeriesEntry{
-			lastMutatingStep: outcome.lastMutatingStep,
-			droppedSetID:     droppedSetID,
-		}); collided {
-			pred.CollapsedSeries++
-
-			// Attribute collapse to the colliding series' lastMutatingStep,
-			// falling back to the existing entry's lastMutatingStep when the
-			// colliding series was unmutated.
-			attrStep := outcome.lastMutatingStep
-			if attrStep == 0 {
-				attrStep = existing.lastMutatingStep
-			} else if existing.lastMutatingStep == 0 {
-				// Backfill existing entry in place so a third unmutated series
-				// also attributes consistently regardless of visit order.
-				existing.lastMutatingStep = attrStep
-			}
-			if attrStep != 0 {
-				stepIdx := int(attrStep - 1)
-				setStepBit(&acc.collapsedSteps, stepIdx)
-				if rid := steps[stepIdx].RuleID; rid != "" {
-					pred.CollapsedByRule[rid]++
-				}
-			}
-
-			postMetric := ws.getLabel(MetricNameLabel)
-			if postMetric == "" {
-				postMetric = metricName
-			}
-			cAcc := collisions[postMetric]
-			if cAcc == nil {
-				cAcc = &collisionAccum{
-					metric:        postMetric,
-					droppedLabels: make(map[string]struct{}),
-				}
-				collisions[postMetric] = cAcc
-			}
-			cAcc.seriesCount++
-			for _, ln := range droppedIntern.get(existing.droppedSetID) {
-				cAcc.droppedLabels[ln] = struct{}{}
-			}
-			for _, ln := range droppedIntern.get(droppedSetID) {
-				cAcc.droppedLabels[ln] = struct{}{}
-			}
-		} else {
-			pred.AfterSeries++
-			mp.AfterSeries++
-		}
-
-		return true
-	})
+		// Release each shard's records as soon as they are folded.
+		task.records = nil
+	}
 
 	pred.Metrics = make(map[uint32]MetricPrediction, len(metricFlatIDs)+len(metricOverflow))
 	for _, id := range metricFlatIDs {
@@ -747,13 +765,21 @@ func buildCollisionWarnings(collisions map[string]*collisionAccum) []CollisionWa
 // (rulesRevision, seriesSetGeneration) behind a single-flight mutex. Steady-
 // state sample updates that do not change seriesSetGeneration reuse the cached
 // topology and recompute DPM and billable equivalents in O(metrics).
+//
+// A change in seriesSetGeneration alone recomputes only when the cached
+// prediction is at least config.PredictionChurnInterval old (#117): under
+// steady series churn at 1M series the generation moves on almost every poll,
+// and without the interval each poll would pay a full pass. A new
+// rulesRevision always recomputes, and Invalidate (workspace reset) always
+// forces the next Get to recompute.
 type PredictionCache struct {
-	mu       sync.Mutex
-	observer selfobs.Observer
-	valid    bool
-	rulesRev uint64
-	gen      uint64
-	cached   Prediction
+	mu         sync.Mutex
+	observer   selfobs.Observer
+	valid      bool
+	rulesRev   uint64
+	gen        uint64
+	computedAt time.Time
+	cached     Prediction
 }
 
 // NewPredictionCache constructs an empty PredictionCache reporting full-pass
@@ -771,8 +797,11 @@ func (c *PredictionCache) Invalidate() {
 }
 
 // Get returns a defensive copy of the Prediction for (rulesRevision, cat).
-// Rule edits (changed rulesRevision) and series-set mutations (changed
-// cat.Generation()) trigger an immediate fresh pass with zero debounce.
+// Rule edits (changed rulesRevision) trigger an immediate fresh pass. A
+// series-set mutation alone (changed cat.Generation()) triggers a fresh pass
+// once the cached prediction is config.PredictionChurnInterval old by now;
+// until then the cached topology is served with live DPM. A now before the
+// cached pass's time also recomputes.
 func (c *PredictionCache) Get(
 	cat CatalogueReader,
 	compiled *CompiledRuleSet,
@@ -794,15 +823,19 @@ func (c *PredictionCache) Get(
 	// Capture generation BEFORE any full pass so concurrent series additions
 	// during VisitSeries are never cached under a newer generation.
 	gen := cat.Generation()
-	if c.valid && c.rulesRev == rulesRevision && c.gen == gen {
-		recomputeDPM(&c.cached, cat, includedDPM, now)
-		return clonePrediction(c.cached)
+	if c.valid && c.rulesRev == rulesRevision {
+		age := now.Sub(c.computedAt)
+		if c.gen == gen || (age >= 0 && age < config.PredictionChurnInterval) {
+			recomputeDPM(&c.cached, cat, includedDPM, now)
+			return clonePrediction(c.cached)
+		}
 	}
 
 	pred := PredictCompiled(cat, compiled, rulesRevision, includedDPM, now, c.observer)
 	c.cached = pred
 	c.rulesRev = rulesRevision
 	c.gen = gen
+	c.computedAt = now
 	c.valid = true
 	return clonePrediction(pred)
 }
@@ -862,4 +895,247 @@ func clonePrediction(in Prediction) Prediction {
 		out.Metrics[id] = mp
 	}
 	return out
+}
+
+// Phase 1 of a Predict pass: per-series rule evaluation, shard by shard.
+
+const (
+	recordKeep uint8 = 1 << iota
+	recordClearedName
+)
+
+// predictRecord is the compact phase-1 result for one series. It holds no
+// strings or pointers: names are worker-local IDs resolved during the fold.
+type predictRecord struct {
+	fp         uint64 // kept: post-rule label fingerprint
+	metricID   uint32
+	step       uint32 // kept: lastMutatingStep; dropped: droppedStep (stepIdx+1, 0 = none)
+	droppedSet uint32 // kept: worker-local dropped-label set ID (0 = none)
+	mutSet     uint32 // kept: worker-local mutated-step bitset ID (0 = none)
+	postName   uint32 // kept: worker-local post-rule __name__ ID (0 = the metric's own name)
+	flags      uint8
+}
+
+// predictTask holds one shard's records, in visit order, and the worker whose
+// local IDs they use.
+type predictTask struct {
+	records []predictRecord
+	worker  *predictWorker
+}
+
+// predictWorker is one phase-1 goroutine's state. Each worker owns its pass
+// memo, eval workspace, and interners; the fold reads them only after every
+// worker has finished.
+type predictWorker struct {
+	steps   []CompiledStep
+	seed    maphash.Seed
+	memo    *passMemo
+	ws      evalWorkspace
+	hashBuf []byte
+	diff    []string
+
+	dropped   droppedSetInterner
+	globalIDs []uint32 // dropped-set local ID -> fold-global ID; used by the fold only
+
+	mutSets   [][stepBitsetWords]uint64
+	mutByBits map[[stepBitsetWords]uint64]uint32
+	lastMut   [stepBitsetWords]uint64
+	lastMutID uint32
+
+	postNames  []string
+	postByName map[string]uint32
+	lastPost   string
+	lastPostID uint32
+
+	metricNames map[uint32]string
+	metricSeen  []bool // metric IDs below maxFlatMemoID already in metricNames
+}
+
+func newPredictWorker(steps []CompiledStep, seed maphash.Seed) *predictWorker {
+	return &predictWorker{
+		steps:       steps,
+		seed:        seed,
+		memo:        newPassMemo(steps),
+		hashBuf:     make([]byte, 0, 256),
+		metricNames: make(map[uint32]string),
+	}
+}
+
+func (pw *predictWorker) noteMetric(metricID uint32, metricName string) {
+	if metricID < maxFlatMemoID {
+		idx := int(metricID)
+		if idx < len(pw.metricSeen) && pw.metricSeen[idx] {
+			return
+		}
+		if idx >= len(pw.metricSeen) {
+			newLen := min(max(len(pw.metricSeen)*2, idx+1, 256), maxFlatMemoID)
+			next := make([]bool, newLen)
+			copy(next, pw.metricSeen)
+			pw.metricSeen = next
+		}
+		pw.metricSeen[idx] = true
+		pw.metricNames[metricID] = metricName
+		return
+	}
+	if _, ok := pw.metricNames[metricID]; !ok {
+		pw.metricNames[metricID] = metricName
+	}
+}
+
+func (pw *predictWorker) internMutated(steps [stepBitsetWords]uint64) uint32 {
+	if pw.lastMutID != 0 && steps == pw.lastMut {
+		return pw.lastMutID
+	}
+	id, ok := pw.mutByBits[steps]
+	if !ok {
+		if pw.mutByBits == nil {
+			pw.mutByBits = make(map[[stepBitsetWords]uint64]uint32, 8)
+		}
+		pw.mutSets = append(pw.mutSets, steps)
+		id = uint32(len(pw.mutSets)) //nolint:gosec // bounded by distinct mutated-step combinations
+		pw.mutByBits[steps] = id
+	}
+	pw.lastMut = steps
+	pw.lastMutID = id
+	return id
+}
+
+func (pw *predictWorker) internPostName(name string) uint32 {
+	if pw.lastPostID != 0 && name == pw.lastPost {
+		return pw.lastPostID
+	}
+	id, ok := pw.postByName[name]
+	if !ok {
+		if pw.postByName == nil {
+			pw.postByName = make(map[string]uint32, 8)
+		}
+		pw.postNames = append(pw.postNames, name)
+		id = uint32(len(pw.postNames)) //nolint:gosec // bounded by distinct post-rule metric names
+		pw.postByName[name] = id
+	}
+	pw.lastPost = name
+	pw.lastPostID = id
+	return id
+}
+
+// globalDroppedSet maps a worker-local dropped-label set ID to its ID in the
+// fold's interner, interning the set on first use.
+func (pw *predictWorker) globalDroppedSet(global *droppedSetInterner, local uint32) uint32 {
+	if local == 0 {
+		return 0
+	}
+	idx := int(local)
+	if idx < len(pw.globalIDs) {
+		if id := pw.globalIDs[idx]; id != 0 {
+			return id
+		}
+	} else {
+		next := make([]uint32, max(idx+1, len(pw.dropped.sets)+1))
+		copy(next, pw.globalIDs)
+		pw.globalIDs = next
+	}
+	id := global.internSlice(pw.dropped.get(local))
+	pw.globalIDs[idx] = id
+	return id
+}
+
+// record evaluates one series through the rule chain and returns its compact
+// phase-1 record.
+func (pw *predictWorker) record(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) predictRecord {
+	pw.noteMetric(metricID, metricName)
+	ws := &pw.ws
+	outcome := ws.eval(labels, labelIDs, metricID, metricName, true, pw.steps, pw.memo)
+	rec := predictRecord{metricID: metricID}
+	if !outcome.keep {
+		rec.step = uint32(outcome.droppedStep)
+		if outcome.clearedMetricName {
+			rec.flags = recordClearedName
+		}
+		return rec
+	}
+
+	rec.flags = recordKeep
+	rec.step = outcome.lastMutatingStep
+	if outcome.mutated {
+		rec.mutSet = pw.internMutated(outcome.mutatedSteps)
+	}
+
+	if outcome.droppedFallback {
+		pw.diff = diffDroppedLabels(labels, ws.work, pw.diff[:0])
+		rec.droppedSet = pw.dropped.internSlice(pw.diff)
+	} else if mask := outcome.droppedMask; mask != 0 {
+		if mask&(mask-1) == 0 {
+			rec.droppedSet = pw.dropped.internSingle(labels[bits.TrailingZeros64(mask)].Name)
+		} else {
+			pw.diff = pw.diff[:0]
+			for m := mask; m != 0; m &= m - 1 {
+				pw.diff = append(pw.diff, labels[bits.TrailingZeros64(m)].Name)
+			}
+			rec.droppedSet = pw.dropped.internSlice(pw.diff)
+		}
+	}
+
+	rec.fp, pw.hashBuf = fingerprintWorkLabels(pw.seed, ws.work, pw.hashBuf)
+	if name := ws.getLabel(MetricNameLabel); name != "" && name != metricName {
+		rec.postName = pw.internPostName(name)
+	}
+	return rec
+}
+
+// evaluatePredictTasks runs phase 1 and returns one task per shard in shard
+// order (one task in total for a reader that is not sharded).
+func evaluatePredictTasks(cat CatalogueReader, steps []CompiledStep, seed maphash.Seed, totalSeriesHint int64) []predictTask {
+	sharded, ok := cat.(ShardedCatalogueReader)
+	if !ok || sharded.NumShards() <= 1 {
+		pw := newPredictWorker(steps, seed)
+		records := make([]predictRecord, 0, recordCapHint(totalSeriesHint, 1))
+		cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			records = append(records, pw.record(metricID, metricName, labels, labelIDs))
+			return true
+		})
+		return []predictTask{{records: records, worker: pw}}
+	}
+
+	nShards := sharded.NumShards()
+	tasks := make([]predictTask, nShards)
+	perShardHint := recordCapHint(totalSeriesHint, nShards)
+	var next atomic.Int64
+	runWorker := func() {
+		pw := newPredictWorker(steps, seed)
+		// Each shard index is handed out once, so this worker is the only
+		// writer of tasks[shard] for the shards it takes.
+		nextShard := func() (int, bool) {
+			shard := int(next.Add(1) - 1)
+			if shard >= nShards {
+				return 0, false
+			}
+			tasks[shard].worker = pw
+			tasks[shard].records = make([]predictRecord, 0, perShardHint)
+			return shard, true
+		}
+		sharded.VisitShards(nextShard, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			task := &tasks[shard]
+			task.records = append(task.records, pw.record(metricID, metricName, labels, labelIDs))
+			return true
+		})
+	}
+
+	workers := min(config.PredictMaxWorkers, runtime.GOMAXPROCS(0), nShards)
+	var wg sync.WaitGroup
+	for range workers - 1 {
+		wg.Go(runWorker)
+	}
+	runWorker()
+	wg.Wait()
+	return tasks
+}
+
+// recordCapHint sizes one task's record slice from the catalogue's series
+// count with a little headroom for shard skew and concurrent admissions.
+func recordCapHint(totalSeries int64, tasks int) int {
+	if totalSeries <= 0 || tasks <= 0 {
+		return 0
+	}
+	per := min(totalSeries, maxPredictSeenPrealloc) / int64(tasks)
+	return int(per + per/8 + 16)
 }

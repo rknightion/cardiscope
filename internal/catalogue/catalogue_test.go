@@ -273,7 +273,7 @@ func TestImmediateZeroRefcountReclamationAndStaleNaN(t *testing.T) {
 		t.Fatalf("expected 2 series, got %d", budget.Stats().SeriesUsed)
 	}
 	var ephLabelID uint32
-	for _, l := range cat.LabelList() {
+	for _, l := range cat.LabelList(baseTime) {
 		if l.Name == "ephemeral_key" {
 			ephLabelID = l.LabelID
 		}
@@ -320,7 +320,7 @@ func TestImmediateZeroRefcountReclamationAndStaleNaN(t *testing.T) {
 		t.Fatalf("unexpected counts after reinsert: %+v (want bytes=%d)", st, bytesBeforeStale)
 	}
 	var newEphLabelID uint32
-	for _, l := range cat.LabelList() {
+	for _, l := range cat.LabelList(baseTime.Add(20 * time.Second)) {
 		if l.Name == "ephemeral_key" {
 			newEphLabelID = l.LabelID
 		}
@@ -907,7 +907,7 @@ func TestLazyExactPerLabelTopKAfterEvictionAndMemoisedLabelList(t *testing.T) {
 	}
 
 	// Verify LabelList excludes __name__ and returns an isolated copy (mutating returned slice does not corrupt cache).
-	labels1 := cat.LabelList()
+	labels1 := cat.LabelList(t3)
 	if len(labels1) != 2 {
 		t.Fatalf("expected 2 labels (env, id), got %+v", labels1)
 	}
@@ -924,7 +924,7 @@ func TestLazyExactPerLabelTopKAfterEvictionAndMemoisedLabelList(t *testing.T) {
 		}
 	}
 	labels1[0].Name = "mutated_by_caller"
-	labels2 := cat.LabelList()
+	labels2 := cat.LabelList(t3)
 	if labels2[0].Name == "mutated_by_caller" {
 		t.Fatal("LabelList cache corrupted by caller slice mutation")
 	}
@@ -1040,11 +1040,18 @@ func TestConcurrentShardedAccessPurgeAndCloseRace(t *testing.T) {
 				if len(metrics) > 0 {
 					_, _ = cat.MetricDetail(metrics[0].MetricID, 5, now)
 				}
-				labels := cat.LabelList()
+				labels := cat.LabelList(now)
 				if len(labels) > 0 {
 					_, _ = cat.LabelDetail(labels[0].LabelID, 5)
 				}
 				cat.VisitSeries(func(_ uint32, _ string, _ []pipeline.LabelPair, _ []uint32) bool {
+					return true
+				})
+				shardIdx := 0
+				cat.VisitShards(func() (int, bool) {
+					shardIdx++
+					return shardIdx - 1, shardIdx <= cat.NumShards()
+				}, func(_ int, _ uint32, _ string, _ []pipeline.LabelPair, _ []uint32) bool {
 					return true
 				})
 				cat.VisitMetrics(now, func(_ uint32, _ string, _ pipeline.MetricType, _ int64, _ *float64) bool {
@@ -2977,5 +2984,173 @@ func TestGlobalBudgetBacksOneCatalogueAtATime(t *testing.T) {
 	defer second.Close()
 	if st := budget.Stats(); st != (catalogue.BudgetStats{}) {
 		t.Fatalf("stats after reopen = %+v, want zero", st)
+	}
+}
+
+func visitedSeriesKey(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d/%s", metricID, metricName)
+	for i, lp := range labels {
+		fmt.Fprintf(&b, "|%d:%s=%s", labelIDs[i], lp.Name, lp.Value)
+	}
+	return b.String()
+}
+
+// TestVisitShardsMatchesVisitSeries checks the #117 shard visitor: visiting
+// shards 0 to NumShards()-1, whether by one caller or by several goroutines at
+// once, sees exactly the series VisitSeries sees, in the same order once the
+// shards are put in index order. Out-of-range shards visit nothing, and fn
+// returning false stops the visit.
+func TestVisitShardsMatchesVisitSeries(t *testing.T) {
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute, MaxSeries: 10_000})
+	defer cat.Close()
+
+	var series []pipeline.SeriesRecord
+	for i := range 3_000 {
+		series = append(series, makeSeries(fmt.Sprintf("shard_metric_%02d", i%23), 1000,
+			pipeline.LabelPair{Name: "env", Value: fmt.Sprintf("e%d", i%3)},
+			pipeline.LabelPair{Name: "pod", Value: fmt.Sprintf("p%04d", i)},
+		))
+	}
+	if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, series), acceptedFwd()); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var want []string
+	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		want = append(want, visitedSeriesKey(metricID, metricName, labels, labelIDs))
+		return true
+	})
+	if len(want) != len(series) {
+		t.Fatalf("VisitSeries visited %d series, want %d", len(want), len(series))
+	}
+
+	nShards := cat.NumShards()
+	if nShards != 16 {
+		t.Fatalf("NumShards() = %d, want 16", nShards)
+	}
+
+	// One caller, shards in index order, with out-of-range indexes mixed in.
+	order := []int{-1}
+	for s := range nShards {
+		order = append(order, s)
+	}
+	order = append(order, nShards)
+	var (
+		got       []string
+		lastShard = -1
+		nonEmpty  int
+	)
+	pos := 0
+	cat.VisitShards(func() (int, bool) {
+		if pos == len(order) {
+			return 0, false
+		}
+		pos++
+		return order[pos-1], true
+	}, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		if shard < lastShard {
+			t.Fatalf("shard %d visited after shard %d", shard, lastShard)
+		}
+		if shard != lastShard {
+			nonEmpty++
+		}
+		lastShard = shard
+		got = append(got, visitedSeriesKey(metricID, metricName, labels, labelIDs))
+		return true
+	})
+	if !slices.Equal(got, want) {
+		t.Fatalf("VisitShards in index order differs from VisitSeries (%d vs %d series)", len(got), len(want))
+	}
+	if nonEmpty < 2 {
+		t.Fatalf("series landed in %d shards, want several", nonEmpty)
+	}
+
+	// Four goroutines taking shards from a shared counter.
+	perShard := make([][]string, nShards)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			cat.VisitShards(func() (int, bool) {
+				s := int(next.Add(1) - 1)
+				return s, s < nShards
+			}, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+				perShard[shard] = append(perShard[shard], visitedSeriesKey(metricID, metricName, labels, labelIDs))
+				return true
+			})
+		})
+	}
+	wg.Wait()
+	if concat := slices.Concat(perShard...); !slices.Equal(concat, want) {
+		t.Fatalf("concurrent VisitShards in shard order differs from VisitSeries (%d vs %d series)", len(concat), len(want))
+	}
+
+	// fn returning false stops the visit, including across shards.
+	calls := 0
+	s := 0
+	cat.VisitShards(func() (int, bool) {
+		s++
+		return s - 1, s <= nShards
+	}, func(int, uint32, string, []pipeline.LabelPair, []uint32) bool {
+		calls++
+		return false
+	})
+	if calls != 1 {
+		t.Fatalf("VisitShards called fn %d times after it returned false, want 1", calls)
+	}
+}
+
+// TestLabelListChurnInterval checks the #117 churn interval on LabelList: a
+// series-set change alone is served from the cache until the cached result is
+// config.PredictionChurnInterval old, a clock before the cached time
+// recomputes, and Purge invalidates at once.
+func TestLabelListChurnInterval(t *testing.T) {
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute})
+	defer cat.Close()
+
+	names := func(ls []catalogue.LabelSummary) []string {
+		out := make([]string, 0, len(ls))
+		for _, l := range ls {
+			out = append(out, l.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	record := func(at time.Time, extra pipeline.LabelPair) {
+		t.Helper()
+		if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, at, []pipeline.SeriesRecord{
+			makeSeries("churn_metric", at.UnixMilli(), extra),
+		}), acceptedFwd()); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+	}
+
+	record(baseTime, pipeline.LabelPair{Name: "env", Value: "prod"})
+	if got := names(cat.LabelList(baseTime)); !slices.Equal(got, []string{"env"}) {
+		t.Fatalf("LabelList = %v, want [env]", got)
+	}
+
+	genBefore := cat.Generation()
+	record(baseTime.Add(time.Second), pipeline.LabelPair{Name: "zone", Value: "a"})
+	if cat.Generation() == genBefore {
+		t.Fatal("a new series must move the generation")
+	}
+	if got := names(cat.LabelList(baseTime.Add(config.PredictionChurnInterval - time.Nanosecond))); !slices.Equal(got, []string{"env"}) {
+		t.Fatalf("LabelList inside the churn interval = %v, want the cached [env]", got)
+	}
+	if got := names(cat.LabelList(baseTime.Add(config.PredictionChurnInterval))); !slices.Equal(got, []string{"env", "zone"}) {
+		t.Fatalf("LabelList at the churn interval = %v, want [env zone]", got)
+	}
+
+	cachedAt := baseTime.Add(config.PredictionChurnInterval)
+	record(cachedAt.Add(time.Second), pipeline.LabelPair{Name: "rack", Value: "r1"})
+	if got := names(cat.LabelList(cachedAt.Add(-time.Second))); !slices.Equal(got, []string{"env", "rack", "zone"}) {
+		t.Fatalf("LabelList with the clock before the cached time = %v, want a recompute [env rack zone]", got)
+	}
+
+	cat.Purge()
+	if got := cat.LabelList(cachedAt); len(got) != 0 {
+		t.Fatalf("LabelList right after Purge = %v, want empty", names(got))
 	}
 }

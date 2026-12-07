@@ -360,6 +360,60 @@ func TestSummaryMetricsLabelsOpaqueUTF8AndRawValues(t *testing.T) {
 	}
 }
 
+// TestRulesValidateWaitsForDryRunSlot checks that POST /api/v1/rules/validate
+// waits while config.MaxConcurrentDryRuns dry runs hold every slot, answers
+// once a slot frees, and gives up with 503 when the request ends first.
+func TestRulesValidateWaitsForDryRunSlot(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	var releases []func()
+	for range config.MaxConcurrentDryRuns {
+		release, err := store.AcquireDryRun(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireDryRun: %v", err)
+		}
+		releases = append(releases, release)
+	}
+
+	newReq := func(ctx context.Context) *http.Request {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/rules/validate", strings.NewReader(`{"schema_version":1,"rules":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspace.HeaderCSRF, "1")
+		return req
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	recCancelled := httptest.NewRecorder()
+	h.ServeHTTP(recCancelled, newReq(ctx))
+	if recCancelled.Code != http.StatusServiceUnavailable {
+		t.Fatalf("validate with every slot held and the request ended = %d, want 503", recCancelled.Code)
+	}
+
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, newReq(context.Background()))
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		t.Fatalf("validate answered %d while every dry-run slot was held", code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releases[0]()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("validate after a slot freed = %d, want 200", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("validate did not answer after a dry-run slot freed")
+	}
+	releases[1]()
+}
+
 func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
 	store, h := newTestAPI(t, now)
