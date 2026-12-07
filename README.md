@@ -243,7 +243,9 @@ so export your rules first.
 - `GET /readyz`: readiness check; returns `503` while draining during `-shutdown-drain-delay`.
 - `GET /metrics`: Prometheus `0.0.4` self-observability (`cardiscope_*` counters, histograms, and
   gauges plus Go runtime metrics, including `cardiscope_tls_cert_expiry_timestamp_seconds` when
-  native TLS is active and `cardiscope_tls_cert_reloads_total`, with no incoming metric names,
+  native TLS is active and `cardiscope_tls_cert_reloads_total`, and the per-metric overflow
+  families `cardiscope_catalogue_overflow_records_total{reason}`,
+  `cardiscope_catalogue_overflow_metrics` and `cardiscope_catalogue_overflow_sketches`, with no incoming metric names,
   label values, or certificate SANs). Requires the Bearer token when authentication is
   enabled.
 
@@ -264,6 +266,7 @@ for the full parser and validation rules.
 | `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated non-loopback bind (conflicts with every token source) |
 | `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when auth is disabled |
 | `-max-series` | `CARDISCOPE_MAX_SERIES` | `1000000` | Maximum active series in the workspace (`100` to `1000000`) |
+| `-max-series-per-metric-percent` | `CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT` | `50` | Maximum share of `-max-series` any one metric may hold, in percent (`1` to `100`; `100` turns the per-metric cap off) |
 | `-active-window` | `CARDISCOPE_ACTIVE_WINDOW` | `20m` | Rolling active series window (`1m` to `2h`) |
 | `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Ephemeral scratch directory for rolling sample history (empty uses a per-run directory under the OS temp dir) |
 | `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history retention: `0s` (disabled, zero disk I/O) or `5m` to `24h` |
@@ -313,6 +316,10 @@ scraped exposition snapshots remain preview-only and are never forwarded.
   with `GOMEMLIMIT=1600MiB` (`512 MiB` with `GOMEMLIMIT=400MiB` at `-max-series=250000`; see
   [`Dockerfile`](./Dockerfile)), using fixed per-request, Snappy-decompressed, symbol, and pool caps
   defined in [`internal/config/config.go`](./internal/config/config.go).
+- **Per-metric series cap:** by default no one metric holds more than half of `-max-series`
+  (`-max-series-per-metric-percent=50`), so a single flooding metric cannot stop the others being
+  catalogued. Refused series are counted and estimated per metric; the workbench names the
+  overflowing metrics and the flag to raise. Set `100` to let one metric fill the workspace.
 
 See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting and security boundaries, and
 [`docs/design.md`](./docs/design.md) for the architecture, pipeline contracts, and internal limits.

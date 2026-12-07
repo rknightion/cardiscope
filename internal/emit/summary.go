@@ -23,6 +23,19 @@ type SummaryMetricRow struct {
 	EstimatedDPM   *float64
 }
 
+// SummaryOverflowMetric describes one overflowing metric in the Markdown
+// change summary (#19).
+type SummaryOverflowMetric struct {
+	Name           string
+	Reason         string
+	CapturedSeries int64
+	// EstimatedSeries estimates the series not captured; nil when not
+	// estimated.
+	EstimatedSeries *int64
+	// EstimatePartial marks EstimatedSeries as a lower bound.
+	EstimatePartial bool
+}
+
 // SummaryInput provides pre-computed workspace, ingest, projection, and
 // expressibility data to EmitSummary with zero dependency on internal/api.
 type SummaryInput struct {
@@ -43,8 +56,12 @@ type SummaryInput struct {
 	AlloyBillableEquiv      float64
 	AMProjection            AMProjection
 	TopMetrics              []SummaryMetricRow
-	CollisionWarnings       []rules.CollisionWarning
-	Expressibility          ExpressibilityReport
+	// OverflowMetrics lists at most five overflowing metrics, as
+	// OverflowSummary.Top orders them; MetricsOverflowing counts them all.
+	OverflowMetrics    []SummaryOverflowMetric
+	MetricsOverflowing int
+	CollisionWarnings  []rules.CollisionWarning
+	Expressibility     ExpressibilityReport
 }
 
 // EmitSummary renders a deterministic Markdown report combining overview
@@ -58,6 +75,7 @@ func EmitSummary(in SummaryInput, rs rules.RuleSet, alloy string, am []Aggregati
 	writeOverview(&b, in)
 	writeProjectionTable(&b, in)
 	writeTopMetrics(&b, in.TopMetrics)
+	writeOverflowMetrics(&b, in)
 	writeCollisions(&b, in.CollisionWarnings)
 	writeActiveRules(&b, rs, in.Expressibility)
 	writeAlloyBlock(&b, alloy)
@@ -78,13 +96,57 @@ func writeOverview(b *strings.Builder, in SummaryInput) {
 	fmt.Fprintf(b, "- **Included DPM per active series:** `%.2f`\n", inc)
 	fmt.Fprintf(b, "- **Captured series:** `%d` across `%d` metrics\n", in.CapturedSeries, in.MetricCount)
 	if in.CapReached || in.OverflowEstimatedSeries > 0 {
-		reason := in.CapReason
-		if reason == "" {
-			reason = "cap_reached"
+		fmt.Fprintf(b, "- **Overflow estimated series:** `%d`", in.OverflowEstimatedSeries)
+		if in.CapReached {
+			reason := in.CapReason
+			if reason == "" {
+				reason = "cap_reached"
+			}
+			fmt.Fprintf(b, " (workspace limit %s reached since the last reset)", formatInlineCode(reason, false))
 		}
-		fmt.Fprintf(b, "- **Overflow estimated series:** `%d` (%s)\n", in.OverflowEstimatedSeries, formatInlineCode(reason, false))
+		b.WriteByte('\n')
 	}
 	b.WriteByte('\n')
+}
+
+// writeOverflowMetrics lists the metrics that had series refused recently,
+// with the reason and an estimate of the series not captured.
+func writeOverflowMetrics(b *strings.Builder, in SummaryInput) {
+	if len(in.OverflowMetrics) == 0 {
+		return
+	}
+	b.WriteString("## Overflowing Metrics\n\n")
+	live := 3 * (in.ActiveWindow / 4)
+	if live > 0 {
+		fmt.Fprintf(b, "These metrics had new series refused within the last `%s`. ", live.String())
+	}
+	b.WriteString("Predictions, exports and history cover captured series only.\n\n")
+	b.WriteString("| Metric | Reason | Series Not Captured | Captured Series |\n")
+	b.WriteString("| :--- | :--- | ---: | ---: |\n")
+	for _, m := range in.OverflowMetrics {
+		fmt.Fprintf(b, "| %s | %s | %s | %d |\n",
+			formatInlineCode(m.Name, true), formatInlineCode(m.Reason, true),
+			formatOverflowEstimate(m.EstimatedSeries, m.EstimatePartial), m.CapturedSeries)
+	}
+	if more := in.MetricsOverflowing - len(in.OverflowMetrics); more > 0 {
+		noun := "metrics are"
+		if more == 1 {
+			noun = "metric is"
+		}
+		fmt.Fprintf(b, "\n_%d more overflowing %s not listed._\n", more, noun)
+	}
+	b.WriteByte('\n')
+}
+
+func formatOverflowEstimate(est *int64, partial bool) string {
+	switch {
+	case est == nil:
+		return "not estimated"
+	case partial:
+		return fmt.Sprintf("at least %d", *est)
+	default:
+		return fmt.Sprintf("about %d", *est)
+	}
 }
 
 func writeProjectionTable(b *strings.Builder, in SummaryInput) {

@@ -966,3 +966,61 @@ func TestScrapeConfigFlagsEnvAndValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestMaxSeriesPerMetricPercentFlag covers -max-series-per-metric-percent and
+// CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT (#19): default 50, the flag wins
+// over the variable, 1 to 100 are accepted (100 turns the per-metric cap off),
+// and 0 and 101 are refused naming the flag.
+func TestMaxSeriesPerMetricPercentFlag(t *testing.T) {
+	const (
+		flagName = "-max-series-per-metric-percent"
+		envName  = "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT"
+	)
+	accepted := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want int
+	}{
+		{"default", nil, nil, 50},
+		{"flag", []string{flagName, "60"}, nil, 60},
+		{"flag lower bound", []string{flagName, "1"}, nil, 1},
+		{"flag 100 turns the cap off", []string{flagName, "100"}, nil, 100},
+		{"variable", nil, map[string]string{envName: "70"}, 70},
+		{"flag over variable", []string{flagName, "80"}, map[string]string{envName: "70"}, 80},
+		{"flag over an out-of-range variable", []string{flagName, "80"}, map[string]string{envName: "101"}, 80},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse(tc.args, envMap(tc.env))
+			if err != nil {
+				t.Fatalf("Parse(%v, %v) error = %v", tc.args, tc.env, err)
+			}
+			if cfg.MaxSeriesPerMetricPercent != tc.want {
+				t.Errorf("MaxSeriesPerMetricPercent = %d, want %d", cfg.MaxSeriesPerMetricPercent, tc.want)
+			}
+		})
+	}
+
+	refused := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		wantErr string
+	}{
+		{"flag 0", []string{flagName, "0"}, nil, flagName},
+		{"flag 101", []string{flagName, "101"}, nil, flagName},
+		{"flag negative", []string{flagName, "-1"}, nil, flagName},
+		{"variable 0", nil, map[string]string{envName: "0"}, flagName},
+		{"variable 101", nil, map[string]string{envName: "101"}, flagName},
+		{"variable not an integer", nil, map[string]string{envName: "half"}, envName},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args, envMap(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Parse(%v, %v) error = %v, want an error naming %s", tc.args, tc.env, err, tc.wantErr)
+			}
+		})
+	}
+}

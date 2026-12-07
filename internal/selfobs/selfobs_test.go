@@ -548,3 +548,61 @@ func TestForwardMetricsFamiliesAndAllowlists(t *testing.T) {
 		t.Fatalf("/metrics leaked untrusted label value")
 	}
 }
+
+// TestCatalogueOverflowFamilies checks the three #19 overflow families: the
+// records counter carries only the six fixed reasons (a metric name passed by
+// mistake is never rendered), and the two gauges come from their callbacks.
+func TestCatalogueOverflowFamilies(t *testing.T) {
+	render := func(m *Metrics) string {
+		var buf bytes.Buffer
+		m.WritePrometheus(&buf)
+		return buf.String()
+	}
+
+	body := render(NewMetrics(MetricsOptions{
+		CatalogueOverflowRecords: func() map[string]uint64 {
+			return map[string]uint64{
+				"series_limit":                3,
+				"metric_series_limit":         7,
+				"example_secret_metric_total": 9,
+			}
+		},
+		CatalogueOverflowMetrics:  func() int { return 2 },
+		CatalogueOverflowSketches: func() int { return 1 },
+	}))
+	wantBlock := strings.Join([]string{
+		"# HELP cardiscope_catalogue_overflow_records_total Total number of series records refused by the catalogue by overflow reason.",
+		"# TYPE cardiscope_catalogue_overflow_records_total counter",
+		`cardiscope_catalogue_overflow_records_total{reason="label_name_limit"} 0`,
+		`cardiscope_catalogue_overflow_records_total{reason="label_pair_limit"} 0`,
+		`cardiscope_catalogue_overflow_records_total{reason="metric_limit"} 0`,
+		`cardiscope_catalogue_overflow_records_total{reason="metric_series_limit"} 7`,
+		`cardiscope_catalogue_overflow_records_total{reason="series_limit"} 3`,
+		`cardiscope_catalogue_overflow_records_total{reason="string_memory"} 0`,
+		"# HELP cardiscope_catalogue_overflow_metrics Metrics with a refused series within the overflow window at the last catalogue sweep.",
+		"# TYPE cardiscope_catalogue_overflow_metrics gauge",
+		"cardiscope_catalogue_overflow_metrics 2",
+		"# HELP cardiscope_catalogue_overflow_sketches Per-metric overflow sketch slots in use.",
+		"# TYPE cardiscope_catalogue_overflow_sketches gauge",
+		"cardiscope_catalogue_overflow_sketches 1",
+		"",
+	}, "\n")
+	if !strings.Contains(body, wantBlock) {
+		t.Errorf("exposition lacks the overflow families block:\n%s\ngot:\n%s", wantBlock, body)
+	}
+	if strings.Contains(body, "example_secret_metric_total") {
+		t.Error("a non-reason key from the records callback was rendered")
+	}
+
+	// Without callbacks the families still render, at zero.
+	body = render(NewMetrics(MetricsOptions{}))
+	for _, line := range []string{
+		`cardiscope_catalogue_overflow_records_total{reason="metric_series_limit"} 0`,
+		"cardiscope_catalogue_overflow_metrics 0",
+		"cardiscope_catalogue_overflow_sketches 0",
+	} {
+		if !strings.Contains(body, line+"\n") {
+			t.Errorf("exposition without callbacks lacks %q", line)
+		}
+	}
+}

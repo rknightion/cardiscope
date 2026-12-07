@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -117,6 +118,62 @@ type IngestSummary struct {
 	OutOfOrderSamples         uint64   `json:"out_of_order_samples"`
 	DuplicateTimestampSamples uint64   `json:"duplicate_timestamp_samples"`
 	DownstreamRejectedBatches uint64   `json:"downstream_rejected_batches"`
+	// Overflow says which limits are refusing series and which metrics
+	// overflowed (#19). OverflowEstimatedSeries above counts every series not
+	// captured, whatever the reason.
+	Overflow OverflowSummary `json:"overflow"`
+}
+
+// OverflowSummary reports overflow loudly enough for the UI to name the
+// metrics that lost series, roughly how many, and the flag that raises the
+// limit (#19, docs/design.md Section 14).
+type OverflowSummary struct {
+	// MetricsOverflowing counts metrics with a series refused within
+	// 3 * (active window / 4).
+	MetricsOverflowing int `json:"metrics_overflowing"`
+	// MetricsEstimated counts the overflowing metrics that hold a sketch slot.
+	MetricsEstimated int `json:"metrics_estimated"`
+	// CapOverflowing reports whether a workspace limit refused a series within
+	// 3 * (active window / 4): it is refusing series now. cap_reached only says
+	// one did at some point since the last reset.
+	CapOverflowing bool `json:"cap_overflowing"`
+	// CapOverflowReason is the reason of the latest workspace-limit refusal,
+	// "" when none since the last reset.
+	CapOverflowReason string `json:"cap_overflow_reason"`
+	// MaxSeriesPerMetric is the effective per-metric cap in series; it equals
+	// -max-series when the per-metric cap is off.
+	MaxSeriesPerMetric int64 `json:"max_series_per_metric"`
+	// Top lists at most five overflowing metrics, estimated ones first by
+	// estimate; never null.
+	Top []OverflowMetric `json:"top"`
+	// Limits has one entry for every overflow reason.
+	Limits map[string]OverflowLimit `json:"limits"`
+}
+
+// OverflowMetric is one overflowing metric in OverflowSummary.Top.
+type OverflowMetric struct {
+	MetricID       uint64 `json:"metric_id"`
+	Name           string `json:"name"`
+	CapturedSeries int64  `json:"captured_series"`
+	// EstimatedSeries estimates the series not captured within the active
+	// window; null when the metric holds no sketch slot or its slot has not
+	// seen a refused series yet.
+	EstimatedSeries *int64 `json:"estimated_series"`
+	// EstimatePartial marks EstimatedSeries as a lower bound (or not yet
+	// available): the metric overflowed before it got its slot.
+	EstimatePartial bool `json:"estimate_partial"`
+	// Reason is the reason of the metric's latest refused series.
+	Reason string `json:"reason"`
+}
+
+// OverflowLimit names the setting behind one overflow reason, so the UI can
+// say which flag to raise or that the limit cannot be raised.
+type OverflowLimit struct {
+	Flag     string `json:"flag"`     // "" for fixed internal limits
+	Env      string `json:"env"`      // "" for fixed internal limits
+	Value    int64  `json:"value"`    // current setting (percent or series); 0 for fixed limits
+	Max      int64  `json:"max"`      // the flag's upper bound; 0 for fixed limits
+	Raisable bool   `json:"raisable"` // Flag != "" and Value < Max
 }
 
 // SummaryResponse is returned by GET /api/v1/summary.
@@ -145,6 +202,15 @@ type MetricRow struct {
 	OutOfOrderSamples         uint64                   `json:"out_of_order_samples"`
 	DuplicateTimestampSamples uint64                   `json:"duplicate_timestamp_samples"`
 	OverflowSamples           uint64                   `json:"overflow_samples"`
+	// Overflowing reports a series of this metric refused within
+	// 3 * (active window / 4).
+	Overflowing bool `json:"overflowing"`
+	// OverflowEstimatedSeries estimates the series not captured; null when
+	// the metric holds no sketch slot.
+	OverflowEstimatedSeries *int64 `json:"overflow_estimated_series"`
+	OverflowEstimatePartial bool   `json:"overflow_estimate_partial"`
+	// OverflowReason is the latest refusal's reason; "" when not overflowing.
+	OverflowReason string `json:"overflow_reason"`
 }
 
 // MetricsResponse is returned by GET /api/v1/metrics.
@@ -294,6 +360,13 @@ type Options struct {
 	Now           func() time.Time
 	RetainSamples bool
 	Forwarding    ForwardingStatus
+	// MaxSeries and MaxSeriesPerMetricPercent are the -max-series and
+	// -max-series-per-metric-percent values the workspace was started with.
+	// The overflow limits table reports them so the UI can name the flag to
+	// raise. 0 means config.DefaultMaxSeries and, for the percentage, the
+	// per-metric cap off (100).
+	MaxSeries                 int
+	MaxSeriesPerMetricPercent int
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
@@ -311,6 +384,7 @@ type Handler struct {
 	retainSamples bool
 	forwarding    ForwardingStatus
 	maxBatchBytes int64
+	limits        map[string]OverflowLimit
 	mux           *http.ServeMux
 }
 
@@ -384,6 +458,7 @@ func NewHandler(opts Options) *Handler {
 		retainSamples: opts.RetainSamples,
 		forwarding:    fwdCfg,
 		maxBatchBytes: config.MaxBatchBytes,
+		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent),
 		mux:           http.NewServeMux(),
 	}
 
@@ -612,6 +687,7 @@ func (h *Handler) routeSummary(w http.ResponseWriter, r *http.Request) {
 			OutOfOrderSamples:         catSnap.OutOfOrderSamples,
 			DuplicateTimestampSamples: catSnap.DuplicateTimestampSamples,
 			DownstreamRejectedBatches: catSnap.DownstreamRejectedBatches,
+			Overflow:                  h.buildOverflowSummary(catSnap.Overflow),
 		},
 		Prediction: toPredictionSummary(pred, &amProj),
 		History:    h.history.Status(now),
@@ -646,12 +722,22 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var overflowOnly bool
+	switch q.Get("overflow") {
+	case "", "all":
+	case "only":
+		overflowOnly = true
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid overflow filter")
+		return
+	}
+
 	sortBy := q.Get("sort")
 	if sortBy == "" {
 		sortBy = "series_desc"
 	}
 	switch sortBy {
-	case "series_desc", "series_asc", "name_asc", "dpm_desc":
+	case "series_desc", "series_asc", "name_asc", "dpm_desc", "overflow_desc":
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sort parameter")
 		return
@@ -686,6 +772,9 @@ func (h *Handler) routeMetrics(w http.ResponseWriter, r *http.Request) {
 		mp, hasPred := pred.Metrics[m.MetricID]
 		row := buildMetricRow(*m, totalSeries, mp, hasPred)
 		if outcomeFilter != "" && row.RuleOutcome != outcomeFilter {
+			continue
+		}
+		if overflowOnly && !row.Overflowing {
 			continue
 		}
 		filtered = append(filtered, row)
@@ -1420,6 +1509,8 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 		AlloyBillableEquiv:      pred.AlloyBillableEquiv,
 		AMProjection:            amProj,
 		TopMetrics:              topRows,
+		OverflowMetrics:         summaryOverflowMetrics(catSnap.Overflow.Top),
+		MetricsOverflowing:      catSnap.Overflow.MetricsOverflowing,
 		CollisionWarnings:       pred.CollisionWarnings,
 		Expressibility:          report,
 	}, rs, alloy, amRules)
@@ -1433,6 +1524,20 @@ func (h *Handler) routeEmitSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, SummaryEmitResponse{Markdown: md})
+}
+
+func summaryOverflowMetrics(top []catalogue.OverflowMetricSnapshot) []emit.SummaryOverflowMetric {
+	out := make([]emit.SummaryOverflowMetric, 0, len(top))
+	for _, m := range top {
+		out = append(out, emit.SummaryOverflowMetric{
+			Name:            m.Name,
+			Reason:          m.Reason,
+			CapturedSeries:  m.CapturedSeries,
+			EstimatedSeries: m.EstimatedSeries,
+			EstimatePartial: m.EstimatePartial,
+		})
+	}
+	return out
 }
 
 // authenticate returns the workspace when r is authenticated (or auth is
@@ -1615,6 +1720,71 @@ func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.Metr
 		OutOfOrderSamples:         m.OutOfOrderSamples,
 		DuplicateTimestampSamples: m.DuplicateTimestampSamples,
 		OverflowSamples:           m.OverflowSamples,
+		Overflowing:               m.Overflowing,
+		OverflowEstimatedSeries:   m.OverflowEstimatedSeries,
+		OverflowEstimatePartial:   m.OverflowEstimatePartial,
+		OverflowReason:            m.OverflowReason,
+	}
+}
+
+// maxSeriesPerMetricPercent is the upper bound of
+// -max-series-per-metric-percent; 100 turns the per-metric cap off.
+const maxSeriesPerMetricPercent = config.MaxMaxSeriesPerMetricPercent
+
+// overflowLimits is the fixed table that maps each overflow reason to the
+// setting that raises it (docs/design.md Section 14, API).
+func overflowLimits(maxSeries, perMetricPercent int) map[string]OverflowLimit {
+	if maxSeries <= 0 {
+		maxSeries = config.DefaultMaxSeries
+	}
+	if perMetricPercent <= 0 || perMetricPercent > maxSeriesPerMetricPercent {
+		perMetricPercent = maxSeriesPerMetricPercent
+	}
+	series := OverflowLimit{
+		Flag:     "-max-series",
+		Env:      "CARDISCOPE_MAX_SERIES",
+		Value:    int64(maxSeries),
+		Max:      config.MaxMaxSeries,
+		Raisable: maxSeries < config.MaxMaxSeries,
+	}
+	return map[string]OverflowLimit{
+		"metric_series_limit": {
+			Flag:     "-max-series-per-metric-percent",
+			Env:      "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT",
+			Value:    int64(perMetricPercent),
+			Max:      maxSeriesPerMetricPercent,
+			Raisable: perMetricPercent < maxSeriesPerMetricPercent,
+		},
+		"series_limit":     series,
+		"label_pair_limit": series, // the label-pair cap is 16 * -max-series
+		"label_name_limit": {},
+		"string_memory":    {},
+		"metric_limit":     {},
+	}
+}
+
+// buildOverflowSummary converts the catalogue's overflow snapshot and adds
+// the limits table.
+func (h *Handler) buildOverflowSummary(ov catalogue.OverflowSnapshot) OverflowSummary {
+	top := make([]OverflowMetric, 0, len(ov.Top))
+	for _, m := range ov.Top {
+		top = append(top, OverflowMetric{
+			MetricID:        uint64(m.MetricID),
+			Name:            m.Name,
+			CapturedSeries:  m.CapturedSeries,
+			EstimatedSeries: m.EstimatedSeries,
+			EstimatePartial: m.EstimatePartial,
+			Reason:          m.Reason,
+		})
+	}
+	return OverflowSummary{
+		MetricsOverflowing: ov.MetricsOverflowing,
+		MetricsEstimated:   ov.MetricsEstimated,
+		CapOverflowing:     ov.CapOverflowing,
+		CapOverflowReason:  ov.CapOverflowReason,
+		MaxSeriesPerMetric: ov.MaxSeriesPerMetric,
+		Top:                top,
+		Limits:             maps.Clone(h.limits),
 	}
 }
 
@@ -1627,6 +1797,25 @@ func sortMetricRows(rows []MetricRow, sortBy string) {
 			}
 			return cmp.Compare(a.Name, b.Name)
 		case "name_asc":
+			if c := cmp.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.MetricID, b.MetricID)
+		case "overflow_desc":
+			if (a.OverflowEstimatedSeries != nil) != (b.OverflowEstimatedSeries != nil) {
+				if a.OverflowEstimatedSeries != nil {
+					return -1
+				}
+				return 1
+			}
+			if a.OverflowEstimatedSeries != nil {
+				if c := cmp.Compare(*b.OverflowEstimatedSeries, *a.OverflowEstimatedSeries); c != 0 {
+					return c
+				}
+			}
+			if c := cmp.Compare(b.OverflowSamples, a.OverflowSamples); c != 0 {
+				return c
+			}
 			if c := cmp.Compare(a.Name, b.Name); c != 0 {
 				return c
 			}
