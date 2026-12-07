@@ -25,6 +25,61 @@ import (
 // ErrClosed is returned by Record when called on a closed Catalogue.
 var ErrClosed = errors.New("catalogue: closed")
 
+// ErrFrozen is returned by Record, RecordWithAdmissions, and LoadMetric on a
+// frozen Catalogue (#18).
+var ErrFrozen = errors.New("catalogue: frozen")
+
+// ErrInvalidMetricRecord is returned by LoadMetric for an empty metric name,
+// help over config.MaxHelpBytes, or a unit over config.MaxUnitBytes.
+var ErrInvalidMetricRecord = errors.New("catalogue: invalid metric record")
+
+// CapError reports the cap that refused a LoadMetric call. Reason is a
+// cap_reason ("metric_limit" or "string_memory").
+type CapError struct {
+	Reason string
+}
+
+func (e *CapError) Error() string {
+	return "catalogue: " + e.Reason + " reached"
+}
+
+// MetricRecord is one metric's metadata as LoadMetric applies it (#18).
+type MetricRecord struct {
+	Name string
+	Type pipeline.MetricType
+	Help string
+	Unit string
+}
+
+// FrozenMetric is one metric's state as its source captured it (#18).
+type FrozenMetric struct {
+	Name string
+	// EstimatedDPM is the metric's DPM at capture; ignored unless
+	// FrozenState.DPMKnown.
+	EstimatedDPM              float64
+	HasNativeHistogram        bool
+	OutOfOrderSamples         uint64
+	DuplicateTimestampSamples uint64
+	OverflowSamples           uint64
+}
+
+// FrozenState is the workspace-level and per-metric state Freeze installs
+// (#18).
+type FrozenState struct {
+	ActiveWindow time.Duration
+	// DPMKnown is false for a source fed by one exposition scrape: every DPM
+	// is then reported as nil.
+	DPMKnown                  bool
+	CapReached                bool
+	CapReason                 string
+	OverflowEstimatedSeries   int64
+	OutOfOrderSamples         uint64
+	DuplicateTimestampSamples uint64
+	// Metrics lists every metric in source order (ascending source metric
+	// ID).
+	Metrics []FrozenMetric
+}
+
 const (
 	// MaxLabelDetailMetrics is the maximum number of affected metric names
 	// returned by LabelDetail.
@@ -3131,6 +3186,18 @@ func (c *Catalogue) Purge() {
 	}
 
 	c.clearContentsLocked()
+}
+
+// LoadMetric applies one snapshot metric record (#18). Not yet implemented.
+func (c *Catalogue) LoadMetric(rec MetricRecord) error {
+	_ = rec
+	return nil
+}
+
+// Freeze makes the catalogue read-only with st as its reported state (#18).
+// Not yet implemented.
+func (c *Catalogue) Freeze(st FrozenState) {
+	_ = st
 }
 
 // Close permanently closes the catalogue (idempotent), draining in-flight
