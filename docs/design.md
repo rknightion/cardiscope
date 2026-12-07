@@ -2570,11 +2570,12 @@ The workspace gains an import state, stored as an atomic and written only under 
 - returns `ErrFrozen` from `Record` and `RecordWithAdmissions` (defence in depth behind the recorder check);
 - skips active-window eviction, metric draining, HLL rotation, and family-metadata reaping in `Sweep`, so series never age out;
 - records the source order for every metric, including those `LoadMetric` created with no series;
-- reports the frozen per-metric and total DPM from `VisitMetrics`, `IngestDPM`, `Metrics`, and `Summary` whatever `now` is passed, and the frozen cap state, overflow estimate, active window, and anomaly counters from `Summary` and `Metrics`;
+- reports the frozen per-metric and total DPM from `VisitMetrics`, `IngestDPM`, `Metrics`, `MetricDetail`, and `Summary` whatever `now` is passed, and the frozen cap state, overflow estimate, active window, and anomaly counters from `Summary`, `Metrics`, and `MetricDetail` (`MetricDetail` shares `Metrics`'s per-metric snapshot);
+- reports no live per-metric overflow ([Section 14](#14-per-metric-overflow-sampling-19-internalcatalogue)): the overflowing flag, sketch estimate, and overflow reason are time-windowed live state, so each metric reports none and `Summary`'s overflow block is empty apart from the configured per-metric cap, while the frozen `cap_reached`, `cap_reason`, workspace overflow estimate, and per-metric `overflow_samples` carry what the source saw;
 - keeps `Generation()` constant, so the prediction cache is invalidated only by rule edits;
 - visits metrics in `VisitMetrics` and `Metrics` in the source order recorded by `Freeze`, not by the new IDs, which follow each metric's first appearance in the series stream (shard order).
 
-`Purge` clears the frozen state, so a reset returns an ordinary live catalogue. `MetricDetail`, `LabelList`, `LabelDetail`, `HasSeries`, and `VisitSeries` are unchanged, so the metrics, labels, rules, and emit routes need no snapshot-specific code.
+`Purge` clears the frozen state, so a reset returns an ordinary live catalogue. `MetricDetail`'s per-label statistics, `LabelList`, `LabelDetail`, `HasSeries`, and `VisitSeries` are unchanged, so the metrics, labels, rules, and emit routes need no snapshot-specific code.
 
 #### Embedded Web UI (`internal/web`)
 
