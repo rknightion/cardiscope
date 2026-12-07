@@ -2044,6 +2044,60 @@ func latestSampleInChunk(enc chunkenc.Encoding, raw []byte, mint, maxt int64) (c
 
 // --- Filtered Lock-Free Spool Scanner for ReadSnapshot ---
 
+const (
+	// localSlotFiltered marks a localID whose SERIES_DEF the scan's matchers
+	// rejected; its frames are skipped. 0 marks a localID with no SERIES_DEF
+	// yet, and k > 0 the k-th matched accumulator.
+	localSlotFiltered = int32(-1)
+	localSlotBytes    = int64(unsafe.Sizeof(int32(0)))
+	// maxSpoolLocalIDs bounds a spool's localIDs: the spool series budget
+	// admits at most 2 * max_series series across all spools, so a larger
+	// localID can only come from a corrupt frame.
+	maxSpoolLocalIDs = 2 * config.MaxMaxSeries
+)
+
+// localIDSlots maps a spool's dense localIDs to scan slots in fixed pages,
+// charging each page to the scan's transient reservation before allocating
+// it. Pages never move, so growth never holds two copies, and the charge
+// stays within one page of 4 B a series.
+type localIDSlots struct {
+	pages    [][]int32
+	reserved int64
+}
+
+const localSlotPageLen = 1 << 14 // 16,384 slots, 64 KiB a page
+
+// grow makes id addressable.
+func (l *localIDSlots) grow(id uint32, res *poolReservation) error {
+	if id >= maxSpoolLocalIDs {
+		return fmt.Errorf("%w: series localID %d exceeds %d", errCorruptSpool, id, maxSpoolLocalIDs)
+	}
+	page := int(id / localSlotPageLen)
+	for len(l.pages) <= page {
+		const pageBytes = localSlotPageLen * localSlotBytes
+		if err := res.reserve(pageBytes); err != nil {
+			return err
+		}
+		l.reserved += pageBytes
+		l.pages = append(l.pages, make([]int32, localSlotPageLen))
+	}
+	return nil
+}
+
+func (l *localIDSlots) set(id uint32, slot int32) {
+	l.pages[id/localSlotPageLen][id%localSlotPageLen] = slot
+}
+
+// get returns the slot of id, and false when id has no SERIES_DEF yet.
+func (l *localIDSlots) get(id uint32) (int32, bool) {
+	page := int(id / localSlotPageLen)
+	if page >= len(l.pages) {
+		return 0, false
+	}
+	slot := l.pages[page][id%localSlotPageLen]
+	return slot, slot != 0
+}
+
 // scanSpoolFiltered streams an active or pending spool strictly up to
 // PublishedOffset, pruning non-matching series on SERIES_DEF via cm (skipping
 // their subsequent observation/exemplar payloads without allocating) and
@@ -2066,11 +2120,7 @@ func scanSpoolFiltered(
 
 	const (
 		readerScratchBytes    = int64(spoolReadBufBytes + spoolS2BlockSize)
-		localMapEntryBytes    = int64(unsafe.Sizeof(uint32(0)) + unsafe.Sizeof((*scannedSeriesAcc)(nil)))
 		byCanonicalEntryBytes = int64(unsafe.Sizeof("") + unsafe.Sizeof((*scannedSeriesAcc)(nil)) + unsafe.Sizeof(scannedSeriesAcc{}))
-		// localMap entries are reserved in chunks so a non-matching
-		// SERIES_DEF does not touch the BytePool (#102).
-		localMapReserveChunk = 1024 * localMapEntryBytes
 	)
 
 	transient := &poolReservation{pool: opts.Mem}
@@ -2102,18 +2152,24 @@ func scanSpoolFiltered(
 		obs         []orderedSpoolObs
 		exemplar    *csgExemplar
 		hasInWindow bool
+		slot        int32 // 1-based index in accs, stored in localSlots
 	}
 
-	localMap := make(map[uint32]*filteredAcc) // nil value => defined but filtered out by cm
+	// The spool writer gives each series the next dense localID, so a slice
+	// indexed by localID replaces a map: 4 B a series instead of a map entry,
+	// and a lookup is an index rather than a hash probe. At 1M series a scan
+	// visits every SERIES_DEF and every frame, so the map was both the largest
+	// transient charge and the hottest code (#110).
+	var localSlots localIDSlots
 	byCanonical := make(map[string]*filteredAcc)
+	var accs []*filteredAcc
 
 	var (
-		buf              [8]byte
-		scratch          []byte
-		defView          spoolLabelView
-		localMapReserved int64
-		appendOrd        uint64
-		frameCount       int
+		buf        [8]byte
+		scratch    []byte
+		defView    spoolLabelView
+		appendOrd  uint64
+		frameCount int
 	)
 
 	for {
@@ -2155,17 +2211,12 @@ func scanSpoolFiltered(
 				return nil, nil, fmt.Errorf("%w: %w", errCorruptSpool, err)
 			}
 
-			if _, hadLocal := localMap[localID]; !hadLocal {
-				if int64(len(localMap)+1)*localMapEntryBytes > localMapReserved {
-					if err := transient.reserve(localMapReserveChunk); err != nil {
-						return nil, nil, err
-					}
-					localMapReserved += localMapReserveChunk
-				}
+			if err := localSlots.grow(localID, transient); err != nil {
+				return nil, nil, err
 			}
 
 			if cm != nil && !cm.matchesLabels(view) {
-				localMap[localID] = nil
+				localSlots.set(localID, localSlotFiltered)
 				continue
 			}
 
@@ -2183,25 +2234,27 @@ func scanSpoolFiltered(
 				if err := transient.reserve(byCanonicalEntryBytes); err != nil {
 					return nil, nil, err
 				}
-				acc = &filteredAcc{labels: ls}
+				acc = &filteredAcc{labels: ls, slot: int32(len(accs)) + 1} //nolint:gosec // len(accs) <= len(localSlots) <= maxSpoolLocalIDs
+				accs = append(accs, acc)
 				byCanonical[key] = acc
 			} else {
 				transient.releasePartial(keyLen)
 			}
-			localMap[localID] = acc
+			localSlots.set(localID, acc.slot)
 			continue
 		}
 
-		acc, exists := localMap[localID]
+		slot, exists := localSlots.get(localID)
 		if !exists {
 			return nil, nil, fmt.Errorf("%w: frame references unknown localID %d", errCorruptSpool, localID)
 		}
-		if acc == nil {
+		if slot == localSlotFiltered {
 			if err := skipSpoolFramePayload(br, tag, &buf); err != nil {
 				return nil, nil, err
 			}
 			continue
 		}
+		acc := accs[slot-1]
 
 		// Re-inject tag + localID? Better: decode payload directly for matching
 		// series using a tiny helper without allocating for skipped series.
@@ -2339,9 +2392,10 @@ func scanSpoolFiltered(
 		return nil, nil, err
 	}
 
-	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + localMapReserved + defView.reserved)
+	transient.releasePartial(readerScratchBytes + int64(cap(scratch)) + localSlots.reserved + defView.reserved)
 	scratch = nil
 	defView = spoolLabelView{}
+	localSlots = localIDSlots{}
 
 	nonEmptyCount := 0
 	for _, acc := range byCanonical {
