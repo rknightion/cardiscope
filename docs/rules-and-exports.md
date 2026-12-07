@@ -1,0 +1,91 @@
+---
+title: Rules and exports
+description: Write keep, drop and relabel rules, preview their effect on series and cost, then export Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform and Markdown output.
+---
+
+# Rules and exports
+
+A workspace holds one ordered rule set. Every number in the workbench, and every export, comes from the
+same set, so what you preview is what you ship.
+
+## Rules
+
+Rules apply from top to bottom. Each row shows what it does and its effect: how many series it keeps,
+collapses or drops. Use the arrows to reorder, the checkbox to turn a rule off without deleting it, and
+**Edit** or **Delete** to change it. **Import JSON** and **Export JSON** move a rule set in and out of
+the workspace.
+
+![The Rules view, with five rules and the series before and after.](assets/screenshots/rules.png)
+
+The kinds of rule are:
+
+| Kind | Does |
+| --- | --- |
+| `drop_metric` | Drops metrics matched by exact name, prefix, suffix or regex |
+| `keep_metrics` | Keeps only the listed metric names and drops every other metric |
+| `drop_metric_label` | Drops one label from metrics matched by exact name, prefix or suffix, collapsing series that become identical |
+| `drop_label` | Drops a label from every metric |
+| `keep_labels` | Keeps only the listed labels |
+| `drop_series` | Drops series whose value for a label matches a regex |
+| `keep_series` | Keeps only series whose value for a label matches a regex |
+| `replace` | A relabel `replace` with source labels, separator, regex, target label and replacement |
+
+You rarely need to write these by hand. The Overview, Metric Detail and Labels views create them from a
+click. **Add rule** is for the rest. **Dry run** validates a rule and shows its predicted effect without
+saving it, and the view shows a warning when a rule collapses many series into few, so you can check the
+merge is what you meant.
+
+### Reading the preview
+
+- **Dropped** series are gone after the rules.
+- **Collapsed** series are merged because a dropped label made them identical.
+- Billable figures divide estimated samples per minute by the sidebar's **Included DPM / series**.
+
+Samples per minute are estimated from what arrived recently, so the billable figures are estimates.
+Series counts are the series cardiscope holds.
+
+## Exports
+
+The **Output** view and the `/api/v1/emit/*` endpoints (add `?download=true` for a file) emit five
+formats from the same rule set.
+
+![The Output view showing the generated Alloy prometheus.relabel blocks.](assets/screenshots/export-alloy.png)
+
+| Format | Endpoint | What you get |
+| --- | --- | --- |
+| Alloy `prometheus.relabel` | `GET /api/v1/emit/alloy` | Copy-ready River blocks, checked against `alloy fmt` and `alloy validate`, with optional Fleet Management pipeline headers |
+| OpenTelemetry Collector | `GET /api/v1/emit/otel` | `filter` and `transform` processor YAML (`error_mode: ignore`) using OTTL `metric_conditions` and `metric_statements`, with a per-rule expressibility note and an optional `processor_name` |
+| Adaptive Metrics JSON | `GET /api/v1/emit/adaptive-metrics` | Grafana Cloud Adaptive Metrics rules, with per-rule expressibility and aggregation choice |
+| Terraform HCL | `GET /api/v1/emit/terraform` | `terraform fmt` canonical `grafana-adaptive-metrics_rule` resources for the `grafana/grafana-adaptive-metrics` provider, with optional `segment` and `include_provider=true` |
+| Markdown summary | `GET /api/v1/emit/summary` | A change summary with the projections, top metrics, active rules, Alloy config and Adaptive Metrics JSON, for a review or a pull request |
+
+### Expressibility
+
+Not every rule can be written in every format. The Adaptive Metrics and OpenTelemetry tabs list each rule
+with a status, so you can see what was emitted exactly, what carries a warning, and what has no
+equivalent. A rule such as a regex `drop_series` has no Adaptive Metrics form and is marked
+`unsupported`, rather than being emitted wrongly.
+
+![The Adaptive Metrics JSON tab, with a status for each rule and the generated JSON.](assets/screenshots/export-adaptive.png)
+
+For Adaptive Metrics, a rule that needs an aggregation choice shows a banner. Pick the aggregation in the
+table and press **Apply**.
+
+## Enforcing rules and forwarding
+
+`cardiscope` is a preview tool by default. It shows the effect of rules and never changes what a sender
+sees. If you configure `-forward-url` at startup, it can also pass traffic on to a downstream
+Remote-Write endpoint:
+
+- The workspace starts in preview-only mode (`enforce_forwarding: false`), so exploratory traffic never
+  leaks unfiltered metrics downstream.
+- Any authenticated caller, or a local loopback user, can opt in to live enforcement with the sidebar
+  toggle or `PATCH /api/v1/workspace` and `{"enforce_forwarding": true}`. A workspace reset turns it off
+  again.
+- With enforcement on, the series that survive the rules are forwarded synchronously before the upstream
+  write is acknowledged. The workbench keeps showing the metrics as they arrived, before rules.
+- Pasted and scraped snapshots stay preview only and are never forwarded.
+
+The downstream URL, TLS and credential settings are in [Configuration](configuration.md#forwarding).
+Because one token carries every power, see the notes in [Security](security.md#outbound-features) before
+you enable it on a shared instance.

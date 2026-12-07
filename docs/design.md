@@ -475,7 +475,7 @@ Exposition text ingest supports CUJ 3 and offline testing without running Alloy.
 
 ### 3. Cardinality Engine and Active-Series Estimation (`internal/catalogue`)
 
-`internal/catalogue` stores only the bounded active series index, live monotonic-ID structural maps, a 16-shard reference-counted label-value interner, per-metric metadata and DPM counters, and a decaying HLL overflow ring. Per-label distinct value counts and top-K values are computed lazily on read over active series (see [Alternative B](#alternative-b---cardinality-tracking-eager-per-label-maps--sketches-vs-lazy-exact-aggregation--decaying-overflow-hll)). Lazy aggregation uses zero steady-state per-label RAM and remains exact after active-window evictions and `StaleNaN` removals.
+`internal/catalogue` stores only the bounded active series index, live monotonic-ID structural maps, a 16-shard reference-counted label-value interner, per-metric metadata and DPM counters, and a decaying HLL overflow ring. Per-label distinct value counts and top-K values are computed lazily on read over active series (see [Alternative B](#alternative-b-cardinality-tracking-eager-per-label-maps-sketches-vs-lazy-exact-aggregation-decaying-overflow-hll)). Lazy aggregation uses zero steady-state per-label RAM and remains exact after active-window evictions and `StaleNaN` removals.
 
 #### Core Structures, Concurrency Barriers, Stable IDs, and Adversarial Memory Bounds
 
@@ -2025,7 +2025,7 @@ Onboarding an exporter that is not yet wired into Grafana Alloy currently forces
 - **Non-Goals (explicitly out of scope for #16):**
   - No remote target authentication credentials (Bearer, Basic, or client mTLS certs for external exporters) to avoid secret storage and credential-forwarding SSRF surface; operators scraping authenticated endpoints should run Grafana Alloy locally and remote-write into `cardiscope`.
   - No service discovery, Prometheus `scrape_config` YAML import, HTTP redirect following, or `PrometheusProto` pull scraping (text `0.0.4` and OpenMetrics `1.0.0` only).
-  - Supersedes v1 `NG3` post-v1 (reconciling [Alternative G](#alternative-g---secondary-ingest-active-metrics-scraping-in-v1-vs-exposition-paste-only) and [Future Improvements #2](#future-improvements)).
+  - Supersedes v1 `NG3` post-v1 (reconciling [Alternative G](#alternative-g-secondary-ingest-active-metrics-scraping-in-v1-vs-exposition-paste-only) and [Future Improvements #2](#future-improvements)).
 
 #### Opt-In Fail-Closed Activation and Configuration Surface
 
@@ -2653,7 +2653,7 @@ One counter family, `cardiscope_snapshot_operations_total{op,outcome}`, with `op
 - **A shared file is a data disclosure.** Anyone holding the file sees every captured label value. Mitigated by the export dialog, the `README.md` and `SECURITY.md` guidance, and by putting nothing but captured data, rules, and provenance in it; `cardiscope` cannot control a file once downloaded.
 - **A file rejected after the reset leaves an empty workspace.** The preflight catches the common mistakes first, and the import dialog says so before the operator confirms.
 - **Senders lose data while a snapshot is loaded.** Remote-Write batches get `409` and are dropped until the next reset; the dialog and banner say so.
-- **Staleness.** A snapshot does not follow the exporter; rules authored against it should be checked on live data before cutover ([CUJ 4](#cuj-4---live-onboarding-cutover-with-inline-rule-enforcement)).
+- **Staleness.** A snapshot does not follow the exporter; rules authored against it should be checked on live data before cutover ([CUJ 4](#cuj-4-live-onboarding-cutover-with-inline-rule-enforcement)).
 - **Smaller importing instances.** The preflight refuses a header series count above `-max-series` before the reset; a file that fits the series cap but not the label-pair or string cap fails after the reset with the cap named.
 - **Order-dependent per-metric fields.** Per-metric `after_series` and `rule_outcome` (when rules move series between metrics) and `collapsed_by_rule` (when two rules' series collapse together) can differ from the source until `Predict`'s fold is made order-independent (follow-up); totals are exact.
 
@@ -2837,8 +2837,8 @@ See [Research and Prototype Measurements](#research-and-prototype-measurements-m
 - [Grafana Cloud Fleet Management Pipelines](https://grafana.com/docs/grafana-cloud/send-data/fleet-management/)
 - [Grafana Cloud Active Series and DPM Billing](https://grafana.com/docs/grafana-cloud/cost-management-and-billing/understand-your-invoice/metrics-invoice/)
 - [Maintainer Shared CI and Privacy Hub (`rknightion/.github`)](https://github.com/rknightion/.github)
-- [cardiscope Repository Scaffold (`README.md`)](../README.md)
-- [cardiscope Security Policy (`SECURITY.md`)](../SECURITY.md)
+- [cardiscope Repository Scaffold (`README.md`)](https://github.com/rknightion/cardiscope/blob/main/README.md)
+- [cardiscope Security Policy (`SECURITY.md`)](https://github.com/rknightion/cardiscope/blob/main/SECURITY.md)
 
 ---
 

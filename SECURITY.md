@@ -58,7 +58,7 @@ running workbench and any files you explicitly export accordingly.
 
 - **Ephemeral memory and scratch-only history**: active cardinality state stays in memory and
   is discarded by a workspace reset or a restart. Rolling metric sample history (`-history-retention`,
-  default `0s` for zero-disk mode, opt-in `5m` to `24h`) uses local scratch disk only and is wiped
+  default `1h`, up to `24h`, or `0s` to keep no history on disk) uses local scratch disk only and is wiped
   on startup, graceful shutdown, and workspace reset so history never survives a
   restart. Explicit `-data-dir` paths fail closed on symlinks, lock contention, or non-empty
   foreign directories without deleting foreign files.
@@ -83,7 +83,7 @@ running workbench and any files you explicitly export accordingly.
 - **Untrusted endpoint posture**: the remote-write endpoint enforces strict request-size limits,
   pre-allocation Snappy decoded-size checks, timeouts, and rate limits. When exposing `cardiscope`
   outside loopback, enable native TLS via `-tls-cert` and `-tls-key` (TLS 1.2+ ECDHE AEAD and
-  TLS 1.3, automatic `Secure` login cookies, cross-scheme `Origin` rejection on `/prom/`, `60s`
+  TLS 1.3, automatic `Secure` login cookies, cross-scheme `Origin` rejection on `/api/v1/prom/`, `60s`
   rotation with active-certificate retention on failure, and zero PEM, private-key, or SAN data in
   logs or errors) or deploy behind a TLS-terminating reverse proxy with `-cookie-secure`.
 - **Outbound forwarding controls**: downstream Remote-Write forwarding (`-forward-url`) is
