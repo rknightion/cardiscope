@@ -627,9 +627,9 @@ type overflowSlot struct {
 }
 
 // overflowTable holds the workspace overflow ring and the per-metric sketch
-// slots. mu sits below metaMu in the lock hierarchy and takes the place of the
-// rings' own mutexes: every ring access goes through mu and the rings'
-// *Locked methods, so an overflow event waits on one lock. A slot changes owner only in add (a free slot, first-come, with
+// slots. mu sits below metaMu in the lock hierarchy and serialises every
+// access to the rings, which have no lock of their own, so an overflow event
+// waits on one lock. A slot changes owner only in add (a free slot, first-come, with
 // metaMu held for reading) and in Sweep (with metaMu held for writing).
 type overflowTable struct {
 	mu           sync.Mutex
@@ -651,7 +651,7 @@ func newOverflowTable(activeWindow time.Duration) *overflowTable {
 func (t *overflowTable) add(m *metricEntry, hash uint64, now time.Time, priorOverflow bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.workspace.addLocked(hash, now)
+	t.workspace.add(hash, now)
 	if m == nil {
 		return
 	}
@@ -664,7 +664,7 @@ func (t *overflowTable) add(m *metricEntry, hash uint64, now time.Time, priorOve
 		t.assignLocked(idx, m, now, priorOverflow)
 	}
 	s := &t.slots[idx]
-	s.ring.addLocked(hash, now)
+	s.ring.add(hash, now)
 	s.hashed = true
 }
 
@@ -673,7 +673,7 @@ func (t *overflowTable) assignLocked(idx int, m *metricEntry, now time.Time, par
 	if s.ring == nil {
 		s.ring = newHLLRing(t.activeWindow)
 	} else {
-		s.ring.clearLocked()
+		s.ring.clear()
 	}
 	s.metricID = m.id
 	s.hashed = false
@@ -714,7 +714,7 @@ func (t *overflowTable) estimateFor(m *metricEntry, now time.Time) (est *int64, 
 	if !s.hashed {
 		return nil, true, true
 	}
-	v := s.ring.estimateLocked(now)
+	v := s.ring.estimate(now)
 	return &v, now.Before(s.partialUntil), true
 }
 
@@ -723,17 +723,17 @@ func (t *overflowTable) estimateFor(m *metricEntry, now time.Time) (est *int64, 
 func (t *overflowTable) workspaceEstimate(now time.Time) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.workspace.estimateLocked(now)
+	return t.workspace.estimate(now)
 }
 
 // rotate clears expired buckets of the workspace ring and every slot ring.
 func (t *overflowTable) rotate(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.workspace.rotateLocked(now)
+	t.workspace.rotate(now)
 	for i := range t.slots {
 		if t.slots[i].metricID != 0 {
-			t.slots[i].ring.rotateLocked(now)
+			t.slots[i].ring.rotate(now)
 		}
 	}
 }
@@ -742,11 +742,11 @@ func (t *overflowTable) rotate(now time.Time) {
 func (t *overflowTable) reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.workspace.clearLocked()
+	t.workspace.clear()
 	for i := range t.slots {
 		s := &t.slots[i]
 		if s.ring != nil {
-			s.ring.clearLocked()
+			s.ring.clear()
 		}
 		s.metricID = 0
 		s.hashed = false
