@@ -565,6 +565,7 @@ func (s *Store) recordToSpool(
 			SeriesBudget:   s.mgr.seriesBudget,
 			LiveRefs:       &s.liveRefs,
 			OnZeroLive:     s.onZeroLive,
+			IndexMaxBytes:  spoolIndexMaxBytes(s.mgr.maxSeries()),
 		})
 		if err != nil {
 			s.metaMu.Unlock()
@@ -872,6 +873,8 @@ func (s *Store) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 			root:            s.root,
 			relPath:         sp.relPath,
 			publishedOffset: pubOff,
+			index:           sp.index,
+			decodedOffset:   sp.decodedPublished.Load(),
 			segmentSeq:      sp.segmentSeq,
 			minTS:           sp.minTS,
 			maxTS:           sp.maxTS,
