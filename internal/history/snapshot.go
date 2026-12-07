@@ -240,6 +240,8 @@ type snapshotSpool struct {
 	root            *os.Root
 	relPath         string
 	publishedOffset int64
+	index           *spoolIndex
+	decodedOffset   int64
 	segmentSeq      uint64
 	minTS           int64
 	maxTS           int64
@@ -812,6 +814,8 @@ func (s *ReadSnapshot) MetricNames(
 			RelPath:         sp.relPath,
 			PublishedOffset: sp.publishedOffset,
 			Mem:             mem,
+			Index:           sp.index,
+			DecodedOffset:   sp.decodedOffset,
 		}, &cm, s.mint, s.maxt, false)
 		if spErr != nil {
 			if errors.Is(spErr, errCorruptSpool) {
@@ -1371,6 +1375,8 @@ func (s *ReadSnapshot) ScanSeries(
 			RelPath:         sp.relPath,
 			PublishedOffset: sp.publishedOffset,
 			Mem:             req.Mem,
+			Index:           sp.index,
+			DecodedOffset:   sp.decodedOffset,
 		}, &cm, s.mint, s.maxt, true)
 		if spErr != nil {
 			if errors.Is(spErr, errCorruptSpool) {
@@ -2060,7 +2066,9 @@ const (
 // localIDSlots maps a spool's dense localIDs to scan slots in fixed pages,
 // charging each page to the scan's transient reservation before allocating
 // it. Pages never move, so growth never holds two copies, and the charge
-// stays within one page of 4 B a series.
+// stays within one page of 4 B a series. Only pages that hold a defined
+// localID are allocated, so an indexed scan that reads a few metrics' runs
+// pays for the pages those series fall in, not every page below them.
 type localIDSlots struct {
 	pages    [][]int32
 	reserved int64
@@ -2074,13 +2082,16 @@ func (l *localIDSlots) grow(id uint32, res *poolReservation) error {
 		return fmt.Errorf("%w: series localID %d exceeds %d", errCorruptSpool, id, maxSpoolLocalIDs)
 	}
 	page := int(id / localSlotPageLen)
-	for len(l.pages) <= page {
+	if len(l.pages) <= page {
+		l.pages = append(l.pages, make([][]int32, page+1-len(l.pages))...)
+	}
+	if l.pages[page] == nil {
 		const pageBytes = localSlotPageLen * localSlotBytes
 		if err := res.reserve(pageBytes); err != nil {
 			return err
 		}
 		l.reserved += pageBytes
-		l.pages = append(l.pages, make([]int32, localSlotPageLen))
+		l.pages[page] = make([]int32, localSlotPageLen)
 	}
 	return nil
 }
@@ -2092,7 +2103,7 @@ func (l *localIDSlots) set(id uint32, slot int32) {
 // get returns the slot of id, and false when id has no SERIES_DEF yet.
 func (l *localIDSlots) get(id uint32) (int32, bool) {
 	page := int(id / localSlotPageLen)
-	if page >= len(l.pages) {
+	if page >= len(l.pages) || l.pages[page] == nil {
 		return 0, false
 	}
 	slot := l.pages[page][id%localSlotPageLen]
@@ -2155,14 +2166,34 @@ func scanSpoolFiltered(
 		return nil, nil, err
 	}
 
+	// With a block index, read only the runs of the metrics cm can match.
+	var (
+		plan    spoolReadPlan
+		indexed bool
+	)
+	if opts.Index != nil && opts.DecodedOffset > 0 {
+		p, ok, err := opts.Index.plan(cm, opts.DecodedOffset, transient)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && len(p.runs) == 0 {
+			return nil, func() {}, nil
+		}
+		plan, indexed = p, ok
+	}
+
 	rf, err := opts.Root.Open(opts.RelPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("history: open spool for filtered scan: %w", err)
 	}
 	defer func() { _ = rf.Close() }()
 
-	sr := io.NewSectionReader(rf, 0, opts.PublishedOffset)
-	var frames io.Reader = s2.NewReader(sr)
+	var frames io.Reader
+	if indexed {
+		frames = newSpoolRunReader(rf, opts.PublishedOffset, plan)
+	} else {
+		frames = s2.NewReader(io.NewSectionReader(rf, 0, opts.PublishedOffset))
+	}
 	if hook := spoolScanDecodeHook.Load(); hook != nil {
 		cr := &countingReader{r: frames}
 		frames = cr

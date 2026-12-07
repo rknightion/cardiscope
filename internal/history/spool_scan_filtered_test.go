@@ -156,6 +156,10 @@ type scanFixture struct {
 	relPath    string
 	offsets    []int64
 	receivedMs int64
+	// spool and decoded (the decoded offset matching each of offsets) let
+	// a test scan through the spool's block index.
+	spool   *activeSpool
+	decoded []int64
 }
 
 // writeScanFixtureSpool writes the edge-case series of
@@ -264,6 +268,7 @@ func writeScanFixtureSpool(t *testing.T, fillerPerSide int) scanFixture {
 		t.Fatalf("appendBatch 1: %v", err)
 	}
 	off1 := spool.publishedOffsetBytes()
+	dec1 := spool.decodedPublished.Load()
 
 	batch2 := []spoolSeriesWrite{
 		{
@@ -293,7 +298,11 @@ func writeScanFixtureSpool(t *testing.T, fillerPerSide int) scanFixture {
 		t.Fatalf("appendBatch 2: %v", err)
 	}
 	off2 := spool.publishedOffsetBytes()
-	return scanFixture{root: root, relPath: spool.relPath, offsets: []int64{off1, off2}, receivedMs: receivedAt.UnixMilli()}
+	dec2 := spool.decodedPublished.Load()
+	return scanFixture{
+		root: root, relPath: spool.relPath, offsets: []int64{off1, off2}, receivedMs: receivedAt.UnixMilli(),
+		spool: spool, decoded: []int64{dec1, dec2},
+	}
 }
 
 func runScan(t *testing.T, fn spoolScanFunc, root *os.Root, relPath string, off int64, cm *compiledMatcherSet, mint, maxt int64, includeObs bool) (enc []byte, held int64, pool *limit.BytePool, release func(), err error) {

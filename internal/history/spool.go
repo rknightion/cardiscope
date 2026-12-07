@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -255,6 +256,9 @@ type activeSpoolOptions struct {
 	SeriesBudget   *spoolSeriesBudget
 	LiveRefs       *atomic.Int64
 	OnZeroLive     func()
+	// IndexMaxBytes caps the spool's block index (spoolIndexMaxBytes);
+	// <= 0 uses spoolIndexMinBytes.
+	IndexMaxBytes int64
 }
 
 // activeSpool writes admitted observations sequentially into a single s2-framed
@@ -295,6 +299,17 @@ type activeSpool struct {
 	compressedBytes   int64
 	accountedUsed     int64
 	publishedOffset   atomic.Int64
+
+	// index maps each metric to the decoded runs that hold its frames
+	// (spool_index.go); decodedPublished is the decoded offset matching
+	// publishedOffset, so a query uses only runs it can read. chunkStart is
+	// the decoded offset where the open s2 chunk starts.
+	index            *spoolIndex
+	idxw             spoolIndexWriter
+	decodedPublished atomic.Int64
+	chunkStart       int64
+	orderScratch     []int32
+	nameScratch      []string
 }
 
 func newActiveSpool(opts activeSpoolOptions) (*activeSpool, error) {
@@ -327,6 +342,11 @@ func newActiveSpool(opts activeSpoolOptions) (*activeSpool, error) {
 	)
 
 	fref := newFileRef(opts.Root, opts.RelPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
+	indexMax := opts.IndexMaxBytes
+	if indexMax <= 0 {
+		indexMax = spoolIndexMinBytes
+	}
+	index := newSpoolIndex(indexMax)
 
 	return &activeSpool{
 		root:           opts.Root,
@@ -344,6 +364,8 @@ func newActiveSpool(opts activeSpoolOptions) (*activeSpool, error) {
 		s2w:            s2w,
 		seen:           make(map[[2]uint64]uint32),
 		metricCounts:   make(map[string]uint32),
+		index:          index,
+		idxw:           spoolIndexWriter{idx: index},
 	}, nil
 }
 
@@ -363,12 +385,50 @@ func (s *activeSpool) updateTS(ts int64) {
 }
 
 func (s *activeSpool) writeRawFrame(frame []byte) error {
+	// End the open s2 chunk before this frame would carry it past the block
+	// size, so every chunk starts on a frame boundary the index can seek to.
+	if open := s.uncompressedBytes - s.chunkStart; open > 0 && open+int64(len(frame)) > spoolS2BlockSize {
+		if err := s.s2w.Flush(); err != nil {
+			return err
+		}
+		s.markChunk()
+	}
 	n, err := s.s2w.Write(frame)
 	s.uncompressedBytes += int64(n)
 	if s.cfw.written-s.accountedUsed >= spoolWriteBufBytes {
 		s.reconcileWritten(0)
 	}
 	return err
+}
+
+// markChunk records that the next s2 chunk starts at the current compressed
+// and decoded offsets. Call it right after s2w.Flush.
+func (s *activeSpool) markChunk() {
+	s.chunkStart = s.uncompressedBytes
+	s.idxw.mark(s.cfw.written+int64(s.bw.Buffered()), s.uncompressedBytes)
+}
+
+// batchOrder returns the order appendBatch writes batch in: grouped by
+// metric name (a stable sort, so each series keeps its observations' order
+// and a series listed twice keeps both writes in order), so one metric's
+// frames from a batch form one run of the spool. names[i] is batch[i]'s
+// metric name; the caller clears names after the batch.
+func (s *activeSpool) batchOrder(batch []spoolSeriesWrite) ([]int32, []string) {
+	names := slices.Grow(s.nameScratch[:0], len(batch))[:len(batch)]
+	order := slices.Grow(s.orderScratch[:0], len(batch))[:len(batch)]
+	grouped := true
+	for i := range batch {
+		names[i] = metricNameFromLabels(batch[i].Labels)
+		order[i] = int32(i) //nolint:gosec // a batch holds far fewer than 2^31 series
+		if i > 0 && names[i] < names[i-1] {
+			grouped = false
+		}
+	}
+	if !grouped {
+		slices.SortStableFunc(order, func(a, b int32) int { return strings.Compare(names[a], names[b]) })
+	}
+	s.nameScratch, s.orderScratch = names, order
+	return order, names
 }
 
 func (s *activeSpool) reconcileWritten(reserved int64) {
@@ -413,8 +473,12 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 		}
 	}
 
+	order, names := s.batchOrder(batch)
+	defer clear(names)
+
 	failWrite := func(err error) (spoolAppendResult, error) {
 		s.broken = true
+		s.idxw.discard()
 		s.reconcileWritten(batchReserved)
 		return res, err
 	}
@@ -435,11 +499,12 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 		return ts, true
 	}
 
-	for i := range batch {
-		sw := &batch[i]
+	for _, bi := range order {
+		sw := &batch[bi]
 		if len(sw.Floats) == 0 && len(sw.Histograms) == 0 && len(sw.Exemplars) == 0 {
 			continue
 		}
+		s.idxw.beginSeries(names[bi], s.uncompressedBytes)
 
 		// Filter surviving observations first so series whose observations are
 		// all out-of-window do not consume spoolSeriesBudget or write SERIES_DEF.
@@ -531,6 +596,7 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 			}
 			s.metricCounts[metricName]++
 
+			s.idxw.addSeriesLabels(sw.Labels)
 			ensureReserved()
 			var encErr error
 			s.frameScratch, encErr = appendSeriesDefFrame(s.frameScratch[:0], localID, sw.Labels)
@@ -611,13 +677,16 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 		}
 	}
 
+	s.idxw.endRun(s.uncompressedBytes)
 	if !wroteAnyFrame {
+		s.idxw.discard()
 		return res, nil
 	}
 
 	if err := s.s2w.Flush(); err != nil {
 		return failWrite(fmt.Errorf("history: flush spool s2 block: %w", err))
 	}
+	s.markChunk()
 	if err := s.bw.Flush(); err != nil {
 		return failWrite(fmt.Errorf("history: flush spool buffer: %w", err))
 	}
@@ -625,6 +694,8 @@ func (s *activeSpool) appendBatch(batch []spoolSeriesWrite, opts spoolAppendOpti
 	s.compressedBytes = s.cfw.written
 	s.reconcileWritten(batchReserved)
 	s.publishedOffset.Store(s.compressedBytes)
+	s.idxw.publish()
+	s.decodedPublished.Store(s.uncompressedBytes)
 	return res, nil
 }
 
@@ -659,6 +730,9 @@ func (s *activeSpool) estRAMBytes() int64 {
 	if len(s.metricCounts) > 0 {
 		total += int64(len(s.metricCounts))*32 + s.metricNameBytes
 	}
+	total += s.index.ramBytes()
+	total += int64(cap(s.orderScratch))*int64(unsafe.Sizeof(int32(0))) + int64(cap(s.nameScratch))*int64(unsafe.Sizeof(""))
+	total += int64(cap(s.idxw.runs))*int64(unsafe.Sizeof(pendingSpoolRun{})) + int64(cap(s.idxw.marks))*spoolBlockMarkBytes
 	return total
 }
 
@@ -718,6 +792,10 @@ func (s *activeSpool) closeForSeal() error {
 	s.cfw = nil
 	s.frameScratch = nil
 	s.seen = nil
+	s.orderScratch = nil
+	s.nameScratch = nil
+	s.idxw.runs = nil
+	s.idxw.marks = nil
 
 	if s.budget != nil && s.reservedSeries > 0 {
 		s.budget.release(s.reservedSeries)
@@ -1402,6 +1480,11 @@ type scanSpoolOptions struct {
 	RelPath         string
 	PublishedOffset int64
 	Mem             *limit.BytePool
+	// Index, when set, lets scanSpoolFiltered read only the runs of the
+	// metrics its matchers can match, among those published up to decoded
+	// offset DecodedOffset. scanSpool (the seal) ignores both.
+	Index         *spoolIndex
+	DecodedOffset int64
 }
 
 // scanSpool opens an independent read-only handle via os.Root, reads the s2
