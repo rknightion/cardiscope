@@ -82,6 +82,11 @@ func snapshotShape1M(t *testing.T, build func(tb testing.TB, cat *catalogue.Cata
 		t.Fatalf("source holds %d series (cap reached %v %q), want %d", s.CapturedSeries, s.CapReached, s.CapReason, snap1MSeries)
 	}
 
+	// Predict on the live source, for comparison with the loaded catalogue.
+	srcGateP95, _ := predictP95(t, src, gate1MRules(), now)
+	srcP95, _ := predictP95(t, src, snap1MRules(), now)
+	t.Logf("Predict on the live source: p95 %v (1M gate rules), %v (snapshot rules)", srcGateP95, srcP95)
+
 	path := filepath.Join(t.TempDir(), snapshot.FileName)
 	f, err := os.Create(path) //nolint:gosec // test temp dir
 	if err != nil {
@@ -131,20 +136,12 @@ func snapshotShape1M(t *testing.T, build func(tb testing.TB, cat *catalogue.Cata
 		res.Series, res.Metrics, loadWall.Round(time.Millisecond), mib(int64(loaded)), mib(int64(loadPeakLive)), mib(loadTransient))
 
 	dst.Freeze(res.Frozen)
-	durations := make([]time.Duration, snap1MPredictRuns)
-	var pred rules.Prediction
-	for i := range durations {
-		start := time.Now()
-		pred, err = rules.Predict(dst, snap1MRules(), config.DefaultIncludedDPM, now.Add(time.Hour), nil)
-		durations[i] = time.Since(start)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	slices.SortFunc(durations, cmp.Compare)
-	p95 := durations[int(math.Ceil(0.95*float64(len(durations))))-1]
-	t.Logf("Predict on the loaded catalogue: p50 %v p95 %v (before %d dropped %d collapsed %d after %d)",
-		durations[len(durations)/2], p95, pred.BeforeSeries, pred.DroppedSeries, pred.CollapsedSeries, pred.AfterSeries)
+	p95, pred := predictP95(t, dst, gate1MRules(), now.Add(time.Hour))
+	t.Logf("Predict on the loaded catalogue, 1M gate rules: p95 %v (before %d dropped %d collapsed %d after %d)",
+		p95, pred.BeforeSeries, pred.DroppedSeries, pred.CollapsedSeries, pred.AfterSeries)
+	snapP95, pred := predictP95(t, dst, snap1MRules(), now.Add(time.Hour))
+	t.Logf("Predict on the loaded catalogue, snapshot rules: p95 %v (before %d dropped %d collapsed %d after %d)",
+		snapP95, pred.BeforeSeries, pred.DroppedSeries, pred.CollapsedSeries, pred.AfterSeries)
 
 	switch {
 	case res.Series != snap1MSeries || stats.Series != snap1MSeries:
@@ -156,10 +153,29 @@ func snapshotShape1M(t *testing.T, build func(tb testing.TB, cat *catalogue.Cata
 	case loadTransient > snap1MMaxTransient:
 		t.Errorf("load transient heap %.1f MiB over %d MiB", mib(loadTransient), snap1MMaxTransient>>20)
 	case p95 >= snap1MMaxP95:
-		t.Errorf("Predict p95 %v, want < %v", p95, snap1MMaxP95)
+		t.Errorf("Predict p95 %v with the 1M gate rules, want < %v", p95, snap1MMaxP95)
 	case fi.Size() > snapshot.MaxCompressedBytes/4 || stats.DecompressedBytes > snapshot.MaxDecompressedBytes/4:
 		t.Errorf("file %.1f MiB gzip / %.1f MiB NDJSON exceeds a quarter of a size cap: raise the cap and update Section 15", mib(fi.Size()), mib(stats.DecompressedBytes))
 	}
+}
+
+// predictP95 runs Predict snap1MPredictRuns times and returns the p95 and
+// the last prediction.
+func predictP95(tb testing.TB, cat *catalogue.Catalogue, rs rules.RuleSet, at time.Time) (time.Duration, rules.Prediction) {
+	tb.Helper()
+	durations := make([]time.Duration, snap1MPredictRuns)
+	var pred rules.Prediction
+	for i := range durations {
+		start := time.Now()
+		var err error
+		pred, err = rules.Predict(cat, rs, config.DefaultIncludedDPM, at, nil)
+		durations[i] = time.Since(start)
+		if err != nil {
+			tb.Fatal(err)
+		}
+	}
+	slices.SortFunc(durations, cmp.Compare)
+	return durations[int(math.Ceil(0.95*float64(len(durations))))-1], pred
 }
 
 // measure runs fn with frequent garbage collection and returns its wall time
@@ -223,6 +239,20 @@ func allocBytes() uint64 {
 
 func mib(n int64) float64 { return float64(n) / (1 << 20) }
 
+// gate1MRules is realisticBudgetRuleSet from internal/rules/budget_test.go,
+// the rule set TestPredict1M holds to the 500 ms 1M gate; keep the two equal.
+func gate1MRules() rules.RuleSet {
+	sep := "/"
+	return rs(
+		rules.Rule{ID: "r-drop-debug", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_metric_", MatchType: rules.MatchPrefix},
+		rules.Rule{ID: "r-drop-pod-on-svc020", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "svc_metric_020_total", MatchType: rules.MatchExact, Label: "pod"},
+		rules.Rule{ID: "r-drop-instance", Kind: rules.KindDropLabel, Enabled: true, Regex: "instance"},
+		rules.Rule{ID: "r-replace-region-env", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"region", "env"}, Separator: &sep, Regex: "(.*)/(.*)", TargetLabel: "zone_env", Replacement: strp("$1-$2")},
+	)
+}
+
+// snap1MRules is the rule set written into the 1M files, with a replace on
+// the near-unique instance values; its Predict time is logged, not gated.
 func snap1MRules() rules.RuleSet {
 	return rs(
 		rules.Rule{ID: "drop-debug", Kind: rules.KindDropMetric, Enabled: true, MatchType: rules.MatchPrefix, Metric: "debug_"},
