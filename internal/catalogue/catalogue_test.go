@@ -3101,6 +3101,63 @@ func TestVisitShardsMatchesVisitSeries(t *testing.T) {
 	}
 }
 
+// TestVisitSeriesScratchBoundedByChunk checks that a visit copies each shard in
+// bounded chunks rather than whole (#110): the scratch one VisitSeries pass
+// allocates must not grow with the shard's series count. A whole-shard copy at
+// 1M series is about 22 MiB of label pairs per visiting goroutine, which a
+// Predict pass allocated four times over and the garbage collector then had to
+// scan under load.
+func TestVisitSeriesScratchBoundedByChunk(t *testing.T) {
+	const total = 128_000
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute, MaxSeries: total})
+	defer cat.Close()
+
+	batch := make([]pipeline.SeriesRecord, 0, 1_000)
+	for i := range total {
+		batch = append(batch, makeSeries(fmt.Sprintf("chunk_metric_%02d", i%40), 1000,
+			pipeline.LabelPair{Name: "a", Value: fmt.Sprintf("a%d", i%3)},
+			pipeline.LabelPair{Name: "b", Value: fmt.Sprintf("b%d", i%5)},
+			pipeline.LabelPair{Name: "c", Value: fmt.Sprintf("c%d", i%7)},
+			pipeline.LabelPair{Name: "d", Value: fmt.Sprintf("d%d", i%11)},
+			pipeline.LabelPair{Name: "e", Value: fmt.Sprintf("e%d", i%13)},
+			pipeline.LabelPair{Name: "f", Value: fmt.Sprintf("f%d", i%17)},
+			pipeline.LabelPair{Name: "g", Value: fmt.Sprintf("g%d", i%19)},
+			pipeline.LabelPair{Name: "h", Value: fmt.Sprintf("h%d", i%23)},
+			pipeline.LabelPair{Name: "pod", Value: fmt.Sprintf("p%06d", i)},
+		))
+		if len(batch) == cap(batch) {
+			if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, batch), acceptedFwd()); err != nil {
+				t.Fatalf("Record: %v", err)
+			}
+			batch = batch[:0]
+		}
+	}
+
+	// Two collections empty the visit scratch pool, so the visit below pays
+	// for every buffer it needs.
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	visited := 0
+	cat.VisitSeries(func(uint32, string, []pipeline.LabelPair, []uint32) bool {
+		visited++
+		return true
+	})
+	runtime.ReadMemStats(&after)
+
+	if visited != total {
+		t.Fatalf("VisitSeries visited %d series, want %d", visited, total)
+	}
+	// A whole-shard copy of 8,000 ten-label series costs about 27 bytes per
+	// visited series; a chunked copy costs the chunk buffers plus one pointer
+	// per series of the shard snapshot, about 5.
+	perSeries := float64(after.TotalAlloc-before.TotalAlloc) / float64(visited)
+	if perSeries > 12 {
+		t.Fatalf("VisitSeries allocated %.1f bytes per visited series, want at most 12 (scratch bounded by the chunk, not the shard)", perSeries)
+	}
+}
+
 // TestLabelListChurnInterval checks the #117 churn interval on LabelList: a
 // series-set change alone is served from the cache until the cached result is
 // config.PredictionChurnInterval old, a clock before the cached time
