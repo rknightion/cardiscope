@@ -76,6 +76,16 @@ const (
 	MaxRulesBodyBytes     = 1 << 20  // 1 MiB
 	DefaultIncludedDPM    = 1.0
 
+	// Prediction at 1M series (#117). PredictMaxWorkers bounds the goroutines
+	// one Predict pass evaluates catalogue shards on. PredictionChurnInterval
+	// is how long a cached prediction, Adaptive Metrics projection, or label
+	// list may be served after a series-set change alone (rule edits and
+	// resets always recompute). MaxConcurrentDryRuns bounds concurrent
+	// POST /api/v1/rules/validate passes; further requests wait for a slot.
+	PredictMaxWorkers       = 4
+	PredictionChurnInterval = 15 * time.Second
+	MaxConcurrentDryRuns    = 2
+
 	// Auth and rate-limit caps.
 	MinAuthTokenBytes      = 32
 	maxAuthTokenFileBytes  = 64 << 10 // 64 KiB cap on -auth-token-file reads

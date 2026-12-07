@@ -40,6 +40,16 @@ type ExpressibilityReport struct {
 	Items []RuleExpressibility `json:"items"`
 }
 
+// AMBaseline splits an AMProjection, from the same metric snapshot, into the
+// metrics no emitted rule changes (their stored series and DPM are their live
+// figures) and the fixed DPM of the metrics the emitted rules drop or
+// aggregate. A cache can then refresh the projection's DPM from live
+// per-metric DPM without a full pass.
+type AMBaseline struct {
+	UnchangedIDs map[uint32]struct{}
+	MatchedDPM   float64
+}
+
 // AMProjection holds the neutral cost-shape projection for Adaptive Metrics.
 type AMProjection struct {
 	ProjectedSeries int64    `json:"projected_series"`
@@ -109,6 +119,19 @@ func EmitAdaptiveMetrics(
 	includedDPM float64,
 	now time.Time,
 ) ([]AggregationRule, ExpressibilityReport, AMProjection) {
+	amRules, report, proj, _ := EmitAdaptiveMetricsWithBaseline(rs, cat, includedDPM, now)
+	return amRules, report, proj
+}
+
+// EmitAdaptiveMetricsWithBaseline is EmitAdaptiveMetrics that also returns the
+// projection's AMBaseline, taken from the same metric snapshot as the
+// projection.
+func EmitAdaptiveMetricsWithBaseline(
+	rs rules.RuleSet,
+	cat rules.CatalogueReader,
+	includedDPM float64,
+	now time.Time,
+) ([]AggregationRule, ExpressibilityReport, AMProjection, AMBaseline) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -296,8 +319,8 @@ func EmitAdaptiveMetrics(
 		})
 	}
 
-	proj := computeAMProjection(metrics, hasAnyDPM, emitted, emittedGroups, collapsedByMetric, includedDPM)
-	return emitted, ExpressibilityReport{Items: items}, proj
+	proj, baseline := computeAMProjection(metrics, hasAnyDPM, emitted, emittedGroups, collapsedByMetric, includedDPM)
+	return emitted, ExpressibilityReport{Items: items}, proj, baseline
 }
 
 func snapshotMetrics(cat rules.CatalogueReader, now time.Time) ([]observedMetric, map[uint32]int, bool) {
@@ -585,9 +608,10 @@ func computeAMProjection(
 	emittedGroups []*amRuleGroup,
 	collapsedByMetric map[uint32]map[*amRuleGroup]map[uint64]struct{},
 	includedDPM float64,
-) AMProjection {
+) (AMProjection, AMBaseline) {
+	baseline := AMBaseline{UnchangedIDs: make(map[uint32]struct{})}
 	if len(metrics) == 0 {
-		return AMProjection{}
+		return AMProjection{}, baseline
 	}
 
 	var totalSeries int64
@@ -613,6 +637,10 @@ func computeAMProjection(
 			if m.estimatedDPM != nil {
 				storedDPM = *m.estimatedDPM
 			}
+			baseline.UnchangedIDs[m.id] = struct{}{}
+		}
+		if _, unchanged := baseline.UnchangedIDs[m.id]; !unchanged {
+			baseline.MatchedDPM += storedDPM
 		}
 
 		totalSeries += storedSeries
@@ -624,7 +652,7 @@ func computeAMProjection(
 			ProjectedSeries: totalSeries,
 			ProjectedDPM:    nil,
 			BillableEquiv:   float64(totalSeries),
-		}
+		}, baseline
 	}
 
 	inc := normaliseIncludedDPM(includedDPM)
@@ -633,7 +661,7 @@ func computeAMProjection(
 		ProjectedSeries: totalSeries,
 		ProjectedDPM:    &dpmOut,
 		BillableEquiv:   math.Max(float64(totalSeries), dpmOut/inc),
-	}
+	}, baseline
 }
 
 func matchSpecificityRuleIndex(metricName string, emitted []AggregationRule) int {

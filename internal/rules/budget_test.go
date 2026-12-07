@@ -25,20 +25,36 @@ const (
 	budgetStandardMetricCount = 200
 	budgetMaxHeapInuse100k    = 100 << 20 // 100 MiB
 	budgetMaxP95Predict       = 250 * time.Millisecond
+
+	// The 1M gate (owner ruling, #117): p95 < 500 ms over 20 passes with
+	// GOMAXPROCS=4. Run by the owner-run 1M recipe, not by bench-load.
+	budget1MSeriesCount   = 1_000_000
+	budget1MGOMAXPROCS    = 4
+	budget1MMaxP95Predict = 500 * time.Millisecond
+	budget1MPredictRuns   = 20
 )
 
 func buildStandard100kCatalogue(tb testing.TB, now time.Time) *catalogue.Catalogue {
 	tb.Helper()
+	return buildStandardCatalogue(tb, now, budgetStandardSeriesCount)
+}
+
+// buildStandardCatalogue builds the standard shape (200 metrics, 20 of them
+// debug metrics, ten labels per series) at seriesCount series, which must be a
+// multiple of budgetStandardMetricCount.
+func buildStandardCatalogue(tb testing.TB, now time.Time, seriesCount int) *catalogue.Catalogue {
+	tb.Helper()
 
 	cfg := catalogue.DefaultBudgetConfig()
-	cfg.MaxSeriesGlobal = budgetStandardSeriesCount
+	cfg.MaxSeriesGlobal = seriesCount
 	budget := catalogue.NewGlobalBudget(cfg)
 
 	cat := catalogue.New(catalogue.Options{
 		ActiveWindow: 20 * time.Minute,
-		MaxSeries:    budgetStandardSeriesCount,
+		MaxSeries:    seriesCount,
 		Budget:       budget,
 	})
+	seriesPerMetric := seriesCount / budgetStandardMetricCount
 
 	metricNames := make([]string, budgetStandardMetricCount)
 	for m := range budgetStandardMetricCount {
@@ -49,8 +65,8 @@ func buildStandard100kCatalogue(tb testing.TB, now time.Time) *catalogue.Catalog
 		}
 	}
 
-	pods := make([]string, 500)
-	for s := range 500 {
+	pods := make([]string, seriesPerMetric)
+	for s := range seriesPerMetric {
 		pods[s] = fmt.Sprintf("pod-%03d", s)
 	}
 	instances := make([]string, 200)
@@ -93,7 +109,6 @@ func buildStandard100kCatalogue(tb testing.TB, now time.Time) *catalogue.Catalog
 		batchSeries = batchSeries[:0]
 	}
 
-	seriesPerMetric := budgetStandardSeriesCount / budgetStandardMetricCount
 	for m := range budgetStandardMetricCount {
 		mName := metricNames[m]
 		job := jobs[m%len(jobs)]
@@ -200,13 +215,13 @@ func TestBudget100k(t *testing.T) {
 
 		// Verify catalogue.LabelList() polling hits the generation cache with
 		// near-zero allocations and flat heap.
-		warmList := cat.LabelList()
+		warmList := cat.LabelList(now)
 		if len(warmList) != 9 {
 			t.Fatalf("LabelList len = %d, want 9", len(warmList))
 		}
 		var polledCount int
 		allocs := testing.AllocsPerRun(50, func() {
-			got := cat.LabelList()
+			got := cat.LabelList(now)
 			polledCount = len(got)
 		})
 		if polledCount != 9 {
@@ -428,6 +443,55 @@ func TestBudget100k(t *testing.T) {
 				float64(ms.HeapInuse)/(1024*1024), float64(budgetMaxHeapInuse100k)/(1024*1024))
 		}
 	})
+}
+
+// TestPredict1M is the #117 1M Predict gate: p95 < 500 ms over 20 passes on
+// the standard shape at 1,000,000 series with GOMAXPROCS=4. It takes minutes
+// and several GiB, so it runs in the owner-run 1M recipe rather than in
+// bench-load; the 100k gate (TestBudget100k) stays at p95 < 250 ms.
+func TestPredict1M(t *testing.T) {
+	prev := runtime.GOMAXPROCS(budget1MGOMAXPROCS)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	cat := buildStandardCatalogue(t, now, budget1MSeriesCount)
+	defer cat.Close()
+
+	summary := cat.Summary(now)
+	if summary.CapturedSeries != budget1MSeriesCount || summary.CapReached {
+		t.Fatalf("CapturedSeries = %d (cap reached %v, reason %q), want %d and no cap",
+			summary.CapturedSeries, summary.CapReached, summary.CapReason, budget1MSeriesCount)
+	}
+
+	rs := realisticBudgetRuleSet()
+	durations := make([]time.Duration, budget1MPredictRuns)
+	var lastPred rules.Prediction
+	for i := range budget1MPredictRuns {
+		start := time.Now()
+		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
+		durations[i] = time.Since(start)
+		if err != nil {
+			t.Fatalf("rules.Predict run %d failed: %v", i, err)
+		}
+		lastPred = pred
+	}
+
+	wantDropped := int64(budget1MSeriesCount / 10) // 20 of 200 metrics are debug metrics
+	if lastPred.BeforeSeries != budget1MSeriesCount || lastPred.DroppedSeries != wantDropped || lastPred.CollapsedSeries == 0 {
+		t.Fatalf("Predict before=%d dropped=%d collapsed=%d, want %d, %d, and > 0",
+			lastPred.BeforeSeries, lastPred.DroppedSeries, lastPred.CollapsedSeries, budget1MSeriesCount, wantDropped)
+	}
+
+	slices.SortFunc(durations, cmp.Compare)
+	p50 := durations[len(durations)/2]
+	p95 := durations[int(math.Ceil(0.95*float64(len(durations))))-1]
+	maxDur := durations[len(durations)-1]
+	t.Logf("1M Predict (%d runs, GOMAXPROCS=%d, NumCPU=%d, %s/%s): p50=%v p95=%v max=%v (before=%d dropped=%d collapsed=%d after=%d)",
+		budget1MPredictRuns, runtime.GOMAXPROCS(0), runtime.NumCPU(), runtime.GOOS, runtime.GOARCH,
+		p50, p95, maxDur, lastPred.BeforeSeries, lastPred.DroppedSeries, lastPred.CollapsedSeries, lastPred.AfterSeries)
+	if p95 >= budget1MMaxP95Predict {
+		t.Fatalf("1M Predict p95 = %v, want < %v", p95, budget1MMaxP95Predict)
+	}
 }
 
 func BenchmarkPredict100k(b *testing.B) {

@@ -1187,13 +1187,18 @@ func TestPredictionCacheLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("p3 mismatch after clearing rules: after=%d dropped=%d", p3.AfterSeries, p3.DroppedSeries)
 	}
 
-	// 4. Generation change -> immediate fresh pass.
+	// 4. Generation change alone -> cached topology until the pass at +3s is
+	// PredictionChurnInterval old, then a fresh pass (#117).
 	cat.mu.Lock()
 	cat.gen = 11
 	cat.mu.Unlock()
 	_ = cache.Get(cat, c2, 2, 1.0, now.Add(4*time.Second))
+	if cat.visitSeriesCalls.Load() != 2 {
+		t.Fatalf("expected cached topology within the churn interval, visitSeriesCalls=%d", cat.visitSeriesCalls.Load())
+	}
+	_ = cache.Get(cat, c2, 2, 1.0, now.Add(3*time.Second+config.PredictionChurnInterval))
 	if cat.visitSeriesCalls.Load() != 3 {
-		t.Fatalf("expected cache refresh on generation bump, visitSeriesCalls=%d", cat.visitSeriesCalls.Load())
+		t.Fatalf("expected cache refresh on generation bump after the churn interval, visitSeriesCalls=%d", cat.visitSeriesCalls.Load())
 	}
 
 	// 5. Concurrent access under -race.
@@ -1214,6 +1219,77 @@ func TestPredictionCacheLifecycleAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// TestPredictionCacheChurnInterval checks the #117 churn interval: a change in
+// the series-set generation alone is served from the cache (with live DPM)
+// until the cached pass is config.PredictionChurnInterval old, while a rule
+// edit, Invalidate (workspace reset), and a clock that moved backwards always
+// recompute.
+func TestPredictionCacheChurnInterval(t *testing.T) {
+	series := func(pod string) mockSeries {
+		return mockSeries{metricID: 1, metricName: "req", labels: []pipeline.LabelPair{{Name: "__name__", Value: "req"}, {Name: "pod", Value: pod}}, labelIDs: []uint32{1, 2}}
+	}
+	cat := &mockCatalogue{
+		gen:     1,
+		series:  []mockSeries{series("a")},
+		metrics: []mockMetric{{metricID: 1, name: "req", activeSeries: 1, estimatedDPM: f64Ptr(10.0)}},
+	}
+	compiled, err := rules.Compile(rules.RuleSet{SchemaVersion: 1})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	cache := rules.NewPredictionCache(nil)
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	addSeries := func(pod string) {
+		cat.mu.Lock()
+		cat.series = append(cat.series, series(pod))
+		cat.gen++
+		cat.mu.Unlock()
+	}
+	expect := func(step string, p rules.Prediction, wantBefore int64, wantPasses int64) {
+		t.Helper()
+		if got := cat.visitSeriesCalls.Load(); got != wantPasses {
+			t.Fatalf("%s: full passes = %d, want %d", step, got, wantPasses)
+		}
+		if p.BeforeSeries != wantBefore {
+			t.Fatalf("%s: BeforeSeries = %d, want %d", step, p.BeforeSeries, wantBefore)
+		}
+	}
+
+	expect("cold", cache.Get(cat, compiled, 1, 1.0, t0), 1, 1)
+
+	// Series churn inside the interval serves the cached topology with live DPM.
+	addSeries("b")
+	cat.mu.Lock()
+	cat.metrics[0].estimatedDPM = f64Ptr(40.0)
+	cat.mu.Unlock()
+	p := cache.Get(cat, compiled, 1, 1.0, t0.Add(config.PredictionChurnInterval-time.Nanosecond))
+	expect("churn inside interval", p, 1, 1)
+	if p.AlloyProjectedDPM == nil || *p.AlloyProjectedDPM != 40.0 {
+		t.Fatalf("churn inside interval: AlloyProjectedDPM = %v, want live 40", p.AlloyProjectedDPM)
+	}
+
+	// Once the cached pass is PredictionChurnInterval old, churn recomputes.
+	tRecompute := t0.Add(config.PredictionChurnInterval)
+	expect("churn at interval", cache.Get(cat, compiled, 1, 1.0, tRecompute), 2, 2)
+
+	// A rule edit recomputes at once, even inside the interval.
+	addSeries("c")
+	expect("rule edit", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(time.Second)), 3, 3)
+
+	// Invalidate (workspace reset) recomputes at once, even inside the interval.
+	addSeries("d")
+	cache.Invalidate()
+	expect("invalidate", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(2*time.Second)), 4, 4)
+
+	// Without churn the cache is served however old it is.
+	expect("no churn", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(time.Hour)), 4, 4)
+
+	// A clock before the cached pass recomputes rather than serving churn.
+	addSeries("e")
+	expect("clock moved back", cache.Get(cat, compiled, 2, 1.0, t0), 5, 5)
 }
 
 func TestPredictDroppedLabelTrackingAndAdaptiveMemoEdgeCases(t *testing.T) {
