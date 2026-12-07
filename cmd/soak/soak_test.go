@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ import (
 func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 	t.Parallel()
 
-	plan := buildSessionPlan("110", "tok", 200)
+	plan := buildShapePlan("110", 200)
 	stats := &loaderStats{}
 	loader := newEdgeLoader(nil, plan, 15*time.Second, stats)
 
@@ -141,7 +142,6 @@ func TestParseMetricsAndQuantile(t *testing.T) {
 # TYPE go_memstats_heap_inuse_bytes gauge
 go_memstats_heap_inuse_bytes 209715200
 cardiscope_active_series 249500
-cardiscope_active_sessions 4
 cardiscope_history_disk_used_bytes 419430400
 cardiscope_history_disk_cap_bytes 536870912
 cardiscope_ingest_requests_total{protocol="prw2",status="204"} 1234
@@ -160,7 +160,7 @@ cardiscope_history_query_duration_seconds_count 100
 	if err != nil {
 		t.Fatalf("parseMetricsText: %v", err)
 	}
-	if snap.HeapInuseBytes != 209715200 || snap.ActiveSeries != 249500 || snap.ActiveSessions != 4 {
+	if snap.HeapInuseBytes != 209715200 || snap.ActiveSeries != 249500 {
 		t.Fatalf("unexpected gauges: %+v", snap)
 	}
 	if snap.Ingest2xxTotal != 1234 || snap.Ingest5xxTotal != 2 {
@@ -180,30 +180,25 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 
 	good := func() soakMeasurements {
 		return soakMeasurements{
-			BinaryChecked:          true,
-			BinaryBytes:            18 * mib,
-			Mem:                    memTracker{MaxAnonKernelBytes: 420 * mib, KernelSource: "kernel", MaxCurrentBytes: 600 * mib, CurrentSource: "cgroupv2"},
-			MaxHeapInuseBytes:      210 * mib,
-			Ingest2xxTotal:         500,
-			Proxy2xxTotal:          400,
-			Loader2xxTotal:         200,
-			PredictCountClient110k: 20,
-			PredictP95Client110k:   95 * time.Millisecond,
-			PredictCountMetrics:    20,
-			PredictP95Metrics:      100 * time.Millisecond,
-			QueryCountMetrics:      100,
-			QueryP95Metrics:        180 * time.Millisecond,
-			QueryStatusCounts:      map[int]uint64{200: 100},
-			MaxOpenFDs:             64,
-			FDSource:               "procfs",
-			MaxGlobalSeries:        250_000,
-			RequireEvictions:       true,
-			Sessions: map[string]*sessionTracker{
-				"110": {ID: "110", TargetSeries: 110_000, MaxCapturedSeries: 110_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
-				"70":  {ID: "70", TargetSeries: 70_000, MaxCapturedSeries: 70_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 3},
-				"55":  {ID: "55", TargetSeries: 55_000, MaxCapturedSeries: 55_000, FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
-				"15":  {ID: "15", TargetSeries: 15_000, MaxCapturedSeries: 15_000, FinalTruncated: false, SawTruncated: false, MaxEvictions: 0},
-			},
+			BinaryChecked:            true,
+			BinaryBytes:              18 * mib,
+			Mem:                      memTracker{MaxAnonKernelBytes: 420 * mib, KernelSource: "kernel", MaxCurrentBytes: 600 * mib, CurrentSource: "cgroupv2"},
+			MaxHeapInuseBytes:        210 * mib,
+			Ingest2xxTotal:           500,
+			Proxy2xxTotal:            400,
+			Loader2xxTotal:           200,
+			PredictCountClient:       20,
+			PredictP95Client:         95 * time.Millisecond,
+			PredictCountMetrics:      20,
+			PredictP95Metrics:        100 * time.Millisecond,
+			QueryCountMetrics:        100,
+			QueryP95Metrics:          180 * time.Millisecond,
+			QueryStatusCounts:        map[int]uint64{200: 100},
+			MaxOpenFDs:               64,
+			FDSource:                 "procfs",
+			MaxGlobalSeries:          250_000,
+			RequireEvictions:         true,
+			Workspace:                &workspaceTracker{MaxCapturedSeries: 250_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
 			RequireActiveSeriesFloor: 237_500,
 		}
 	}
@@ -228,17 +223,16 @@ func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 		{"edge loader 0 accepted writes", func(m *soakMeasurements) { m.Loader2xxTotal = 0 }},
 		{"edge loader 4xx rejection", func(m *soakMeasurements) { m.Loader4xxTotal = 1 }},
 		{"edge loader transport error", func(m *soakMeasurements) { m.LoaderErrsTotal = 1 }},
-		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client110k = 250 * time.Millisecond }},
+		{"predict p95 >= 250ms", func(m *soakMeasurements) { m.PredictP95Client = 250 * time.Millisecond }},
 		{"query p95 >= 500ms", func(m *soakMeasurements) { m.QueryP95Metrics = 500 * time.Millisecond }},
 		{"query client error (422)", func(m *soakMeasurements) { m.QueryClientErrors = 1 }},
 		{"open FDs > 256", func(m *soakMeasurements) { m.MaxOpenFDs = 257 }},
-		{"15k session truncated", func(m *soakMeasurements) { m.Sessions["15"].SawTruncated = true }},
-		{"110k session not truncated", func(m *soakMeasurements) { m.Sessions["110"].FinalTruncated = false }},
-		{"non-monotonic watermark", func(m *soakMeasurements) { m.Sessions["110"].RetentionStartNonMonotonic = true }},
+		{"workspace not truncated", func(m *soakMeasurements) { m.Workspace.FinalTruncated = false }},
+		{"workspace without evictions", func(m *soakMeasurements) { m.Workspace.MaxEvictions = 0 }},
+		{"non-monotonic watermark", func(m *soakMeasurements) { m.Workspace.RetentionStartNonMonotonic = true }},
 		{"leaked canary in stderr", func(m *soakMeasurements) { m.LeakedInStderr = []string{leakCanaryLabelValue} }},
 		{"leaked canary in metrics", func(m *soakMeasurements) { m.LeakedInMetrics = []string{leakCanaryLabelValue} }},
 		{"active series below 95% floor", func(m *soakMeasurements) { m.MaxGlobalSeries = 237_499 }},
-		{"session 70 stuck at edge-only", func(m *soakMeasurements) { m.Sessions["70"].MaxCapturedSeries = 15_540 }},
 	}
 
 	for _, tc := range cases {
@@ -480,7 +474,7 @@ func TestClassifyShutdownQueryOutcome(t *testing.T) {
 	}{
 		{"ok 200 non-empty", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 10}, nil, false, outcomeOK200},
 		{"empty 200 rejected during sigterm", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 0}, nil, false, outcomeUnexpected},
-		{"empty 200 allowed after purge", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 0}, nil, true, outcomeOK200},
+		{"empty 200 allowed after reset", queryRangeResult{StatusCode: 200, StatusField: "success", ResultCount: 0}, nil, true, outcomeOK200},
 		{"422 execution limit is unexpected", queryRangeResult{StatusCode: 422, ErrorType: "execution"}, nil, true, outcomeUnexpected},
 		{"400 bad data is unexpected", queryRangeResult{StatusCode: 400, ErrorType: "bad_data"}, nil, true, outcomeUnexpected},
 		{"500 internal error is unexpected", queryRangeResult{StatusCode: 500, ErrorType: "execution"}, nil, true, outcomeUnexpected},
@@ -513,7 +507,7 @@ func TestTrackedQueryBatchObservesInFlightBeforeTrigger(t *testing.T) {
 
 	client := newAPIClient(srv.URL, "")
 	now := time.Now()
-	batch := startTrackedQueries(context.Background(), client, "s1", "up", now.Add(-5*time.Minute), now, "10s", 4, false)
+	batch := startTrackedQueries(context.Background(), client, "up", now.Add(-5*time.Minute), now, "10s", 4, false)
 	inFlight := batch.waitInFlight(2, 2*time.Second)
 	if inFlight < 2 {
 		close(release)
@@ -547,7 +541,7 @@ func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
 		blockSrv.Close()
 	}()
 
-	plan := buildSessionPlan("110", "tok", 200)
+	plan := buildShapePlan("110", 200)
 	stats := &loaderStats{}
 	loader := newEdgeLoader(newAPIClient(blockSrv.URL, ""), plan, 15*time.Second, stats)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -815,4 +809,71 @@ func TestCleanupScratchDir(t *testing.T) {
 			t.Fatalf("err=%v, want leftover removal error reported", err)
 		}
 	})
+}
+
+func TestAPIClientUsesWorkspacePathsAndSharedBearerToken(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	type seen struct{ method, path, auth string }
+	var mu sync.Mutex
+	var got []seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, seen{r.Method, r.URL.Path, r.Header.Get("Authorization")})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/write":
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/summary":
+			_, _ = io.WriteString(w, `{"ingest":{"captured_series":7},"history":{"segment_count":2}}`)
+		case "/api/v1/prom/api/v1/query_range":
+			_, _ = io.WriteString(w, `{"status":"success","data":{"result":[]}}`)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	c := newAPIClient(srv.URL, token)
+	if status, err := c.writePRW2(ctx, []byte("x")); err != nil || status != http.StatusNoContent {
+		t.Fatalf("writePRW2 = (%d, %v), want (204, nil)", status, err)
+	}
+	sum, _, err := c.getSummary(ctx)
+	if err != nil || sum.Ingest.CapturedSeries != 7 || sum.History.SegmentCount != 2 {
+		t.Fatalf("getSummary = (%+v, %v)", sum, err)
+	}
+	if err := c.putRules(ctx, defaultSoakRuleSet()); err != nil {
+		t.Fatalf("putRules: %v", err)
+	}
+	if _, err := c.validateRules(ctx, defaultSoakRuleSet()); err != nil {
+		t.Fatalf("validateRules: %v", err)
+	}
+	now := time.Now()
+	if _, err := c.queryRange(ctx, "up", now.Add(-time.Minute), now, "10s", "before", "15s"); err != nil {
+		t.Fatalf("queryRange: %v", err)
+	}
+	if err := c.resetWorkspace(ctx); err != nil {
+		t.Fatalf("resetWorkspace: %v", err)
+	}
+
+	want := []seen{
+		{"POST", "/api/v1/write", "Bearer " + token},
+		{"GET", "/api/v1/summary", "Bearer " + token},
+		{"PUT", "/api/v1/rules", "Bearer " + token},
+		{"POST", "/api/v1/rules/validate", "Bearer " + token},
+		{"POST", "/api/v1/prom/api/v1/query_range", "Bearer " + token},
+		{"POST", "/api/v1/workspace/reset", "Bearer " + token},
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("requests = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("request %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
 }
