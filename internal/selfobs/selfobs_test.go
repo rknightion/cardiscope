@@ -177,6 +177,7 @@ func TestMetricsExpositionObserverAndConcurrency(t *testing.T) {
 	wantFamilies := []string{
 		"go_memstats_heap_inuse_bytes",
 		"go_memstats_alloc_bytes",
+		"go_gc_heap_live_bytes",
 		"go_goroutines",
 		"cardiscope_ingest_requests_total",
 		"cardiscope_ingest_samples_total",
