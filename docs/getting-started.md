@@ -127,6 +127,21 @@ can copy into Alloy and a **Paste metrics** button for raw `/metrics` exposition
 [Sending metrics](sending-metrics.md) covers Remote-Write 1.0, authentication, pasted and posted
 snapshots, and the opt-in active scraper.
 
+## Your first 5 minutes
+
+Once metrics appear in the Overview, run through the core loop on the live data:
+
+1. **Find the biggest metrics.** Sort the Overview table by **Series**, or look at the **Where
+   series come from** bar, to see which metrics dominate cardinality.
+2. **Preview a rule.** Open **Labels** to spot the label with the most distinct values, or click a
+   metric row to open **Metric Detail**, untick labels you do not need, and press **Dry run** or
+   **Keep only ticked labels**.
+3. **Check the impact.** Watch **Series after rules** and **Billable series** drop immediately in
+   the Overview. Open **Explore** and toggle **Before** and **After** to check that a PromQL query
+   still returns what you expect.
+4. **Export the config.** Open **Output**, pick Grafana Alloy, OpenTelemetry Collector, Adaptive
+   Metrics JSON, or Terraform HCL, and copy the generated rules into your pipeline.
+
 ## Other ways to install
 
 - **Prebuilt binaries.** Download an archive from

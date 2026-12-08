@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every cardiscope command-line flag and CARDISCOPE environment variable with defaults and ranges, plus the removed session-era settings.
+description: Every cardiscope command-line flag and CARDISCOPE environment variable with defaults, ranges, and memory sizing.
 ---
 
 # Configuration

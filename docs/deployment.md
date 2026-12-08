@@ -39,6 +39,39 @@ See [Sizing memory](configuration.md#sizing-memory) and
 [Sample history on disk](configuration.md#sample-history-on-disk) for the memory and scratch-disk
 rules, including Kubernetes `ephemeral-storage`.
 
+### Docker Compose (shared staging)
+
+For a shared host behind a TLS-terminating reverse proxy, mount the shared token file read-only, pass
+`-cookie-secure`, and give rolling sample history a disk-backed volume instead of container tmpfs:
+
+```yaml
+services:
+  cardiscope:
+    image: ghcr.io/rknightion/cardiscope:latest
+    command:
+      - -listen=0.0.0.0:8080
+      - -auth-token-file=/run/secrets/cardiscope-auth-token
+      - -cookie-secure
+      - -data-dir=/var/lib/cardiscope
+    environment:
+      GOMEMLIMIT: 1600MiB
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./cardiscope-auth-token:/run/secrets/cardiscope-auth-token:ro
+      - cardiscope-scratch:/var/lib/cardiscope
+    mem_limit: 2g
+    cpus: 4
+    restart: unless-stopped
+
+volumes:
+  cardiscope-scratch:
+```
+
+To terminate TLS directly in `cardiscope` instead of a reverse proxy, mount the certificate and key
+readable by user `65532:65532` and replace `-cookie-secure` with `-tls-cert` and `-tls-key` (see
+[Native TLS](#native-tls)).
+
 ## Shared staging mode
 
 A non-loopback listener fails closed at startup until you configure one shared token through exactly

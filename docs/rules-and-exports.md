@@ -6,9 +6,7 @@ description: Write keep, drop and relabel rules, preview their effect on series 
 # Rules and exports
 
 A workspace holds one ordered rule set. Every number in the workbench, and every export, comes from the
-same set, so what you preview is what you ship. Rule updates require a matching `If-Match` revision `ETag`
-from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`): if another session changes the
-rules while you edit, the workbench reloads the latest rules instead of silently overwriting them.
+same set, so what you preview is what you ship.
 
 ## Rules
 
@@ -37,14 +35,26 @@ click. **Add rule** is for the rest. **Dry run** validates a rule and shows its 
 saving it, and the view shows a warning when a rule collapses many series into few, so you can check the
 merge is what you meant.
 
+API callers updating rules with `PUT /api/v1/rules` must send the matching `If-Match` revision `ETag`
+from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`). If another browser tab changes
+the rules while you edit, the workbench reloads the latest set instead of silently overwriting it.
+
 ### Reading the preview
 
 - **Dropped** series are gone after the rules.
 - **Collapsed** series are merged because a dropped label made them identical.
-- Billable figures divide estimated samples per minute by the sidebar's **Included DPM / series**.
+- **Billable series** divide estimated samples per minute by the sidebar's **Included DPM / series**
+  (`1` by default). For example, scraping every 15 seconds sends 4 data points per minute (4 DPM), so
+  each active series bills as 4x on a 1 DPM plan.
 
 Samples per minute are estimated from what arrived recently, so the billable figures are estimates.
-Series counts are the series cardiscope holds.
+Series counts are the series `cardiscope` holds.
+
+!!! note "Dropping a label in Alloy vs Adaptive Metrics"
+    Alloy `prometheus.relabel` drops labels without summing values: when multiple series collapse into
+    one, one sample wins per timestamp. That is safe for redundant labels or when you drop the metric,
+    but can distort counters if you drop a label that splits traffic. Grafana Cloud Adaptive Metrics
+    aggregates across the dropped label using the aggregation you choose on the **Output** view.
 
 ## Exports
 
@@ -72,6 +82,27 @@ equivalent. A rule such as a regex `drop_series` has no Adaptive Metrics form an
 
 For Adaptive Metrics, a rule that needs an aggregation choice shows a banner. Pick the aggregation in the
 table and press **Apply**.
+
+### Applying exported rules
+
+In Grafana Alloy, insert the exported `prometheus.relabel` block between `prometheus.scrape` and
+`prometheus.remote_write` so metrics are filtered before they leave the agent:
+
+```alloy
+prometheus.scrape "app" {
+	targets    = [{ __address__ = "app.example.com:9090", job = "app" }]
+	forward_to = [prometheus.relabel.cardiscope_drop.receiver]
+}
+
+// Paste the exported prometheus.relabel block here, forwarding to your remote_write receiver.
+prometheus.relabel "cardiscope_drop" {
+	forward_to = [prometheus.remote_write.metrics_prod.receiver]
+	// ... exported rule blocks ...
+}
+```
+
+[`examples/fleet-management-pipeline.alloy`](https://github.com/rknightion/cardiscope/blob/main/examples/fleet-management-pipeline.alloy)
+shows a complete pipeline wired end to end.
 
 ## Enforcing rules and forwarding
 
