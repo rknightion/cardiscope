@@ -8,6 +8,7 @@ require (
 	github.com/prometheus/prometheus v0.316.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
+	pgregory.net/rapid v1.3.0
 )
 
 require (
