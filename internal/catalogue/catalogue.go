@@ -2361,13 +2361,22 @@ func (c *Catalogue) snapshotShard(i int, s *visitSeriesScratch, names *visitLabe
 
 // copyChunk copies the series of entries (a chunk of shard i's snapshot) that
 // are still in shard i into s: metric IDs, immutable metric names, sorted
-// label pairs including __name__, and label IDs. It holds purgeMu, the shard
+// label pairs including __name__, and label IDs. When skipFlat or skipSparse is
+// non-empty, entries whose metric ID is marked skipped are omitted before
+// copying label pairs out of the value table. It holds purgeMu, the shard
 // read lock, and every valueTable read lock only for this chunk, so ingest
 // waits for one chunk rather than a whole shard. An entry removed since the
 // snapshot is skipped: its value IDs may already be released and reused, and
 // a live entry's are not, because the shard read lock keeps it in the shard.
 // It reports false when the catalogue is closed.
-func (c *Catalogue) copyChunk(i int, entries []*seriesEntry, s *visitSeriesScratch, names *visitLabelNames) bool {
+func (c *Catalogue) copyChunk(
+	i int,
+	entries []*seriesEntry,
+	s *visitSeriesScratch,
+	names *visitLabelNames,
+	skipFlat []bool,
+	skipSparse map[uint32]struct{},
+) bool {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
@@ -2386,33 +2395,62 @@ func (c *Catalogue) copyChunk(i int, entries []*seriesEntry, s *visitSeriesScrat
 		return true
 	}
 
-	if cap(batch) < len(entries) {
-		batch = make([]seriesVisitItem, 0, len(entries))
-	}
-	if cap(pairsBuf) == 0 {
-		initPairsCap := len(entries) * max(len(entries[0].labels), 8)
-		pairsBuf = make([]pipeline.LabelPair, 0, initPairsCap)
-		idsBuf = make([]uint32, 0, initPairsCap)
-	}
-
-	// Keep the entries still in the shard, loading each entry and the start
-	// of its label array in a short loop of independent loads first: the
-	// entries are scattered over the heap, and this lets their cache misses
-	// overlap instead of stalling the copy below one series at a time.
+	// Keep the entries still in the shard (and not skipped by metric ID),
+	// loading each entry and the start of its label array in a short loop of
+	// independent loads first: the entries are scattered over the heap, and
+	// this lets their cache misses overlap instead of stalling the copy below
+	// one series at a time.
 	inShard := shard.entries
 	live := s.live[:0]
 	var touch uint32
-	for _, entry := range entries {
-		if idx := entry.shardIdx; idx < 0 || idx >= len(inShard) || inShard[idx] != entry {
-			continue
+	if len(skipFlat) == 0 && len(skipSparse) == 0 {
+		for _, entry := range entries {
+			if idx := entry.shardIdx; idx < 0 || idx >= len(inShard) || inShard[idx] != entry {
+				continue
+			}
+			live = append(live, entry)
+			if n := len(entry.labels); n > 0 {
+				touch += entry.labels[0].valueID + entry.labels[n-1].valueID
+			}
 		}
-		live = append(live, entry)
-		if n := len(entry.labels); n > 0 {
-			touch += entry.labels[0].valueID + entry.labels[n-1].valueID
+	} else {
+		skipFlatLen := uint32(len(skipFlat)) //nolint:gosec // bounded by maxFlatMetricPlanID
+		for _, entry := range entries {
+			if idx := entry.shardIdx; idx < 0 || idx >= len(inShard) || inShard[idx] != entry {
+				continue
+			}
+			id := entry.metric.id
+			if id < skipFlatLen {
+				if skipFlat[id] {
+					continue
+				}
+			} else if skipSparse != nil {
+				if _, skipped := skipSparse[id]; skipped {
+					continue
+				}
+			}
+			live = append(live, entry)
+			if n := len(entry.labels); n > 0 {
+				touch += entry.labels[0].valueID + entry.labels[n-1].valueID
+			}
 		}
 	}
 	s.live = live
 	s.touch = touch
+
+	if len(live) == 0 {
+		s.batch = batch
+		return true
+	}
+
+	if cap(batch) < len(live) {
+		batch = make([]seriesVisitItem, 0, len(live))
+	}
+	if cap(pairsBuf) == 0 {
+		initPairsCap := len(live) * max(len(live[0].labels), 8)
+		pairsBuf = make([]pipeline.LabelPair, 0, initPairsCap)
+		idsBuf = make([]uint32, 0, initPairsCap)
+	}
 
 	labelNamesFlat := names.flat
 	labelNamesMap := names.sparse
@@ -2473,7 +2511,14 @@ func (c *Catalogue) copyChunk(i int, entries []*seriesEntry, s *visitSeriesScrat
 // copies and emits them visitChunkSeries at a time, with every lock released
 // before fn runs. It reports false when the catalogue is closed or fn stopped
 // the iteration.
-func (c *Catalogue) visitShard(i int, s *visitSeriesScratch, names *visitLabelNames, fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) bool {
+func (c *Catalogue) visitShard(
+	i int,
+	s *visitSeriesScratch,
+	names *visitLabelNames,
+	skipFlat []bool,
+	skipSparse map[uint32]struct{},
+	fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool,
+) bool {
 	if !c.snapshotShard(i, s, names) {
 		return false
 	}
@@ -2481,8 +2526,11 @@ func (c *Catalogue) visitShard(i int, s *visitSeriesScratch, names *visitLabelNa
 	defer clear(snap)
 	for start := 0; start < len(snap); start += visitChunkSeries {
 		end := min(start+visitChunkSeries, len(snap))
-		if !c.copyChunk(i, snap[start:end], s, names) {
+		if !c.copyChunk(i, snap[start:end], s, names, skipFlat, skipSparse) {
 			return false
+		}
+		if len(s.batch) == 0 {
+			continue
 		}
 		if !emitShard(s, fn) {
 			return false
@@ -2540,7 +2588,7 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 
 	var names visitLabelNames
 	for i := range c.shards {
-		if !c.visitShard(i, scratch, &names, fn) {
+		if !c.visitShard(i, scratch, &names, nil, nil, fn) {
 			return
 		}
 	}
@@ -2555,6 +2603,20 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 // may call VisitShards at once for different shards. Indexes outside 0 to
 // NumShards()-1 visit nothing. Iteration stops early if fn returns false.
 func (c *Catalogue) VisitShards(next func() (int, bool), fn func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool) {
+	c.VisitShardsFiltered(next, nil, nil, fn)
+}
+
+// VisitShardsFiltered is VisitShards with a read-only metric-ID exclusion set:
+// any series whose metric ID is marked true in skipFlat (for IDs below
+// len(skipFlat)) or present in skipSparse is omitted before its labels are
+// copied from the value table. Callers must not mutate skipFlat or skipSparse
+// while any VisitShardsFiltered call using them is running.
+func (c *Catalogue) VisitShardsFiltered(
+	next func() (int, bool),
+	skipFlat []bool,
+	skipSparse map[uint32]struct{},
+	fn func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool,
+) {
 	if next == nil || fn == nil {
 		return
 	}
@@ -2571,7 +2633,7 @@ func (c *Catalogue) VisitShards(next func() (int, bool), fn func(shard int, metr
 		if shard < 0 || shard >= numSeriesShards {
 			continue
 		}
-		if !c.visitShard(shard, scratch, &names, func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		if !c.visitShard(shard, scratch, &names, skipFlat, skipSparse, func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
 			return fn(shard, metricID, metricName, labels, labelIDs)
 		}) {
 			return
