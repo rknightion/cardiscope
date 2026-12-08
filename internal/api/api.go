@@ -366,13 +366,10 @@ type Options struct {
 	Now           func() time.Time
 	RetainSamples bool
 	Forwarding    ForwardingStatus
-	// MaxSeries and MaxSeriesPerMetricPercent are the -max-series and
-	// -max-series-per-metric-percent values the workspace was started with.
-	// The overflow limits table reports them so the UI can name the flag to
-	// raise. 0 means config.DefaultMaxSeries and, for the percentage, the
-	// per-metric cap off (100).
-	MaxSeries                 int
-	MaxSeriesPerMetricPercent int
+	// MaxSeries is the -max-series value the workspace was started with. The
+	// overflow limits table reports it so the UI can name the flag to raise;
+	// 0 means config.DefaultMaxSeries.
+	MaxSeries int
 	// SnapshotMaxBytes is the -snapshot-max-bytes value the workspace was
 	// started with. 0 falls back to Workspace.SnapshotMaxBytes() or
 	// config.DefaultSnapshotMaxBytes.
@@ -463,6 +460,11 @@ func NewHandler(opts Options) *Handler {
 		}
 	}
 
+	perMetricPercent := 0
+	if opts.Workspace != nil {
+		perMetricPercent = opts.Workspace.MaxSeriesPerMetricPercent()
+	}
+
 	snapshotMaxBytes := opts.SnapshotMaxBytes
 	if snapshotMaxBytes <= 0 && opts.Workspace != nil {
 		snapshotMaxBytes = opts.Workspace.SnapshotMaxBytes()
@@ -487,7 +489,7 @@ func NewHandler(opts Options) *Handler {
 		retainSamples: opts.RetainSamples,
 		forwarding:    fwdCfg,
 		maxBatchBytes: config.MaxBatchBytes,
-		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent, snapshotMaxBytes),
+		limits:        overflowLimits(opts.MaxSeries, perMetricPercent, snapshotMaxBytes),
 		mux:           http.NewServeMux(),
 
 		snapshotObserver: snapObs,

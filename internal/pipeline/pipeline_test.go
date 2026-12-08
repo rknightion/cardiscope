@@ -254,7 +254,7 @@ func TestNopDefaultsAndProcessWithRecorder(t *testing.T) {
 	}
 }
 
-func TestPipelineProcessSessionVerdictReleaseAndErrors(t *testing.T) {
+func TestPipelineProcessBatchVerdictReleaseAndErrors(t *testing.T) {
 	batch := &Batch{
 		Protocol: ProtocolPRW2,
 		Series: []SeriesRecord{

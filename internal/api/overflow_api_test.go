@@ -96,8 +96,6 @@ func newOverflowTestAPI(t *testing.T, now time.Time, maxSeries int) (*workspace.
 		Workspace: store,
 		Now:       func() time.Time { return now },
 		MaxSeries: cfg.MaxSeriesGlobal,
-
-		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
 	}))
 	return store, h
 }
@@ -461,6 +459,9 @@ func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
 		{"per-metric cap at 50 of 100 series", 100, 50,
 			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 50, Max: 100, Raisable: true},
 			100, true},
+		{"unset per-metric cap defaults to 50", 100, 0,
+			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 50, Max: 100, Raisable: true},
+			100, true},
 		{"per-metric cap off at 100", 100, 100,
 			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 100, Max: 100, Raisable: false},
 			100, true},
@@ -472,13 +473,13 @@ func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.MaxSeriesGlobal = tc.maxSeries
+			cfg.MaxSeriesPerMetricPercent = tc.pct
 			store := workspace.New(workspace.Options{Config: cfg, Now: func() time.Time { return now }})
 			t.Cleanup(store.Close)
 			h := NewHandler(Options{
-				Workspace:                 store,
-				Now:                       func() time.Time { return now },
-				MaxSeries:                 tc.maxSeries,
-				MaxSeriesPerMetricPercent: tc.pct,
+				Workspace: store,
+				Now:       func() time.Time { return now },
+				MaxSeries: tc.maxSeries,
 			})
 			var sum overflowSummaryResp
 			getJSON(t, h, "/api/v1/summary", &sum)
