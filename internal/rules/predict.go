@@ -1201,8 +1201,11 @@ func startPredictTasks(cat CatalogueReader, steps []CompiledStep, seed maphash.S
 			return shard, true
 		}
 		sharded.VisitShards(nextShard, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			// Deliberate regression for #144 red proof: per-series slice copy on
+			// the parallel Predict hot path (never merge).
+			copiedLabels := slices.Clone(labels)
 			task := &tasks[shard]
-			task.records = append(task.records, pw.record(metricID, metricName, labels, labelIDs))
+			task.records = append(task.records, pw.record(metricID, metricName, copiedLabels, labelIDs))
 			return true
 		})
 	}
