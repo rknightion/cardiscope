@@ -33,8 +33,12 @@ type claimedCoalesceJob struct {
 }
 
 func (m *Manager) startWorkers() {
-	m.workerCtx, m.workerCancel = context.WithCancel(context.Background())
-	m.workNotify = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	if m.workerCtx == nil {
+		m.workerCtx, m.workerCancel = context.WithCancel(context.Background())
+	}
+	if m.workNotify == nil {
+		m.workNotify = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	}
 
 	for range config.HistoryMaxConcurrentSeals {
 		m.workerWg.Add(1)
@@ -175,6 +179,73 @@ func (m *Manager) runMaintenancePass() {
 
 	if rotated || store != nil {
 		m.notifyWorkers()
+	}
+}
+
+// StepBackgroundWork synchronously drains one maintenance pass plus all
+// pending seals, eligible L0 -> L1 coalescing runs, failed-unlink retries, and
+// disk-cap evictions until quiescence (or until workerCtx is cancelled).
+//
+// It is intended for deterministic in-process simulations constructed with
+// StorageFaultHooks{ManualWorkers: true}, and is also concurrency-safe when
+// background workers are running.
+func (m *Manager) StepBackgroundWork() {
+	if m == nil || !m.enabled || m.workerCtx == nil || m.workerCtx.Err() != nil {
+		return
+	}
+
+	m.runMaintenancePass()
+
+	for {
+		if m.workerCtx.Err() != nil {
+			return
+		}
+
+		didWork := false
+
+		if m.evictNeeded.Swap(false) || (m.budget != nil && m.budget.Cap() > 0 && m.budget.GlobalLiveTotal() > m.budget.Cap()) {
+			if m.runEviction(m.budget.Cap()) {
+				didWork = true
+			}
+		}
+
+		if job, ok := m.claimPendingSpool(); ok {
+			slots := m.sealSlotsFor(job.spool)
+			if !m.acquireSealSlots(slots) {
+				m.unclaimPendingSpool(job)
+				return
+			}
+			m.sealPendingSpool(job, slots)
+			m.releaseSealSlots(slots)
+			if job.ctx.Err() != nil {
+				return
+			}
+			didWork = true
+			continue
+		}
+
+		if job, ok := m.claimCoalesceRun(); ok {
+			if !m.acquireSealSlots(1) {
+				m.unclaimCoalesceRun(job)
+				return
+			}
+			coalesced := m.coalesceRun(job)
+			m.releaseSealSlots(1)
+			if coalesced {
+				didWork = true
+				continue
+			}
+			// A failed coalesce (for example ENOSPC) may have flagged
+			// evictNeeded; drain that eviction pass synchronously before
+			// returning so the caller observes quiescent state.
+			if m.evictNeeded.Swap(false) {
+				m.runEviction(m.budget.Cap())
+			}
+		}
+
+		if !didWork {
+			return
+		}
 	}
 }
 
@@ -366,6 +437,7 @@ func (m *Manager) sealPendingSpool(job claimedSealJob, slots int) {
 				MaxPartitions:      maxParts,
 				AllocSeq:           allocSeq,
 				Now:                m.now,
+				FaultHooks:         m.faultHooks,
 			})
 			if strideExceeded.Load() {
 				return nil, errSpoolSeqStrideExhausted
@@ -600,6 +672,7 @@ func (m *Manager) coalesceRun(job claimedCoalesceJob) bool {
 		ZstdPool:         m.zstdPool,
 		MaxSegmentSeries: maxSegSeries,
 		Now:              m.now,
+		FaultHooks:       m.faultHooks,
 	})
 
 	if err != nil {

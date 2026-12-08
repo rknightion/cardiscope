@@ -77,6 +77,7 @@ type sealOptions struct {
 	SubBlockMaxBytes  int
 	TOCWriteCap       int
 	PostingsWriteCap  int
+	FaultHooks        *StorageFaultHooks
 }
 
 // sealedSegmentMeta describes one immutable L0 .csg segment produced by sealSpool.
@@ -397,12 +398,15 @@ func (e *sealedSegmentEmitter) openNext(ctx context.Context) error {
 		subBlockMaxBytes:  e.opts.SubBlockMaxBytes,
 		tocWriteCap:       e.opts.TOCWriteCap,
 		postingsWriteCap:  e.opts.PostingsWriteCap,
+		faultHooks:        e.opts.FaultHooks,
+		faultOp:           "seal",
+		relPath:           tmpPath,
 	})
 	if err != nil {
 		return err
 	}
 
-	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	tmpRef := newFileRefWithHooks(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
 	if cw.written > 0 {
 		tmpRef.Reconcile(0, cw.written)
 	}
@@ -463,6 +467,15 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 		return err
 	}
 
+	if err := e.opts.FaultHooks.beforeRename("seal_rename", e.curTmpPath, e.curFinalPath); err != nil {
+		if e.curTmpRef != nil {
+			_ = e.curTmpRef.MarkDeleted()
+			_ = e.curTmpRef.Release()
+			e.curTmpRef = nil
+		}
+		e.curAccounted = 0
+		return fmt.Errorf("history: rename sealed csg segment: %w", err)
+	}
 	if err := e.opts.Root.Rename(e.curTmpPath, e.curFinalPath); err != nil {
 		if e.curTmpRef != nil {
 			_ = e.curTmpRef.MarkDeleted()
@@ -473,7 +486,7 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 		return fmt.Errorf("history: rename sealed csg segment: %w", err)
 	}
 
-	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
 	finalRef.Reconcile(0, env.fileSize)
 
 	if e.curTmpRef != nil {
@@ -1140,17 +1153,25 @@ type sealPartitionFile struct {
 
 func openSealPartitionFile(opts sealOptions, outDir, name string) (*sealPartitionFile, error) {
 	relPath := sealRelPath(outDir, name+".tmp")
+	if err := opts.FaultHooks.beforeOpen("seal_part_open", relPath); err != nil {
+		return nil, fmt.Errorf("history: create seal partition temp file: %w", err)
+	}
 	f, err := opts.Root.OpenFile(relPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("history: create seal partition temp file: %w", err)
 	}
-	cfw := &countingFileWriter{f: f}
+	cfw := &countingFileWriter{
+		f:       f,
+		hooks:   opts.FaultHooks,
+		op:      "seal_part_write",
+		relPath: relPath,
+	}
 	bw := bufio.NewWriterSize(cfw, sealPartWriteBufBytes)
 	s2w := s2.NewWriter(bw,
 		s2.WriterBlockSize(spoolS2BlockSize),
 		s2.WriterConcurrency(1),
 	)
-	fref := newFileRef(opts.Root, relPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
+	fref := newFileRefWithHooks(opts.Root, relPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive, opts.FaultHooks)
 	return &sealPartitionFile{
 		name:    name,
 		relPath: relPath,

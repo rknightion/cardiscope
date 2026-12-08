@@ -29,6 +29,9 @@ type csgWriterOptions struct {
 	tier1MaxLabelValues int
 	postingsWriteCap    int
 	tocWriteCap         int
+	faultHooks          *StorageFaultHooks
+	faultOp             string
+	relPath             string
 }
 
 type pendingSeries struct {
@@ -180,13 +183,24 @@ func newCSGWriterInRoot(root *os.Root, relPath string, opts csgWriterOptions) (*
 	if root == nil {
 		return nil, errors.New("history: nil os.Root for csg writer")
 	}
+	openOp := "csg_open"
+	if opts.faultOp != "" {
+		openOp = opts.faultOp + "_open"
+	}
+	if err := opts.faultHooks.beforeOpen(openOp, relPath); err != nil {
+		return nil, fmt.Errorf("history: create csg file: %w", err)
+	}
 	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("history: create csg file: %w", err)
 	}
+	if opts.relPath == "" {
+		opts.relPath = relPath
+	}
 	w, err := newCSGWriter(f, opts)
 	if err != nil {
 		_ = f.Close()
+		_ = root.Remove(relPath)
 		return nil, err
 	}
 	return w, nil
@@ -229,9 +243,15 @@ func newCSGWriter(f *os.File, opts csgWriterOptions) (*csgWriter, error) {
 		flags |= csgFlagL1
 	}
 
+	writeOp := "csg_write"
+	if opts.faultOp != "" {
+		writeOp = opts.faultOp + "_write"
+	}
+	dst := opts.faultHooks.wrapWriter(f, writeOp, opts.relPath)
+
 	w := &csgWriter{
 		file:                f,
-		bw:                  bufio.NewWriterSize(f, csgWriteBufBytes),
+		bw:                  bufio.NewWriterSize(dst, csgWriteBufBytes),
 		segmentSeq:          opts.segmentSeq,
 		flags:               flags,
 		zstdPool:            opts.zstdPool,

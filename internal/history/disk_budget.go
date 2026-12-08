@@ -203,6 +203,7 @@ type fileRef struct {
 	budget     *diskBudget
 	liveRefs   *atomic.Int64
 	onZeroLive func()
+	hooks      *StorageFaultHooks
 
 	mu            sync.Mutex
 	refs          int32
@@ -214,6 +215,10 @@ type fileRef struct {
 }
 
 func newFileRef(root *os.Root, relPath string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
+	return newFileRefWithHooks(root, relPath, budget, liveRefs, onZeroLive, nil)
+}
+
+func newFileRefWithHooks(root *os.Root, relPath string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func(), hooks *StorageFaultHooks) *fileRef {
 	if liveRefs != nil {
 		liveRefs.Add(1)
 	}
@@ -223,6 +228,7 @@ func newFileRef(root *os.Root, relPath string, budget *diskBudget, liveRefs *ato
 		budget:     budget,
 		liveRefs:   liveRefs,
 		onZeroLive: onZeroLive,
+		hooks:      hooks,
 		refs:       1,
 	}
 }
@@ -381,7 +387,12 @@ func (f *fileRef) retryUnlink() error {
 
 func (f *fileRef) unlinkAndDeduct(used, res int64) error {
 	if f.root != nil && f.relPath != "" {
-		err := removeFileInRootFn(f.root, f.relPath)
+		var err error
+		if f.hooks != nil && f.hooks.Remove != nil {
+			err = f.hooks.Remove(f.root, f.relPath)
+		} else {
+			err = removeFileInRootFn(f.root, f.relPath)
+		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			f.mu.Lock()
 			f.unlinked = false

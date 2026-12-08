@@ -49,6 +49,8 @@ func runCLI(ctx context.Context, args []string) error {
 		return runFaultCmd(ctx, rest, runFaultCrash)
 	case "fault-shutdown":
 		return runFaultCmd(ctx, rest, runFaultShutdown)
+	case "dst":
+		return runDSTCmd(ctx, rest)
 	case "-h", "--help", "help":
 		printUsage()
 		return nil
@@ -68,7 +70,8 @@ Subcommands:
   fault-tmpfs     Run Fault #2: Linux tmpfs automatic cap clamping
   fault-enospc    Run Fault #3: loopback ext4 genuine ENOSPC degradation & recovery
   fault-crash     Run Fault #4: SIGKILL crash-restart wipe & foreign-file refusal
-  fault-shutdown  Run Fault #5: concurrent queries during reset & graceful SIGTERM`)
+  fault-shutdown  Run Fault #5: concurrent queries during reset & graceful SIGTERM
+  dst             Run in-process seeded deterministic history spool simulation`)
 }
 
 func runMainCmd(ctx context.Context, args []string) error {
@@ -125,4 +128,31 @@ func runFaultCmd(ctx context.Context, args []string, fn func(context.Context, st
 		return err
 	}
 	return fn(ctx, image)
+}
+
+func runDSTCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("dst", flag.ContinueOnError)
+	var (
+		seedFlag int64
+		steps    int
+	)
+	fs.Int64Var(&seedFlag, "seed", -1, "deterministic simulation seed (overrides CARDISCOPE_DST_SEED; <0 uses 42)")
+	fs.IntVar(&steps, "steps", soakDSTDefaultSteps, "number of fault-injected simulation steps (>=200)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	seed := uint64(42)
+	if seedFlag >= 0 {
+		seed = uint64(seedFlag)
+	} else if envSeed, ok, err := parseSoakDSTSeedEnv(); err != nil {
+		return err
+	} else if ok {
+		seed = envSeed
+	}
+	_, err := runSoakDST(ctx, soakDSTConfig{
+		Seed:  seed,
+		Steps: steps,
+	})
+	return err
 }

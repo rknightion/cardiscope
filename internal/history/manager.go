@@ -67,10 +67,11 @@ type scratchSentinel struct {
 
 // ManagerOptions configures a scratch-disk history Manager.
 type ManagerOptions struct {
-	Config   config.Config
-	Observer selfobs.HistoryObserver
-	Logger   *slog.Logger
-	Now      func() time.Time
+	Config     config.Config
+	Observer   selfobs.HistoryObserver
+	Logger     *slog.Logger
+	Now        func() time.Time
+	FaultHooks *StorageFaultHooks
 }
 
 // ManagerStats reports global scratch-disk usage, effective cap, and active
@@ -101,10 +102,12 @@ type Status struct {
 // global atomic disk budget, shared Zstd codec pool, and background seal,
 // coalesce, eviction, and retention workers for rolling metric sample history.
 type Manager struct {
-	cfg    config.Config
-	obs    selfobs.HistoryObserver
-	logger *slog.Logger
-	nowFn  func() time.Time
+	cfg           config.Config
+	obs           selfobs.HistoryObserver
+	logger        *slog.Logger
+	nowFn         func() time.Time
+	faultHooks    *StorageFaultHooks
+	manualWorkers bool
 
 	enabled         bool
 	degradedError   string
@@ -184,14 +187,17 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if cfg.HistoryRetention < 0 {
 		return nil, fmt.Errorf("invalid history retention %v: must be >= 0", cfg.HistoryRetention)
 	}
+	manualWorkers := opts.FaultHooks != nil && opts.FaultHooks.ManualWorkers
 	if cfg.HistoryRetention == 0 {
 		return &Manager{
-			cfg:     cfg,
-			obs:     obs,
-			logger:  logger,
-			nowFn:   nowFn,
-			enabled: false,
-			budget:  newDiskBudget(0),
+			cfg:           cfg,
+			obs:           obs,
+			logger:        logger,
+			nowFn:         nowFn,
+			faultHooks:    opts.FaultHooks,
+			manualWorkers: manualWorkers,
+			enabled:       false,
+			budget:        newDiskBudget(0),
 		}, nil
 	}
 	if cfg.HistoryMaxDiskBytes < 0 {
@@ -206,15 +212,17 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		err error
 	)
 	if strings.TrimSpace(cfg.DataDir) == "" {
-		m, err = initDefaultManager(cfg, obs, logger, nowFn)
+		m, err = initDefaultManager(cfg, obs, logger, nowFn, opts.FaultHooks)
 	} else {
-		m, err = initExplicitManager(cfg, obs, logger, nowFn)
+		m, err = initExplicitManager(cfg, obs, logger, nowFn, opts.FaultHooks)
 	}
 	if err != nil {
 		return nil, err
 	}
+	m.faultHooks = opts.FaultHooks
+	m.manualWorkers = manualWorkers
 	if m.enabled {
-		m.initRuntime(cfg, nowFn)
+		m.initRuntime(cfg, nowFn, !manualWorkers)
 	}
 	return m, nil
 }
@@ -235,7 +243,7 @@ func newDegradedManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	}
 }
 
-func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time) (*Manager, error) {
+func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time, hooks *StorageFaultHooks) (*Manager, error) {
 	parentDir, err := defaultScratchParentDir()
 	if err != nil {
 		return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
@@ -255,7 +263,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	// decision or artificially low disk cap.
 	sweepDeadSiblings(parentDir, "", logger)
 
-	fsInfo, err := statFSFn(parentDir)
+	fsInfo, err := hooks.statFS(parentDir)
 	if err != nil {
 		if isUnwritableErr(err) {
 			return newDegradedManager(cfg, obs, logger, nowFn, degradedReasonDirUnwritable), nil
@@ -353,7 +361,7 @@ func initDefaultManager(cfg config.Config, obs selfobs.HistoryObserver, logger *
 	}, nil
 }
 
-func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time) (*Manager, error) {
+func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger *slog.Logger, nowFn func() time.Time, hooks *StorageFaultHooks) (*Manager, error) {
 	dataDir := filepath.Clean(cfg.DataDir)
 
 	fi, err := os.Lstat(dataDir)
@@ -456,7 +464,7 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 		}
 	}
 
-	fsInfo, err := statFSFn(dataDir)
+	fsInfo, err := hooks.statFS(dataDir)
 	if err != nil {
 		return abortLocked(fmt.Errorf("inspect explicit -data-dir filesystem: %w", err))
 	}
@@ -494,7 +502,7 @@ func initExplicitManager(cfg config.Config, obs selfobs.HistoryObserver, logger 
 	}, nil
 }
 
-func (m *Manager) initRuntime(cfg config.Config, nowFn func() time.Time) {
+func (m *Manager) initRuntime(cfg config.Config, nowFn func() time.Time, startWorkers bool) {
 	m.cfg = cfg
 	m.nowFn = nowFn
 	m.seriesBudget = newSpoolSeriesBudget(m.maxSeries())
@@ -506,7 +514,15 @@ func (m *Manager) initRuntime(cfg config.Config, nowFn func() time.Time) {
 		m.sealSlots <- struct{}{}
 	}
 	m.maintenanceInterval = defaultMaintenanceInterval
-	m.startWorkers()
+	m.workerCtx, m.workerCancel = context.WithCancel(context.Background())
+	m.workNotify = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	if startWorkers {
+		m.startWorkers()
+	}
+}
+
+func (m *Manager) checkFreeSpaceForProbe(effectiveSpoolMaxBytes int64) (bool, error) {
+	return checkFreeSpaceForProbeWith(m.rootDir, effectiveSpoolMaxBytes, m.faultHooks.statFS)
 }
 
 func (m *Manager) now() time.Time {
@@ -885,7 +901,7 @@ func sweepOneSibling(parentRoot *os.Root, parentDir, name string, logger *slog.L
 // newScratchFileRef constructs a ref-counted scratch file handle rooted inside
 // Manager's verified os.Root and accounted against Manager's atomic diskBudget.
 func (m *Manager) newScratchFileRef(relPath string, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
-	return newFileRef(m.root, relPath, m.budget, liveRefs, onZeroLive)
+	return newFileRefWithHooks(m.root, relPath, m.budget, liveRefs, onZeroLive, m.faultHooks)
 }
 
 // Enabled reports whether scratch-disk history storage is active.
