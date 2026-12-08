@@ -449,7 +449,7 @@ func (s *Store) Record(
 		attempted, recovered := s.mgr.degrade.tryProbeRecovery(
 			now,
 			func() (bool, error) {
-				return checkFreeSpaceForProbe(s.mgr.rootDir, effSpoolMax)
+				return s.mgr.checkFreeSpaceForProbe(effSpoolMax)
 			},
 			func() error {
 				probeRanOp = true
@@ -566,6 +566,7 @@ func (s *Store) recordToSpool(
 			LiveRefs:       &s.liveRefs,
 			OnZeroLive:     s.onZeroLive,
 			IndexMaxBytes:  spoolIndexMaxBytes(s.mgr.maxSeries()),
+			FaultHooks:     s.mgr.faultHooks,
 		})
 		if err != nil {
 			s.metaMu.Unlock()

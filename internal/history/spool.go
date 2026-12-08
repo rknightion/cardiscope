@@ -201,9 +201,15 @@ func (b *spoolSeriesBudget) usedSeries() int64 {
 type countingFileWriter struct {
 	f       *os.File
 	written int64
+	hooks   *StorageFaultHooks
+	op      string
+	relPath string
 }
 
 func (w *countingFileWriter) Write(p []byte) (int, error) {
+	if err := w.hooks.beforeWrite(w.op, w.relPath, len(p)); err != nil {
+		return 0, err
+	}
 	n, err := w.f.Write(p)
 	w.written += int64(n)
 	return n, err
@@ -259,6 +265,7 @@ type activeSpoolOptions struct {
 	// IndexMaxBytes caps the spool's block index (spoolIndexMaxBytes);
 	// <= 0 uses spoolIndexMinBytes.
 	IndexMaxBytes int64
+	FaultHooks    *StorageFaultHooks
 }
 
 // activeSpool writes admitted observations sequentially into a single s2-framed
@@ -329,19 +336,27 @@ func newActiveSpool(opts activeSpoolOptions) (*activeSpool, error) {
 		opts.Hasher = newSeriesHasher()
 	}
 
+	if err := opts.FaultHooks.beforeOpen("spool_open", opts.RelPath); err != nil {
+		return nil, fmt.Errorf("history: create active spool: %w", err)
+	}
 	f, err := opts.Root.OpenFile(opts.RelPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("history: create active spool: %w", err)
 	}
 
-	cfw := &countingFileWriter{f: f}
+	cfw := &countingFileWriter{
+		f:       f,
+		hooks:   opts.FaultHooks,
+		op:      "spool_write",
+		relPath: opts.RelPath,
+	}
 	bw := bufio.NewWriterSize(cfw, spoolWriteBufBytes)
 	s2w := s2.NewWriter(bw,
 		s2.WriterBlockSize(spoolS2BlockSize),
 		s2.WriterConcurrency(1),
 	)
 
-	fref := newFileRef(opts.Root, opts.RelPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive)
+	fref := newFileRefWithHooks(opts.Root, opts.RelPath, opts.DiskBudget, opts.LiveRefs, opts.OnZeroLive, opts.FaultHooks)
 	indexMax := opts.IndexMaxBytes
 	if indexMax <= 0 {
 		indexMax = spoolIndexMinBytes

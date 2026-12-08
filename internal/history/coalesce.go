@@ -220,6 +220,7 @@ type coalesceOptions struct {
 	SubBlockMaxBytes  int
 	TOCWriteCap       int
 	PostingsWriteCap  int
+	FaultHooks        *StorageFaultHooks
 }
 
 type coalesceInput struct {
@@ -838,12 +839,15 @@ func (e *l1SegmentEmitter) openNext(ctx context.Context) error {
 		subBlockMaxBytes:  e.opts.SubBlockMaxBytes,
 		tocWriteCap:       e.opts.TOCWriteCap,
 		postingsWriteCap:  e.opts.PostingsWriteCap,
+		faultHooks:        e.opts.FaultHooks,
+		faultOp:           "coalesce",
+		relPath:           tmpPath,
 	})
 	if err != nil {
 		return err
 	}
 
-	tmpRef := newFileRef(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	tmpRef := newFileRefWithHooks(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
 	if cw.written > 0 {
 		tmpRef.Reconcile(0, cw.written)
 	}
@@ -904,12 +908,16 @@ func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
 		return err
 	}
 
+	if err := e.opts.FaultHooks.beforeRename("coalesce_rename", e.curTmpPath, e.curFinalPath); err != nil {
+		e.discardTmpRef()
+		return fmt.Errorf("history: rename coalesced l1 segment: %w", err)
+	}
 	if err := renameCoalescedSegmentFn(e.opts.Root, e.curTmpPath, e.curFinalPath); err != nil {
 		e.discardTmpRef()
 		return fmt.Errorf("history: rename coalesced l1 segment: %w", err)
 	}
 
-	finalRef := newFileRef(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive)
+	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
 	finalRef.Reconcile(0, actualSize)
 
 	// curTmpPath has already been renamed to curFinalPath, so MarkDeleted +

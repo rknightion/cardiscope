@@ -33,8 +33,12 @@ type claimedCoalesceJob struct {
 }
 
 func (m *Manager) startWorkers() {
-	m.workerCtx, m.workerCancel = context.WithCancel(context.Background())
-	m.workNotify = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	if m.workerCtx == nil {
+		m.workerCtx, m.workerCancel = context.WithCancel(context.Background())
+	}
+	if m.workNotify == nil {
+		m.workNotify = make(chan struct{}, config.HistoryMaxConcurrentSeals)
+	}
 
 	for range config.HistoryMaxConcurrentSeals {
 		m.workerWg.Add(1)
@@ -366,6 +370,7 @@ func (m *Manager) sealPendingSpool(job claimedSealJob, slots int) {
 				MaxPartitions:      maxParts,
 				AllocSeq:           allocSeq,
 				Now:                m.now,
+				FaultHooks:         m.faultHooks,
 			})
 			if strideExceeded.Load() {
 				return nil, errSpoolSeqStrideExhausted
@@ -600,6 +605,7 @@ func (m *Manager) coalesceRun(job claimedCoalesceJob) bool {
 		ZstdPool:         m.zstdPool,
 		MaxSegmentSeries: maxSegSeries,
 		Now:              m.now,
+		FaultHooks:       m.faultHooks,
 	})
 
 	if err != nil {
