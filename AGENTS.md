@@ -103,8 +103,8 @@ The task surface is `justfile`. Run `just` with stdin from `/dev/null`.
 
 ## Repository facts
 
-- **Go toolchain**: standard-library `testing` only; no third-party assertion libraries; no Node
-  or frontend build step.
+- **Go toolchain**: standard-library `testing` plus `pgregory.net/rapid` (zero-dependency property
+  testing, authorised by #166); no third-party assertion libraries; no Node or frontend build step.
 - **UI**: server-rendered Go `html/template` embedded via `go:embed`, following the m7kni design
   system v2 console family (petrol accent, light default honouring `prefers-color-scheme`, dark
   mode toggle, semantic status colour paired with shape and word, AA contrast in both themes).
