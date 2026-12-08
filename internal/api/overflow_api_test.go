@@ -96,8 +96,6 @@ func newOverflowTestAPI(t *testing.T, now time.Time, maxSeries int) (*workspace.
 		Workspace: store,
 		Now:       func() time.Time { return now },
 		MaxSeries: cfg.MaxSeriesGlobal,
-
-		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
 	}))
 	return store, h
 }
@@ -211,7 +209,8 @@ func TestSummaryOverflowQuietWorkspace(t *testing.T) {
 }
 
 // At -max-series=1000000 (the default and the maximum) with the per-metric
-// cap off, no flag can raise any limit.
+// cap off, series and per-metric caps cannot be raised while -snapshot-max-bytes
+// stays at its 2 GiB default (raisable up to 16 GiB).
 func TestSummaryOverflowLimitsAtDefaults(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	_, h := newOverflowTestAPI(t, now, 1_000_000)
@@ -228,6 +227,7 @@ func TestSummaryOverflowLimitsAtDefaults(t *testing.T) {
 		"label_name_limit":    {},
 		"string_memory":       {},
 		"metric_limit":        {},
+		"snapshot_max_bytes":  {Flag: "-snapshot-max-bytes", Env: "CARDISCOPE_SNAPSHOT_MAX_BYTES", Value: 2 << 30, Max: 16 << 30, Raisable: true},
 	}
 	got := sum.Ingest.Overflow.Limits
 	if len(got) != len(want) {
@@ -459,6 +459,9 @@ func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
 		{"per-metric cap at 50 of 100 series", 100, 50,
 			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 50, Max: 100, Raisable: true},
 			100, true},
+		{"unset per-metric cap defaults to 50", 100, 0,
+			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 50, Max: 100, Raisable: true},
+			100, true},
 		{"per-metric cap off at 100", 100, 100,
 			overflowLimitWire{Flag: "-max-series-per-metric-percent", Env: "CARDISCOPE_MAX_SERIES_PER_METRIC_PERCENT", Value: 100, Max: 100, Raisable: false},
 			100, true},
@@ -470,13 +473,13 @@ func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.MaxSeriesGlobal = tc.maxSeries
+			cfg.MaxSeriesPerMetricPercent = tc.pct
 			store := workspace.New(workspace.Options{Config: cfg, Now: func() time.Time { return now }})
 			t.Cleanup(store.Close)
 			h := NewHandler(Options{
-				Workspace:                 store,
-				Now:                       func() time.Time { return now },
-				MaxSeries:                 tc.maxSeries,
-				MaxSeriesPerMetricPercent: tc.pct,
+				Workspace: store,
+				Now:       func() time.Time { return now },
+				MaxSeries: tc.maxSeries,
 			})
 			var sum overflowSummaryResp
 			getJSON(t, h, "/api/v1/summary", &sum)
@@ -494,6 +497,49 @@ func TestSummaryOverflowLimitsFollowSettings(t *testing.T) {
 				if got := limits[reason]; got != (overflowLimitWire{}) {
 					t.Errorf("%s = %+v, want a fixed limit (no flag, not raisable)", reason, got)
 				}
+			}
+		})
+	}
+}
+
+func TestSummaryOverflowLimitsSnapshotMaxBytes(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name         string
+		maxBytes     int64
+		wantValue    int64
+		wantRaisable bool
+	}{
+		{"default when zero", 0, config.DefaultSnapshotMaxBytes, true},
+		{"minimum 1 MiB", config.MinSnapshotMaxBytes, config.MinSnapshotMaxBytes, true},
+		{"custom 4 GiB", 4 << 30, 4 << 30, true},
+		{"ceiling 16 GiB not raisable", config.MaxSnapshotMaxBytes, config.MaxSnapshotMaxBytes, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			if tc.maxBytes > 0 {
+				cfg.SnapshotMaxBytes = tc.maxBytes
+			}
+			store := workspace.New(workspace.Options{Config: cfg, Now: func() time.Time { return now }})
+			t.Cleanup(store.Close)
+			h := NewHandler(Options{
+				Workspace:        store,
+				Now:              func() time.Time { return now },
+				SnapshotMaxBytes: tc.maxBytes,
+			})
+			var sum overflowSummaryResp
+			getJSON(t, h, "/api/v1/summary", &sum)
+			got := sum.Ingest.Overflow.Limits["snapshot_max_bytes"]
+			want := overflowLimitWire{
+				Flag:     "-snapshot-max-bytes",
+				Env:      "CARDISCOPE_SNAPSHOT_MAX_BYTES",
+				Value:    tc.wantValue,
+				Max:      config.MaxSnapshotMaxBytes,
+				Raisable: tc.wantRaisable,
+			}
+			if got != want {
+				t.Errorf("limits[snapshot_max_bytes] = %+v, want %+v", got, want)
 			}
 		})
 	}

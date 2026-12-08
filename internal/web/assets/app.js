@@ -21,6 +21,7 @@
     summary: null,
     ruleset: { schema_version: 1, rules: [] },
     rulesRevision: 0,
+    rulesETag: "",
     rulesLoaded: false,
     editingRuleId: null,
     metrics: {
@@ -509,6 +510,8 @@
 
   async function apiFetch(path, options) {
     var opts = Object.assign({}, options || {});
+    var onResponse = typeof opts.onResponse === "function" ? opts.onResponse : null;
+    delete opts.onResponse;
     var method = (opts.method || "GET").toUpperCase();
     var headers = Object.assign({}, opts.headers || {});
     if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
@@ -523,6 +526,9 @@
     opts.headers = headers;
 
     var resp = await window.fetch(path, opts);
+    if (onResponse) {
+      onResponse(resp);
+    }
     var ct = resp.headers.get("Content-Type") || "";
     var payload = null;
     if (resp.status !== 204) {
@@ -1168,6 +1174,7 @@
     stopExploreAutoRefresh();
     state.ruleset = { schema_version: 1, rules: [] };
     state.rulesRevision = 0;
+    state.rulesETag = "";
     state.rulesLoaded = false;
     state.editingRuleId = null;
     state.summary = null;
@@ -3856,16 +3863,25 @@
       return false;
     }
     renderValidationErrors([]);
+    var respETag = "";
+    var ifMatch = state.rulesETag || ('"' + String(state.rulesRevision) + '"');
     try {
       var resp = await apiFetch("/api/v1/rules", {
         method: "PUT",
-        json: ruleset
+        headers: { "If-Match": ifMatch },
+        json: ruleset,
+        onResponse: function (r) {
+          if (r && r.headers && typeof r.headers.get === "function") {
+            respETag = r.headers.get("ETag") || r.headers.get("etag") || "";
+          }
+        }
       });
       if (!isCurrentWorkspace(targetEpoch)) {
         return false;
       }
       state.ruleset = resp.ruleset;
       state.rulesRevision = Number(resp.revision || 0);
+      state.rulesETag = respETag || ('"' + String(state.rulesRevision) + '"');
       rulesMutationSeq++;
       if (state.summary) {
         state.summary.prediction = resp.prediction;
@@ -3878,6 +3894,16 @@
       return true;
     } catch (err) {
       if (!isCurrentWorkspace(targetEpoch)) {
+        return false;
+      }
+      if (err.status === 412) {
+        needsPostEditRefresh = true;
+        try {
+          await loadRules(true);
+          showToast("Rules changed elsewhere; reloaded latest rules");
+        } catch (reloadErr) {
+          showToast("Rules changed elsewhere; failed to reload: " + reloadErr.message);
+        }
         return false;
       }
       if (err.status === 422 && err.payload && err.payload.field_errors) {
@@ -5170,22 +5196,31 @@
     renderSummary(data);
   }
 
-  async function loadRules() {
+  async function loadRules(force) {
     var reqEpoch = state.workspaceEpoch;
     var reqSeq = rulesMutationSeq;
-    var data = await apiFetch("/api/v1/rules");
+    var respETag = "";
+    var data = await apiFetch("/api/v1/rules", {
+      onResponse: function (r) {
+        if (r && r.headers && typeof r.headers.get === "function") {
+          respETag = r.headers.get("ETag") || r.headers.get("etag") || "";
+        }
+      }
+    });
     var incomingRev = Number(data.revision || 0);
     if (
       !isCurrentWorkspace(reqEpoch) ||
-      epochPendingEdits(reqEpoch) > 0 ||
-      reqSeq !== rulesMutationSeq ||
-      incomingRev < state.rulesRevision
+      (!force && (epochPendingEdits(reqEpoch) > 0 || reqSeq !== rulesMutationSeq || incomingRev < state.rulesRevision))
     ) {
       return;
     }
     state.ruleset = data.ruleset || { schema_version: 1, rules: [] };
     state.rulesRevision = incomingRev;
+    state.rulesETag = respETag || ('"' + String(incomingRev) + '"');
     state.rulesLoaded = true;
+    if (force) {
+      rulesMutationSeq++;
+    }
     renderRulesList();
   }
 

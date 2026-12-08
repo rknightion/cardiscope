@@ -1937,7 +1937,7 @@ func TestScanSpoolCorruptAndTruncatedFrames(t *testing.T) {
 	})
 }
 
-func TestSealSpoolPreservesSessionSubdirectoryOnSharedRoot(t *testing.T) {
+func TestSealSpoolPreservesSubdirectoryOnSharedRoot(t *testing.T) {
 	t.Parallel()
 
 	root := openTestRoot(t)

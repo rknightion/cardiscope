@@ -510,7 +510,11 @@ func TestWorkspaceResetKeepsRulesAndSettings(t *testing.T) {
 	writeSeries(t, base, "ws_reset_total", 0, 5, nil)
 
 	rulesBody := `{"schema_version":1,"rules":[{"kind":"drop_metric","metric":"ws_unused_total","match_type":"exact","enabled":true}]}`
-	if r := wsDo(t, http.MethodPut, base+"/api/v1/rules", strings.NewReader(rulesBody), jsonCSRF); r.status != http.StatusOK {
+	ifMatch0 := func(r *http.Request) {
+		jsonCSRF(r)
+		r.Header.Set("If-Match", `"0"`)
+	}
+	if r := wsDo(t, http.MethodPut, base+"/api/v1/rules", strings.NewReader(rulesBody), ifMatch0); r.status != http.StatusOK {
 		t.Fatalf("PUT /rules status=%d body=%s", r.status, r.body)
 	}
 	patch := wsDo(t, http.MethodPatch, base+"/api/v1/workspace", strings.NewReader(`{"included_dpm":2.5,"enforce_forwarding":true}`), jsonCSRF)
@@ -767,5 +771,115 @@ func TestWorkspaceStartupRefusals(t *testing.T) {
 				t.Errorf("error echoes the token: %v", err)
 			}
 		})
+	}
+}
+
+// TestWorkspaceSnapshotMaxBytesFlag exercises -snapshot-max-bytes and
+// CARDISCOPE_SNAPSHOT_MAX_BYTES through run(): out-of-range startup refusals,
+// the /api/v1/summary limits table, and both export and import enforcement.
+func TestWorkspaceSnapshotMaxBytesFlag(t *testing.T) {
+	refused := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"flag below 1 MiB", []string{"-listen", "127.0.0.1:0", "-snapshot-max-bytes", "1048575"}, nil},
+		{"flag above 16 GiB", []string{"-listen", "127.0.0.1:0", "-snapshot-max-bytes", "17179869185"}, nil},
+		{"env below 1 MiB", []string{"-listen", "127.0.0.1:0"}, map[string]string{"CARDISCOPE_SNAPSHOT_MAX_BYTES": "1048575"}},
+		{"env above 16 GiB", []string{"-listen", "127.0.0.1:0"}, map[string]string{"CARDISCOPE_SNAPSHOT_MAX_BYTES": "17179869185"}},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			err := run(ctx, tc.args, envMap(tc.env), &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "-snapshot-max-bytes") {
+				t.Fatalf("run(%v, %v) err = %v, want error naming -snapshot-max-bytes", tc.args, tc.env, err)
+			}
+		})
+	}
+
+	type snapLimit struct {
+		Flag     string `json:"flag"`
+		Env      string `json:"env"`
+		Value    int64  `json:"value"`
+		Max      int64  `json:"max"`
+		Raisable bool   `json:"raisable"`
+	}
+	type summaryLimits struct {
+		Ingest struct {
+			Overflow struct {
+				Limits map[string]snapLimit `json:"limits"`
+			} `json:"overflow"`
+		} `json:"ingest"`
+	}
+	readLimit := func(t *testing.T, base string) snapLimit {
+		t.Helper()
+		r := wsDo(t, http.MethodGet, base+"/api/v1/summary", nil, nil)
+		if r.status != http.StatusOK {
+			t.Fatalf("GET /api/v1/summary status=%d body=%s", r.status, r.body)
+		}
+		var s summaryLimits
+		if err := json.Unmarshal(r.body, &s); err != nil {
+			t.Fatalf("decode summary: %v (%s)", err, r.body)
+		}
+		got, ok := s.Ingest.Overflow.Limits["snapshot_max_bytes"]
+		if !ok {
+			t.Fatalf("limits lacks snapshot_max_bytes: %+v", s.Ingest.Overflow.Limits)
+		}
+		return got
+	}
+
+	// Produce a snapshot larger than 1 MiB decompressed (~1.3 MiB) from a server
+	// configured via CARDISCOPE_SNAPSHOT_MAX_BYTES=4194304 (4 MiB).
+	srcBase := startWorkspaceServer(t,
+		[]string{"-listen", "127.0.0.1:0", "-history-retention", "0s"},
+		map[string]string{"CARDISCOPE_SNAPSHOT_MAX_BYTES": "4194304"},
+	)
+	if got, want := readLimit(t, srcBase), (snapLimit{
+		Flag: "-snapshot-max-bytes", Env: "CARDISCOPE_SNAPSHOT_MAX_BYTES",
+		Value: 4 << 20, Max: 16 << 30, Raisable: true,
+	}); got != want {
+		t.Errorf("4 MiB limits.snapshot_max_bytes = %+v, want %+v", got, want)
+	}
+	writeSeries(t, srcBase, "ws_snapshot_size_cap_requests_total", 0, 18_000, nil)
+	expResp := wsDo(t, http.MethodGet, srcBase+"/api/v1/workspace/snapshot", nil, nil)
+	if expResp.status != http.StatusOK {
+		t.Fatalf("4 MiB export status=%d body=%s", expResp.status, expResp.body)
+	}
+	snapBytes := expResp.body
+
+	// Re-importing its own export succeeds on the 4 MiB server.
+	impOK := wsDo(t, http.MethodPost, srcBase+"/api/v1/workspace/import?rules=keep", bytes.NewReader(snapBytes), func(req *http.Request) {
+		req.Header.Set("Content-Type", "application/gzip")
+		req.Header.Set(wsCSRFHeader, "1")
+	})
+	if impOK.status != http.StatusOK {
+		t.Fatalf("4 MiB self-reimport status=%d body=%s", impOK.status, impOK.body)
+	}
+
+	// A 1 MiB server refuses both exporting > 1 MiB and importing the > 1 MiB snapshot.
+	tightBase := startWorkspaceServer(t,
+		[]string{"-listen", "127.0.0.1:0", "-history-retention", "0s", "-snapshot-max-bytes", "1048576"},
+		nil,
+	)
+	if got, want := readLimit(t, tightBase), (snapLimit{
+		Flag: "-snapshot-max-bytes", Env: "CARDISCOPE_SNAPSHOT_MAX_BYTES",
+		Value: 1 << 20, Max: 16 << 30, Raisable: true,
+	}); got != want {
+		t.Errorf("1 MiB limits.snapshot_max_bytes = %+v, want %+v", got, want)
+	}
+	writeSeries(t, tightBase, "ws_snapshot_size_cap_requests_total", 0, 18_000, nil)
+	expTight := wsDo(t, http.MethodGet, tightBase+"/api/v1/workspace/snapshot", nil, nil)
+	if expTight.status != http.StatusRequestEntityTooLarge || !isAPIError(expTight.body, "payload_too_large") {
+		t.Errorf("1 MiB export status=%d body=%s, want 413 payload_too_large", expTight.status, expTight.body)
+	}
+	impTight := wsDo(t, http.MethodPost, tightBase+"/api/v1/workspace/import?rules=keep", bytes.NewReader(snapBytes), func(req *http.Request) {
+		req.Header.Set("Content-Type", "application/gzip")
+		req.Header.Set(wsCSRFHeader, "1")
+	})
+	if impTight.status != http.StatusRequestEntityTooLarge || !isAPIError(impTight.body, "payload_too_large") {
+		t.Errorf("1 MiB import status=%d body=%s, want 413 payload_too_large", impTight.status, impTight.body)
 	}
 }

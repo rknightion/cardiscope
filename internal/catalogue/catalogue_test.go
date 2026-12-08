@@ -3211,3 +3211,102 @@ func TestLabelListChurnInterval(t *testing.T) {
 		t.Fatalf("LabelList right after Purge = %v, want empty", names(got))
 	}
 }
+
+// TestVisitShardsFilteredMatchesVisitSeries checks that VisitShardsFiltered
+// omits exactly the metrics marked in skipFlat and skipSparse while visiting
+// all remaining metrics in the exact same shard/entry order as VisitSeries,
+// including from multiple concurrent goroutines and when every entry in a chunk
+// is skipped.
+func TestVisitShardsFilteredMatchesVisitSeries(t *testing.T) {
+	cat := catalogue.New(catalogue.Options{ActiveWindow: 20 * time.Minute, MaxSeries: 10_000})
+	defer cat.Close()
+
+	var series []pipeline.SeriesRecord
+	for i := range 3_000 {
+		series = append(series, makeSeries(fmt.Sprintf("filt_metric_%02d", i%23), 1000,
+			pipeline.LabelPair{Name: "env", Value: fmt.Sprintf("e%d", i%3)},
+			pipeline.LabelPair{Name: "pod", Value: fmt.Sprintf("p%04d", i)},
+		))
+	}
+	if _, err := cat.Record(context.Background(), makeBatch(pipeline.ProtocolPRW2, baseTime, series), acceptedFwd()); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	// Skip most metrics using both skipFlat (IDs < 12) and skipSparse (IDs >= 12),
+	// leaving metric IDs 1, 7, and 19 unskipped.
+	skipFlat := make([]bool, 12)
+	skipSparse := make(map[uint32]struct{})
+	cat.VisitMetrics(baseTime, func(metricID uint32, _ string, _ pipeline.MetricType, _ int64, _ *float64) bool {
+		if metricID == 1 || metricID == 7 || metricID == 19 {
+			return true
+		}
+		if int(metricID) < len(skipFlat) {
+			skipFlat[metricID] = true
+		} else {
+			skipSparse[metricID] = struct{}{}
+		}
+		return true
+	})
+
+	isSkipped := func(id uint32) bool {
+		if int(id) < len(skipFlat) {
+			return skipFlat[id]
+		}
+		_, ok := skipSparse[id]
+		return ok
+	}
+
+	var want []string
+	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		if !isSkipped(metricID) {
+			want = append(want, visitedSeriesKey(metricID, metricName, labels, labelIDs))
+		}
+		return true
+	})
+	if len(want) == 0 || len(want) >= len(series) {
+		t.Fatalf("expected non-trivial filtered subset, got %d of %d", len(want), len(series))
+	}
+
+	nShards := cat.NumShards()
+	perShard := make([][]string, nShards)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			cat.VisitShardsFiltered(func() (int, bool) {
+				s := int(next.Add(1) - 1)
+				return s, s < nShards
+			}, skipFlat, skipSparse, func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+				perShard[shard] = append(perShard[shard], visitedSeriesKey(metricID, metricName, labels, labelIDs))
+				return true
+			})
+		})
+	}
+	wg.Wait()
+
+	if got := slices.Concat(perShard...); !slices.Equal(got, want) {
+		t.Fatalf("concurrent VisitShardsFiltered differs from filtered VisitSeries (%d vs %d series)", len(got), len(want))
+	}
+
+	// Skipping every metric must visit zero series cleanly.
+	skipAll := make([]bool, 32)
+	for i := range skipAll {
+		skipAll[i] = true
+	}
+	visited := 0
+	pos := 0
+	cat.VisitShardsFiltered(func() (int, bool) {
+		if pos >= nShards {
+			return 0, false
+		}
+		s := pos
+		pos++
+		return s, true
+	}, skipAll, nil, func(int, uint32, string, []pipeline.LabelPair, []uint32) bool {
+		visited++
+		return true
+	})
+	if visited != 0 {
+		t.Fatalf("VisitShardsFiltered with all metrics skipped visited %d series, want 0", visited)
+	}
+}

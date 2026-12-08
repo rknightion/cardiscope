@@ -2008,6 +2008,72 @@ func TestWorkspaceFullForwardVerdictPoolReturns429(t *testing.T) {
 	}
 }
 
+func TestSetRulesIfMatch(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	ws := New(Options{Config: config.Defaults(), Now: func() time.Time { return now }})
+	defer ws.Close()
+
+	rs1 := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules:         []rules.Rule{{Kind: rules.KindDropMetric, Enabled: true, Metric: "m1", MatchType: rules.MatchExact}},
+	}
+	rs2 := rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules:         []rules.Rule{{Kind: rules.KindDropMetric, Enabled: true, Metric: "m2", MatchType: rules.MatchExact}},
+	}
+
+	// Empty expectedRevs -> ErrRulesPreconditionFailed.
+	if _, _, _, err := ws.SetRulesIfMatch(rs1, nil, now); !errors.Is(err, ErrRulesPreconditionFailed) {
+		t.Fatalf("empty expectedRevs err = %v, want ErrRulesPreconditionFailed", err)
+	}
+	// Wrong revision -> ErrRulesPreconditionFailed.
+	if _, _, _, err := ws.SetRulesIfMatch(rs1, []uint64{1}, now); !errors.Is(err, ErrRulesPreconditionFailed) {
+		t.Fatalf("stale expectedRevs err = %v, want ErrRulesPreconditionFailed", err)
+	}
+	// Matching revision 0 -> succeeds and bumps to 1.
+	_, rev, _, err := ws.SetRulesIfMatch(rs1, []uint64{0}, now)
+	if err != nil || rev != 1 {
+		t.Fatalf("SetRulesIfMatch(0) = (rev=%d, err=%v), want (1, nil)", rev, err)
+	}
+	// Stale revision 0 -> ErrRulesPreconditionFailed and rs1 remains intact.
+	if _, _, _, err := ws.SetRulesIfMatch(rs2, []uint64{0}, now); !errors.Is(err, ErrRulesPreconditionFailed) {
+		t.Fatalf("stale SetRulesIfMatch(0) err = %v, want ErrRulesPreconditionFailed", err)
+	}
+	gotRS, gotRev := ws.Rules()
+	if gotRev != 1 || len(gotRS.Rules) != 1 || gotRS.Rules[0].Metric != "m1" {
+		t.Fatalf("Rules after stale SetRulesIfMatch = (%+v, rev=%d), want m1 at rev 1", gotRS, gotRev)
+	}
+
+	// Concurrent race at revision 1: exactly one goroutine succeeds.
+	const workers = 16
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			_, _, _, e := ws.SetRulesIfMatch(rs2, []uint64{1}, now)
+			errs <- e
+		}()
+	}
+	close(start)
+
+	var okCount, failCount int
+	for i := 0; i < workers; i++ {
+		e := <-errs
+		switch {
+		case e == nil:
+			okCount++
+		case errors.Is(e, ErrRulesPreconditionFailed):
+			failCount++
+		default:
+			t.Fatalf("unexpected concurrent error: %v", e)
+		}
+	}
+	if okCount != 1 || failCount != workers-1 {
+		t.Fatalf("concurrent SetRulesIfMatch: ok=%d fail=%d, want 1 and %d", okCount, failCount, workers-1)
+	}
+}
+
 func TestWorkspaceAuthTokenReloadBehaviourAndConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	tokFile := filepath.Join(dir, "auth-token")

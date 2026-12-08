@@ -960,3 +960,38 @@ func TestRemoteWriteConflictWhileImportingAndInSnapshot(t *testing.T) {
 		t.Errorf("write after reset = %d, want 204", got)
 	}
 }
+
+// TestImportHonoursConfiguredSnapshotMaxBytes proves Workspace.Import enforces
+// Config.SnapshotMaxBytes on the decompressed stream.
+func TestImportHonoursConfiguredSnapshotMaxBytes(t *testing.T) {
+	// 12,000 series produces ~1.3 MiB decompressed NDJSON, over the 1 MiB
+	// configured cap and well under the 256 MiB compressed cap.
+	data := sourceSnapshot(t, 12_000, emptyRuleSet(), 1)
+
+	cfgTight := config.Defaults()
+	cfgTight.SnapshotMaxBytes = config.MinSnapshotMaxBytes // 1 MiB
+	wsTight := New(Options{Config: cfgTight, Now: newImportClock().now})
+	defer wsTight.Close()
+
+	_, err := wsTight.Import(context.Background(), bytes.NewReader(data), ImportOptions{Rules: ImportRulesKeep})
+	var se *snapshot.Error
+	if !errors.As(err, &se) || !se.TooLarge() {
+		t.Fatalf("Import under 1 MiB cap: err = %v, want *snapshot.Error TooLarge", err)
+	}
+	if wsTight.State() != StateLive {
+		t.Errorf("State() after too-large import = %v, want live", wsTight.State())
+	}
+
+	cfgWide := config.Defaults()
+	cfgWide.SnapshotMaxBytes = 4 << 20 // 4 MiB
+	wsWide := New(Options{Config: cfgWide, Now: newImportClock().now})
+	defer wsWide.Close()
+
+	res, err := wsWide.Import(context.Background(), bytes.NewReader(data), ImportOptions{Rules: ImportRulesKeep})
+	if err != nil {
+		t.Fatalf("Import under 4 MiB cap: err = %v", err)
+	}
+	if res.Series != 12_000 {
+		t.Errorf("Series = %d, want 12000", res.Series)
+	}
+}

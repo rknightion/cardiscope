@@ -366,13 +366,14 @@ type Options struct {
 	Now           func() time.Time
 	RetainSamples bool
 	Forwarding    ForwardingStatus
-	// MaxSeries and MaxSeriesPerMetricPercent are the -max-series and
-	// -max-series-per-metric-percent values the workspace was started with.
-	// The overflow limits table reports them so the UI can name the flag to
-	// raise. 0 means config.DefaultMaxSeries and, for the percentage, the
-	// per-metric cap off (100).
-	MaxSeries                 int
-	MaxSeriesPerMetricPercent int
+	// MaxSeries is the -max-series value the workspace was started with. The
+	// overflow limits table reports it so the UI can name the flag to raise;
+	// 0 means config.DefaultMaxSeries.
+	MaxSeries int
+	// SnapshotMaxBytes is the -snapshot-max-bytes value the workspace was
+	// started with. 0 falls back to Workspace.SnapshotMaxBytes() or
+	// config.DefaultSnapshotMaxBytes.
+	SnapshotMaxBytes int64
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
@@ -459,6 +460,21 @@ func NewHandler(opts Options) *Handler {
 		}
 	}
 
+	perMetricPercent := 0
+	if opts.Workspace != nil {
+		perMetricPercent = opts.Workspace.MaxSeriesPerMetricPercent()
+	}
+
+	snapshotMaxBytes := opts.SnapshotMaxBytes
+	if snapshotMaxBytes <= 0 && opts.Workspace != nil {
+		snapshotMaxBytes = opts.Workspace.SnapshotMaxBytes()
+	}
+	if snapshotMaxBytes <= 0 {
+		snapshotMaxBytes = config.DefaultSnapshotMaxBytes
+	}
+	snapLimits := defaultSnapshotLimits()
+	snapLimits.maxDecompressed = snapshotMaxBytes
+
 	h := &Handler{
 		ws:            opts.Workspace,
 		history:       opts.History,
@@ -473,12 +489,12 @@ func NewHandler(opts Options) *Handler {
 		retainSamples: opts.RetainSamples,
 		forwarding:    fwdCfg,
 		maxBatchBytes: config.MaxBatchBytes,
-		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent),
+		limits:        overflowLimits(opts.MaxSeries, perMetricPercent, snapshotMaxBytes),
 		mux:           http.NewServeMux(),
 
 		snapshotObserver: snapObs,
 		snapshotSem:      newSnapshotSemaphore(),
-		snap:             defaultSnapshotLimits(),
+		snap:             snapLimits,
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
@@ -1005,6 +1021,7 @@ func (h *Handler) handleGetRules(w http.ResponseWriter, r *http.Request) {
 	if rs.Rules == nil {
 		rs.Rules = []rules.Rule{}
 	}
+	w.Header().Set("ETag", formatRulesETag(rev))
 
 	if download {
 		ts := h.now().UTC()
@@ -1034,6 +1051,17 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+
+	expectedRevs, missing, validSyntax := parseIfMatchRevisions(r.Header.Values("If-Match"))
+	if missing {
+		writeError(w, http.StatusPreconditionRequired, "precondition_required", "If-Match header is required")
+		return
+	}
+	if !validSyntax || !slices.Contains(expectedRevs, ws.RulesRevision()) {
+		writeError(w, http.StatusPreconditionFailed, "precondition_failed", "rules revision does not match If-Match")
+		return
+	}
+
 	if !requireJSONContentType(w, r) {
 		return
 	}
@@ -1051,8 +1079,12 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.now()
-	stored, rev, pred, err := ws.SetRules(rs, now)
+	stored, rev, pred, err := ws.SetRulesIfMatch(rs, expectedRevs, now)
 	if err != nil {
+		if errors.Is(err, workspace.ErrRulesPreconditionFailed) {
+			writeError(w, http.StatusPreconditionFailed, "precondition_failed", "rules revision does not match If-Match")
+			return
+		}
 		var valErr *rules.ValidationError
 		if errors.As(err, &valErr) {
 			writeValidationError(w, convertFieldErrors(valErr.Errors))
@@ -1064,11 +1096,103 @@ func (h *Handler) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, _, amProj := ws.AdaptiveMetrics(now)
+	w.Header().Set("ETag", formatRulesETag(rev))
 	writeJSON(w, http.StatusOK, RulesPutResponse{
 		RuleSet:    stored,
 		Revision:   rev,
 		Prediction: toPredictionSummary(pred, &amProj),
 	})
+}
+
+func formatRulesETag(rev uint64) string {
+	return `"` + strconv.FormatUint(rev, 10) + `"`
+}
+
+// parseIfMatchRevisions parses RFC 9110 If-Match entity-tags using strong
+// comparison against uint64 rule revisions. Missing or blank headers report
+// missing=true (428); wildcard "*", malformed headers, and weak ETags are
+// rejected or yield no matching revision (412) so every PUT proves it holds an
+// exact revision ETag.
+func parseIfMatchRevisions(values []string) (revs []uint64, missing, validSyntax bool) {
+	hasNonEmpty := false
+	for _, raw := range values {
+		if strings.TrimSpace(raw) != "" {
+			hasNonEmpty = true
+			break
+		}
+	}
+	if !hasNonEmpty {
+		return nil, true, false
+	}
+
+	for _, raw := range values {
+		if strings.TrimSpace(raw) == "" {
+			return nil, false, false
+		}
+		items, ok := splitIfMatchItems(raw)
+		if !ok || len(items) == 0 {
+			return nil, false, false
+		}
+		for _, item := range items {
+			if item == "*" {
+				return nil, false, false
+			}
+			weak := false
+			tag := item
+			if strings.HasPrefix(tag, "W/") {
+				weak = true
+				tag = tag[2:]
+			}
+			if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+				return nil, false, false
+			}
+			opaque := tag[1 : len(tag)-1]
+			for i := 0; i < len(opaque); i++ {
+				b := opaque[i]
+				if b != 0x21 && (b < 0x23 || b > 0x7E) && b < 0x80 {
+					return nil, false, false
+				}
+			}
+			if weak {
+				continue
+			}
+			rev, err := strconv.ParseUint(opaque, 10, 64)
+			if err == nil && strconv.FormatUint(rev, 10) == opaque {
+				revs = append(revs, rev)
+			}
+		}
+	}
+	return revs, false, true
+}
+
+func splitIfMatchItems(raw string) ([]string, bool) {
+	var items []string
+	start := 0
+	inQuote := false
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '"':
+			inQuote = !inQuote
+		case ',':
+			if !inQuote {
+				part := strings.TrimSpace(raw[start:i])
+				if part == "" {
+					return nil, false
+				}
+				items = append(items, part)
+				start = i + 1
+			}
+		}
+	}
+	if inQuote {
+		return nil, false
+	}
+	last := strings.TrimSpace(raw[start:])
+	if last == "" {
+		return nil, false
+	}
+	items = append(items, last)
+	return items, true
 }
 
 func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
@@ -1795,14 +1919,18 @@ func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.Metr
 // -max-series-per-metric-percent; 100 turns the per-metric cap off.
 const maxSeriesPerMetricPercent = config.MaxMaxSeriesPerMetricPercent
 
-// overflowLimits is the fixed table that maps each overflow reason to the
-// setting that raises it (docs/design.md Section 14, API).
-func overflowLimits(maxSeries, perMetricPercent int) map[string]OverflowLimit {
+// overflowLimits is the fixed table that maps each overflow reason and
+// configurable size limit to the setting that raises it (docs/design.md
+// Section 14, API).
+func overflowLimits(maxSeries, perMetricPercent int, snapshotMaxBytes int64) map[string]OverflowLimit {
 	if maxSeries <= 0 {
 		maxSeries = config.DefaultMaxSeries
 	}
 	if perMetricPercent <= 0 || perMetricPercent > maxSeriesPerMetricPercent {
 		perMetricPercent = maxSeriesPerMetricPercent
+	}
+	if snapshotMaxBytes <= 0 {
+		snapshotMaxBytes = config.DefaultSnapshotMaxBytes
 	}
 	series := OverflowLimit{
 		Flag:     "-max-series",
@@ -1824,6 +1952,13 @@ func overflowLimits(maxSeries, perMetricPercent int) map[string]OverflowLimit {
 		"label_name_limit": {},
 		"string_memory":    {},
 		"metric_limit":     {},
+		"snapshot_max_bytes": {
+			Flag:     "-snapshot-max-bytes",
+			Env:      "CARDISCOPE_SNAPSHOT_MAX_BYTES",
+			Value:    snapshotMaxBytes,
+			Max:      config.MaxSnapshotMaxBytes,
+			Raisable: snapshotMaxBytes < config.MaxSnapshotMaxBytes,
+		},
 	}
 }
 

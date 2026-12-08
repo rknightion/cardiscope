@@ -7,8 +7,11 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/config"
@@ -231,7 +234,7 @@ func EmitAdaptiveMetricsWithBaseline(
 		}
 	}
 
-	var collapsedByMetric map[uint32]map[*amRuleGroup]map[uint64]struct{}
+	var collapsedByMetric map[uint32]map[*amRuleGroup]int64
 	if cat != nil && len(activeDMLGroups) > 0 {
 		collapsedByMetric = streamSeriesForDMLGroups(cat, activeDMLGroups, &metrics, metricByID)
 	}
@@ -355,75 +358,570 @@ func snapshotMetrics(cat rules.CatalogueReader, now time.Time) ([]observedMetric
 	return metrics, byID, hasAnyDPM
 }
 
+const (
+	maxFlatMetricPlanID = 65536
+	minDMLFPSetSlots    = 16
+)
+
+type filteredShardedCatalogueReader interface {
+	rules.ShardedCatalogueReader
+	VisitShardsFiltered(
+		next func() (int, bool),
+		skipFlat []bool,
+		skipSparse map[uint32]struct{},
+		fn func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool,
+	)
+}
+
+// dmlFPSet is an insert-only, pointer-free open-addressed uint64 set used to
+// count distinct post-drop series fingerprints without GC pointer scanning.
+type dmlFPSet struct {
+	slots   []uint64
+	mask    uint64
+	count   int
+	maxLoad int
+	hasZero bool
+}
+
+func (s *dmlFPSet) len() int {
+	if s.hasZero {
+		return s.count + 1
+	}
+	return s.count
+}
+
+func (s *dmlFPSet) insert(fp uint64) {
+	if fp == 0 {
+		s.hasZero = true
+		return
+	}
+	if len(s.slots) == 0 {
+		s.slots = make([]uint64, minDMLFPSetSlots)
+		s.mask = minDMLFPSetSlots - 1
+		s.maxLoad = minDMLFPSetSlots * 3 / 4
+	} else if s.count >= s.maxLoad {
+		s.grow()
+	}
+	slots := s.slots
+	mask := s.mask
+	idx := fp & mask
+	for {
+		cur := slots[idx]
+		if cur == 0 {
+			slots[idx] = fp
+			s.count++
+			return
+		}
+		if cur == fp {
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (s *dmlFPSet) grow() {
+	old := s.slots
+	newCap := max(len(old)*2, minDMLFPSetSlots)
+	next := make([]uint64, newCap)
+	mask := uint64(newCap - 1) //nolint:gosec // newCap >= minDMLFPSetSlots > 0
+	for _, fp := range old {
+		if fp == 0 {
+			continue
+		}
+		idx := fp & mask
+		for next[idx] != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = fp
+	}
+	s.slots = next
+	s.mask = mask
+	s.maxLoad = newCap * 3 / 4
+}
+
+func (s *dmlFPSet) mergeFrom(other *dmlFPSet) {
+	if other.hasZero {
+		s.hasZero = true
+	}
+	for _, fp := range other.slots {
+		if fp != 0 {
+			s.insert(fp)
+		}
+	}
+}
+
+type dmlGroupSpec struct {
+	group         *amRuleGroup
+	wireMatchType string
+	dropLabels    []string
+}
+
+type dmlSlotTarget struct {
+	slot       int
+	dropLabels []string
+}
+
+type dmlSlotMeta struct {
+	metricID uint32
+	group    *amRuleGroup
+}
+
+type dmlMetricPlan struct {
+	known         bool
+	checkQuantile bool
+	metricIdx     int
+	targets       []dmlSlotTarget
+}
+
+type dmlUnknownMetric struct {
+	id           uint32
+	name         string
+	activeSeries int64
+}
+
+type dmlPassPlan struct {
+	seed              maphash.Seed
+	groups            []dmlGroupSpec
+	flat              []dmlMetricPlan
+	flatLen           uint32
+	sparse            map[uint32]dmlMetricPlan
+	skipFlat          []bool
+	skipSparse        map[uint32]struct{}
+	slots             []dmlSlotMeta
+	metricCount       int
+	anySummaryMatched bool
+}
+
+func buildDMLPassPlan(activeDMLGroups []*amRuleGroup, metrics []observedMetric, metricByID map[uint32]int) dmlPassPlan {
+	groupSpecs := make([]dmlGroupSpec, len(activeDMLGroups))
+	for i, g := range activeDMLGroups {
+		groupSpecs[i] = dmlGroupSpec{
+			group:         g,
+			wireMatchType: wireMatchType(g.key.matchType),
+			dropLabels:    g.dropLabels,
+		}
+	}
+
+	var maxFlatID uint32
+	hasFlat := false
+	for mIdx := range metrics {
+		id := metrics[mIdx].id
+		if id < maxFlatMetricPlanID && (!hasFlat || id > maxFlatID) {
+			maxFlatID = id
+			hasFlat = true
+		}
+	}
+
+	var flat []dmlMetricPlan
+	var flatLen uint32
+	if hasFlat {
+		flat = make([]dmlMetricPlan, maxFlatID+1)
+		flatLen = maxFlatID + 1
+	}
+	var (
+		sparse            map[uint32]dmlMetricPlan
+		skipFlat          []bool
+		skipSparse        map[uint32]struct{}
+		slots             []dmlSlotMeta
+		anySummaryMatched bool
+	)
+
+	for mIdx := range metrics {
+		m := &metrics[mIdx]
+		if curIdx, ok := metricByID[m.id]; ok && curIdx != mIdx {
+			continue
+		}
+
+		var targets []dmlSlotTarget
+		for i := range groupSpecs {
+			gs := &groupSpecs[i]
+			if matchMetricName(m.name, gs.group.key.metric, gs.wireMatchType) {
+				slot := len(slots)
+				slots = append(slots, dmlSlotMeta{metricID: m.id, group: gs.group})
+				targets = append(targets, dmlSlotTarget{slot: slot, dropLabels: gs.dropLabels})
+			}
+		}
+
+		checkQuantile := m.mtype == pipeline.MetricTypeSummary && len(targets) > 0 && !m.hasQuantileLabel
+		if checkQuantile {
+			anySummaryMatched = true
+		}
+
+		plan := dmlMetricPlan{
+			known:         true,
+			checkQuantile: checkQuantile,
+			metricIdx:     mIdx,
+			targets:       targets,
+		}
+		if m.id < flatLen {
+			flat[m.id] = plan
+			if len(targets) == 0 {
+				if skipFlat == nil {
+					skipFlat = make([]bool, len(flat))
+				}
+				skipFlat[m.id] = true
+			}
+		} else {
+			if sparse == nil {
+				sparse = make(map[uint32]dmlMetricPlan)
+			}
+			sparse[m.id] = plan
+			if len(targets) == 0 {
+				if skipSparse == nil {
+					skipSparse = make(map[uint32]struct{})
+				}
+				skipSparse[m.id] = struct{}{}
+			}
+		}
+	}
+
+	return dmlPassPlan{
+		seed:              maphash.MakeSeed(),
+		groups:            groupSpecs,
+		flat:              flat,
+		flatLen:           flatLen,
+		sparse:            sparse,
+		skipFlat:          skipFlat,
+		skipSparse:        skipSparse,
+		slots:             slots,
+		metricCount:       len(metrics),
+		anySummaryMatched: anySummaryMatched,
+	}
+}
+
+func (p *dmlPassPlan) lookup(metricID uint32) (dmlMetricPlan, bool) {
+	if metricID < p.flatLen {
+		plan := p.flat[metricID]
+		return plan, plan.known
+	}
+	if p.sparse != nil {
+		plan, ok := p.sparse[metricID]
+		return plan, ok
+	}
+	return dmlMetricPlan{}, false
+}
+
+type dmlWorkerState struct {
+	sets             []dmlFPSet
+	hasQuantile      []bool
+	unknownCollapsed map[uint32]map[int]*dmlFPSet
+	hashBuf          []byte
+	scratch          []pipeline.LabelPair
+
+	// Per-shard state for fromSeriesOnly metrics (only allocated if encountered).
+	curShard     int
+	curUnknownID map[uint32]int
+}
+
+func newDMLWorkerState(plan *dmlPassPlan) dmlWorkerState {
+	w := dmlWorkerState{
+		sets:     make([]dmlFPSet, len(plan.slots)),
+		hashBuf:  make([]byte, 0, 256),
+		curShard: -1,
+	}
+	if plan.anySummaryMatched {
+		w.hasQuantile = make([]bool, plan.metricCount)
+	}
+	return w
+}
+
+func (w *dmlWorkerState) processSeries(
+	plan *dmlPassPlan,
+	shard int,
+	shardUnknown [][]dmlUnknownMetric,
+	metricID uint32,
+	metricName string,
+	labels []pipeline.LabelPair,
+) {
+	mp, known := plan.lookup(metricID)
+	if known {
+		if len(mp.targets) == 0 {
+			return
+		}
+		if mp.checkQuantile && !w.hasQuantile[mp.metricIdx] {
+			for i := range labels {
+				if labels[i].Name == "quantile" {
+					w.hasQuantile[mp.metricIdx] = true
+					break
+				}
+			}
+		}
+		for i := range mp.targets {
+			t := &mp.targets[i]
+			var fp uint64
+			fp, w.hashBuf, w.scratch = hashSeriesWithoutLabels(plan.seed, labels, t.dropLabels, w.hashBuf, w.scratch)
+			w.sets[t.slot].insert(fp)
+		}
+		return
+	}
+
+	// Rare path: metric absent from VisitMetrics snapshot (fromSeriesOnly).
+	if w.curShard != shard {
+		w.curShard = shard
+		w.curUnknownID = nil
+	}
+	if w.curUnknownID == nil {
+		w.curUnknownID = make(map[uint32]int)
+	}
+	if idx, ok := w.curUnknownID[metricID]; ok {
+		shardUnknown[shard][idx].activeSeries++
+	} else {
+		w.curUnknownID[metricID] = len(shardUnknown[shard])
+		shardUnknown[shard] = append(shardUnknown[shard], dmlUnknownMetric{
+			id:           metricID,
+			name:         metricName,
+			activeSeries: 1,
+		})
+	}
+
+	for gIdx := range plan.groups {
+		gs := &plan.groups[gIdx]
+		if !matchMetricName(metricName, gs.group.key.metric, gs.wireMatchType) {
+			continue
+		}
+		if w.unknownCollapsed == nil {
+			w.unknownCollapsed = make(map[uint32]map[int]*dmlFPSet)
+		}
+		perGroup := w.unknownCollapsed[metricID]
+		if perGroup == nil {
+			perGroup = make(map[int]*dmlFPSet)
+			w.unknownCollapsed[metricID] = perGroup
+		}
+		set := perGroup[gIdx]
+		if set == nil {
+			set = &dmlFPSet{}
+			perGroup[gIdx] = set
+		}
+		var fp uint64
+		fp, w.hashBuf, w.scratch = hashSeriesWithoutLabels(plan.seed, labels, gs.dropLabels, w.hashBuf, w.scratch)
+		set.insert(fp)
+	}
+}
+
+func mergeSlotSets(workers []dmlWorkerState, slot int) int64 {
+	bestIdx := -1
+	bestLen := 0
+	nonEmpty := 0
+	for i := range workers {
+		n := workers[i].sets[slot].len()
+		if n == 0 {
+			continue
+		}
+		nonEmpty++
+		if n > bestLen {
+			bestLen = n
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return 0
+	}
+	if nonEmpty == 1 {
+		return int64(bestLen)
+	}
+	dst := &workers[bestIdx].sets[slot]
+	for i := range workers {
+		if i == bestIdx {
+			continue
+		}
+		if workers[i].sets[slot].len() > 0 {
+			dst.mergeFrom(&workers[i].sets[slot])
+		}
+	}
+	return int64(dst.len())
+}
+
 func streamSeriesForDMLGroups(
 	cat rules.CatalogueReader,
 	activeDMLGroups []*amRuleGroup,
 	metrics *[]observedMetric,
 	metricByID map[uint32]int,
-) map[uint32]map[*amRuleGroup]map[uint64]struct{} {
+) map[uint32]map[*amRuleGroup]int64 {
 	if metricByID == nil {
 		metricByID = make(map[uint32]int)
 	}
-	seed := maphash.MakeSeed()
-	collapsed := make(map[uint32]map[*amRuleGroup]map[uint64]struct{})
-	var (
-		h       maphash.Hash
-		scratch []pipeline.LabelPair
-		matched []*amRuleGroup
-	)
 
-	cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, _ []uint32) bool {
-		idx, ok := metricByID[metricID]
-		if !ok {
-			idx = len(*metrics)
-			metricByID[metricID] = idx
-			*metrics = append(*metrics, observedMetric{
-				id:             metricID,
-				name:           metricName,
-				mtype:          pipeline.MetricTypeUnknown,
-				fromSeriesOnly: true,
-			})
-		}
-		m := &(*metrics)[idx]
-		if m.fromSeriesOnly {
-			m.activeSeries++
-		}
+	plan := buildDMLPassPlan(activeDMLGroups, *metrics, metricByID)
 
-		matched = matched[:0]
-		for _, g := range activeDMLGroups {
-			if matchMetricName(m.name, g.key.metric, wireMatchType(g.key.matchType)) {
-				matched = append(matched, g)
-			}
+	sharded, isSharded := cat.(rules.ShardedCatalogueReader)
+	filtered, isFiltered := cat.(filteredShardedCatalogueReader)
+	hasSkip := len(plan.skipFlat) > 0 || len(plan.skipSparse) > 0
+
+	nShards := 1
+	numWorkers := 1
+	useShards := isSharded && sharded.NumShards() > 1
+	useFiltered := isFiltered && sharded.NumShards() > 0 && hasSkip
+	if useShards || useFiltered {
+		nShards = sharded.NumShards()
+	}
+	if useShards {
+		numWorkers = min(config.PredictMaxWorkers, runtime.GOMAXPROCS(0), nShards)
+		if numWorkers < 1 {
+			numWorkers = 1
 		}
-		if len(matched) == 0 {
+	}
+
+	workerStates := make([]dmlWorkerState, numWorkers)
+	for i := range workerStates {
+		workerStates[i] = newDMLWorkerState(&plan)
+	}
+	shardUnknown := make([][]dmlUnknownMetric, nShards)
+
+	visitWorker := func(w *dmlWorkerState, nextShard func() (int, bool)) {
+		cb := func(shard int, metricID uint32, metricName string, labels []pipeline.LabelPair, _ []uint32) bool {
+			w.processSeries(&plan, shard, shardUnknown, metricID, metricName, labels)
 			return true
 		}
+		if useFiltered {
+			filtered.VisitShardsFiltered(nextShard, plan.skipFlat, plan.skipSparse, cb)
+		} else {
+			sharded.VisitShards(nextShard, cb)
+		}
+	}
 
-		if m.mtype == pipeline.MetricTypeSummary && !m.hasQuantileLabel {
-			for _, lp := range labels {
-				if lp.Name == "quantile" {
-					m.hasQuantileLabel = true
-					break
+	switch {
+	case !useShards && !useFiltered:
+		w := &workerStates[0]
+		cat.VisitSeries(func(metricID uint32, metricName string, labels []pipeline.LabelPair, _ []uint32) bool {
+			w.processSeries(&plan, 0, shardUnknown, metricID, metricName, labels)
+			return true
+		})
+	case numWorkers == 1:
+		nextIdx := 0
+		nextShard := func() (int, bool) {
+			if nextIdx >= nShards {
+				return 0, false
+			}
+			s := nextIdx
+			nextIdx++
+			return s, true
+		}
+		visitWorker(&workerStates[0], nextShard)
+	default:
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for wi := range workerStates {
+			w := &workerStates[wi]
+			wg.Go(func() {
+				nextShard := func() (int, bool) {
+					shard := int(next.Add(1) - 1)
+					if shard >= nShards {
+						return 0, false
+					}
+					return shard, true
+				}
+				visitWorker(w, nextShard)
+			})
+		}
+		wg.Wait()
+	}
+
+	// Merge summary quantile flags.
+	if plan.anySummaryMatched {
+		for wi := range workerStates {
+			for mIdx, hasQ := range workerStates[wi].hasQuantile {
+				if hasQ {
+					(*metrics)[mIdx].hasQuantileLabel = true
 				}
 			}
 		}
+	}
 
-		perGroup := collapsed[metricID]
-		if perGroup == nil {
-			perGroup = make(map[*amRuleGroup]map[uint64]struct{}, len(matched))
-			collapsed[metricID] = perGroup
-		}
-		for _, g := range matched {
-			set := perGroup[g]
-			if set == nil {
-				set = make(map[uint64]struct{})
-				perGroup[g] = set
+	// Merge fromSeriesOnly metrics in exact shard order (0..nShards-1) and
+	// per-shard visit order so *metrics matches the serial VisitSeries pass.
+	for shard := range shardUnknown {
+		for _, u := range shardUnknown[shard] {
+			idx, ok := metricByID[u.id]
+			if !ok {
+				idx = len(*metrics)
+				metricByID[u.id] = idx
+				*metrics = append(*metrics, observedMetric{
+					id:             u.id,
+					name:           u.name,
+					mtype:          pipeline.MetricTypeUnknown,
+					activeSeries:   u.activeSeries,
+					fromSeriesOnly: true,
+				})
+			} else if (*metrics)[idx].fromSeriesOnly {
+				(*metrics)[idx].activeSeries += u.activeSeries
 			}
-			fp := hashSeriesWithoutLabels(&h, seed, labels, g.dropLabels, &scratch)
-			set[fp] = struct{}{}
 		}
-		return true
-	})
+	}
+
+	// Merge per-slot fingerprint sets across workers.
+	slotCounts := make([]int64, len(plan.slots))
+	if numWorkers > 1 && len(plan.slots) > 1 {
+		var nextSlot atomic.Int64
+		var mergeWG sync.WaitGroup
+		mergeWorkers := min(numWorkers, len(plan.slots))
+		for range mergeWorkers {
+			mergeWG.Go(func() {
+				for {
+					s := int(nextSlot.Add(1) - 1)
+					if s >= len(plan.slots) {
+						return
+					}
+					slotCounts[s] = mergeSlotSets(workerStates, s)
+				}
+			})
+		}
+		mergeWG.Wait()
+	} else {
+		for s := range plan.slots {
+			slotCounts[s] = mergeSlotSets(workerStates, s)
+		}
+	}
+
+	collapsed := make(map[uint32]map[*amRuleGroup]int64, len(plan.slots))
+	for s, count := range slotCounts {
+		if count == 0 {
+			continue
+		}
+		meta := plan.slots[s]
+		perGroup := collapsed[meta.metricID]
+		if perGroup == nil {
+			perGroup = make(map[*amRuleGroup]int64)
+			collapsed[meta.metricID] = perGroup
+		}
+		perGroup[meta.group] = count
+	}
+
+	// Merge rare fromSeriesOnly collapsed sets across workers.
+	var mergedUnknown map[uint32]map[int]*dmlFPSet
+	for wi := range workerStates {
+		for metricID, perGroup := range workerStates[wi].unknownCollapsed {
+			if mergedUnknown == nil {
+				mergedUnknown = make(map[uint32]map[int]*dmlFPSet)
+			}
+			dstGroups := mergedUnknown[metricID]
+			if dstGroups == nil {
+				dstGroups = make(map[int]*dmlFPSet, len(perGroup))
+				mergedUnknown[metricID] = dstGroups
+			}
+			for gIdx, set := range perGroup {
+				dst := dstGroups[gIdx]
+				if dst == nil {
+					dstGroups[gIdx] = set
+					continue
+				}
+				if set.len() > dst.len() {
+					dst, set = set, dst
+					dstGroups[gIdx] = dst
+				}
+				dst.mergeFrom(set)
+			}
+		}
+	}
+	for metricID, perGroup := range mergedUnknown {
+		dstGroups := collapsed[metricID]
+		if dstGroups == nil {
+			dstGroups = make(map[*amRuleGroup]int64, len(perGroup))
+			collapsed[metricID] = dstGroups
+		}
+		for gIdx, set := range perGroup {
+			dstGroups[activeDMLGroups[gIdx]] = int64(set.len())
+		}
+	}
 
 	return collapsed
 }
@@ -606,7 +1104,7 @@ func computeAMProjection(
 	hasAnyDPM bool,
 	emitted []AggregationRule,
 	emittedGroups []*amRuleGroup,
-	collapsedByMetric map[uint32]map[*amRuleGroup]map[uint64]struct{},
+	collapsedByMetric map[uint32]map[*amRuleGroup]int64,
 	includedDPM float64,
 ) (AMProjection, AMBaseline) {
 	baseline := AMBaseline{UnchangedIDs: make(map[uint32]struct{})}
@@ -629,7 +1127,7 @@ func computeAMProjection(
 			storedSeries = 0
 			storedDPM = 0.0
 		case eIdx >= 0 && len(emitted[eIdx].DropLabels) > 0:
-			groups := int64(len(collapsedByMetric[m.id][emittedGroups[eIdx]]))
+			groups := collapsedByMetric[m.id][emittedGroups[eIdx]]
 			storedSeries = groups * int64(len(emitted[eIdx].Aggregations))
 			storedDPM = float64(storedSeries) * 1.0
 		default:
@@ -679,42 +1177,76 @@ func matchSpecificityRuleIndex(metricName string, emitted []AggregationRule) int
 }
 
 func hashSeriesWithoutLabels(
-	h *maphash.Hash,
 	seed maphash.Seed,
 	lbls []pipeline.LabelPair,
 	dropLabels []string,
-	scratch *[]pipeline.LabelPair,
-) uint64 {
-	s := (*scratch)[:0]
+	buf []byte,
+	scratch []pipeline.LabelPair,
+) (uint64, []byte, []pipeline.LabelPair) {
+	buf = buf[:0]
 	sorted := true
-	for _, lp := range lbls {
-		if slices.Contains(dropLabels, lp.Name) {
-			continue
+	var prevName string
+	hasPrev := false
+
+	if len(dropLabels) == 1 {
+		drop0 := dropLabels[0]
+		for i := range lbls {
+			lp := lbls[i]
+			if lp.Name == drop0 {
+				continue
+			}
+			if hasPrev && lp.Name < prevName {
+				sorted = false
+				break
+			}
+			prevName = lp.Name
+			hasPrev = true
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Name))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Name...)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Value))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Value...)
 		}
-		if len(s) > 0 && lp.Name < s[len(s)-1].Name {
-			sorted = false
+	} else {
+		for i := range lbls {
+			lp := lbls[i]
+			if slices.Contains(dropLabels, lp.Name) {
+				continue
+			}
+			if hasPrev && lp.Name < prevName {
+				sorted = false
+				break
+			}
+			prevName = lp.Name
+			hasPrev = true
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Name))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Name...)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Value))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Value...)
 		}
-		s = append(s, lp)
 	}
+
 	if !sorted {
+		s := scratch[:0]
+		for _, lp := range lbls {
+			if slices.Contains(dropLabels, lp.Name) {
+				continue
+			}
+			s = append(s, lp)
+		}
 		slices.SortFunc(s, func(a, b pipeline.LabelPair) int {
 			return cmp.Compare(a.Name, b.Name)
 		})
+		scratch = s
+		buf = buf[:0]
+		for _, lp := range s {
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Name))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Name...)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(lp.Value))) //nolint:gosec // Prometheus label lengths fit in uint32
+			buf = append(buf, lp.Value...)
+		}
 	}
-	*scratch = s
 
-	var lenBuf [8]byte
-	h.Reset()
-	h.SetSeed(seed)
-	for _, lp := range s {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Name)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.WriteString(lp.Name)
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lp.Value)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.WriteString(lp.Value)
-	}
-	return h.Sum64()
+	return maphash.Bytes(seed, buf), buf, scratch
 }
 
 func normaliseIncludedDPM(v float64) float64 {

@@ -43,6 +43,7 @@ A non-loopback listener refuses to start until you set one token source or opt i
 | `-data-dir` | `CARDISCOPE_DATA_DIR` | empty | Scratch directory for rolling sample history. Empty uses a per-run directory under the OS temp directory |
 | `-history-retention` | `CARDISCOPE_HISTORY_RETENTION` | `1h` | Rolling sample history: `0s` (off, no disk use) or `5m` to `24h` |
 | `-history-max-disk-bytes` | `CARDISCOPE_HISTORY_MAX_DISK_BYTES` | `10737418240` (10 GiB) | Scratch disk budget (`64 MiB` to `100 GiB`). Clamped to 80% of free space, and on Linux `tmpfs` to the smaller of 64 MiB and half of free space when you leave it unset |
+| `-snapshot-max-bytes` | `CARDISCOPE_SNAPSHOT_MAX_BYTES` | `2147483648` (2 GiB) | Maximum decompressed snapshot size in bytes for both export and import (`1 MiB` to `16 GiB`). The compressed import body cap stays fixed at 256 MiB |
 
 ### Sizing memory
 

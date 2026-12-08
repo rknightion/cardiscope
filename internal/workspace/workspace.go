@@ -53,6 +53,10 @@ const (
 // ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
 var ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
 
+// ErrRulesPreconditionFailed reports a rules update whose expected revision does
+// not match the workspace's current rules revision.
+var ErrRulesPreconditionFailed = errors.New("workspace: rules revision precondition failed")
+
 // Import lifecycle errors (#18).
 var (
 	// ErrReadOnly reports a write refused because the workspace is importing
@@ -247,6 +251,9 @@ func New(opts Options) *Workspace {
 	if cfg.MaxSeriesPerMetricPercent <= 0 {
 		cfg.MaxSeriesPerMetricPercent = config.DefaultMaxSeriesPerMetricPercent
 	}
+	if cfg.SnapshotMaxBytes <= 0 {
+		cfg.SnapshotMaxBytes = config.DefaultSnapshotMaxBytes
+	}
 
 	obs := opts.Observer
 	if obs == nil {
@@ -405,6 +412,12 @@ func (w *Workspace) ActiveSeries() int64 {
 	return w.budget.Stats().SeriesUsed
 }
 
+// MaxSeriesPerMetricPercent returns the configured per-metric series cap as a
+// percentage of -max-series (1-100; 100 turns the cap off).
+func (w *Workspace) MaxSeriesPerMetricPercent() int {
+	return w.cfg.MaxSeriesPerMetricPercent
+}
+
 // IncludedDPM returns the configured data-points-per-minute allowance used to
 // compute billable series equivalents.
 func (w *Workspace) IncludedDPM() float64 {
@@ -506,6 +519,21 @@ func (w *Workspace) CompiledRules() (*rules.CompiledRuleSet, uint64) {
 // SetRules validates rs, populates missing RFC 9562 UUIDv4 rule IDs, compiles
 // the rule chain, increments RulesRevision, and returns a fresh Prediction.
 func (w *Workspace) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	return w.setRules(rs, nil, false, now)
+}
+
+// SetRulesIfMatch atomically checks that the workspace's current rules revision
+// is in expectedRevs before validating, compiling, and installing rs as a new
+// revision, returning ErrRulesPreconditionFailed when another writer updated
+// the rules first.
+func (w *Workspace) SetRulesIfMatch(rs rules.RuleSet, expectedRevs []uint64, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	return w.setRules(rs, expectedRevs, true, now)
+}
+
+func (w *Workspace) setRules(rs rules.RuleSet, expectedRevs []uint64, checkRev bool, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	if checkRev && !slices.Contains(expectedRevs, w.RulesRevision()) {
+		return rules.RuleSet{}, 0, rules.Prediction{}, ErrRulesPreconditionFailed
+	}
 	if errs := rules.Validate(rs); len(errs) > 0 {
 		return rules.RuleSet{}, 0, rules.Prediction{}, &rules.ValidationError{Errors: errs}
 	}
@@ -523,6 +551,10 @@ func (w *Workspace) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, ui
 	defer w.writeMu.Unlock()
 
 	w.mu.Lock()
+	if checkRev && !slices.Contains(expectedRevs, w.rulesRevision) {
+		w.mu.Unlock()
+		return rules.RuleSet{}, 0, rules.Prediction{}, ErrRulesPreconditionFailed
+	}
 	w.rules = cloned
 	w.compiled = compiled
 	w.rulesRevision++
@@ -661,6 +693,12 @@ func (w *Workspace) Snapshot() *SnapshotInfo {
 	return &info
 }
 
+// SnapshotMaxBytes returns the configured decompressed snapshot size cap in
+// bytes.
+func (w *Workspace) SnapshotMaxBytes() int64 {
+	return w.cfg.SnapshotMaxBytes
+}
+
 // IntervalTargets returns the number of interval scrape targets, for a
 // handler's early import refusal. Import checks again under the lock.
 func (w *Workspace) IntervalTargets() int {
@@ -725,8 +763,9 @@ func (w *Workspace) Import(ctx context.Context, body io.Reader, opts ImportOptio
 
 	// Step 2: the preflight. Nothing has changed yet.
 	rd, err := snapshot.ReadHeader(body, snapshot.LoadOptions{
-		MaxSeries: int64(w.cfg.MaxSeriesGlobal),
-		Now:       w.now().UTC(),
+		MaxSeries:            int64(w.cfg.MaxSeriesGlobal),
+		MaxDecompressedBytes: w.cfg.SnapshotMaxBytes,
+		Now:                  w.now().UTC(),
 	})
 	if err != nil {
 		return ImportResult{}, err

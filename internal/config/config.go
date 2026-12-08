@@ -214,6 +214,10 @@ const (
 	DefaultHistoryMaxDiskBytes int64 = 10 << 30  // 10 GiB
 	MinHistoryMaxDiskBytes     int64 = 64 << 20  // 64 MiB
 	MaxHistoryMaxDiskBytes     int64 = 100 << 30 // 100 GiB
+
+	DefaultSnapshotMaxBytes int64 = 2 << 30  // 2 GiB
+	MinSnapshotMaxBytes     int64 = 1 << 20  // 1 MiB
+	MaxSnapshotMaxBytes     int64 = 16 << 30 // 16 GiB
 )
 
 // Config holds the parsed and validated runtime configuration for cardiscope.
@@ -243,6 +247,7 @@ type Config struct {
 	HistoryRetention             time.Duration
 	HistoryMaxDiskBytes          int64
 	HistoryMaxDiskSet            bool
+	SnapshotMaxBytes             int64
 	ForwardURL                   string
 	ForwardProtocol              string
 	ForwardProtocolSet           bool
@@ -273,6 +278,7 @@ func Defaults() Config {
 
 		HistoryRetention:    DefaultHistoryRetention,
 		HistoryMaxDiskBytes: DefaultHistoryMaxDiskBytes,
+		SnapshotMaxBytes:    DefaultSnapshotMaxBytes,
 		ForwardProtocol:     DefaultForwardProtocol,
 	}
 }
@@ -298,6 +304,7 @@ func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
 	fs.DurationVar(&cfg.HistoryRetention, "history-retention", DefaultHistoryRetention, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
 	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
+	fs.Int64Var(&cfg.SnapshotMaxBytes, "snapshot-max-bytes", DefaultSnapshotMaxBytes, "Maximum decompressed snapshot size in bytes for export and import (1 MiB-16 GiB)")
 	fs.StringVar(&cfg.ForwardURL, "forward-url", "", "Downstream Prometheus remote-write URL (empty disables forwarding)")
 	fs.StringVar(&cfg.ForwardProtocol, "forward-protocol", DefaultForwardProtocol, "Downstream remote-write wire protocol: auto or prw1")
 	fs.StringVar(&cfg.ForwardCAFile, "forward-ca-file", "", "Optional PEM CA certificate bundle for downstream TLS verification")
@@ -450,6 +457,11 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 		}
 		if set {
 			cfg.HistoryMaxDiskSet = true
+		}
+	}
+	if !setFlags["snapshot-max-bytes"] {
+		if _, err := envInt64(getenv, "CARDISCOPE_SNAPSHOT_MAX_BYTES", &cfg.SnapshotMaxBytes); err != nil {
+			return err
 		}
 	}
 	if !setFlags["forward-url"] {
@@ -663,6 +675,9 @@ func (c *Config) validateAndResolve() error {
 	}
 	if c.HistoryMaxDiskBytes < MinHistoryMaxDiskBytes || c.HistoryMaxDiskBytes > MaxHistoryMaxDiskBytes {
 		return fmt.Errorf("invalid -history-max-disk-bytes %d: must be between %d and %d", c.HistoryMaxDiskBytes, MinHistoryMaxDiskBytes, MaxHistoryMaxDiskBytes)
+	}
+	if c.SnapshotMaxBytes < MinSnapshotMaxBytes || c.SnapshotMaxBytes > MaxSnapshotMaxBytes {
+		return fmt.Errorf("invalid -snapshot-max-bytes %d: must be between %d and %d", c.SnapshotMaxBytes, MinSnapshotMaxBytes, MaxSnapshotMaxBytes)
 	}
 	if c.ScrapeEnabled {
 		if len(c.ScrapeAllowHosts) == 0 {

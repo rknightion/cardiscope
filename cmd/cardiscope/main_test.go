@@ -498,9 +498,21 @@ func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
 		t.Errorf("GET /summary with Basic Auth status = %d, want 401", respBasic.StatusCode)
 	}
 
+	respGetRules, err := client.Get(baseURL + "/api/v1/rules")
+	if err != nil {
+		t.Fatalf("GET /rules error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respGetRules.Body)
+	respGetRules.Body.Close()
+	rulesETag := respGetRules.Header.Get("ETag")
+	if rulesETag == "" {
+		t.Fatalf("GET /rules missing ETag header")
+	}
+
 	reqPut, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, baseURL+"/api/v1/rules", bytes.NewReader(rsBody))
 	reqPut.Header.Set("Content-Type", "application/json")
 	reqPut.Header.Set(workspace.HeaderCSRF, "1")
+	reqPut.Header.Set("If-Match", rulesETag)
 	respPut, err := client.Do(reqPut)
 	if err != nil {
 		t.Fatalf("PUT /rules error = %v", err)
@@ -510,8 +522,8 @@ func TestRunEndToEndPRWCatalogueRulesAlloyAndWebUI(t *testing.T) {
 		t.Fatalf("decode PUT /rules: %v", err)
 	}
 	respPut.Body.Close()
-	if respPut.StatusCode != http.StatusOK || putOut.Prediction.DroppedSeries != 1 || putOut.Prediction.CollapsedSeries != 1 || putOut.Prediction.AfterSeries != 1 {
-		t.Fatalf("PUT /rules status=%d resp=%+v", respPut.StatusCode, putOut)
+	if respPut.StatusCode != http.StatusOK || respPut.Header.Get("ETag") != `"1"` || putOut.Prediction.DroppedSeries != 1 || putOut.Prediction.CollapsedSeries != 1 || putOut.Prediction.AfterSeries != 1 {
+		t.Fatalf("PUT /rules status=%d etag=%q resp=%+v", respPut.StatusCode, respPut.Header.Get("ETag"), putOut)
 	}
 
 	alloyResp, err := client.Get(baseURL + "/api/v1/emit/alloy?download=true")
@@ -2060,6 +2072,7 @@ func TestMainDisklessForwardingOptInSecretZeroingAndShutdown(t *testing.T) {
 	reqRules, _ := http.NewRequestWithContext(context.Background(), http.MethodPut, baseURL+"/api/v1/rules", strings.NewReader(ruleJSON))
 	reqRules.Header.Set("Content-Type", "application/json")
 	reqRules.Header.Set(workspace.HeaderCSRF, "1")
+	reqRules.Header.Set("If-Match", `"0"`)
 	respRules, err := client.Do(reqRules)
 	if err != nil || respRules.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /rules failed: resp=%v err=%v", respRules, err)
