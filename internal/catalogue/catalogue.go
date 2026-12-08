@@ -87,6 +87,11 @@ const (
 
 	numSeriesShards = 16
 
+	// sweepDeleteBatch bounds how many expired candidates Sweep revalidates
+	// and detaches under a single shard.mu.Lock() hold so mass expiry cannot
+	// stall concurrent ingest on that shard.
+	sweepDeleteBatch = 256
+
 	dpmBucketCount = 30
 	dpmBucketSpan  = 10 * time.Second
 	dpmMinWindow   = 10 * time.Second
@@ -657,6 +662,10 @@ type Catalogue struct {
 	// testHookAfterPreCheck, when set by a test, runs after an unseen series
 	// passes the refusal pre-checks and before the locked admission check.
 	testHookAfterPreCheck func()
+	// testHookAfterSweepScan, when set by a test, runs after Sweep collects
+	// expired candidates for a shard and before it acquires shard.mu.Lock to
+	// revalidate and delete them.
+	testHookAfterSweepScan func()
 }
 
 // frozenView is the state a frozen Catalogue reports (#18). It never changes
@@ -3236,54 +3245,89 @@ func (c *Catalogue) Sweep(now time.Time) {
 		return nowNano > lastSeen && nowNano-lastSeen > windowNano
 	}
 
+	// Pre-size the per-shard entry snapshot outside any shard lock so the RLock
+	// hold is a single contiguous pointer copy with no heap allocation.
+	var snap []*seriesEntry
+	if approx := int(c.capturedSeries.Load() / numSeriesShards); approx > 0 {
+		snap = make([]*seriesEntry, 0, approx+approx/16+64)
+	}
+	var candidates []*seriesEntry
+	var removed []*seriesEntry
+
 	for i := range c.shards {
 		shard := &c.shards[i]
-		var expired []*seriesEntry
 
-		shard.mu.Lock()
-		for hash, b := range shard.buckets {
-			if len(b.extra) == 0 {
-				// Fast non-collision path: zero allocations when entry is still active.
-				if b.first != nil && isExpired(b.first) {
-					expired = append(expired, b.first)
-					delete(shard.buckets, hash)
-				}
-				continue
+		// Phase 1: snapshot the shard's dense entry slice under a brief RLock,
+		// then scan for expired candidates without holding shard.mu so neither
+		// fast-path updates nor new-series admits stall behind the full scan.
+		for {
+			shard.mu.RLock()
+			n := len(shard.entries)
+			if cap(snap) >= n {
+				snap = snap[:n]
+				copy(snap, shard.entries)
+				shard.mu.RUnlock()
+				break
 			}
+			shard.mu.RUnlock()
+			snap = make([]*seriesEntry, 0, n+n/8+64)
+		}
 
-			var kept []*seriesEntry
-			if b.first != nil {
-				if isExpired(b.first) {
-					expired = append(expired, b.first)
-				} else {
-					kept = append(kept, b.first)
-				}
-			}
-			for _, e := range b.extra {
-				if isExpired(e) {
-					expired = append(expired, e)
-				} else {
-					kept = append(kept, e)
-				}
-			}
-			switch len(kept) {
-			case 0:
-				delete(shard.buckets, hash)
-			case 1:
-				shard.buckets[hash] = seriesBucket{first: kept[0]}
-			default:
-				shard.buckets[hash] = seriesBucket{first: kept[0], extra: kept[1:]}
+		candidates = candidates[:0]
+		for _, entry := range snap {
+			if isExpired(entry) {
+				candidates = append(candidates, entry)
 			}
 		}
-		if len(expired) > 0 {
-			shard.count -= len(expired)
-			for _, entry := range expired {
-				detachFromShardEntriesLocked(shard, entry)
-				c.cleanupRemovedSeries(entry, now)
-			}
-			evictedAny = true
+		clear(snap)
+		snap = snap[:0]
+
+		if len(candidates) == 0 {
+			continue
 		}
-		shard.mu.Unlock()
+
+		if hook := c.testHookAfterSweepScan; hook != nil {
+			hook()
+		}
+
+		// Phase 2: revalidate and detach candidates in bounded batches under
+		// shard.mu.Lock(), then run valueTable and metadata cleanup outside
+		// shard.mu so neither mass expiry nor metaMu contention stalls the
+		// shard. Every candidate must still belong to this shard and still be
+		// expired against the sweep cutoff (it may have been refreshed or
+		// already removed via StaleNaN or a concurrent Sweep since Phase 1).
+		if need := min(len(candidates), sweepDeleteBatch); cap(removed) < need {
+			removed = make([]*seriesEntry, 0, need)
+		}
+		for start := 0; start < len(candidates); start += sweepDeleteBatch {
+			end := min(start+sweepDeleteBatch, len(candidates))
+			batch := candidates[start:end]
+
+			removed = removed[:0]
+			shard.mu.Lock()
+			for _, entry := range batch {
+				if idx := entry.shardIdx; idx < 0 || idx >= len(shard.entries) || shard.entries[idx] != entry {
+					continue
+				}
+				if !isExpired(entry) {
+					continue
+				}
+				if c.removeFromShardLocked(shard, entry) {
+					removed = append(removed, entry)
+				}
+			}
+			shard.mu.Unlock()
+
+			if len(removed) > 0 {
+				evictedAny = true
+				for _, entry := range removed {
+					c.cleanupRemovedSeries(entry, now)
+				}
+				clear(removed)
+			}
+		}
+		clear(candidates)
+		candidates = candidates[:0]
 	}
 
 	if evictedAny {
