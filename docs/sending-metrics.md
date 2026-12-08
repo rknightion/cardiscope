@@ -33,6 +33,8 @@ password with any username. See [Deployment](deployment.md#shared-staging-mode).
 Complete example pipelines live in the
 [`examples/`](https://github.com/rknightion/cardiscope/tree/main/examples) directory:
 
+- `docker-compose/` for a local `cardiscope` and Grafana Alloy stack that streams live metrics out
+  of the box.
 - `alloy-remote-write-v2.alloy` for Remote-Write 2.0 with native histograms.
 - `alloy-remote-write-v1.alloy` for Remote-Write 1.0.
 - `fleet-management-pipeline.alloy` for deploying exported `prometheus.relabel` rules in Fleet

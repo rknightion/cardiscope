@@ -1,0 +1,26 @@
+services:
+  cardiscope:
+    image: ghcr.io/rknightion/cardiscope:latest
+    command:
+      - -listen=0.0.0.0:8080
+      - -allow-unauthenticated
+      - -allowed-hosts=cardiscope
+      - -max-series=250000
+    environment:
+      GOMEMLIMIT: 400MiB
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 512m
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.22.0
+    command:
+      - run
+      - --stability.level=experimental
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+    depends_on:
+      - cardiscope
+    restart: unless-stopped

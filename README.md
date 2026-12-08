@@ -16,28 +16,34 @@ change summaries.
 > **Personal project notice:** `cardiscope` is an independent open-source project maintained by
 > `rknightion`. It is not affiliated with, endorsed by, or a product of Grafana Labs.
 
-## Quick start
+## Getting started
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/rknightion/cardiscope/releases)
-(Linux, macOS, and Windows binaries with `SHA256SUMS` and cosign signatures), or build from source
-with Go 1.27+:
+The fastest way to try `cardiscope` with live metrics is the Docker Compose example in
+[`examples/docker-compose/`](./examples/docker-compose). It starts `cardiscope` alongside Grafana
+Alloy scraping both containers and streaming Remote-Write 2.0 into `cardiscope`:
 
 ```bash
-just build </dev/null
-./bin/cardiscope
+git clone https://github.com/rknightion/cardiscope.git
+cd cardiscope/examples/docker-compose
+docker compose up -d
 ```
 
-Open `http://127.0.0.1:8080/`. By default `cardiscope` listens on loopback with no authentication.
-Check it with `curl -fsS http://127.0.0.1:8080/healthz`. Or run the distroless container with the
-recommended 2 GiB envelope for the default 1,000,000-series workspace:
+Open `http://127.0.0.1:8080/`. Live metrics from `alloy` and `cardiscope` appear in the Overview
+within 15 seconds. Check health with `curl -fsS http://127.0.0.1:8080/healthz`, and stop the stack
+with `docker compose down`.
+
+To run `cardiscope` on its own in Docker (for pasting `/metrics` snapshots or pointing an existing
+Alloy instance at it):
 
 ```bash
-docker run --rm -p 127.0.0.1:8080:8080 --memory=2g --cpus=4 -e GOMEMLIMIT=1600MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated
+docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
+  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
 ```
 
 `-allow-unauthenticated` is only for trusted local or private-network testing. Anything shared
-needs a token and TLS: see [Deployment](docs/deployment.md).
+needs a token and TLS: see [Deployment](docs/deployment.md) for production sizing and
+authentication, and [Getting started](docs/getting-started.md) for the full copy-ready Compose
+files, prebuilt binaries, and building from source.
 
 ## Sending metrics
 

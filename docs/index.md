@@ -31,7 +31,8 @@ reaches a paid backend, and export the rules you settle on.
 
 ## Where to start
 
-1. [Getting started](getting-started.md) installs `cardiscope` and gets the first metrics in.
+1. [Getting started](getting-started.md) starts `cardiscope` with Docker Compose and streams live
+   metrics from Grafana Alloy.
 2. [Sending metrics](sending-metrics.md) covers Alloy, pasted snapshots and active scraping.
 3. [Workbench](workbench.md) tours the views, and [Rules and exports](rules-and-exports.md) shows how to
    turn what you find into config.
