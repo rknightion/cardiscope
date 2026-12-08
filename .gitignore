@@ -6,6 +6,7 @@
 # Root project files
 !.gitignore
 !.editorconfig
+!biome.json
 !.dockerignore
 !.golangci.yml
 !.goreleaser.yaml

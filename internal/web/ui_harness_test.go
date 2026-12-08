@@ -2,6 +2,32 @@
 
 package web
 
+import (
+	"bytes"
+	"strings"
+)
+
+// appJSBody concatenates every embedded frontend JS module in HTML load order
+// for the node vm UI harnesses.
+var appJSBody = buildAppBundleJS()
+
+func buildAppBundleJS() []byte {
+	var buf bytes.Buffer
+	for _, name := range appModuleFiles {
+		buf.Write(mustReadEmbedded(name))
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes()
+}
+
+func appModuleRoutes() []string {
+	routes := make([]string, 0, len(appModuleFiles))
+	for _, name := range appModuleFiles {
+		routes = append(routes, "/assets/"+strings.TrimPrefix(name, "assets/"))
+	}
+	return routes
+}
+
 // uiHarnessPrelude is the fake DOM the node vm UI harnesses share: it reads
 // app.js from stdin and defines FakeElement, getOrCreate, document, and
 // jsonResp, counting inline style and innerHTML writes. Each harness appends

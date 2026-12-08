@@ -1,0 +1,490 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Output views: Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform HCL, and Markdown summary. */
+(() => {
+  "use strict";
+
+  const C = window.Cardiscope;
+
+  function buildAlloyURL(download) {
+    const params = new URLSearchParams();
+    const comp = (C.byId("alloy-component-label").value || "").trim();
+    const fwd = (C.byId("alloy-forward-to").value || "").trim();
+    const fleet = Boolean(C.byId("alloy-fleet-pipeline").checked);
+    const pipeName = (C.byId("alloy-pipeline-name").value || "").trim();
+    const matchers = (C.byId("alloy-matchers").value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (comp) {
+      params.set("component_label", comp);
+    }
+    if (fwd) {
+      params.set("forward_to", fwd);
+    }
+    if (fleet) {
+      params.set("fleet_pipeline", "true");
+      if (pipeName) {
+        params.set("pipeline_name", pipeName);
+      }
+      matchers.forEach((m) => {
+        params.append("matcher", m);
+      });
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    const qs = params.toString();
+    return `/api/v1/emit/alloy${qs ? `?${qs}` : ""}`;
+  }
+
+  async function loadAlloyOutput() {
+    const seq = ++C.state.outputSeqs.alloy;
+    const reqEpoch = C.state.workspaceEpoch;
+    updateExportLinks();
+    const out = C.byId("alloy-output");
+    try {
+      const resp = await C.apiFetch(buildAlloyURL(false));
+      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.alloy) {
+        return;
+      }
+      out.textContent = resp.content || "";
+    } catch (err) {
+      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.alloy) {
+        out.textContent = `// Error generating Alloy configuration: ${err.message}`;
+      }
+    }
+  }
+
+  async function quickCopyAlloyRules() {
+    try {
+      const resp = await C.apiFetch(buildAlloyURL(false));
+      const text = resp?.content || "";
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        C.showToast("Copied Alloy relabel rules to clipboard");
+      } else {
+        C.switchTab("output", true);
+        C.showToast("Opened Output view (clipboard unavailable)");
+      }
+    } catch (err) {
+      C.showToast(`Copy Alloy failed: ${err.message}`);
+    }
+  }
+
+  function expressibilityBadge(status) {
+    if (status === "exact") {
+      return C.statusBadge("ok", "\u25A0", "exact");
+    }
+    if (status === "warning" || status === "needs_aggregation_choice") {
+      return C.statusBadge("warn", "\u25C6", status);
+    }
+    return C.statusBadge("fail", "\u25CF", status);
+  }
+
+  function findRuleByID(ruleID) {
+    const rulesList = C.state.ruleset?.rules || [];
+    for (let i = 0; i < rulesList.length; i++) {
+      if (rulesList[i].id === ruleID) {
+        return { rule: rulesList[i], index: i };
+      }
+    }
+    return null;
+  }
+
+  async function applyRuleAggregations(ruleID, selected) {
+    if (!selected || selected.length === 0) {
+      C.showToast("Select at least one aggregation function");
+      return false;
+    }
+    return C.enqueueRuleEdit((next) => {
+      let updated = false;
+      for (let i = 0; i < next.rules.length; i++) {
+        if (next.rules[i].id === ruleID) {
+          next.rules[i].aggregations = selected.slice();
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        C.showToast("Rule not found in current ruleset");
+        return null;
+      }
+      return {
+        ruleset: next,
+        toast: "Updated Adaptive Metrics aggregations",
+        onSuccess: () => {
+          delete C.state.amDraftAggs[ruleID];
+          C.state.lastExpressibilityKeys = Object.create(null);
+        }
+      };
+    });
+  }
+
+  function pruneAMDrafts(items) {
+    const keep = Object.create(null);
+    items.forEach((item) => {
+      if (item.status === "needs_aggregation_choice") {
+        const found = findRuleByID(item.rule_id);
+        if (found && found.rule.kind === "drop_metric_label") {
+          keep[item.rule_id] = true;
+        }
+      }
+    });
+    Object.keys(C.state.amDraftAggs).forEach((id) => {
+      if (!keep[id]) {
+        delete C.state.amDraftAggs[id];
+      }
+    });
+  }
+
+  function renderChoiceBanner(bannerId, textId, items, outputLabel) {
+    const needChoiceCount = items.filter((i) => i.status === "needs_aggregation_choice").length;
+    const choiceBanner = C.byId(bannerId);
+    const choiceText = C.byId(textId);
+    if (choiceBanner && choiceText) {
+      if (needChoiceCount > 0) {
+        choiceText.textContent = `${needChoiceCount} rule${needChoiceCount === 1 ? " needs" : "s need"} an aggregation choice. Until chosen, it is omitted from the ${outputLabel} and estimate.`;
+        choiceBanner.hidden = false;
+      } else {
+        choiceBanner.hidden = true;
+      }
+    }
+  }
+
+  function renderExpressibilityTable(tbodyId, items, showAggPicker) {
+    const tbody = C.byId(tbodyId);
+    if (!tbody) {
+      return;
+    }
+
+    const expKey = JSON.stringify({ rev: C.state.rulesRevision, items: items });
+    if (showAggPicker) {
+      const hasDrafts = Object.keys(C.state.amDraftAggs).length > 0;
+      const activeInside =
+        typeof tbody.contains === "function" &&
+        document.activeElement &&
+        tbody.contains(document.activeElement);
+      if (expKey === C.state.lastExpressibilityKeys[tbodyId] && (hasDrafts || activeInside)) {
+        return;
+      }
+      pruneAMDrafts(items);
+    } else if (expKey === C.state.lastExpressibilityKeys[tbodyId]) {
+      return;
+    }
+    C.state.lastExpressibilityKeys[tbodyId] = expKey;
+
+    tbody.replaceChildren();
+    if (items.length === 0) {
+      const emptyTr = C.el("tr");
+      const emptyTd = C.el("td", "meta", "No enabled rules to translate.");
+      emptyTd.setAttribute("colspan", showAggPicker ? "4" : "3");
+      emptyTr.append(emptyTd);
+      tbody.append(emptyTr);
+      return;
+    }
+
+    items.forEach((item) => {
+      const tr = C.el("tr");
+      const found = findRuleByID(item.rule_id);
+      const ruleText = found
+        ? `${String(found.index + 1)} \u00b7 ${C.describeRule(found.rule)}`
+        : item.rule_id;
+
+      tr.append(C.el("td", "mono-cell", ruleText));
+
+      const statusTd = C.el("td");
+      statusTd.append(expressibilityBadge(item.status));
+      tr.append(statusTd);
+
+      let detailText = item.reason || "";
+      if (item.guidance) {
+        detailText = detailText ? `${detailText} - ${item.guidance}` : item.guidance;
+      }
+      tr.append(C.el("td", "helper-note", detailText));
+
+      if (showAggPicker) {
+        const actionTd = C.el("td");
+        if (
+          item.status === "needs_aggregation_choice" &&
+          found &&
+          found.rule.kind === "drop_metric_label"
+        ) {
+          const picker = C.el("div", "agg-picker");
+          const draft = C.state.amDraftAggs[item.rule_id];
+          const existing = Array.isArray(draft)
+            ? draft
+            : Array.isArray(found.rule.aggregations)
+              ? found.rule.aggregations
+              : [];
+          const checks = [];
+          C.AM_AGGREGATION_CHOICES.forEach((fn) => {
+            const lbl = C.el("label", "agg-option");
+            const cb = C.el("input");
+            cb.type = "checkbox";
+            cb.value = fn;
+            cb.checked = existing.indexOf(fn) !== -1;
+            cb.addEventListener("change", () => {
+              const current = checks.filter((c) => c.checked).map((c) => c.value);
+              if (current.length > 0) {
+                C.state.amDraftAggs[item.rule_id] = current;
+              } else {
+                delete C.state.amDraftAggs[item.rule_id];
+              }
+            });
+            checks.push(cb);
+            lbl.append(cb, fn);
+            picker.append(lbl);
+          });
+          const applyBtn = C.el("button", "btn btn-sm btn-primary", "Apply");
+          applyBtn.type = "button";
+          applyBtn.addEventListener("click", () => {
+            const chosen = checks.filter((c) => c.checked).map((c) => c.value);
+            applyRuleAggregations(item.rule_id, chosen);
+          });
+          picker.append(applyBtn);
+          actionTd.append(picker);
+        } else {
+          actionTd.append(C.el("span", "meta", "-"));
+        }
+        tr.append(actionTd);
+      }
+
+      tbody.append(tr);
+    });
+  }
+
+  function buildOTelURL(download) {
+    const params = new URLSearchParams();
+    const proc = C.state.otelOptions?.processorName || "";
+    if (proc) {
+      params.set("processor_name", proc);
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    const qs = params.toString();
+    return `/api/v1/emit/otel${qs ? `?${qs}` : ""}`;
+  }
+
+  function renderOTelOutput(resp) {
+    const out = C.byId("otel-output");
+    if (out) {
+      out.textContent = resp?.content || "";
+    }
+    const items = resp?.expressibility?.items || [];
+    const warnCount = items.filter(
+      (i) => i.status === "warning" || i.status === "unsupported"
+    ).length;
+    const warnBanner = C.byId("otel-warn-banner");
+    const warnText = C.byId("otel-warn-banner-text");
+    if (warnBanner && warnText) {
+      if (warnCount > 0) {
+        warnText.textContent = `${warnCount} rule${warnCount === 1 ? " has" : "s have"} warnings or cannot be translated to OpenTelemetry Collector OTTL. Review details below.`;
+        warnBanner.hidden = false;
+      } else {
+        warnBanner.hidden = true;
+      }
+    }
+    renderExpressibilityTable("otel-expressibility-tbody", items, false);
+  }
+
+  async function loadOTelOutput() {
+    const seq = ++C.state.outputSeqs.otel;
+    const reqEpoch = C.state.workspaceEpoch;
+    updateExportLinks();
+    const out = C.byId("otel-output");
+    try {
+      const resp = await C.apiFetch(buildOTelURL(false));
+      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.otel) {
+        return;
+      }
+      renderOTelOutput(resp);
+    } catch (err) {
+      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.otel && out) {
+        out.textContent = `# Error generating OpenTelemetry Collector YAML: ${err.message}`;
+      }
+    }
+  }
+
+  function buildTerraformURL(download) {
+    const params = new URLSearchParams();
+    const seg = C.state.tfOptions?.segment || "";
+    const incProv = Boolean(C.state.tfOptions?.includeProvider);
+    if (seg) {
+      params.set("segment", seg);
+    }
+    if (incProv) {
+      params.set("include_provider", "true");
+    }
+    if (download) {
+      params.set("download", "true");
+    }
+    const qs = params.toString();
+    return `/api/v1/emit/terraform${qs ? `?${qs}` : ""}`;
+  }
+
+  function renderTerraformOutput(resp) {
+    const out = C.byId("tf-output");
+    if (out) {
+      out.textContent = resp?.content || "";
+    }
+    const items = resp?.expressibility?.items || [];
+    renderChoiceBanner("tf-choice-banner", "tf-choice-banner-text", items, "HCL");
+    renderExpressibilityTable("tf-expressibility-tbody", items, true);
+  }
+
+  async function loadTerraformOutput() {
+    const seq = ++C.state.outputSeqs.tf;
+    const reqEpoch = C.state.workspaceEpoch;
+    updateExportLinks();
+    const out = C.byId("tf-output");
+    try {
+      const resp = await C.apiFetch(buildTerraformURL(false));
+      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.tf) {
+        return;
+      }
+      renderTerraformOutput(resp);
+    } catch (err) {
+      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.tf && out) {
+        out.textContent = `# Error generating Terraform HCL: ${err.message}`;
+      }
+    }
+  }
+
+  function renderAdaptiveMetricsOutput(resp) {
+    const out = C.byId("am-output");
+    const rulesArr = resp?.rules || [];
+    out.textContent = JSON.stringify(rulesArr, null, 2);
+
+    const items = resp?.expressibility?.items || [];
+    renderChoiceBanner("am-choice-banner", "am-choice-banner-text", items, "JSON");
+    renderExpressibilityTable("am-expressibility-tbody", items, true);
+  }
+
+  async function loadAdaptiveMetricsOutput() {
+    const seq = ++C.state.outputSeqs.am;
+    const reqEpoch = C.state.workspaceEpoch;
+    updateExportLinks();
+    const out = C.byId("am-output");
+    try {
+      const resp = await C.apiFetch("/api/v1/emit/adaptive-metrics");
+      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.am) {
+        return;
+      }
+      renderAdaptiveMetricsOutput(resp);
+    } catch (err) {
+      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.am) {
+        out.textContent = `// Error generating Adaptive Metrics JSON: ${err.message}`;
+      }
+    }
+  }
+
+  async function loadSummaryOutput() {
+    const seq = ++C.state.outputSeqs.summary;
+    const reqEpoch = C.state.workspaceEpoch;
+    updateExportLinks();
+    const out = C.byId("summary-output");
+    try {
+      const resp = await C.apiFetch("/api/v1/emit/summary");
+      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.summary) {
+        return;
+      }
+      out.textContent = resp?.markdown || "";
+    } catch (err) {
+      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.summary) {
+        out.textContent = `# Error generating summary\n\n${err.message}`;
+      }
+    }
+  }
+
+  function updateExportLinks() {
+    const expRules = C.byId("btn-export-rules");
+    if (expRules) {
+      expRules.setAttribute("href", "/api/v1/rules?download=true");
+    }
+    const dlAlloy = C.byId("btn-download-alloy");
+    if (dlAlloy) {
+      dlAlloy.setAttribute("href", buildAlloyURL(true));
+    }
+    const dlOTel = C.byId("btn-download-otel");
+    if (dlOTel) {
+      dlOTel.setAttribute("href", buildOTelURL(true));
+    }
+    const dlAM = C.byId("btn-download-am");
+    if (dlAM) {
+      dlAM.setAttribute("href", "/api/v1/emit/adaptive-metrics?download=true");
+    }
+    const dlTF = C.byId("btn-download-tf");
+    if (dlTF) {
+      dlTF.setAttribute("href", buildTerraformURL(true));
+    }
+    const dlSum = C.byId("btn-download-summary");
+    if (dlSum) {
+      dlSum.setAttribute("href", "/api/v1/emit/summary?download=true");
+    }
+  }
+
+  function switchOutputSubTab(subtab) {
+    let target = subtab;
+    if (
+      target !== "alloy" &&
+      target !== "otel" &&
+      target !== "adaptive" &&
+      target !== "terraform" &&
+      target !== "summary"
+    ) {
+      target = "alloy";
+    }
+    C.state.outputSubTab = target;
+    document.querySelectorAll(".subtab-btn").forEach((btn) => {
+      const selected = btn.getAttribute("data-output-tab") === target;
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+    });
+    ["alloy", "otel", "adaptive", "terraform", "summary"].forEach((name) => {
+      const panel = C.byId(`output-panel-${name}`);
+      if (panel) {
+        panel.hidden = name !== target;
+      }
+    });
+    refreshOutputSubTab();
+  }
+
+  async function refreshOutputSubTab() {
+    if (C.state.outputSubTab === "otel") {
+      await loadOTelOutput();
+    } else if (C.state.outputSubTab === "adaptive") {
+      await loadAdaptiveMetricsOutput();
+    } else if (C.state.outputSubTab === "terraform") {
+      await loadTerraformOutput();
+    } else if (C.state.outputSubTab === "summary") {
+      await loadSummaryOutput();
+    } else {
+      await loadAlloyOutput();
+    }
+  }
+
+  Object.assign(C, {
+    buildAlloyURL: buildAlloyURL,
+    loadAlloyOutput: loadAlloyOutput,
+    quickCopyAlloyRules: quickCopyAlloyRules,
+    expressibilityBadge: expressibilityBadge,
+    findRuleByID: findRuleByID,
+    applyRuleAggregations: applyRuleAggregations,
+    pruneAMDrafts: pruneAMDrafts,
+    renderChoiceBanner: renderChoiceBanner,
+    renderExpressibilityTable: renderExpressibilityTable,
+    buildOTelURL: buildOTelURL,
+    renderOTelOutput: renderOTelOutput,
+    loadOTelOutput: loadOTelOutput,
+    buildTerraformURL: buildTerraformURL,
+    renderTerraformOutput: renderTerraformOutput,
+    loadTerraformOutput: loadTerraformOutput,
+    renderAdaptiveMetricsOutput: renderAdaptiveMetricsOutput,
+    loadAdaptiveMetricsOutput: loadAdaptiveMetricsOutput,
+    loadSummaryOutput: loadSummaryOutput,
+    updateExportLinks: updateExportLinks,
+    switchOutputSubTab: switchOutputSubTab,
+    refreshOutputSubTab: refreshOutputSubTab
+  });
+})();

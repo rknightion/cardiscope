@@ -21,11 +21,12 @@ golangci_lint_version := "v2.15.0"
 # renovate: datasource=go depName=golang.org/x/vuln
 govulncheck_version := "v1.10.0"
 
-# Checksum-pinned emitter validators: omit `# renovate:` so version and SHA-256
-# pins are always updated together.
+# Checksum-pinned emitter validators and frontend linter: omit `# renovate:` so
+# version and SHA-256 pins are always updated together.
 otelcol_contrib_version := "0.166.0"
 terraform_version := "1.17.3"
 tf_am_provider_version := "0.4.0"
+biome_version := "2.6.10"
 
 # Show the task surface
 default:
@@ -39,10 +40,11 @@ setup: _tools _emit_tools
 [group('dev')]
 setup-validators: _emit_tools
 
-# Format Go sources and this justfile in place
+# Format Go sources, frontend JS and this justfile in place
 [group('dev')]
 fmt: _tools
     {{ tools }}/golangci-lint fmt
+    {{ tools }}/biome format --write
     just --fmt
 
 # Verify formatting without mutating files
@@ -50,6 +52,7 @@ fmt: _tools
 [no-exit-message]
 fmt-check: _tools
     {{ tools }}/golangci-lint fmt --diff
+    {{ tools }}/biome format
     just --fmt --check
 
 # Run go vet
@@ -58,11 +61,12 @@ fmt-check: _tools
 vet:
     go vet ./...
 
-# Run golangci-lint
+# Run golangci-lint and Biome lint
 [group('check')]
 [no-exit-message]
 lint: _tools
     {{ tools }}/golangci-lint run --allow-parallel-runners ./...
+    {{ tools }}/biome lint --error-on-warnings
 
 # Run the test suite with the race detector
 [group('check')]
@@ -282,10 +286,67 @@ clean:
     rm -rf '{{ tools }}' bin dist coverage.out
 
 [private]
-_tools:
+_tools: _biome_tool
     @mkdir -p '{{ tools }}'
     @{ test -x '{{ tools }}/golangci-lint' && '{{ tools }}/golangci-lint' version >/dev/null 2>&1; } || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/{{ golangci_lint_version }}/install.sh | sh -s -- -b '{{ tools }}' {{ golangci_lint_version }}
     @{ test -x '{{ tools }}/govulncheck' && '{{ tools }}/govulncheck' -version >/dev/null 2>&1; } || GOBIN='{{ tools }}' go install golang.org/x/vuln/cmd/govulncheck@{{ govulncheck_version }}
+
+[private]
+_biome_tool:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tools_dir='{{ tools }}'
+    biome_ver='{{ biome_version }}'
+    os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64 | amd64) arch="amd64" ;;
+        aarch64 | arm64) arch="arm64" ;;
+    esac
+    case "${os}_${arch}" in
+        linux_amd64)
+            biome_asset="biome-linux-x64"
+            biome_sha="9a81ccc455f1705939cd3220f8b5bc77cd726e2ab81cb7e9e60ecf1b1421bfc6"
+            ;;
+        linux_arm64)
+            biome_asset="biome-linux-arm64"
+            biome_sha="3ffda97c1aaaf5bb7a5feb769a5ecd33abacc6bba2fd0ee78eefc97f73fdb823"
+            ;;
+        darwin_amd64)
+            biome_asset="biome-darwin-x64"
+            biome_sha="9c30ff311ce77153e89357f8149fcdaf8241290269f727250a08a334e94d4fdc"
+            ;;
+        darwin_arm64)
+            biome_asset="biome-darwin-arm64"
+            biome_sha="2021b7210f3c6325b815ad53b2dbc6a51cad3938780968b938e992039abe24a4"
+            ;;
+        *)
+            echo "biome: unsupported platform ${os}/${arch} (supported: linux/darwin amd64/arm64)" >&2
+            exit 1
+            ;;
+    esac
+    mkdir -p "$tools_dir"
+    biome_bin="${tools_dir}/biome"
+    biome_stamp="${tools_dir}/.biome-version"
+    biome_want="${biome_ver}-${os}_${arch}"
+    if [ ! -x "$biome_bin" ] || [ "$(cat "$biome_stamp" 2>/dev/null || true)" != "$biome_want" ]; then
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf -- "$tmpdir"' EXIT
+        tmp_bin="${tmpdir}/biome"
+        curl -fsSL -o "$tmp_bin" \
+            "https://github.com/biomejs/biome/releases/download/%40biomejs%2Fbiome%40${biome_ver}/${biome_asset}"
+        if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$biome_sha" "$tmp_bin" | sha256sum -c - >/dev/null
+        elif command -v shasum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$biome_sha" "$tmp_bin" | shasum -a 256 -c - >/dev/null
+        else
+            echo "biome: neither sha256sum nor shasum found" >&2
+            exit 1
+        fi
+        mv "$tmp_bin" "$biome_bin"
+        chmod +x "$biome_bin"
+        printf '%s\n' "$biome_want" > "$biome_stamp"
+    fi
 
 [private]
 _emit_tools:
