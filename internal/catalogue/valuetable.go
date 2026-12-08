@@ -5,6 +5,7 @@ package catalogue
 import (
 	"hash/maphash"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -14,7 +15,11 @@ const (
 )
 
 type valueSlot struct {
-	val      string
+	val string
+	// refCount is accessed atomically while s.mu.RLock is held so intern can
+	// bump existing entries without taking s.mu.Lock. Kept as uint32 rather
+	// than atomic.Uint32 because valueShard.slots grows via append under
+	// s.mu.Lock (atomic.Uint32 carries noCopy).
 	refCount uint32
 }
 
@@ -51,17 +56,32 @@ func newValueTable(seed maphash.Seed, strings *capCounter) *valueTable {
 }
 
 // intern increments the reference count for val (inserting it and charging its
-// UTF-8 byte length to the unified string budget when unseen). It returns
+// UTF-8 byte length to the unified string budget when unseen). It probes under
+// the shard read lock first and bumps refCount atomically for already-interned
+// values, falling back to the shard write lock only on a miss. It returns
 // (0, false) without mutating the table if the string-byte cap would be
 // exceeded.
 func (vt *valueTable) intern(val string) (uint32, bool) {
 	shardIdx := uint32(maphash.String(vt.seed, val) >> 60)
 	s := &vt.shards[shardIdx]
 
+	// Read-first fast path: probe under RLock and bump refCount atomically so
+	// admitting series with existing label values never serialises against
+	// visitors holding rlockAll/RLock. Because release always holds s.mu.Lock,
+	// no live entry in s.byVal can drop to refCount 0 while RLock is held.
+	s.mu.RLock()
+	if id, ok := s.byVal[val]; ok {
+		slotIdx := (id & valueSlotMask) - 1
+		atomic.AddUint32(&s.slots[slotIdx].refCount, 1)
+		s.mu.RUnlock()
+		return id, true
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	if id, ok := s.byVal[val]; ok {
 		slotIdx := (id & valueSlotMask) - 1
-		s.slots[slotIdx].refCount++
+		atomic.AddUint32(&s.slots[slotIdx].refCount, 1)
 		s.mu.Unlock()
 		return id, true
 	}
@@ -113,12 +133,11 @@ func (vt *valueTable) release(id uint32) {
 	s := &vt.shards[shardIdx]
 
 	s.mu.Lock()
-	if int(slotIdx) >= len(s.slots) || s.slots[slotIdx].refCount == 0 {
+	if int(slotIdx) >= len(s.slots) || atomic.LoadUint32(&s.slots[slotIdx].refCount) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	s.slots[slotIdx].refCount--
-	if s.slots[slotIdx].refCount == 0 {
+	if atomic.AddUint32(&s.slots[slotIdx].refCount, ^uint32(0)) == 0 {
 		val := s.slots[slotIdx].val
 		delete(s.byVal, val)
 		s.slots[slotIdx] = valueSlot{}
@@ -141,7 +160,7 @@ func (vt *valueTable) lookupEqual(id uint32, raw string) bool {
 	s := &vt.shards[shardIdx]
 
 	s.mu.RLock()
-	ok := int(slotIdx) < len(s.slots) && s.slots[slotIdx].refCount > 0 && s.slots[slotIdx].val == raw
+	ok := int(slotIdx) < len(s.slots) && atomic.LoadUint32(&s.slots[slotIdx].refCount) > 0 && s.slots[slotIdx].val == raw
 	s.mu.RUnlock()
 	return ok
 }
@@ -157,7 +176,7 @@ func (vt *valueTable) get(id uint32) string {
 
 	s.mu.RLock()
 	var val string
-	if int(slotIdx) < len(s.slots) && s.slots[slotIdx].refCount > 0 {
+	if int(slotIdx) < len(s.slots) && atomic.LoadUint32(&s.slots[slotIdx].refCount) > 0 {
 		val = s.slots[slotIdx].val
 	}
 	s.mu.RUnlock()
@@ -190,7 +209,7 @@ func (vt *valueTable) getLocked(id uint32) string {
 	shardIdx := id >> valueShardShift
 	slotIdx := (id & valueSlotMask) - 1
 	s := &vt.shards[shardIdx]
-	if int(slotIdx) < len(s.slots) && s.slots[slotIdx].refCount > 0 {
+	if int(slotIdx) < len(s.slots) && atomic.LoadUint32(&s.slots[slotIdx].refCount) > 0 {
 		return s.slots[slotIdx].val
 	}
 	return ""
