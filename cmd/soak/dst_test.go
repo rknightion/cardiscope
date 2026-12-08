@@ -36,3 +36,41 @@ func TestSoakInProcessDST(t *testing.T) {
 		res.Seed, res.Steps, res.Elapsed.Round(time.Millisecond), res.Digest,
 		res.Records, res.Seals, res.FaultsInjected, res.Recoveries, res.MaxSegments, res.MaxEvictions)
 }
+
+func TestSoakInProcessDSTDeterministicReplay(t *testing.T) {
+	const seed uint64 = 20261208
+	const steps = 220
+
+	r1, err := runSoakDST(context.Background(), soakDSTConfig{
+		Seed:  seed,
+		Steps: steps,
+		Quiet: true,
+	})
+	if err != nil {
+		t.Fatalf("run1(seed=%d): %v", seed, err)
+	}
+	r2, err := runSoakDST(context.Background(), soakDSTConfig{
+		Seed:  seed,
+		Steps: steps,
+		Quiet: true,
+	})
+	if err != nil {
+		t.Fatalf("run2(seed=%d): %v", seed, err)
+	}
+
+	// Zero out wall-clock Elapsed before comparing deterministic state.
+	r1.Elapsed = 0
+	r2.Elapsed = 0
+	if r1.Digest != r2.Digest ||
+		r1.Records != r2.Records ||
+		r1.Seals != r2.Seals ||
+		r1.SnapshotQueries != r2.SnapshotQueries ||
+		r1.Purges != r2.Purges ||
+		r1.FaultsInjected != r2.FaultsInjected ||
+		r1.Recoveries != r2.Recoveries ||
+		r1.MaxDiskUsed != r2.MaxDiskUsed ||
+		r1.MaxSegments != r2.MaxSegments ||
+		r1.MaxEvictions != r2.MaxEvictions {
+		t.Fatalf("non-deterministic soak DST replay for seed=%d:\nrun1=%+v\nrun2=%+v", seed, r1, r2)
+	}
+}

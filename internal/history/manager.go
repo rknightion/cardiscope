@@ -102,11 +102,12 @@ type Status struct {
 // global atomic disk budget, shared Zstd codec pool, and background seal,
 // coalesce, eviction, and retention workers for rolling metric sample history.
 type Manager struct {
-	cfg        config.Config
-	obs        selfobs.HistoryObserver
-	logger     *slog.Logger
-	nowFn      func() time.Time
-	faultHooks *StorageFaultHooks
+	cfg           config.Config
+	obs           selfobs.HistoryObserver
+	logger        *slog.Logger
+	nowFn         func() time.Time
+	faultHooks    *StorageFaultHooks
+	manualWorkers bool
 
 	enabled         bool
 	degradedError   string
@@ -170,10 +171,6 @@ type Manager struct {
 // Explicit -data-dir errors and unsafe directory states (symlinks, loose
 // permissions, or non-empty foreign directories) always fail closed.
 func NewManager(opts ManagerOptions) (*Manager, error) {
-	return newManager(opts, true)
-}
-
-func newManager(opts ManagerOptions, startWorkers bool) (*Manager, error) {
 	obs := opts.Observer
 	if obs == nil {
 		obs = selfobs.NopHistoryObserver{}
@@ -190,15 +187,17 @@ func newManager(opts ManagerOptions, startWorkers bool) (*Manager, error) {
 	if cfg.HistoryRetention < 0 {
 		return nil, fmt.Errorf("invalid history retention %v: must be >= 0", cfg.HistoryRetention)
 	}
+	manualWorkers := opts.FaultHooks != nil && opts.FaultHooks.ManualWorkers
 	if cfg.HistoryRetention == 0 {
 		return &Manager{
-			cfg:        cfg,
-			obs:        obs,
-			logger:     logger,
-			nowFn:      nowFn,
-			faultHooks: opts.FaultHooks,
-			enabled:    false,
-			budget:     newDiskBudget(0),
+			cfg:           cfg,
+			obs:           obs,
+			logger:        logger,
+			nowFn:         nowFn,
+			faultHooks:    opts.FaultHooks,
+			manualWorkers: manualWorkers,
+			enabled:       false,
+			budget:        newDiskBudget(0),
 		}, nil
 	}
 	if cfg.HistoryMaxDiskBytes < 0 {
@@ -221,8 +220,9 @@ func newManager(opts ManagerOptions, startWorkers bool) (*Manager, error) {
 		return nil, err
 	}
 	m.faultHooks = opts.FaultHooks
+	m.manualWorkers = manualWorkers
 	if m.enabled {
-		m.initRuntime(cfg, nowFn, startWorkers)
+		m.initRuntime(cfg, nowFn, !manualWorkers)
 	}
 	return m, nil
 }

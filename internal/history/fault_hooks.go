@@ -15,6 +15,12 @@ import (
 // extra allocations. Callbacks must be safe for concurrent use whenever
 // Manager background workers are running.
 type StorageFaultHooks struct {
+	// ManualWorkers disables Manager's background seal, coalesce, eviction, and
+	// maintenance goroutines so deterministic simulations can advance background
+	// work synchronously via (*Manager).StepBackgroundWork (and (*Store).ForceSeal)
+	// without goroutine-scheduling nondeterminism.
+	ManualWorkers bool
+
 	// StatFS overrides filesystem free-space and tmpfs inspection for dir.
 	StatFS func(dir string) (freeBytes uint64, isTmpfs bool, err error)
 

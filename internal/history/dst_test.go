@@ -474,15 +474,17 @@ func newDSTRunner(t *testing.T, seed uint64, steps int) *dstRunner {
 	cfg.HistoryMaxDiskBytes = dstDiskCapBytes
 	cfg.MaxSeriesGlobal = 2048
 
-	mgr, err := newManager(ManagerOptions{
+	hooks := faults.hooks()
+	hooks.ManualWorkers = true
+	mgr, err := NewManager(ManagerOptions{
 		Config:     cfg,
 		Observer:   obs,
 		Logger:     logger,
 		Now:        clock.Now,
-		FaultHooks: faults.hooks(),
-	}, false)
+		FaultHooks: hooks,
+	})
 	if err != nil {
-		t.Fatalf("newManager(seed=%d): %v", seed, err)
+		t.Fatalf("NewManager(seed=%d): %v", seed, err)
 	}
 	// Exercise partitioned seals periodically even with small synthetic batches.
 	mgr.sealPartitionThreshold = 16

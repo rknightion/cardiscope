@@ -735,6 +735,10 @@ func (s *Store) ForceSeal(ctx context.Context) error {
 	if discardRef != nil {
 		s.mgr.releaseFileRefs(discardRef)
 	}
+	if s.mgr.manualWorkers {
+		s.mgr.StepBackgroundWork()
+		return ctx.Err()
+	}
 	if !hasTarget {
 		return nil
 	}

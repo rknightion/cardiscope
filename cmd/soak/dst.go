@@ -262,11 +262,13 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 	hcfg.HistoryMaxDiskBytes = soakDSTDiskCapBytes
 	hcfg.MaxSeriesGlobal = 2048
 
+	hooks := faults.hooks()
+	hooks.ManualWorkers = true
 	mgr, err := history.NewManager(history.ManagerOptions{
 		Config:     hcfg,
 		Logger:     logger,
 		Now:        clock.Now,
-		FaultHooks: faults.hooks(),
+		FaultHooks: hooks,
 	})
 	if err != nil {
 		return soakDSTResult{}, fmt.Errorf("history.NewManager(seed=%d): %w", cfg.Seed, err)
@@ -357,10 +359,9 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 			decoded.Batch.ReceivedAt = now
 			store.Record(ctx, pipeline.EvaluatedBatch{Input: decoded.Batch}, pipeline.ForwardResult{Accepted: true}, nil)
 			res.Records++
-			// Drain any rotation triggered by Record before the next step mutates fault state.
-			if err := store.ForceSeal(ctx); err != nil {
-				invariant = failAt(step, action, fmt.Sprintf("ForceSeal barrier: %v", err))
-			}
+			// Synchronously drain any pending seal, eviction, or coalescing
+			// triggered by Record before inspecting status or mutating faults.
+			mgr.StepBackgroundWork()
 
 		case "force_seal":
 			if err := store.ForceSeal(ctx); err != nil {
@@ -377,6 +378,9 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 				16 * time.Minute,
 			}
 			clock.Advance(jumps[rng.IntN(len(jumps))])
+			// Synchronously process any aged spool rotation, retention reaping,
+			// or newly-eligible L0 -> L1 coalescing after the clock jump.
+			mgr.StepBackgroundWork()
 
 		case "toggle_fault":
 			switch roll := rng.IntN(100); {
@@ -418,6 +422,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 
 		case "purge":
 			store.Purge()
+			mgr.StepBackgroundWork()
 			// Reset tracker's truncated-start window across a deliberate Purge.
 			tracker.FirstTruncatedStartMs = 0
 			tracker.LastTruncatedStartMs = 0
@@ -457,6 +462,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 				decoded, _ = ingest.DecodePRW2WithOptions(raw, ingest.PRW2ModeNone, ingest.DecodeOptions{RetainSamples: true})
 				decoded.Batch.ReceivedAt = now
 				store.Record(ctx, pipeline.EvaluatedBatch{Input: decoded.Batch}, pipeline.ForwardResult{Accepted: true}, nil)
+				mgr.StepBackgroundWork()
 				if deg := mgr.DegradedError(); deg != "" {
 					invariant = failAt(step, action, fmt.Sprintf("recovery probe failed to clear degraded state: %q", deg))
 					break
