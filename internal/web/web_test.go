@@ -433,11 +433,12 @@ let maxConcurrentPuts = 0;
 let nextPutGate = null;
 let failNextPutStatus = 0;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -493,11 +494,13 @@ async function fakeFetch(path, opts) {
     });
   }
   if (path === "/api/v1/rules" && method === "GET") {
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
   }
   if (path === "/api/v1/rules" && method === "PUT") {
     inFlightPuts++;
     if (inFlightPuts > maxConcurrentPuts) maxConcurrentPuts = inFlightPuts;
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
     const body = JSON.parse(opts.body);
     putHistory.push(body);
     if (nextPutGate) {
@@ -506,6 +509,12 @@ async function fakeFetch(path, opts) {
       await gate;
     }
     inFlightPuts--;
+    if (!ifMatch) {
+      return jsonResp(428, { error: { code: "precondition_required", message: "If-Match header is required" } });
+    }
+    if (ifMatch !== '"' + serverRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
     if (failNextPutStatus) {
       const st = failNextPutStatus;
       failNextPutStatus = 0;
@@ -516,7 +525,7 @@ async function fakeFetch(path, opts) {
       schema_version: 1,
       rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
     };
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) }, { etag: '"' + serverRev + '"' });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
 }
@@ -847,11 +856,12 @@ let serverRev = 1;
 let amPhase = 1;
 let putPayloads = [];
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -893,15 +903,20 @@ async function fakeFetch(path, opts) {
     return jsonResp(200, { total: 0, page: 1, limit: 50, items: [] });
   }
   if (path === "/api/v1/rules" && method === "GET") {
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
   }
   if (path === "/api/v1/rules" && method === "PUT") {
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
+    if (ifMatch !== '"' + serverRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
     const body = JSON.parse(opts.body);
     putPayloads.push(body);
     serverRev++;
     serverRules = body;
     amPhase = 3;
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) }, { etag: '"' + serverRev + '"' });
   }
   if (path === "/api/v1/emit/adaptive-metrics") {
     if (amPhase === 1) {
@@ -1182,11 +1197,12 @@ let serverRev = 0;
 let pollCallback = null;
 let delayedGetRuleHandler = null;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -1240,16 +1256,21 @@ async function fakeFetch(path, opts) {
       delayedGetRuleHandler = null;
       return await handler();
     }
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
   }
   if (path === "/api/v1/rules" && method === "PUT") {
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
+    if (ifMatch !== '"' + serverRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
     const body = JSON.parse(opts.body);
     serverRev++;
     serverRules = {
       schema_version: 1,
       rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
     };
-    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) });
+    return jsonResp(200, { ruleset: serverRules, revision: serverRev, prediction: emptyPrediction(serverRev) }, { etag: '"' + serverRev + '"' });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
 }
@@ -1561,11 +1582,12 @@ const document = {
 let currentHistory = null;
 let pollCallback = null;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -3023,11 +3045,12 @@ let rulesState = {
 };
 let rulesRev = 2;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -3108,16 +3131,21 @@ async function fakeFetch(path, opts) {
     });
   }
   if (path === "/api/v1/rules" && method === "GET") {
-    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev }, { etag: '"' + rulesRev + '"' });
   }
   if (path === "/api/v1/rules" && method === "PUT") {
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
+    if (ifMatch !== '"' + rulesRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
     const body = JSON.parse(opts.body);
     rulesRev++;
     rulesState = body;
     return jsonResp(200, {
       ruleset: rulesState, revision: rulesRev,
       prediction: { rules_revision: rulesRev, before_series: 1450, dropped_series: 450, collapsed_series: 900, after_series: 100, reduction_percent: 93.1, before_billable_series_equiv: 1450, alloy_projected_dpm: null, alloy_billable_series_equiv: 100, am_projected_series: 100, am_projected_dpm: null, am_billable_series_equiv: 100, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] }
-    });
+    }, { etag: '"' + rulesRev + '"' });
   }
   if (path === "/api/v1/prom/api/v1/query_range" && method === "POST") {
     return jsonResp(200, {
@@ -3545,11 +3573,12 @@ let rulesRev = 1;
 let releaseExploreQuery = null;
 let labelDetailFetches = 0;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -3580,12 +3609,17 @@ async function fakeFetch(path, opts) {
     });
   }
   if (path === "/api/v1/rules" && method === "GET") {
-    return jsonResp(200, { ruleset: rulesState, revision: rulesRev });
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev }, { etag: '"' + rulesRev + '"' });
   }
   if (path === "/api/v1/rules" && method === "PUT") {
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
+    if (ifMatch !== '"' + rulesRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
     rulesState = JSON.parse(opts.body);
     rulesRev++;
-    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] } });
+    return jsonResp(200, { ruleset: rulesState, revision: rulesRev, prediction: { rules_revision: rulesRev, before_series: 2, dropped_series: 0, collapsed_series: 0, after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2, alloy_projected_dpm: null, alloy_billable_series_equiv: 2, am_projected_series: 2, am_projected_dpm: null, am_billable_series_equiv: 2, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: [] } }, { etag: '"' + rulesRev + '"' });
   }
   if (path === "/api/v1/prom/api/v1/query_range" && method === "POST") {
     return await new Promise((resolve) => {
@@ -3864,11 +3898,12 @@ let releaseStaleSeriesSuccess = null;
 let releaseStaleSeriesError = null;
 let seriesCallNum = 0;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -4254,11 +4289,12 @@ const metricLabels = {
   4: []
 };
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -4610,11 +4646,12 @@ let dryRunRules = null;
 let savedRules = null;
 let exploreQueryRangeFetches = 0;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -4999,11 +5036,12 @@ let deferNextMetricA = false;
 let releaseMetricA = null;
 let releaseMetricB = null;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -5425,11 +5463,12 @@ const document = {
   addEventListener: () => {}
 };
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -5639,11 +5678,12 @@ const otelFetchLog = [];
 const tfFetchLog = [];
 const putPayloads = [];
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -6056,11 +6096,12 @@ const document = {
   addEventListener: () => {}
 };
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -6889,11 +6930,12 @@ const fetchLog = [];
 let forwardingActive = false;
 let includedDPM = 1.0;
 
-function jsonResp(status, body) {
+function jsonResp(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null) },
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
     json: async () => JSON.parse(JSON.stringify(body)),
     text: async () => JSON.stringify(body)
   };
@@ -7260,5 +7302,176 @@ function deepText(n) { return (n.textContent || "") + " " + (n._ownText || "") +
 	}
 	if res.Puts != 0 {
 		t.Errorf("unexpected rule PUTs: %d", res.Puts)
+	}
+}
+
+// TestUIRulesIfMatchAnd412Reload verifies that the UI always sends If-Match on
+// PUT /api/v1/rules using the ETag from GET /api/v1/rules, reloads the latest
+// rules on 412 Precondition Failed, and sends the refreshed ETag on the next save.
+func TestUIRulesIfMatchAnd412Reload(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	harness := uiHarnessPrelude + `
+function jsonRespWithHeaders(status, body, extraHeaders) {
+  const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => { const v = hdrs[k.toLowerCase()]; return v === undefined ? null : v; } },
+    json: async () => JSON.parse(JSON.stringify(body)),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+let serverRev = 5;
+let serverRules = {
+  schema_version: 1,
+  rules: [{ id: "00000000-0000-4000-8000-000000000005", kind: "drop_metric", enabled: true, metric: "initial_metric", match_type: "exact" }]
+};
+const putIfMatches = [];
+let getRulesCount = 0;
+
+function predFor(rev) {
+  return {
+    rules_revision: rev, before_series: 2, dropped_series: 0, collapsed_series: 0,
+    after_series: 2, reduction_percent: 0, before_billable_series_equiv: 2,
+    alloy_projected_dpm: null, alloy_billable_series_equiv: 2,
+    am_projected_series: null, am_projected_dpm: null, am_billable_series_equiv: null,
+    dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+  };
+}
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, enforce_forwarding: false, started_at: "2026-12-08T12:00:00Z", last_reset_at: null },
+      ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 1, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
+      prediction: predFor(serverRev)
+    });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    return jsonResp(200, {
+      total: 1, page: 1, limit: 50,
+      items: [{ metric_id: 1, name: "browser_metric", type: "counter", help: "", unit: "", active_series: 1, percent_of_total: 100, estimated_dpm: null, after_series: 1, has_native_histogram: false, out_of_order_samples: 0, duplicate_timestamp_samples: 0, overflow_samples: 0 }]
+    });
+  }
+  if (path === "/api/v1/rules" && method === "GET") {
+    getRulesCount++;
+    return jsonRespWithHeaders(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
+  }
+  if (path === "/api/v1/rules" && method === "PUT") {
+    const hdrs = (opts && opts.headers) || {};
+    const ifMatch = hdrs["If-Match"] || hdrs["if-match"] || "";
+    putIfMatches.push(ifMatch);
+    if (!ifMatch) {
+      return jsonResp(428, { error: { code: "precondition_required", message: "If-Match header is required" } });
+    }
+    if (ifMatch !== '"' + serverRev + '"') {
+      return jsonResp(412, { error: { code: "precondition_failed", message: "rules revision does not match If-Match" } });
+    }
+    const body = JSON.parse(opts.body);
+    serverRev++;
+    serverRules = {
+      schema_version: 1,
+      rules: body.rules.map((r, idx) => Object.assign({ id: r.id || ("00000000-0000-4000-8000-" + String(serverRev * 100 + idx).padStart(12, "0")) }, r))
+    };
+    return jsonRespWithHeaders(200, { ruleset: serverRules, revision: serverRev, prediction: predFor(serverRev) }, { etag: '"' + serverRev + '"' });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document, localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }), fetch: fakeFetch,
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#overview", reload() {} }, addEventListener: () => {}
+};
+const context = vm.createContext({ window: windowObj, document, URLSearchParams, navigator: {}, Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set });
+vm.runInContext(appCode, context);
+function flush() { return new Promise((resolve) => setImmediate(resolve)); }
+async function settle() { for (let i = 0; i < 20; i++) await flush(); }
+
+(async () => {
+  await settle();
+  const getCountBefore = getRulesCount;
+
+  // Another browser updates server rules to revision 6 behind our back.
+  serverRev = 6;
+  serverRules = {
+    schema_version: 1,
+    rules: [{ id: "00000000-0000-4000-8000-000000000006", kind: "drop_metric", enabled: true, metric: "other_browser_metric", match_type: "exact" }]
+  };
+
+  // User selects browser_metric and clicks Bulk Drop while still holding ETag "5".
+  const row = getOrCreate("metrics-tbody").children[0];
+  if (!row) throw new Error("expected metric row");
+  const cb = row.querySelectorAll("input")[0];
+  const bulkDropBtn = getOrCreate("btn-bulk-drop");
+  cb.checked = true;
+  cb.dispatch("change");
+  bulkDropBtn.dispatch("click");
+  await settle();
+
+  const revAfterConflict = getOrCreate("rules-rev-label").textContent;
+  const textAfterConflict = getOrCreate("rules-list").textContent;
+  const getCountAfterConflict = getRulesCount;
+
+  // Now user clicks Bulk Drop again; UI should send refreshed If-Match: "6" and succeed.
+  cb.checked = true;
+  cb.dispatch("change");
+  bulkDropBtn.dispatch("click");
+  await settle();
+
+  process.stdout.write(JSON.stringify({
+    putIfMatches,
+    getCountBefore,
+    getCountAfterConflict,
+    revAfterConflict,
+    hasOtherBrowserMetric: textAfterConflict.includes("other_browser_metric"),
+    revAfterRetry: getOrCreate("rules-rev-label").textContent,
+    finalRules: serverRules.rules.map((r) => r.metric)
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node 412 harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+	var res struct {
+		PutIfMatches          []string `json:"putIfMatches"`
+		GetCountBefore        int      `json:"getCountBefore"`
+		GetCountAfterConflict int      `json:"getCountAfterConflict"`
+		RevAfterConflict      string   `json:"revAfterConflict"`
+		HasOtherBrowserMetric bool     `json:"hasOtherBrowserMetric"`
+		RevAfterRetry         string   `json:"revAfterRetry"`
+		FinalRules            []string `json:"finalRules"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
+	}
+	if len(res.PutIfMatches) != 2 || res.PutIfMatches[0] != `"5"` || res.PutIfMatches[1] != `"6"` {
+		t.Fatalf("put If-Match headers = %v, want [\"5\" \"6\"]", res.PutIfMatches)
+	}
+	if res.GetCountAfterConflict <= res.GetCountBefore {
+		t.Errorf("expected GET /api/v1/rules reload after 412 (before=%d, after=%d)", res.GetCountBefore, res.GetCountAfterConflict)
+	}
+	if res.RevAfterConflict != "Revision 6" || !res.HasOtherBrowserMetric {
+		t.Errorf("after 412 reload: rev=%q hasOtherBrowserMetric=%v, want Revision 6 and true", res.RevAfterConflict, res.HasOtherBrowserMetric)
+	}
+	if res.RevAfterRetry != "Revision 7" {
+		t.Errorf("after retry: rev=%q, want Revision 7", res.RevAfterRetry)
+	}
+	if len(res.FinalRules) != 2 || res.FinalRules[0] != "other_browser_metric" || res.FinalRules[1] != "browser_metric" {
+		t.Errorf("final server rules = %v, want [other_browser_metric browser_metric]", res.FinalRules)
 	}
 }

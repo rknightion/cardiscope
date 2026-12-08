@@ -176,7 +176,35 @@ func defaultSoakRuleSet() ruleSetPayload {
 	}
 }
 
+func (c *apiClient) getRulesETag(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/rules", nil)
+	if err != nil {
+		return "", err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get rules: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" {
+		return "", fmt.Errorf("get rules: missing ETag header")
+	}
+	return etag, nil
+}
+
 func (c *apiClient) putRules(ctx context.Context, rs ruleSetPayload) error {
+	etag, err := c.getRulesETag(ctx)
+	if err != nil {
+		return err
+	}
 	body, err := json.Marshal(rs)
 	if err != nil {
 		return err
@@ -186,6 +214,7 @@ func (c *apiClient) putRules(ctx context.Context, rs ruleSetPayload) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("If-Match", etag)
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	} else {
