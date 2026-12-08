@@ -54,7 +54,10 @@ row isolates that line.
 
 ![Metric Detail for a gauge in the After rules view: 100 series become 5.](assets/screenshots/metric-detail.png)
 
-The **After rules** view previews relabelling. It does not sum the series that a rule collapses: one sample wins per timestamp, and a banner says so. Grafana Cloud Adaptive Metrics applies the aggregation you choose on the [Output](rules-and-exports.md#exports) view.
+The **After rules** view previews relabelling. It does not sum the series that a rule collapses: one
+sample wins per timestamp, and a banner says so. See
+[Reading the preview](rules-and-exports.md#reading-the-preview) for how Alloy relabelling compares with
+Grafana Cloud Adaptive Metrics aggregation.
 
 Lower on the page, the labels table shows each label's distinct values and top values. Tick the labels
 worth keeping and press **Keep only ticked labels** to write the matching `drop_metric_label` rules, or

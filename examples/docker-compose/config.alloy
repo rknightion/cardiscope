@@ -1,0 +1,26 @@
+// Scrapes cardiscope and Alloy itself and sends Remote-Write 2.0 to cardiscope.
+// Add your own scrape targets here to preview their series and label cardinality.
+
+prometheus.scrape "demo" {
+	targets = [
+		{
+			__address__ = "cardiscope:8080",
+			job         = "cardiscope",
+		},
+		{
+			__address__ = "127.0.0.1:12345",
+			job         = "alloy",
+		},
+	]
+
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.cardiscope.receiver]
+}
+
+prometheus.remote_write "cardiscope" {
+	endpoint {
+		url                    = "http://cardiscope:8080/api/v1/write"
+		protobuf_message       = "io.prometheus.write.v2.Request"
+		send_native_histograms = true
+	}
+}

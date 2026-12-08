@@ -5,8 +5,14 @@ description: Send Prometheus Remote-Write 2.0 or 1.0 from Grafana Alloy to cardi
 
 # Sending metrics
 
-`cardiscope` catalogues whatever reaches it. There are three ways in: a Remote-Write stream, a pasted or
-posted exposition snapshot, and an opt-in active scrape of a `/metrics` URL.
+`cardiscope` catalogues whatever reaches it. Pick the route that matches what you already have:
+
+| Situation | Use |
+| --- | --- |
+| Already running Grafana Alloy or Prometheus | Add a Remote-Write endpoint pointing at `POST /api/v1/write` |
+| Quick check on one `/metrics` URL, no extra software | Paste or post an exposition snapshot |
+| Previewing an exporter directly without standing up Alloy | Enable the opt-in active scraper |
+| Reviewing cardinality from a cluster you cannot reach live | Import an [offline snapshot](snapshots.md) |
 
 ## From Grafana Alloy
 
@@ -33,10 +39,26 @@ password with any username. See [Deployment](deployment.md#shared-staging-mode).
 Complete example pipelines live in the
 [`examples/`](https://github.com/rknightion/cardiscope/tree/main/examples) directory:
 
+- `docker-compose/` for a local `cardiscope` and Grafana Alloy stack that streams live metrics out
+  of the box.
 - `alloy-remote-write-v2.alloy` for Remote-Write 2.0 with native histograms.
 - `alloy-remote-write-v1.alloy` for Remote-Write 1.0.
 - `fleet-management-pipeline.alloy` for deploying exported `prometheus.relabel` rules in Fleet
   Management.
+
+## From Prometheus
+
+Point a standard Prometheus server at `POST /api/v1/write` in `prometheus.yml`:
+
+```yaml
+remote_write:
+  - url: http://127.0.0.1:8080/api/v1/write
+    # On Prometheus 3.x, add the line below to send Remote-Write 2.0 with native histograms:
+    # protobuf_message: io.prometheus.write.v2.Request
+```
+
+When authentication is enabled on `cardiscope`, add `authorization: { credentials_file: ... }` or
+`basic_auth` with the shared token as the password.
 
 ## Without Alloy: paste or post exposition
 
