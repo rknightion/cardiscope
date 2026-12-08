@@ -332,6 +332,48 @@ func mustDoJSON(t *testing.T, client *http.Client, method, url string, body any,
 	}
 }
 
+func mustPutRules(t *testing.T, client *http.Client, baseURL string, body any) {
+	t.Helper()
+	getResp, err := client.Get(baseURL + "/api/v1/rules")
+	if err != nil {
+		t.Fatalf("GET %s/api/v1/rules failed: %v", baseURL, err)
+	}
+	_, _ = io.Copy(io.Discard, getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s/api/v1/rules returned status %d", baseURL, getResp.StatusCode)
+	}
+	etag := getResp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatalf("GET %s/api/v1/rules missing ETag header", baseURL)
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal request JSON for PUT %s/api/v1/rules: %v", baseURL, err)
+	}
+	req, err := http.NewRequest(http.MethodPut, baseURL+"/api/v1/rules", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("new request PUT %s/api/v1/rules: %v", baseURL, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Cardiscope-CSRF", "1")
+	req.Header.Set("If-Match", etag)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP PUT %s/api/v1/rules failed: %v", baseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response PUT %s/api/v1/rules: %v", baseURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP PUT %s/api/v1/rules returned status %d: %s", baseURL, resp.StatusCode, string(respBytes))
+	}
+}
+
 func e2eRulesPayload() map[string]any {
 	return map[string]any{
 		"schema_version": 1,
@@ -517,7 +559,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 	}, dumpAllLogs)
 
 	// Configure multi-kind ruleset covering drop_metric, drop_series, drop_metric_label, drop_label, replace.
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", e2eRulesPayload(), nil)
+	mustPutRules(t, client, cardiscopeURL, e2eRulesPayload())
 
 	var preReloadSummary apiSummaryResponse
 	mustDoJSON(t, client, http.MethodGet, cardiscopeURL+"/api/v1/summary", nil, &preReloadSummary)
@@ -586,7 +628,7 @@ func runAlloyProtocolE2E(t *testing.T, alloyBin, cardiscopeBin, protobufMsg, exp
 
 	// Clear rules and reset the cardiscope workspace, then verify post-reload relabelled scrapes match predictions.
 	emptyRules := map[string]any{"schema_version": 1, "rules": []any{}}
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", emptyRules, nil)
+	mustPutRules(t, client, cardiscopeURL, emptyRules)
 	mustDoJSON(t, client, http.MethodPost, cardiscopeURL+"/api/v1/workspace/reset", nil, nil)
 
 	scrapesAtPurge := scrapeCount.Load()
@@ -1160,7 +1202,7 @@ func TestAlloyNativeHistogramsAndExemplarsE2E(t *testing.T) {
 			},
 		},
 	}
-	mustDoJSON(t, client, http.MethodPut, cardiscopeURL+"/api/v1/rules", rulesPayload, nil)
+	mustPutRules(t, client, cardiscopeURL, rulesPayload)
 
 	queryNow := time.Now().UTC()
 	startParam := strconv.FormatInt(queryNow.Add(-2*time.Minute).Unix(), 10)
@@ -1589,14 +1631,7 @@ prometheus.remote_write "cardiscope" {
 		`{"id":"r-drop","kind":"drop_metric","enabled":true,"metric":"e2e_drop_total","match_type":"exact"},` +
 		`{"id":"r-lbl","kind":"drop_label","enabled":true,"regex":"noisy_pod"}` +
 		`]}`
-	reqRules, _ := http.NewRequest(http.MethodPut, cardiscopeURL+"/api/v1/rules", strings.NewReader(rulePayload))
-	reqRules.Header.Set("Content-Type", "application/json")
-	reqRules.Header.Set("X-Cardiscope-CSRF", "1")
-	respRules, err := client.Do(reqRules)
-	if err != nil || respRules.StatusCode != http.StatusOK {
-		t.Fatalf("PUT /rules failed: resp=%v err=%v", respRules, err)
-	}
-	respRules.Body.Close()
+	mustPutRules(t, client, cardiscopeURL, json.RawMessage(rulePayload))
 
 	reqPatch, _ := http.NewRequest(http.MethodPatch, cardiscopeURL+"/api/v1/workspace", strings.NewReader(`{"enforce_forwarding":true}`))
 	reqPatch.Header.Set("Content-Type", "application/json")
