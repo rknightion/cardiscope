@@ -162,14 +162,15 @@ type LifecycleHook interface {
 
 // Options configures the one Workspace.
 type Options struct {
-	Config             config.Config
-	History            *history.Manager
-	LifecycleHook      LifecycleHook
-	Observer           selfobs.Observer
-	Logger             *slog.Logger
-	SweepInterval      time.Duration
-	Now                func() time.Time
-	ForwardVerdictPool *limit.BytePool // optional test override; nil allocates lazily on first ModeEnforce
+	Config                  config.Config
+	History                 *history.Manager
+	LifecycleHook           LifecycleHook
+	Observer                selfobs.Observer
+	Logger                  *slog.Logger
+	SweepInterval           time.Duration
+	AuthTokenReloadInterval time.Duration // optional test override; <= 0 uses config.AuthTokenReloadInterval (30s)
+	Now                     func() time.Time
+	ForwardVerdictPool      *limit.BytePool // optional test override; nil allocates lazily on first ModeEnforce
 
 	// budgetConfig overrides the catalogue caps in tests; nil uses the
 	// defaults with MaxSeriesGlobal from Config.
@@ -194,12 +195,14 @@ type Workspace struct {
 	sweepInterval time.Duration
 	now           func() time.Time
 
-	authEnabled          bool
-	tokenHash            [32]byte
-	hasToken             bool
-	cookies              *cookieStore
-	loginLimiter         *tokenBucket
-	writeAuthFailLimiter *tokenBucket
+	authEnabled             bool
+	tokenHash               atomic.Pointer[[32]byte]
+	authTokenFile           string
+	authTokenReloadInterval time.Duration
+	authReloadMu            sync.Mutex
+	cookies                 *cookieStore
+	loginLimiter            *tokenBucket
+	writeAuthFailLimiter    *tokenBucket
 
 	verdictPoolOnce sync.Once
 	verdictPool     *limit.BytePool
@@ -257,6 +260,10 @@ func New(opts Options) *Workspace {
 	if sweepInterval <= 0 {
 		sweepInterval = DefaultSweepInterval
 	}
+	authTokenReloadInterval := opts.AuthTokenReloadInterval
+	if authTokenReloadInterval <= 0 {
+		authTokenReloadInterval = config.AuthTokenReloadInterval
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -270,14 +277,12 @@ func New(opts Options) *Workspace {
 	budget := catalogue.NewGlobalBudget(budgetCfg)
 
 	authEnabled := cfg.AuthEnabled()
-	var (
-		tokenHash [32]byte
-		hasToken  bool
-	)
+	authTokenFile := cfg.AuthTokenFilePath()
+	var initialHash *[32]byte
 	if authEnabled {
 		if tok := cfg.EffectiveAuthToken(); tok != "" {
-			tokenHash = sha256.Sum256([]byte(tok))
-			hasToken = true
+			h := sha256.Sum256([]byte(tok))
+			initialHash = &h
 		}
 	}
 	// Keep only the SHA-256 digest: clear every plaintext token copy from the
@@ -296,28 +301,31 @@ func New(opts Options) *Workspace {
 	}
 
 	w := &Workspace{
-		StartedAt:            nowFn().UTC(),
-		cfg:                  cfg,
-		cookieSecure:         cfg.EffectiveCookieSecure(),
-		budget:               budget,
-		lifecycleHook:        opts.LifecycleHook,
-		observer:             obs,
-		logger:               logger,
-		sweepInterval:        sweepInterval,
-		now:                  nowFn,
-		authEnabled:          authEnabled,
-		tokenHash:            tokenHash,
-		hasToken:             hasToken,
-		cookies:              newCookieStore(config.MaxAuthCookies),
-		loginLimiter:         newTokenBucket(config.LoginRateLimit, config.LoginRateBurst, nowFn),
-		writeAuthFailLimiter: newTokenBucket(config.WriteAuthFailRateLimit, config.WriteAuthFailRateBurst, nowFn),
-		verdictPool:          opts.ForwardVerdictPool,
-		includedDPM:          config.DefaultIncludedDPM,
-		rules:                emptyRules,
-		compiled:             compiled,
-		predCache:            rules.NewPredictionCache(obs),
-		amCache:              &amCache{},
-		dryRuns:              make(chan struct{}, config.MaxConcurrentDryRuns),
+		StartedAt:               nowFn().UTC(),
+		cfg:                     cfg,
+		cookieSecure:            cfg.EffectiveCookieSecure(),
+		budget:                  budget,
+		lifecycleHook:           opts.LifecycleHook,
+		observer:                obs,
+		logger:                  logger,
+		sweepInterval:           sweepInterval,
+		now:                     nowFn,
+		authEnabled:             authEnabled,
+		authTokenFile:           authTokenFile,
+		authTokenReloadInterval: authTokenReloadInterval,
+		cookies:                 newCookieStore(config.MaxAuthCookies),
+		loginLimiter:            newTokenBucket(config.LoginRateLimit, config.LoginRateBurst, nowFn),
+		writeAuthFailLimiter:    newTokenBucket(config.WriteAuthFailRateLimit, config.WriteAuthFailRateBurst, nowFn),
+		verdictPool:             opts.ForwardVerdictPool,
+		includedDPM:             config.DefaultIncludedDPM,
+		rules:                   emptyRules,
+		compiled:                compiled,
+		predCache:               rules.NewPredictionCache(obs),
+		amCache:                 &amCache{},
+		dryRuns:                 make(chan struct{}, config.MaxConcurrentDryRuns),
+	}
+	if initialHash != nil {
+		w.tokenHash.Store(initialHash)
 	}
 	w.Catalogue = catalogue.New(catalogue.Options{
 		ActiveWindow: cfg.ActiveWindow,
@@ -823,8 +831,9 @@ func compileImportedRules(rs rules.RuleSet) (rules.RuleSet, *rules.CompiledRuleS
 }
 
 // Start launches the background sweep goroutine (catalogue eviction and
-// expired login cookies). Calling Start more than once or after Close is a
-// no-op.
+// expired login cookies) and, when authentication is backed by a token file
+// (-auth-token-file or CARDISCOPE_AUTH_TOKEN_FILE), the token-file reload
+// poller. Calling Start more than once or after Close is a no-op.
 func (w *Workspace) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -839,6 +848,10 @@ func (w *Workspace) Start(ctx context.Context) {
 	w.sweepStop = cancel
 	w.sweepActive = true
 	w.sweepWG.Add(1)
+	startTokenReloader := w.authTokenFile != ""
+	if startTokenReloader {
+		w.sweepWG.Add(1)
+	}
 	w.sweepMu.Unlock()
 
 	go func() {
@@ -855,6 +868,23 @@ func (w *Workspace) Start(ctx context.Context) {
 			}
 		}
 	}()
+
+	if startTokenReloader {
+		go func() {
+			defer w.sweepWG.Done()
+			ticker := time.NewTicker(w.authTokenReloadInterval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-sweepCtx.Done():
+					return
+				case <-ticker.C:
+					_ = w.ReloadAuthToken()
+				}
+			}
+		}()
+	}
 }
 
 // Sweep reaps expired login cookies and, while the workspace is live, runs

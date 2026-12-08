@@ -100,14 +100,15 @@ const (
 	MaxConcurrentDryRuns    = 2
 
 	// Auth and rate-limit caps.
-	MinAuthTokenBytes      = 32
-	maxAuthTokenFileBytes  = 64 << 10 // 64 KiB cap on -auth-token-file reads
-	MaxAuthCookies         = 1024
-	AuthCookieTTL          = 8 * time.Hour
-	LoginRateLimit         = 20
-	LoginRateBurst         = 40
-	WriteAuthFailRateLimit = 20
-	WriteAuthFailRateBurst = 40
+	MinAuthTokenBytes       = 32
+	maxAuthTokenFileBytes   = 64 << 10 // 64 KiB cap on -auth-token-file reads
+	AuthTokenReloadInterval = 30 * time.Second
+	MaxAuthCookies          = 1024
+	AuthCookieTTL           = 8 * time.Hour
+	LoginRateLimit          = 20
+	LoginRateBurst          = 40
+	WriteAuthFailRateLimit  = 20
+	WriteAuthFailRateBurst  = 40
 
 	// Native TLS safety caps and certificate reload cadence.
 	MaxTLSPEMBytes    = 1 << 20 // 1 MiB per-file read cap for -tls-cert and -tls-key
@@ -289,7 +290,7 @@ func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag
 	fs.IntVar(&cfg.MaxSeriesGlobal, "max-series", DefaultMaxSeries, "Maximum active series in the workspace (100-1000000)")
 	fs.IntVar(&cfg.MaxSeriesPerMetricPercent, "max-series-per-metric-percent", DefaultMaxSeriesPerMetricPercent, "Maximum share of -max-series any one metric may hold, in percent (1-100; 100 turns the per-metric cap off)")
 	fs.DurationVar(&cfg.ActiveWindow, "active-window", DefaultActiveWindow, "Rolling active series window (1m-2h)")
-	fs.StringVar(&cfg.AuthTokenFile, "auth-token-file", "", "Path to file containing the shared auth token (>= 32 bytes)")
+	fs.StringVar(&cfg.AuthTokenFile, "auth-token-file", "", "Path to file containing the shared auth token (>= 32 bytes; polled every 30s for rotation)")
 	fs.StringVar(&cfg.AuthToken, "auth-token", "", "Shared auth token (>= 32 bytes; visible in ps, prefer -auth-token-file or CARDISCOPE_AUTH_TOKEN)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
 	fs.StringVar(&cfg.TLSCertFile, "tls-cert", "", "Path to PEM-encoded TLS server certificate (must be paired with -tls-key)")
@@ -688,35 +689,104 @@ func (c *Config) validateAndResolve() error {
 	return c.validateAndResolveForward()
 }
 
-func readSecretFile(path, flagName string, maxBytes int64) (string, error) {
+// Auth token file read and validation error categories. Returned error strings
+// never include token bytes or file contents.
+var (
+	ErrAuthTokenFileUnreadable = errors.New("file cannot be read")
+	ErrAuthTokenFileNonRegular = errors.New("must be a regular file")
+	ErrAuthTokenFileTooLarge   = fmt.Errorf("file exceeds %d bytes", maxAuthTokenFileBytes)
+	ErrAuthTokenEmpty          = errors.New("auth token must not be empty")
+	ErrAuthTokenTooShort       = fmt.Errorf("auth token must be at least %d bytes", MinAuthTokenBytes)
+	ErrAuthTokenInvalidChars   = errors.New("auth token must not contain CR or LF characters")
+
+	errSecretFileUnreadable = errors.New("file cannot be read")
+	errSecretFileNonRegular = errors.New("must be a regular file")
+	errSecretFileTooLarge   = errors.New("file exceeds size limit")
+)
+
+func readBoundedRegularFile(path string, maxBytes int64) (string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+		return "", fmt.Errorf("%w: %w", errSecretFileUnreadable, err)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("invalid %s: must be a regular file", flagName)
+		return "", errSecretFileNonRegular
 	}
-	// #nosec G304 -- path is explicitly configured by the operator via startup flag.
+	// #nosec G304 -- path is explicitly configured by the operator via startup flag or environment variable.
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+		return "", fmt.Errorf("%w: %w", errSecretFileUnreadable, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	if openInfo, statErr := f.Stat(); statErr != nil {
-		return "", fmt.Errorf("invalid %s: %w", flagName, statErr)
+		return "", fmt.Errorf("%w: %w", errSecretFileUnreadable, statErr)
 	} else if !openInfo.Mode().IsRegular() {
-		return "", fmt.Errorf("invalid %s: must be a regular file", flagName)
+		return "", errSecretFileNonRegular
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("invalid %s: %w", flagName, err)
+		return "", fmt.Errorf("%w: %w", errSecretFileUnreadable, err)
 	}
 	if int64(len(raw)) > maxBytes {
-		return "", fmt.Errorf("invalid %s: file exceeds %d bytes", flagName, maxBytes)
+		return "", errSecretFileTooLarge
 	}
 	return strings.TrimRight(string(raw), "\r\n"), nil
+}
+
+func readSecretFile(path, flagName string, maxBytes int64) (string, error) {
+	tok, err := readBoundedRegularFile(path, maxBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSecretFileNonRegular):
+			return "", fmt.Errorf("invalid %s: must be a regular file", flagName)
+		case errors.Is(err, errSecretFileTooLarge):
+			return "", fmt.Errorf("invalid %s: file exceeds %d bytes", flagName, maxBytes)
+		default:
+			return "", fmt.Errorf("invalid %s: %w", flagName, err)
+		}
+	}
+	return tok, nil
+}
+
+func readAuthTokenFile(path, label string) (string, error) {
+	tok, err := readBoundedRegularFile(path, maxAuthTokenFileBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSecretFileNonRegular):
+			return "", fmt.Errorf("invalid %s: %w", label, ErrAuthTokenFileNonRegular)
+		case errors.Is(err, errSecretFileTooLarge):
+			return "", fmt.Errorf("invalid %s: %w", label, ErrAuthTokenFileTooLarge)
+		default:
+			return "", fmt.Errorf("invalid %s: %w: %w", label, ErrAuthTokenFileUnreadable, err)
+		}
+	}
+	if err := validateAuthToken(tok, label); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
+func validateAuthToken(tok, label string) error {
+	if strings.ContainsAny(tok, "\r\n") {
+		return fmt.Errorf("invalid %s: %w", label, ErrAuthTokenInvalidChars)
+	}
+	if len(tok) == 0 {
+		return fmt.Errorf("invalid %s: %w", label, ErrAuthTokenEmpty)
+	}
+	if len(tok) < MinAuthTokenBytes {
+		return fmt.Errorf("invalid %s: %w", label, ErrAuthTokenTooShort)
+	}
+	return nil
+}
+
+// ReadAuthTokenFile reads and validates the shared auth token from path using
+// the same regular-file, 64 KiB cap, trailing \r\n trimming, and minimum-length
+// rules enforced at startup. Returned errors never include file contents or the
+// token value.
+func ReadAuthTokenFile(path string) (string, error) {
+	return readAuthTokenFile(path, "-auth-token-file")
 }
 
 func readCAFile(path string) ([]byte, error) {
@@ -951,21 +1021,24 @@ func (c Config) ResolveAuthToken() (string, error) {
 	if c.AllowUnauthenticated {
 		return "", fmt.Errorf("configuration conflict: cannot combine -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED) with %s", src.label)
 	}
-	tok := src.value
 	if src.isFile {
-		var err error
-		tok, err = readSecretFile(src.value, src.label, maxAuthTokenFileBytes)
-		if err != nil {
-			return "", err
-		}
+		return readAuthTokenFile(src.value, src.label)
 	}
-	if strings.ContainsAny(tok, "\r\n") {
-		return "", fmt.Errorf("invalid %s: auth token must not contain CR or LF characters", src.label)
+	if err := validateAuthToken(src.value, src.label); err != nil {
+		return "", err
 	}
-	if len(tok) < MinAuthTokenBytes {
-		return "", fmt.Errorf("invalid %s: auth token must be at least %d bytes", src.label, MinAuthTokenBytes)
+	return src.value, nil
+}
+
+// AuthTokenFilePath returns the configured token file path when authentication
+// was configured from -auth-token-file or CARDISCOPE_AUTH_TOKEN_FILE, or ""
+// when auth is disabled or configured from a static token value.
+func (c Config) AuthTokenFilePath() string {
+	sources := c.tokenSources()
+	if len(sources) == 1 && sources[0].isFile {
+		return sources[0].value
 	}
-	return tok, nil
+	return ""
 }
 
 // EffectiveAuthToken returns the resolved shared token, resolving the

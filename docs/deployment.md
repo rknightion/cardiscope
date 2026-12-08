@@ -64,8 +64,16 @@ is accepted depends on the route:
 - **Login cookie** (`cardiscope_sid`, issued by `POST /api/v1/auth/login` or the UI login page) is
   accepted for the UI and the `/api/v1/` workbench, never on `POST /api/v1/write` or `GET /metrics`.
 
-Rotating the token needs a restart. A restart also discards the captured data and the in-memory
-rules, so export your rules first.
+When configured with `-auth-token-file` or `CARDISCOPE_AUTH_TOKEN_FILE`, the token file is polled
+every 30 seconds and swapped atomically in place without a restart, so the captured data, scratch
+history and in-memory rules survive rotation. Rotating the token revokes existing login cookies so
+browsers sign in with the new token. If the replacement file is empty, unreadable, too short or
+otherwise invalid, the current token stays active and `cardiscope` logs a warning naming
+`-auth-token-file` without logging the token value.
+
+Tokens set directly with `-auth-token` or `CARDISCOPE_AUTH_TOKEN` stay static for the lifetime of
+the process and still need a restart to rotate. A restart discards the captured data and the
+in-memory rules, so export your rules first.
 
 ### Native TLS
 
