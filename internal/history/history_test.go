@@ -279,7 +279,7 @@ func TestExplicitDataDirSymlinkFailsClosedUntouched(t *testing.T) {
 	}
 }
 
-func TestExplicitDataDirValidSentinelWipesSessionsWithoutFollowingSymlinks(t *testing.T) {
+func TestExplicitDataDirValidSentinelWipesWorkspaceWithoutFollowingSymlinks(t *testing.T) {
 	outside := t.TempDir()
 	externalFile := filepath.Join(outside, "external.txt")
 	if err := os.WriteFile(externalFile, []byte("must survive"), 0o600); err != nil {
