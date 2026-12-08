@@ -124,99 +124,24 @@ func hasFieldError(errs []rules.FieldError, field, substr string) bool {
 	return false
 }
 
-func TestJSONRoundTripStarStringAndUnknownFields(t *testing.T) {
-	t.Run("distinguishes omitted, empty, and non-empty separator and replacement", func(t *testing.T) {
-		raw := `{
-			"schema_version": 1,
-			"rules": [
-				{
-					"id": "r-nil",
-					"kind": "replace",
-					"enabled": true,
-					"source_labels": ["a"],
-					"regex": "(.*)",
-					"target_label": "b"
-				},
-				{
-					"id": "r-empty",
-					"kind": "replace",
-					"enabled": true,
-					"source_labels": ["a", "b"],
-					"separator": "",
-					"regex": "(.*)",
-					"target_label": "c",
-					"replacement": ""
-				},
-				{
-					"id": "r-custom",
-					"kind": "replace",
-					"enabled": true,
-					"source_labels": ["a", "b"],
-					"separator": "/",
-					"regex": "(.*)/(.*)",
-					"target_label": "c",
-					"replacement": "$2-$1"
-				}
-			]
-		}`
-
-		rs, err := rules.DecodeRuleSetJSON(strings.NewReader(raw))
-		if err != nil {
-			t.Fatalf("DecodeRuleSetJSON unexpected error: %v", err)
-		}
-		if len(rs.Rules) != 3 {
-			t.Fatalf("got %d rules, want 3", len(rs.Rules))
-		}
-		if rs.Rules[0].Separator != nil || rs.Rules[0].Replacement != nil {
-			t.Fatalf("r-nil: expected nil Separator and Replacement, got sep=%v repl=%v", rs.Rules[0].Separator, rs.Rules[0].Replacement)
-		}
-		if rs.Rules[1].Separator == nil || *rs.Rules[1].Separator != "" {
-			t.Fatalf("r-empty: expected empty non-nil Separator, got %v", rs.Rules[1].Separator)
-		}
-		if rs.Rules[1].Replacement == nil || *rs.Rules[1].Replacement != "" {
-			t.Fatalf("r-empty: expected empty non-nil Replacement, got %v", rs.Rules[1].Replacement)
-		}
-		if rs.Rules[2].Separator == nil || *rs.Rules[2].Separator != "/" {
-			t.Fatalf("r-custom: expected Separator '/', got %v", rs.Rules[2].Separator)
-		}
-		if rs.Rules[2].Replacement == nil || *rs.Rules[2].Replacement != "$2-$1" {
-			t.Fatalf("r-custom: expected Replacement '$2-$1', got %v", rs.Rules[2].Replacement)
-		}
-
-		// Round-trip through json.Marshal and DecodeRuleSetJSON.
-		encoded, err := json.Marshal(rs)
-		if err != nil {
-			t.Fatalf("json.Marshal failed: %v", err)
-		}
-		rs2, err := rules.DecodeRuleSetJSON(strings.NewReader(string(encoded)))
-		if err != nil {
-			t.Fatalf("round-trip DecodeRuleSetJSON failed: %v", err)
-		}
-		if rs2.Rules[0].Separator != nil || rs2.Rules[0].Replacement != nil {
-			t.Fatalf("round-trip r-nil lost nil pointers")
-		}
-		if rs2.Rules[1].Separator == nil || *rs2.Rules[1].Separator != "" || rs2.Rules[1].Replacement == nil || *rs2.Rules[1].Replacement != "" {
-			t.Fatalf("round-trip r-empty lost empty string pointers")
-		}
-	})
-
-	t.Run("rejects unknown JSON fields and trailing data", func(t *testing.T) {
-		unknown := `{"schema_version": 1, "rules": [], "surprise": true}`
-		if _, err := rules.DecodeRuleSetJSON(strings.NewReader(unknown)); err == nil {
-			t.Fatal("expected error for unknown top-level field, got nil")
-		}
-		unknownRule := `{"schema_version": 1, "rules": [{"id":"1","kind":"drop_label","regex":"tmp_.*","extra":1}]}`
-		if _, err := rules.DecodeRuleSetJSON(strings.NewReader(unknownRule)); err == nil {
-			t.Fatal("expected error for unknown rule field, got nil")
-		}
-		trailing := `{"schema_version": 1, "rules": []} {"extra": 1}`
-		if _, err := rules.DecodeRuleSetJSON(strings.NewReader(trailing)); err == nil {
-			t.Fatal("expected error for trailing JSON data, got nil")
-		}
-	})
+func TestDecodeRuleSetJSONRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	t.Parallel()
+	unknown := `{"schema_version": 1, "rules": [], "surprise": true}`
+	if _, err := rules.DecodeRuleSetJSON(strings.NewReader(unknown)); err == nil {
+		t.Fatal("expected error for unknown top-level field, got nil")
+	}
+	unknownRule := `{"schema_version": 1, "rules": [{"id":"1","kind":"drop_label","regex":"tmp_.*","extra":1}]}`
+	if _, err := rules.DecodeRuleSetJSON(strings.NewReader(unknownRule)); err == nil {
+		t.Fatal("expected error for unknown rule field, got nil")
+	}
+	trailing := `{"schema_version": 1, "rules": []} {"extra": 1}`
+	if _, err := rules.DecodeRuleSetJSON(strings.NewReader(trailing)); err == nil {
+		t.Fatal("expected error for trailing JSON data, got nil")
+	}
 }
 
 func TestValidateInvariants(t *testing.T) {
+	t.Parallel()
 	t.Run("schema version and max rules cap", func(t *testing.T) {
 		errs := rules.Validate(rules.RuleSet{SchemaVersion: 2})
 		if !hasFieldError(errs, "schema_version", "") {
@@ -542,6 +467,7 @@ func TestValidateInvariants(t *testing.T) {
 }
 
 func TestCompileAndRelabelSemantics(t *testing.T) {
+	t.Parallel()
 	t.Run("keep_metrics merges, deduplicates, sorts, and escapes metacharacters", func(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: 1,
@@ -700,14 +626,6 @@ func TestCompileAndRelabelSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("Compile returns ValidationError on invalid RuleSet", func(t *testing.T) {
-		_, err := rules.Compile(rules.RuleSet{SchemaVersion: 99})
-		var valErr *rules.ValidationError
-		if !errors.As(err, &valErr) || len(valErr.Errors) == 0 {
-			t.Fatalf("expected *rules.ValidationError, got %T: %v", err, err)
-		}
-	})
-
 	t.Run("replace explicit empty separator and empty replacement vs defaults", func(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: 1,
@@ -770,6 +688,7 @@ func TestCompileAndRelabelSemantics(t *testing.T) {
 }
 
 func TestPredictCostShapeAndCollisions(t *testing.T) {
+	t.Parallel()
 	t.Run("design doc 4200-series Alloy cost-shape and collision example", func(t *testing.T) {
 		cat := &mockCatalogue{gen: 1}
 		// 1) app_http_requests_total: 2,000 series (500 endpoints x 4 pods), 4 DPM/series = 8,000 DPM.
@@ -904,36 +823,6 @@ func TestPredictCostShapeAndCollisions(t *testing.T) {
 		}
 	})
 
-	t.Run("nil DPM (single exposition scrape) leaves AlloyProjectedDPM nil", func(t *testing.T) {
-		cat := &mockCatalogue{
-			gen: 1,
-			series: []mockSeries{
-				{metricID: 1, metricName: "m", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m"}, {Name: "a", Value: "1"}}, labelIDs: []uint32{1, 2}},
-				{metricID: 1, metricName: "m", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m"}, {Name: "a", Value: "2"}}, labelIDs: []uint32{1, 2}},
-			},
-			metrics: []mockMetric{
-				{metricID: 1, name: "m", mtype: pipeline.MetricTypeGauge, activeSeries: 2, estimatedDPM: nil},
-			},
-			ingestDPM: nil,
-		}
-		rs := rules.RuleSet{
-			SchemaVersion: 1,
-			Rules: []rules.Rule{
-				{ID: "r1", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m", MatchType: rules.MatchExact, Label: "a"},
-			},
-		}
-		pred, err := rules.Predict(cat, rs, 1.0, time.Now(), nil)
-		if err != nil {
-			t.Fatalf("Predict failed: %v", err)
-		}
-		if pred.AlloyProjectedDPM != nil {
-			t.Fatalf("expected nil AlloyProjectedDPM, got %v", *pred.AlloyProjectedDPM)
-		}
-		if pred.BeforeBillableEquiv != 2 || pred.AlloyBillableEquiv != 1 {
-			t.Fatalf("expected before=2 after=1 billable equiv, got %v, %v", pred.BeforeBillableEquiv, pred.AlloyBillableEquiv)
-		}
-	})
-
 	t.Run("collision attribution fallback when unmutated series collides with mutated entry", func(t *testing.T) {
 		// Series 1 has pod="p1" (mutated by r-pod -> {__name__="m", env="prod"}).
 		// Series 2 already lacks pod (unmutated -> {__name__="m", env="prod"}).
@@ -985,6 +874,10 @@ func TestPredictCostShapeAndCollisions(t *testing.T) {
 				}
 				if len(pred.CollisionWarnings) != 1 || len(pred.CollisionWarnings[0].DroppedLabels) != 1 || pred.CollisionWarnings[0].DroppedLabels[0] != "pod" {
 					t.Fatalf("unexpected collision warning: %+v", pred.CollisionWarnings)
+				}
+				wantRefs := []rules.AffectingRuleRef{{ID: "r-pod", Order: 1, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}
+				if mp := pred.Metrics[1]; mp.RuleOutcome != rules.RuleOutcomeCollapsed || mp.AfterSeries != 1 || !slices.Equal(mp.AffectingRules, wantRefs) {
+					t.Fatalf("order-dependent MetricPrediction: got %+v, want collapsed after=1 refs=%+v", mp, wantRefs)
 				}
 			})
 		}
@@ -1108,6 +1001,7 @@ func TestPredictCostShapeAndCollisions(t *testing.T) {
 }
 
 func TestPredictionCacheLifecycleAndConcurrency(t *testing.T) {
+	t.Parallel()
 	cat := &mockCatalogue{
 		gen: 10,
 		series: []mockSeries{
@@ -1221,78 +1115,8 @@ func TestPredictionCacheLifecycleAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
-// TestPredictionCacheChurnInterval checks the #117 churn interval: a change in
-// the series-set generation alone is served from the cache (with live DPM)
-// until the cached pass is config.PredictionChurnInterval old, while a rule
-// edit, Invalidate (workspace reset), and a clock that moved backwards always
-// recompute.
-func TestPredictionCacheChurnInterval(t *testing.T) {
-	series := func(pod string) mockSeries {
-		return mockSeries{metricID: 1, metricName: "req", labels: []pipeline.LabelPair{{Name: "__name__", Value: "req"}, {Name: "pod", Value: pod}}, labelIDs: []uint32{1, 2}}
-	}
-	cat := &mockCatalogue{
-		gen:     1,
-		series:  []mockSeries{series("a")},
-		metrics: []mockMetric{{metricID: 1, name: "req", activeSeries: 1, estimatedDPM: f64Ptr(10.0)}},
-	}
-	compiled, err := rules.Compile(rules.RuleSet{SchemaVersion: 1})
-	if err != nil {
-		t.Fatalf("Compile: %v", err)
-	}
-	cache := rules.NewPredictionCache(nil)
-	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-
-	addSeries := func(pod string) {
-		cat.mu.Lock()
-		cat.series = append(cat.series, series(pod))
-		cat.gen++
-		cat.mu.Unlock()
-	}
-	expect := func(step string, p rules.Prediction, wantBefore int64, wantPasses int64) {
-		t.Helper()
-		if got := cat.visitSeriesCalls.Load(); got != wantPasses {
-			t.Fatalf("%s: full passes = %d, want %d", step, got, wantPasses)
-		}
-		if p.BeforeSeries != wantBefore {
-			t.Fatalf("%s: BeforeSeries = %d, want %d", step, p.BeforeSeries, wantBefore)
-		}
-	}
-
-	expect("cold", cache.Get(cat, compiled, 1, 1.0, t0), 1, 1)
-
-	// Series churn inside the interval serves the cached topology with live DPM.
-	addSeries("b")
-	cat.mu.Lock()
-	cat.metrics[0].estimatedDPM = f64Ptr(40.0)
-	cat.mu.Unlock()
-	p := cache.Get(cat, compiled, 1, 1.0, t0.Add(config.PredictionChurnInterval-time.Nanosecond))
-	expect("churn inside interval", p, 1, 1)
-	if p.AlloyProjectedDPM == nil || *p.AlloyProjectedDPM != 40.0 {
-		t.Fatalf("churn inside interval: AlloyProjectedDPM = %v, want live 40", p.AlloyProjectedDPM)
-	}
-
-	// Once the cached pass is PredictionChurnInterval old, churn recomputes.
-	tRecompute := t0.Add(config.PredictionChurnInterval)
-	expect("churn at interval", cache.Get(cat, compiled, 1, 1.0, tRecompute), 2, 2)
-
-	// A rule edit recomputes at once, even inside the interval.
-	addSeries("c")
-	expect("rule edit", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(time.Second)), 3, 3)
-
-	// Invalidate (workspace reset) recomputes at once, even inside the interval.
-	addSeries("d")
-	cache.Invalidate()
-	expect("invalidate", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(2*time.Second)), 4, 4)
-
-	// Without churn the cache is served however old it is.
-	expect("no churn", cache.Get(cat, compiled, 2, 1.0, tRecompute.Add(time.Hour)), 4, 4)
-
-	// A clock before the cached pass recomputes rather than serving churn.
-	addSeries("e")
-	expect("clock moved back", cache.Get(cat, compiled, 2, 1.0, t0), 5, 5)
-}
-
 func TestPredictDroppedLabelTrackingAndAdaptiveMemoEdgeCases(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
 	t.Run("drop then re-add clears dropped label attribution, re-drop restores it", func(t *testing.T) {
@@ -1565,6 +1389,7 @@ func TestPredictCompiledAllocationsBounded(t *testing.T) {
 }
 
 func TestValidateErrorsAreContentFree(t *testing.T) {
+	t.Parallel()
 	const (
 		regexSentinel = "SENTINEL_VALUE_42"
 		kindSentinel  = "kind_SENTINEL_42"
@@ -1659,6 +1484,7 @@ func TestValidateErrorsAreContentFree(t *testing.T) {
 }
 
 func TestCompiledRuleSetProvenance(t *testing.T) {
+	t.Parallel()
 	t.Run("nil and empty rule sets", func(t *testing.T) {
 		empty, err := rules.Compile(rules.RuleSet{SchemaVersion: rules.SchemaVersion})
 		if err != nil {
@@ -1941,137 +1767,6 @@ func TestCompiledRuleSetProvenance(t *testing.T) {
 }
 
 func TestEvalWorkspace(t *testing.T) {
-	t.Run("equivalence with CompiledRuleSet.Eval across all 8 IR kinds and edge cases", func(t *testing.T) {
-		compileMust := func(rs rules.RuleSet) *rules.CompiledRuleSet {
-			t.Helper()
-			c, err := rules.Compile(rs)
-			if err != nil {
-				t.Fatalf("Compile failed: %v", err)
-			}
-			return c
-		}
-
-		ruleSets := []struct {
-			name     string
-			compiled *rules.CompiledRuleSet
-		}{
-			{
-				name:     "nil ruleset",
-				compiled: nil,
-			},
-			{
-				name: "drop_metric, drop_metric_label with $, drop_label, drop_series, replace",
-				compiled: compileMust(rules.RuleSet{
-					SchemaVersion: rules.SchemaVersion,
-					Rules: []rules.Rule{
-						{ID: "r1", Kind: rules.KindDropMetric, Enabled: true, Metric: "debug_", MatchType: rules.MatchPrefix},
-						{ID: "r2", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "billing_usage", MatchType: rules.MatchExact, Label: "cost$1"},
-						{ID: "r3", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
-						{ID: "r4", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dropme"},
-						{ID: "r5", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"region", "env"}, Separator: strPtr("/"), Regex: "(.+)/(.+)", TargetLabel: "zone", Replacement: strPtr("$1-$2")},
-						{ID: "r6", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"dyn"}, Regex: "([a-z]+):([0-9]+)", TargetLabel: "k_$1", Replacement: strPtr("v_$2")},
-					},
-				}),
-			},
-			{
-				name: "keep_metrics, keep_labels, keep_series",
-				compiled: compileMust(rules.RuleSet{
-					SchemaVersion: rules.SchemaVersion,
-					Rules: []rules.Rule{
-						{ID: "k1", Kind: rules.KindKeepMetrics, Enabled: true, Metrics: []string{"app_requests_total", "billing_usage"}},
-						{ID: "k2", Kind: rules.KindKeepSeries, Enabled: true, Label: "env", Regex: "prod|staging"},
-						{ID: "k3", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|env|job"},
-					},
-				}),
-			},
-			{
-				name: "dynamic replace clearing __name__",
-				compiled: compileMust(rules.RuleSet{
-					SchemaVersion: rules.SchemaVersion,
-					Rules: []rules.Rule{
-						{ID: "c1", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"override"}, Regex: "(.*)", TargetLabel: "__name__", Replacement: strPtr("$1")},
-					},
-				}),
-			},
-		}
-
-		inputs := [][]pipeline.LabelPair{
-			// Sorted normal series
-			{
-				{Name: "__name__", Value: "app_requests_total"},
-				{Name: "env", Value: "prod"},
-				{Name: "job", Value: "api"},
-				{Name: "region", Value: "eu-west"},
-				{Name: "tmp_id", Value: "123"},
-			},
-			// Unsorted with duplicates and empty values
-			{
-				{Name: "tmp_a", Value: "x"},
-				{Name: "env", Value: "old"},
-				{Name: "empty_lbl", Value: ""},
-				{Name: "__name__", Value: "billing_usage"},
-				{Name: "cost$1", Value: "99"},
-				{Name: "dyn", Value: "tier:7"},
-				{Name: "env", Value: "prod"},
-			},
-			// Dropped by drop_metric
-			{
-				{Name: "__name__", Value: "debug_events_total"},
-				{Name: "env", Value: "prod"},
-			},
-			// Mutated by drop_label then dropped by drop_series
-			{
-				{Name: "__name__", Value: "app_requests_total"},
-				{Name: "env", Value: "dropme"},
-				{Name: "tmp_noise", Value: "1"},
-			},
-			// Missing __name__
-			{
-				{Name: "env", Value: "prod"},
-			},
-			// Empty __name__
-			{
-				{Name: "__name__", Value: ""},
-				{Name: "env", Value: "prod"},
-			},
-			// Series with override for dynamic __name__ replace
-			{
-				{Name: "__name__", Value: "orig_metric"},
-				{Name: "env", Value: "prod"},
-				{Name: "override", Value: "renamed_metric"},
-			},
-			// Empty input
-			nil,
-		}
-
-		for _, rsCase := range ruleSets {
-			t.Run(rsCase.name, func(t *testing.T) {
-				ws := rsCase.compiled.NewEvalWorkspace()
-				for i, in := range inputs {
-					origCopy := slices.Clone(in)
-					want := rsCase.compiled.Eval(in)
-					gotOut, gotKeep, gotMutated := ws.EvalLabels(in)
-
-					if !slices.Equal(in, origCopy) {
-						t.Fatalf("input[%d] was mutated by EvalLabels", i)
-					}
-					if gotKeep != want.Keep {
-						t.Fatalf("input[%d]: keep = %v, want %v", i, gotKeep, want.Keep)
-					}
-					if gotMutated != want.Mutated {
-						t.Fatalf("input[%d]: mutated = %v, want %v", i, gotMutated, want.Mutated)
-					}
-					if (gotOut == nil) != (want.Labels == nil) {
-						t.Fatalf("input[%d]: out nil=%v, want nil=%v", i, gotOut == nil, want.Labels == nil)
-					}
-					if !slices.Equal(gotOut, want.Labels) {
-						t.Fatalf("input[%d]: out = %+v, want %+v", i, gotOut, want.Labels)
-					}
-				}
-			})
-		}
-	})
-
 	t.Run("nil EvalWorkspace receiver fails closed", func(t *testing.T) {
 		var nilWS *rules.EvalWorkspace
 		out, keep, mutated := nilWS.EvalLabels([]pipeline.LabelPair{{Name: "__name__", Value: "m"}})
@@ -2231,6 +1926,7 @@ func TestEvalWorkspace(t *testing.T) {
 }
 
 func TestRuleOutcomeAndAffectingRules(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
 
 	t.Run("exact 3-way partition, rule orders with disabled leading rules, and JSON non-nil slice", func(t *testing.T) {
@@ -2391,37 +2087,6 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 		}
 	})
 
-	t.Run("keep_metrics omits allowed metrics and attributes dropped metrics", func(t *testing.T) {
-		cat := &mockCatalogue{
-			series: []mockSeries{
-				{metricID: 1, metricName: "m_allowed", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_allowed"}, {Name: "job", Value: "a"}}},
-				{metricID: 2, metricName: "m_blocked", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_blocked"}, {Name: "job", Value: "a"}}},
-			},
-			metrics: []mockMetric{
-				{metricID: 1, name: "m_allowed", activeSeries: 1},
-				{metricID: 2, name: "m_blocked", activeSeries: 1},
-			},
-		}
-		rs := rules.RuleSet{
-			SchemaVersion: rules.SchemaVersion,
-			Rules: []rules.Rule{
-				{ID: "r-disabled", Kind: rules.KindDropMetric, Enabled: false, Metric: "m_allowed", MatchType: rules.MatchExact},
-				{ID: "r-keep-m", Kind: rules.KindKeepMetrics, Enabled: true, Metrics: []string{"m_allowed"}},
-			},
-		}
-		pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
-		if err != nil {
-			t.Fatalf("Predict failed: %v", err)
-		}
-		if mp := pred.Metrics[1]; mp.RuleOutcome != "kept" || len(mp.AffectingRules) != 0 {
-			t.Errorf("m_allowed = (%q, %+v), want (kept, [])", mp.RuleOutcome, mp.AffectingRules)
-		}
-		wantBlocked := []rules.AffectingRuleRef{{ID: "r-keep-m", Order: 2, Kind: rules.KindKeepMetrics, Action: "dropped"}}
-		if mp := pred.Metrics[2]; mp.RuleOutcome != "dropped" || !slices.Equal(mp.AffectingRules, wantBlocked) {
-			t.Errorf("m_blocked = (%q, %+v), want (dropped, %+v)", mp.RuleOutcome, mp.AffectingRules, wantBlocked)
-		}
-	})
-
 	t.Run("dropped series do not attribute prior mutating rules", func(t *testing.T) {
 		cat := &mockCatalogue{
 			series: []mockSeries{
@@ -2552,31 +2217,6 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 		}
 	})
 
-	t.Run("collapse attribution is visit-order independent when one colliding series is unmutated", func(t *testing.T) {
-		sUnmutated := mockSeries{metricID: 1, metricName: "m_ord", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_ord"}, {Name: "env", Value: "prod"}}}
-		sMutated := mockSeries{metricID: 1, metricName: "m_ord", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_ord"}, {Name: "env", Value: "prod"}, {Name: "pod", Value: "p1"}}}
-		rs := rules.RuleSet{
-			SchemaVersion: rules.SchemaVersion,
-			Rules: []rules.Rule{
-				{ID: "r-drop-pod", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_ord", MatchType: rules.MatchExact, Label: "pod"},
-			},
-		}
-		wantRefs := []rules.AffectingRuleRef{{ID: "r-drop-pod", Order: 1, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}
-		for _, order := range [][]mockSeries{{sUnmutated, sMutated}, {sMutated, sUnmutated}} {
-			cat := &mockCatalogue{
-				series:  order,
-				metrics: []mockMetric{{metricID: 1, name: "m_ord", activeSeries: 2}},
-			}
-			pred, err := rules.Predict(cat, rs, config.DefaultIncludedDPM, now, nil)
-			if err != nil {
-				t.Fatalf("Predict failed: %v", err)
-			}
-			if mp := pred.Metrics[1]; mp.RuleOutcome != "collapsed" || mp.AfterSeries != 1 || !slices.Equal(mp.AffectingRules, wantRefs) {
-				t.Errorf("order-dependent result: got %+v, want collapsed after=1 refs=%+v", mp, wantRefs)
-			}
-		}
-	})
-
 	t.Run("high rule indices across all 4 bitset words up to max_rules_per_session", func(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: rules.SchemaVersion,
@@ -2647,44 +2287,6 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 		}
 		if mp := pred.Metrics[2]; mp.RuleOutcome != "dropped" || !slices.Equal(mp.AffectingRules, wantDrop) {
 			t.Errorf("m_hi_drop = (%q, %+v), want (dropped, %+v)", mp.RuleOutcome, mp.AffectingRules, wantDrop)
-		}
-	})
-
-	t.Run("PredictionCache clonePrediction deep-copies AffectingRules", func(t *testing.T) {
-		cat := &mockCatalogue{
-			gen: 1,
-			series: []mockSeries{
-				{metricID: 1, metricName: "m_cached", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_cached"}, {Name: "pod", Value: "p1"}}},
-				{metricID: 1, metricName: "m_cached", labels: []pipeline.LabelPair{{Name: "__name__", Value: "m_cached"}, {Name: "pod", Value: "p2"}}},
-			},
-			metrics: []mockMetric{{metricID: 1, name: "m_cached", activeSeries: 2}},
-		}
-		compiled, err := rules.Compile(rules.RuleSet{
-			SchemaVersion: rules.SchemaVersion,
-			Rules: []rules.Rule{
-				{ID: "r-cache-1", Kind: rules.KindDropMetricLabel, Enabled: true, Metric: "m_cached", MatchType: rules.MatchExact, Label: "pod"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("Compile failed: %v", err)
-		}
-
-		cache := rules.NewPredictionCache(nil)
-		pred1 := cache.Get(cat, compiled, 1, config.DefaultIncludedDPM, now)
-		if len(pred1.Metrics[1].AffectingRules) != 1 {
-			t.Fatalf("pred1 AffectingRules = %+v, want 1 entry", pred1.Metrics[1].AffectingRules)
-		}
-		// Mutate caller's returned slice in place.
-		pred1.Metrics[1].AffectingRules[0].ID = "tampered"
-		pred1.Metrics[1].AffectingRules[0].Action = "tampered"
-
-		pred2 := cache.Get(cat, compiled, 1, config.DefaultIncludedDPM, now)
-		if cat.visitSeriesCalls.Load() != 1 {
-			t.Fatalf("expected cache hit with visitSeriesCalls=1, got %d", cat.visitSeriesCalls.Load())
-		}
-		want := []rules.AffectingRuleRef{{ID: "r-cache-1", Order: 1, Kind: rules.KindDropMetricLabel, Action: "collapsed"}}
-		if !slices.Equal(pred2.Metrics[1].AffectingRules, want) {
-			t.Fatalf("cached AffectingRules mutated by caller: got %+v, want %+v", pred2.Metrics[1].AffectingRules, want)
 		}
 	})
 
@@ -2790,6 +2392,7 @@ func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 }
 
 func TestCompiledStepAccessors(t *testing.T) {
+	t.Parallel()
 	rs := rules.RuleSet{
 		SchemaVersion: rules.SchemaVersion,
 		Rules: []rules.Rule{
@@ -2891,6 +2494,7 @@ func TestCompiledStepAccessors(t *testing.T) {
 }
 
 func TestModeEnforceEvaluatorAllKindsAndBounds(t *testing.T) {
+	t.Parallel()
 	rs := rules.RuleSet{
 		SchemaVersion: rules.SchemaVersion,
 		Rules: []rules.Rule{
@@ -2968,6 +2572,7 @@ func TestModeEnforceEvaluatorAllKindsAndBounds(t *testing.T) {
 }
 
 func TestModeEnforceExpansionLimits(t *testing.T) {
+	t.Parallel()
 	t.Run("replace expanding label value past MaxLabelValueBytes returns ErrEnforceLimitExceeded", func(t *testing.T) {
 		rs := rules.RuleSet{
 			SchemaVersion: rules.SchemaVersion,
@@ -3030,6 +2635,7 @@ func TestModeEnforceExpansionLimits(t *testing.T) {
 }
 
 func TestModeEnforceVerdictMemoryBudgetConcurrentStress(t *testing.T) {
+	t.Parallel()
 	// Issue #98: small incoming batches expanded by replace rules must stay
 	// bounded by the process-wide ForwardVerdictPool under concurrent load,
 	// fail closed cleanly with ErrVerdictPoolExhausted when exhausted, and

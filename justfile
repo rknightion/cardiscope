@@ -21,6 +21,10 @@ golangci_lint_version := "v2.15.0"
 # renovate: datasource=go depName=golang.org/x/vuln
 govulncheck_version := "v1.10.0"
 
+# renovate: datasource=go depName=github.com/go-gremlins/gremlins
+gremlins_version := "v0.8.0"
+gremlins_dir := tools / "gremlins-" + gremlins_version
+
 # Checksum-pinned emitter validators and frontend linter: omit `# renovate:` so
 # version and SHA-256 pins are always updated together.
 otelcol_contrib_version := "0.166.0"
@@ -92,7 +96,7 @@ bench-load:
 bench-load-1m:
     go test -tags=loadbudget -count=1 -p 1 -v -timeout 60m -run 'TestBudget1M|TestPredict1M|TestAdaptiveMetrics1M|TestHistory1M|TestOverflowFlood1M|TestSnapshot1M' ./internal/workspace ./internal/rules ./internal/emit ./internal/history ./internal/catalogue ./internal/snapshot
 
-# Run the three ingest fuzz targets and the snapshot loader fuzz target sequentially (15s each)
+# Run the ingest, snapshot loader, and rule fuzz targets sequentially (15s each)
 [group('check')]
 [no-exit-message]
 fuzz:
@@ -100,6 +104,57 @@ fuzz:
     go test -run=^$ -fuzz=^FuzzDecodePRW1$ -fuzztime=15s ./internal/ingest
     go test -run=^$ -fuzz=^FuzzParseExposition$ -fuzztime=15s ./internal/ingest
     go test -run=^$ -fuzz=^FuzzLoadSnapshot$ -fuzztime=15s ./internal/snapshot
+    go test -run=^$ -fuzz=^FuzzDecodeAndValidateRuleSet$ -fuzztime=15s ./internal/rules
+    go test -run=^$ -fuzz=^FuzzEvalRelabel$ -fuzztime=15s ./internal/rules
+
+# Run diff-scoped mutation testing on internal/rules against base (default origin/main)
+[group('check')]
+[no-exit-message]
+mutate-diff base="origin/main": _install-gremlins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    changed="$(
+        {
+            git diff --name-only {{ quote(base) }} -- 'internal/rules/*.go' ':!internal/rules/*_test.go'
+            git ls-files --others --exclude-standard -- 'internal/rules/*.go' ':!internal/rules/*_test.go'
+        } | sort -u
+    )"
+    if [ -z "$changed" ]; then
+        echo "mutate-diff: no changed production Go files in internal/rules against {{ base }} (0 mutants); pass"
+        exit 0
+    fi
+    report="$(mktemp)"
+    trap 'rm -f "$report"' EXIT
+    cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+    if [ "$cpus" -ge 4 ]; then
+        workers=2
+        test_cpu=$((cpus / 2))
+        if [ "$test_cpu" -gt 4 ]; then test_cpu=4; fi
+    else
+        workers=1
+        test_cpu="$cpus"
+    fi
+    set +e
+    RAPID_NOFAILFILE=1 {{ gremlins_dir }}/gremlins unleash \
+        --diff {{ quote(base) }} \
+        --threshold-efficacy 75 \
+        --fail-on timed-out,errored \
+        --test-selection \
+        --map-workers "$workers" \
+        --workers "$workers" \
+        --test-cpu "$test_cpu" \
+        --output "$report" \
+        ./internal/rules
+    status=$?
+    set -e
+    if [ "$status" -eq 10 ] && [ -s "$report" ]; then
+        zero="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); ms = [m for f in d.get("files", []) for m in f.get("mutations", [])]; print("yes" if all(m.get("status") == "SKIPPED" for m in ms) else "no")' "$report")"
+        if [ "$zero" = "yes" ]; then
+            echo "mutate-diff: 0 mutants in diff against {{ base }}; pass"
+            exit 0
+        fi
+    fi
+    exit "$status"
 
 # Fail if go.mod or go.sum need tidying
 [group('check')]
@@ -347,6 +402,11 @@ _biome_tool:
         chmod +x "$biome_bin"
         printf '%s\n' "$biome_want" > "$biome_stamp"
     fi
+
+[private]
+_install-gremlins:
+    @mkdir -p '{{ gremlins_dir }}'
+    @test -x '{{ gremlins_dir }}/gremlins' || GOBIN='{{ gremlins_dir }}' go install github.com/go-gremlins/gremlins/cmd/gremlins@{{ gremlins_version }}
 
 [private]
 _emit_tools:
