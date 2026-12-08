@@ -528,6 +528,7 @@ func buildRouter(
 		MaxSeries:     cfg.MaxSeriesGlobal,
 
 		MaxSeriesPerMetricPercent: cfg.MaxSeriesPerMetricPercent,
+		SnapshotMaxBytes:          cfg.SnapshotMaxBytes,
 	})
 	mux.Handle("/api/v1/", workspace.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

@@ -71,6 +71,9 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.HistoryMaxDiskSet {
 		t.Error("HistoryMaxDiskSet = true, want false")
 	}
+	if cfg.SnapshotMaxBytes != 2<<30 {
+		t.Errorf("SnapshotMaxBytes = %d, want %d", cfg.SnapshotMaxBytes, int64(2<<30))
+	}
 	if cfg.AuthEnabled() {
 		t.Error("AuthEnabled() = true, want false when no auth token is configured")
 	}
@@ -1014,6 +1017,68 @@ func TestMaxSeriesPerMetricPercentFlag(t *testing.T) {
 		{"variable 0", nil, map[string]string{envName: "0"}, flagName},
 		{"variable 101", nil, map[string]string{envName: "101"}, flagName},
 		{"variable not an integer", nil, map[string]string{envName: "half"}, envName},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args, envMap(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Parse(%v, %v) error = %v, want an error naming %s", tc.args, tc.env, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestSnapshotMaxBytesFlag covers -snapshot-max-bytes and
+// CARDISCOPE_SNAPSHOT_MAX_BYTES: default 2 GiB, CLI flag over env, bounds
+// [1 MiB, 16 GiB], and out-of-range refusal naming -snapshot-max-bytes.
+func TestSnapshotMaxBytesFlag(t *testing.T) {
+	const (
+		flagName = "-snapshot-max-bytes"
+		envName  = "CARDISCOPE_SNAPSHOT_MAX_BYTES"
+	)
+	accepted := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want int64
+	}{
+		{"default 2 GiB", nil, nil, 2 << 30},
+		{"flag lower bound 1 MiB", []string{flagName, "1048576"}, nil, 1 << 20},
+		{"flag upper bound 16 GiB", []string{flagName, "17179869184"}, nil, 16 << 30},
+		{"env", nil, map[string]string{envName: "4194304"}, 4 << 20},
+		{"blank env uses default", nil, map[string]string{envName: "   "}, 2 << 30},
+		{"flag over env", []string{flagName, "8388608"}, map[string]string{envName: "4194304"}, 8 << 20},
+		{"flag over out-of-range env", []string{flagName, "8388608"}, map[string]string{envName: "100"}, 8 << 20},
+		{"flag over non-integer env", []string{flagName, "8388608"}, map[string]string{envName: "2GiB"}, 8 << 20},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse(tc.args, envMap(tc.env))
+			if err != nil {
+				t.Fatalf("Parse(%v, %v) error = %v", tc.args, tc.env, err)
+			}
+			if cfg.SnapshotMaxBytes != tc.want {
+				t.Errorf("SnapshotMaxBytes = %d, want %d", cfg.SnapshotMaxBytes, tc.want)
+			}
+		})
+	}
+
+	refused := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		wantErr string
+	}{
+		{"flag zero", []string{flagName, "0"}, nil, flagName},
+		{"flag negative", []string{flagName, "-1"}, nil, flagName},
+		{"flag below 1 MiB", []string{flagName, "1048575"}, nil, flagName},
+		{"flag above 16 GiB", []string{flagName, "17179869185"}, nil, flagName},
+		{"flag non-integer", []string{flagName, "2GiB"}, nil, flagName},
+		{"env zero", nil, map[string]string{envName: "0"}, flagName},
+		{"env negative", nil, map[string]string{envName: "-1"}, flagName},
+		{"env below 1 MiB", nil, map[string]string{envName: "1048575"}, flagName},
+		{"env above 16 GiB", nil, map[string]string{envName: "17179869185"}, flagName},
+		{"env non-integer", nil, map[string]string{envName: "2GiB"}, envName},
 	}
 	for _, tc := range refused {
 		t.Run(tc.name, func(t *testing.T) {

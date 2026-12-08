@@ -73,11 +73,12 @@ func (f fakeTargets) ActiveTargets() int { return f.n }
 type snapEnvOpts struct {
 	// token enables shared-token auth; without one the handler sits behind
 	// workspace.HostGuard, as cmd/cardiscope wires a loopback instance.
-	token      string
-	maxSeries  int
-	hook       workspace.LifecycleHook
-	scraper    bool // a scrape manager serves the scrape routes and is the lifecycle hook
-	forwarding bool // -forward-url is configured
+	token            string
+	maxSeries        int
+	snapshotMaxBytes int64
+	hook             workspace.LifecycleHook
+	scraper          bool // a scrape manager serves the scrape routes and is the lifecycle hook
+	forwarding       bool // -forward-url is configured
 }
 
 // snapEnv is one workspace behind the API handler wired as cmd/cardiscope
@@ -104,6 +105,9 @@ func newSnapEnv(t *testing.T, o snapEnvOpts) *snapEnv {
 	}
 	if o.maxSeries > 0 {
 		cfg.MaxSeriesGlobal = o.maxSeries
+	}
+	if o.snapshotMaxBytes > 0 {
+		cfg.SnapshotMaxBytes = o.snapshotMaxBytes
 	}
 	logs := &lockedBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -151,16 +155,17 @@ func newSnapEnv(t *testing.T, o snapEnvOpts) *snapEnv {
 		fwd = ForwardingStatus{Configured: true, Mode: "preview", Protocol: "auto"}
 	}
 	apiHandler := NewHandler(Options{
-		Workspace:  ws,
-		Scraper:    mgr,
-		Limiter:    limiter,
-		Pipeline:   pipe,
-		Readiness:  readiness,
-		Observer:   metrics,
-		Logger:     logger,
-		Now:        func() time.Time { return snapT0 },
-		Forwarding: fwd,
-		MaxSeries:  cfg.MaxSeriesGlobal,
+		Workspace:        ws,
+		Scraper:          mgr,
+		Limiter:          limiter,
+		Pipeline:         pipe,
+		Readiness:        readiness,
+		Observer:         metrics,
+		Logger:           logger,
+		Now:              func() time.Time { return snapT0 },
+		Forwarding:       fwd,
+		MaxSeries:        cfg.MaxSeriesGlobal,
+		SnapshotMaxBytes: cfg.SnapshotMaxBytes,
 	})
 	h := workspace.CSRF(apiHandler)
 	if o.token == "" {

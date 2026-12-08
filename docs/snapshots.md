@@ -60,5 +60,8 @@ Host names that a sender put into label values (an `instance` label, say) are ca
 the file. Anyone with the file can read everything in it, and `cardiscope` keeps no copy. Share it only
 with people who may see the data it came from, and delete it when the review is done.
 
-The file is gzip-compressed JSON lines, so `gunzip -c` reads it. The format, limits and validation are
-in [Section 15 of the design](design.md#15-offline-catalogue-snapshots-18-internalsnapshot).
+The file is gzip-compressed JSON lines, so `gunzip -c` reads it. By default both export and import cap the
+decompressed stream at `2 GiB` (`-snapshot-max-bytes` or `CARDISCOPE_SNAPSHOT_MAX_BYTES`, valid range
+`1 MiB` to `16 GiB`), so an instance can always reload its own export; the compressed upload body cap
+stays fixed at `256 MiB`. The format, limits and validation are in
+[Section 15 of the design](design.md#15-offline-catalogue-snapshots-18-internalsnapshot).

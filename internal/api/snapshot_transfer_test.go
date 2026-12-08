@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/catalogue"
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/snapshot"
 	"github.com/rknightion/cardiscope/internal/workspace"
@@ -378,4 +379,68 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 		}
 		waitFor(t, "the stalled export to end", func() bool { return e.opCount("export", "canceled") == 1 })
 	})
+}
+
+// TestSnapshotMaxBytesFlagHonouredOnExportAndImport checks that configuring
+// SnapshotMaxBytes governs both export and import through the real HTTP
+// handlers and Workspace without touching internal handler overrides.
+func TestSnapshotMaxBytesFlagHonouredOnExportAndImport(t *testing.T) {
+	seedOver1MiB := func(e *snapEnv) {
+		e.t.Helper()
+		pad := strings.Repeat("x", 300)
+		recs := make([]pipeline.SeriesRecord, 0, 1000)
+		for i := range 4000 {
+			recs = append(recs, pipeline.SeriesRecord{
+				Labels: []pipeline.LabelPair{
+					{Name: "__name__", Value: "snap_cap_requests_total"},
+					{Name: "pad", Value: pad},
+					{Name: "series", Value: strconv.Itoa(i)},
+				},
+				SampleCount: 1,
+				HasNonStale: true,
+			})
+			if len(recs) == cap(recs) {
+				seedBatch(e.t, e.ws, pipeline.ProtocolPRW2, snapT0, recs)
+				recs = recs[:0]
+			}
+		}
+	}
+
+	// Export a > 1 MiB decompressed snapshot (~1.4 MiB) from a 4 MiB instance.
+	src := newSnapEnv(t, snapEnvOpts{snapshotMaxBytes: 4 << 20})
+	src.seed()
+	seedOver1MiB(src)
+	big := src.exportOK()
+
+	// The same 4 MiB instance can re-import its own export.
+	recSelf := src.importFile(big, "?rules=keep")
+	if recSelf.Code != http.StatusOK {
+		t.Fatalf("self re-import under 4 MiB status = %d (%s), want 200", recSelf.Code, recSelf.Body.String())
+	}
+
+	// A 1 MiB instance refuses both exporting and importing > 1 MiB decompressed.
+	tight := newSnapEnv(t, snapEnvOpts{snapshotMaxBytes: config.MinSnapshotMaxBytes})
+	tight.seed()
+	seedOver1MiB(tight)
+	expTight := tight.do(http.MethodGet, snapExportPath, nil)
+	if expTight.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("1 MiB export status = %d (%s), want 413", expTight.Code, expTight.Body.String())
+	}
+	if cd := expTight.Header().Get("Content-Disposition"); cd != "" {
+		t.Errorf("refused export carries Content-Disposition %q", cd)
+	}
+	if n := tight.opCount("export", "too_large"); n != 1 {
+		t.Errorf("export too_large count = %d, want 1", n)
+	}
+
+	impTight := tight.importFile(big, "?rules=keep")
+	if impTight.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("1 MiB import status = %d (%s), want 413", impTight.Code, impTight.Body.String())
+	}
+	if tight.ws.State() != workspace.StateLive || tight.ws.ActiveSeries() != 0 {
+		t.Errorf("workspace after rejected import: %v, %d series", tight.ws.State(), tight.ws.ActiveSeries())
+	}
+	if n := tight.opCount("import", "too_large"); n != 1 {
+		t.Errorf("import too_large count = %d, want 1", n)
+	}
 }

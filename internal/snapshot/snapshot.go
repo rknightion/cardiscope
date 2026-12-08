@@ -16,6 +16,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/config"
 )
 
 const (
@@ -30,9 +32,10 @@ const (
 	// it with http.MaxBytesReader; this package does not see the compressed
 	// size.
 	MaxCompressedBytes int64 = 256 << 20
-	// MaxDecompressedBytes caps the decompressed stream on import and the
-	// sizing pass on export.
-	MaxDecompressedBytes int64 = 2 << 30
+	// MaxDecompressedBytes is the default cap on the decompressed stream on
+	// import and the sizing pass on export when WriteOptions or LoadOptions
+	// leaves MaxDecompressedBytes zero.
+	MaxDecompressedBytes int64 = config.DefaultSnapshotMaxBytes
 	// MaxLineBytes caps one record, excluding its newline. The largest legal
 	// series line is under 3.5 MiB.
 	MaxLineBytes = 4 << 20

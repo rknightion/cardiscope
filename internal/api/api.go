@@ -373,6 +373,10 @@ type Options struct {
 	// per-metric cap off (100).
 	MaxSeries                 int
 	MaxSeriesPerMetricPercent int
+	// SnapshotMaxBytes is the -snapshot-max-bytes value the workspace was
+	// started with. 0 falls back to Workspace.SnapshotMaxBytes() or
+	// config.DefaultSnapshotMaxBytes.
+	SnapshotMaxBytes int64
 }
 
 // Handler serves all /api/v1/ management JSON endpoints (excluding /api/v1/write).
@@ -459,6 +463,16 @@ func NewHandler(opts Options) *Handler {
 		}
 	}
 
+	snapshotMaxBytes := opts.SnapshotMaxBytes
+	if snapshotMaxBytes <= 0 && opts.Workspace != nil {
+		snapshotMaxBytes = opts.Workspace.SnapshotMaxBytes()
+	}
+	if snapshotMaxBytes <= 0 {
+		snapshotMaxBytes = config.DefaultSnapshotMaxBytes
+	}
+	snapLimits := defaultSnapshotLimits()
+	snapLimits.maxDecompressed = snapshotMaxBytes
+
 	h := &Handler{
 		ws:            opts.Workspace,
 		history:       opts.History,
@@ -473,12 +487,12 @@ func NewHandler(opts Options) *Handler {
 		retainSamples: opts.RetainSamples,
 		forwarding:    fwdCfg,
 		maxBatchBytes: config.MaxBatchBytes,
-		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent),
+		limits:        overflowLimits(opts.MaxSeries, opts.MaxSeriesPerMetricPercent, snapshotMaxBytes),
 		mux:           http.NewServeMux(),
 
 		snapshotObserver: snapObs,
 		snapshotSem:      newSnapshotSemaphore(),
-		snap:             defaultSnapshotLimits(),
+		snap:             snapLimits,
 	}
 
 	h.mux.HandleFunc("/api/v1/auth/me", h.routeAuthMe)
@@ -1795,14 +1809,18 @@ func buildMetricRow(m catalogue.MetricSnapshot, totalSeries int64, mp rules.Metr
 // -max-series-per-metric-percent; 100 turns the per-metric cap off.
 const maxSeriesPerMetricPercent = config.MaxMaxSeriesPerMetricPercent
 
-// overflowLimits is the fixed table that maps each overflow reason to the
-// setting that raises it (docs/design.md Section 14, API).
-func overflowLimits(maxSeries, perMetricPercent int) map[string]OverflowLimit {
+// overflowLimits is the fixed table that maps each overflow reason and
+// configurable size limit to the setting that raises it (docs/design.md
+// Section 14, API).
+func overflowLimits(maxSeries, perMetricPercent int, snapshotMaxBytes int64) map[string]OverflowLimit {
 	if maxSeries <= 0 {
 		maxSeries = config.DefaultMaxSeries
 	}
 	if perMetricPercent <= 0 || perMetricPercent > maxSeriesPerMetricPercent {
 		perMetricPercent = maxSeriesPerMetricPercent
+	}
+	if snapshotMaxBytes <= 0 {
+		snapshotMaxBytes = config.DefaultSnapshotMaxBytes
 	}
 	series := OverflowLimit{
 		Flag:     "-max-series",
@@ -1824,6 +1842,13 @@ func overflowLimits(maxSeries, perMetricPercent int) map[string]OverflowLimit {
 		"label_name_limit": {},
 		"string_memory":    {},
 		"metric_limit":     {},
+		"snapshot_max_bytes": {
+			Flag:     "-snapshot-max-bytes",
+			Env:      "CARDISCOPE_SNAPSHOT_MAX_BYTES",
+			Value:    snapshotMaxBytes,
+			Max:      config.MaxSnapshotMaxBytes,
+			Raisable: snapshotMaxBytes < config.MaxSnapshotMaxBytes,
+		},
 	}
 }
 
