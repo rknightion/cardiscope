@@ -510,7 +510,11 @@ func TestWorkspaceResetKeepsRulesAndSettings(t *testing.T) {
 	writeSeries(t, base, "ws_reset_total", 0, 5, nil)
 
 	rulesBody := `{"schema_version":1,"rules":[{"kind":"drop_metric","metric":"ws_unused_total","match_type":"exact","enabled":true}]}`
-	if r := wsDo(t, http.MethodPut, base+"/api/v1/rules", strings.NewReader(rulesBody), jsonCSRF); r.status != http.StatusOK {
+	ifMatch0 := func(r *http.Request) {
+		jsonCSRF(r)
+		r.Header.Set("If-Match", `"0"`)
+	}
+	if r := wsDo(t, http.MethodPut, base+"/api/v1/rules", strings.NewReader(rulesBody), ifMatch0); r.status != http.StatusOK {
 		t.Fatalf("PUT /rules status=%d body=%s", r.status, r.body)
 	}
 	patch := wsDo(t, http.MethodPatch, base+"/api/v1/workspace", strings.NewReader(`{"included_dpm":2.5,"enforce_forwarding":true}`), jsonCSRF)

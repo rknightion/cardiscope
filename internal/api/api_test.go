@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -502,6 +503,7 @@ func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 	reqBadPut := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(badRules))
 	reqBadPut.Header.Set("Content-Type", "application/json")
 	reqBadPut.Header.Set(workspace.HeaderCSRF, "1")
+	reqBadPut.Header.Set("If-Match", `"0"`)
 	recBadPut := httptest.NewRecorder()
 	h.ServeHTTP(recBadPut, reqBadPut)
 	if recBadPut.Code != http.StatusUnprocessableEntity {
@@ -525,6 +527,9 @@ func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(hugeBody))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(workspace.HeaderCSRF, "1")
+		if tc.method == http.MethodPut {
+			req.Header.Set("If-Match", `"0"`)
+		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusRequestEntityTooLarge {
@@ -536,6 +541,7 @@ func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/rules", bytes.NewReader(candidateJSON))
 	reqPut.Header.Set("Content-Type", "application/json")
 	reqPut.Header.Set(workspace.HeaderCSRF, "1")
+	reqPut.Header.Set("If-Match", `"0"`)
 	recPut := httptest.NewRecorder()
 	h.ServeHTTP(recPut, reqPut)
 	if recPut.Code != http.StatusOK {
@@ -564,6 +570,7 @@ func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 	reqRT := httptest.NewRequest(http.MethodPut, "/api/v1/rules", bytes.NewReader(recDL.Body.Bytes()))
 	reqRT.Header.Set("Content-Type", "application/json")
 	reqRT.Header.Set(workspace.HeaderCSRF, "1")
+	reqRT.Header.Set("If-Match", recDL.Header().Get("ETag"))
 	recRT := httptest.NewRecorder()
 	h.ServeHTTP(recRT, reqRT)
 	if recRT.Code != http.StatusOK {
@@ -754,6 +761,7 @@ func TestSortingPaginationEmptyArraysAndAfterSeries(t *testing.T) {
 	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(body))
 	reqPut.Header.Set("Content-Type", "application/json")
 	reqPut.Header.Set("Authorization", "Bearer synthetic-token-ok")
+	reqPut.Header.Set("If-Match", `"0"`)
 	recPut := httptest.NewRecorder()
 	h.ServeHTTP(recPut, reqPut)
 	if recPut.Code != http.StatusOK {
@@ -901,6 +909,7 @@ func TestRulesValidationResponsesAreContentFree(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/rules", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(workspace.HeaderCSRF, "1")
+		req.Header.Set("If-Match", `"0"`)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnprocessableEntity {
@@ -1032,6 +1041,7 @@ func TestExpositionIngestEmitAdaptiveMetricsAndSummary(t *testing.T) {
 	reqRules := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(rulesBody))
 	reqRules.Header.Set("Content-Type", "application/json")
 	reqRules.Header.Set(workspace.HeaderCSRF, "1")
+	reqRules.Header.Set("If-Match", `"0"`)
 	recRules := httptest.NewRecorder()
 	h.ServeHTTP(recRules, reqRules)
 	if recRules.Code != http.StatusOK {
@@ -1707,6 +1717,7 @@ func TestMetricsOutcomeFilterAndAffectingRules(t *testing.T) {
 	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(putBody))
 	reqPut.Header.Set("Content-Type", "application/json")
 	reqPut.Header.Set(workspace.HeaderCSRF, "1")
+	reqPut.Header.Set("If-Match", `"0"`)
 	recPut := httptest.NewRecorder()
 	h.ServeHTTP(recPut, reqPut)
 	if recPut.Code != http.StatusOK {
@@ -1916,6 +1927,7 @@ func TestMetricsOutcomeFilterCrossMetricRenameAndMerge(t *testing.T) {
 	reqPut := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(putBody))
 	reqPut.Header.Set("Content-Type", "application/json")
 	reqPut.Header.Set(workspace.HeaderCSRF, "1")
+	reqPut.Header.Set("If-Match", `"0"`)
 	recPut := httptest.NewRecorder()
 	h.ServeHTTP(recPut, reqPut)
 	if recPut.Code != http.StatusOK {
@@ -2037,6 +2049,7 @@ func TestEmitOTelAndTerraformEndpoints(t *testing.T) {
 	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(rulesBody))
 	putReq.Header.Set("Content-Type", "application/json")
 	putReq.Header.Set(workspace.HeaderCSRF, "1")
+	putReq.Header.Set("If-Match", `"0"`)
 	recPut := httptest.NewRecorder()
 	h.ServeHTTP(recPut, putReq)
 	if recPut.Code != http.StatusOK {
@@ -2289,5 +2302,152 @@ func TestForwardingToggleAuthPrivacyAndExpositionNonForward(t *testing.T) {
 	}
 	if authStore.EnforceForwarding() {
 		t.Fatal("EnforceForwarding still true after reset")
+	}
+}
+
+func TestRulesIfMatchPrecondition(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	_, h := newTestAPI(t, now)
+
+	// 1. GET /api/v1/rules (normal and ?download=true) returns quoted ETag matching revision "0".
+	recGet0 := httptest.NewRecorder()
+	h.ServeHTTP(recGet0, httptest.NewRequest(http.MethodGet, "/api/v1/rules", nil))
+	if recGet0.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/rules status = %d", recGet0.Code)
+	}
+	if etag := recGet0.Header().Get("ETag"); etag != `"0"` {
+		t.Fatalf("GET /api/v1/rules ETag = %q, want %q", etag, `"0"`)
+	}
+	recDL0 := httptest.NewRecorder()
+	h.ServeHTTP(recDL0, httptest.NewRequest(http.MethodGet, "/api/v1/rules?download=true", nil))
+	if recDL0.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/rules?download=true status = %d", recDL0.Code)
+	}
+	if etag := recDL0.Header().Get("ETag"); etag != `"0"` {
+		t.Fatalf("GET /api/v1/rules?download=true ETag = %q, want %q", etag, `"0"`)
+	}
+
+	putBody := func(metric string) string {
+		return fmt.Sprintf(`{"schema_version":1,"rules":[{"kind":"drop_metric","enabled":true,"metric":%q,"match_type":"exact"}]}`, metric)
+	}
+	doPut := func(body string, headers ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/rules", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspace.HeaderCSRF, "1")
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Missing or blank If-Match -> 428 Precondition Required.
+	for _, tc := range []struct {
+		name    string
+		headers []string
+	}{
+		{"missing", nil},
+		{"blank", []string{"If-Match", "   "}},
+	} {
+		rec := doPut(putBody("missing_if_match"), tc.headers...)
+		if rec.Code != http.StatusPreconditionRequired {
+			t.Fatalf("%s If-Match: status = %d, want 428 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "precondition_required" {
+			t.Fatalf("%s If-Match: error = %+v, want precondition_required", tc.name, errResp)
+		}
+	}
+
+	// 3. Malformed, weak, wildcard, or non-matching If-Match -> 412 Precondition Failed.
+	for _, bad := range []string{"*", "0", `"0`, `W/"0"`, `w/"0"`, `"0", bad`, `,`, `""`, `"99"`} {
+		rec := doPut(putBody("bad_if_match"), "If-Match", bad)
+		if rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("If-Match %q: status = %d, want 412 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != "precondition_failed" {
+			t.Fatalf("If-Match %q: error = %+v, want precondition_failed", bad, errResp)
+		}
+	}
+
+	// 4. Two stale writers: both GET ETag "0", writer 1 succeeds -> 200 with ETag "1",
+	// writer 2 PUTs with stale ETag "0" -> 412, and writer 1's rules remain intact.
+	recW1Get := httptest.NewRecorder()
+	h.ServeHTTP(recW1Get, httptest.NewRequest(http.MethodGet, "/api/v1/rules", nil))
+	etag1 := recW1Get.Header().Get("ETag")
+
+	recW2Get := httptest.NewRecorder()
+	h.ServeHTTP(recW2Get, httptest.NewRequest(http.MethodGet, "/api/v1/rules", nil))
+	etag2 := recW2Get.Header().Get("ETag")
+
+	recW1Put := doPut(putBody("writer_one_metric"), "If-Match", etag1)
+	if recW1Put.Code != http.StatusOK {
+		t.Fatalf("writer 1 PUT status = %d, want 200 (body=%s)", recW1Put.Code, recW1Put.Body.String())
+	}
+	if got := recW1Put.Header().Get("ETag"); got != `"1"` {
+		t.Fatalf("writer 1 PUT ETag = %q, want %q", got, `"1"`)
+	}
+
+	recW2Put := doPut(putBody("writer_two_metric"), "If-Match", etag2)
+	if recW2Put.Code != http.StatusPreconditionFailed {
+		t.Fatalf("writer 2 stale PUT status = %d, want 412 (body=%s)", recW2Put.Code, recW2Put.Body.String())
+	}
+
+	// Verify writer 1's rules and revision remain intact.
+	recVerify := httptest.NewRecorder()
+	h.ServeHTTP(recVerify, httptest.NewRequest(http.MethodGet, "/api/v1/rules", nil))
+	if got := recVerify.Header().Get("ETag"); got != `"1"` {
+		t.Fatalf("GET after stale PUT ETag = %q, want %q", got, `"1"`)
+	}
+	var gotRules RulesResponse
+	if err := json.Unmarshal(recVerify.Body.Bytes(), &gotRules); err != nil {
+		t.Fatalf("decode GET /rules: %v", err)
+	}
+	if gotRules.Revision != 1 || len(gotRules.RuleSet.Rules) != 1 || gotRules.RuleSet.Rules[0].Metric != "writer_one_metric" {
+		t.Fatalf("rules after stale PUT = %+v, want writer_one_metric at rev 1", gotRules)
+	}
+
+	// 5. Comma-separated / multi-value If-Match succeeds when one strong ETag matches.
+	recComma := doPut(putBody("comma_metric"), "If-Match", `"0", "1"`)
+	if recComma.Code != http.StatusOK || recComma.Header().Get("ETag") != `"2"` {
+		t.Fatalf("comma If-Match status=%d etag=%q, want 200 / %q", recComma.Code, recComma.Header().Get("ETag"), `"2"`)
+	}
+	recMulti := doPut(putBody("multi_metric"), "If-Match", `W/"2"`, "If-Match", `"2"`)
+	if recMulti.Code != http.StatusOK || recMulti.Header().Get("ETag") != `"3"` {
+		t.Fatalf("multi If-Match status=%d etag=%q, want 200 / %q", recMulti.Code, recMulti.Header().Get("ETag"), `"3"`)
+	}
+
+	// 6. Concurrent race: N writers all race with ETag "3"; exactly 1 wins (200) and N-1 get 412.
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]int, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rec := doPut(putBody(fmt.Sprintf("race_metric_%d", idx)), "If-Match", `"3"`)
+			results[idx] = rec.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var okCount, precondFailCount int
+	for i, code := range results {
+		switch code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusPreconditionFailed:
+			precondFailCount++
+		default:
+			t.Fatalf("worker %d status = %d, want 200 or 412", i, code)
+		}
+	}
+	if okCount != 1 || precondFailCount != workers-1 {
+		t.Fatalf("concurrent race results: 200=%d 412=%d, want 1 and %d", okCount, precondFailCount, workers-1)
 	}
 }

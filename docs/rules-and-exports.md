@@ -6,7 +6,9 @@ description: Write keep, drop and relabel rules, preview their effect on series 
 # Rules and exports
 
 A workspace holds one ordered rule set. Every number in the workbench, and every export, comes from the
-same set, so what you preview is what you ship.
+same set, so what you preview is what you ship. Rule updates require a matching `If-Match` revision `ETag`
+from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`): if another session changes the
+rules while you edit, the workbench reloads the latest rules instead of silently overwriting them.
 
 ## Rules
 

@@ -877,6 +877,18 @@ func TestAPIClientUsesWorkspacePathsAndSharedBearerToken(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case "/api/v1/summary":
 			_, _ = io.WriteString(w, `{"ingest":{"captured_series":7},"history":{"segment_count":2}}`)
+		case "/api/v1/rules":
+			if r.Method == http.MethodGet {
+				w.Header().Set("ETag", `"0"`)
+				_, _ = io.WriteString(w, `{"ruleset":{"schema_version":1,"rules":[]},"revision":0}`)
+			} else {
+				if r.Header.Get("If-Match") != `"0"` {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				w.Header().Set("ETag", `"1"`)
+				_, _ = io.WriteString(w, `{}`)
+			}
 		case "/api/v1/prom/api/v1/query_range":
 			_, _ = io.WriteString(w, `{"status":"success","data":{"result":[]}}`)
 		default:
@@ -911,6 +923,7 @@ func TestAPIClientUsesWorkspacePathsAndSharedBearerToken(t *testing.T) {
 	want := []seen{
 		{"POST", "/api/v1/write", "Bearer " + token},
 		{"GET", "/api/v1/summary", "Bearer " + token},
+		{"GET", "/api/v1/rules", "Bearer " + token},
 		{"PUT", "/api/v1/rules", "Bearer " + token},
 		{"POST", "/api/v1/rules/validate", "Bearer " + token},
 		{"POST", "/api/v1/prom/api/v1/query_range", "Bearer " + token},

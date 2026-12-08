@@ -53,6 +53,10 @@ const (
 // ErrInvalidIncludedDPM reports an out-of-range or non-finite included_dpm value.
 var ErrInvalidIncludedDPM = errors.New("included_dpm must be between 0.01 and 1000.0")
 
+// ErrRulesPreconditionFailed reports a rules update whose expected revision does
+// not match the workspace's current rules revision.
+var ErrRulesPreconditionFailed = errors.New("workspace: rules revision precondition failed")
+
 // Import lifecycle errors (#18).
 var (
 	// ErrReadOnly reports a write refused because the workspace is importing
@@ -507,6 +511,21 @@ func (w *Workspace) CompiledRules() (*rules.CompiledRuleSet, uint64) {
 // SetRules validates rs, populates missing RFC 9562 UUIDv4 rule IDs, compiles
 // the rule chain, increments RulesRevision, and returns a fresh Prediction.
 func (w *Workspace) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	return w.setRules(rs, nil, false, now)
+}
+
+// SetRulesIfMatch atomically checks that the workspace's current rules revision
+// is in expectedRevs before validating, compiling, and installing rs as a new
+// revision, returning ErrRulesPreconditionFailed when another writer updated
+// the rules first.
+func (w *Workspace) SetRulesIfMatch(rs rules.RuleSet, expectedRevs []uint64, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	return w.setRules(rs, expectedRevs, true, now)
+}
+
+func (w *Workspace) setRules(rs rules.RuleSet, expectedRevs []uint64, checkRev bool, now time.Time) (rules.RuleSet, uint64, rules.Prediction, error) {
+	if checkRev && !slices.Contains(expectedRevs, w.RulesRevision()) {
+		return rules.RuleSet{}, 0, rules.Prediction{}, ErrRulesPreconditionFailed
+	}
 	if errs := rules.Validate(rs); len(errs) > 0 {
 		return rules.RuleSet{}, 0, rules.Prediction{}, &rules.ValidationError{Errors: errs}
 	}
@@ -524,6 +543,10 @@ func (w *Workspace) SetRules(rs rules.RuleSet, now time.Time) (rules.RuleSet, ui
 	defer w.writeMu.Unlock()
 
 	w.mu.Lock()
+	if checkRev && !slices.Contains(expectedRevs, w.rulesRevision) {
+		w.mu.Unlock()
+		return rules.RuleSet{}, 0, rules.Prediction{}, ErrRulesPreconditionFailed
+	}
 	w.rules = cloned
 	w.compiled = compiled
 	w.rulesRevision++
