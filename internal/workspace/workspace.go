@@ -244,6 +244,9 @@ func New(opts Options) *Workspace {
 	if cfg.MaxSeriesPerMetricPercent <= 0 {
 		cfg.MaxSeriesPerMetricPercent = config.DefaultMaxSeriesPerMetricPercent
 	}
+	if cfg.SnapshotMaxBytes <= 0 {
+		cfg.SnapshotMaxBytes = config.DefaultSnapshotMaxBytes
+	}
 
 	obs := opts.Observer
 	if obs == nil {
@@ -659,6 +662,12 @@ func (w *Workspace) Snapshot() *SnapshotInfo {
 	return &info
 }
 
+// SnapshotMaxBytes returns the configured decompressed snapshot size cap in
+// bytes.
+func (w *Workspace) SnapshotMaxBytes() int64 {
+	return w.cfg.SnapshotMaxBytes
+}
+
 // IntervalTargets returns the number of interval scrape targets, for a
 // handler's early import refusal. Import checks again under the lock.
 func (w *Workspace) IntervalTargets() int {
@@ -723,8 +732,9 @@ func (w *Workspace) Import(ctx context.Context, body io.Reader, opts ImportOptio
 
 	// Step 2: the preflight. Nothing has changed yet.
 	rd, err := snapshot.ReadHeader(body, snapshot.LoadOptions{
-		MaxSeries: int64(w.cfg.MaxSeriesGlobal),
-		Now:       w.now().UTC(),
+		MaxSeries:            int64(w.cfg.MaxSeriesGlobal),
+		MaxDecompressedBytes: w.cfg.SnapshotMaxBytes,
+		Now:                  w.now().UTC(),
 	})
 	if err != nil {
 		return ImportResult{}, err

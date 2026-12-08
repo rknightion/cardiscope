@@ -514,18 +514,19 @@ func buildRouter(
 	}
 
 	apiHandler := api.NewHandler(api.Options{
-		Workspace:     ws,
-		History:       histMgr,
-		Query:         queryEngine,
-		Scraper:       scrapeMgr,
-		Limiter:       limiter,
-		Pipeline:      previewPipeline,
-		Readiness:     readiness,
-		Observer:      obs,
-		Logger:        logger,
-		RetainSamples: historyEnabled,
-		Forwarding:    fwdStatus,
-		MaxSeries:     cfg.MaxSeriesGlobal,
+		Workspace:        ws,
+		History:          histMgr,
+		Query:            queryEngine,
+		Scraper:          scrapeMgr,
+		Limiter:          limiter,
+		Pipeline:         previewPipeline,
+		Readiness:        readiness,
+		Observer:         obs,
+		Logger:           logger,
+		RetainSamples:    historyEnabled,
+		Forwarding:       fwdStatus,
+		MaxSeries:        cfg.MaxSeriesGlobal,
+		SnapshotMaxBytes: cfg.SnapshotMaxBytes,
 	})
 	mux.Handle("/api/v1/", workspace.CSRF(apiHandler))
 	mux.Handle("/", web.NewHandler(web.Options{

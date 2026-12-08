@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rknightion/cardiscope/internal/catalogue"
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/snapshot"
 	"github.com/rknightion/cardiscope/internal/workspace"
@@ -364,5 +365,44 @@ func TestWriteRefusesOverTheDecompressedCap(t *testing.T) {
 	_, err := snapshot.Write(context.Background(), &buf, cat, snapshot.WriteOptions{Now: t0, MaxDecompressedBytes: 1024})
 	if !errors.Is(err, snapshot.ErrTooLarge) || buf.Len() != 0 {
 		t.Fatalf("Write = %v with %d bytes written, want ErrTooLarge and none", err, buf.Len())
+	}
+}
+
+func TestDefaultMaxDecompressedBytesMatchesConfig(t *testing.T) {
+	if snapshot.MaxDecompressedBytes != config.DefaultSnapshotMaxBytes {
+		t.Errorf("snapshot.MaxDecompressedBytes = %d, want config.DefaultSnapshotMaxBytes (%d)", snapshot.MaxDecompressedBytes, config.DefaultSnapshotMaxBytes)
+	}
+	if snapshot.MaxDecompressedBytes != 2<<30 {
+		t.Errorf("snapshot.MaxDecompressedBytes = %d, want %d (2 GiB)", snapshot.MaxDecompressedBytes, int64(2<<30))
+	}
+}
+
+// TestWriteAndLoadExactDecompressedCapBoundary checks that Write and Load both
+// accept a stream equal to MaxDecompressedBytes and reject one 1 byte smaller.
+func TestWriteAndLoadExactDecompressedCapBoundary(t *testing.T) {
+	cat := newCat(t, catOpts{})
+	recordAt(t, cat, pipeline.ProtocolPRW2, t0, ser("m", "a", strings.Repeat("v", 2048)))
+	var buf bytes.Buffer
+	stats, err := snapshot.Write(context.Background(), &buf, cat, snapshot.WriteOptions{Now: t0})
+	if err != nil {
+		t.Fatalf("baseline Write: %v", err)
+	}
+
+	var exactBuf bytes.Buffer
+	if _, err := snapshot.Write(context.Background(), &exactBuf, cat, snapshot.WriteOptions{Now: t0, MaxDecompressedBytes: stats.DecompressedBytes}); err != nil {
+		t.Fatalf("Write at exact cap (%d): %v", stats.DecompressedBytes, err)
+	}
+	var underBuf bytes.Buffer
+	if _, err := snapshot.Write(context.Background(), &underBuf, cat, snapshot.WriteOptions{Now: t0, MaxDecompressedBytes: stats.DecompressedBytes - 1}); !errors.Is(err, snapshot.ErrTooLarge) || underBuf.Len() != 0 {
+		t.Fatalf("Write 1 byte under (%d): err=%v len=%d, want ErrTooLarge and 0 bytes", stats.DecompressedBytes-1, err, underBuf.Len())
+	}
+
+	dstExact := newCat(t, catOpts{})
+	if _, err := snapshot.Load(context.Background(), bytes.NewReader(exactBuf.Bytes()), dstExact, snapshot.LoadOptions{MaxDecompressedBytes: stats.DecompressedBytes, Now: t0}); err != nil {
+		t.Fatalf("Load at exact cap (%d): %v", stats.DecompressedBytes, err)
+	}
+	dstUnder := newCat(t, catOpts{})
+	if _, err := snapshot.Load(context.Background(), bytes.NewReader(exactBuf.Bytes()), dstUnder, snapshot.LoadOptions{MaxDecompressedBytes: stats.DecompressedBytes - 1, Now: t0}); asSnapshotError(t, err).Reason != snapshot.ReasonTooLarge {
+		t.Fatalf("Load 1 byte under: err=%v, want ReasonTooLarge", err)
 	}
 }
