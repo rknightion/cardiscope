@@ -198,7 +198,7 @@ func decodeAllChunksMerged(t *testing.T, slicesIn []ChunkSlice) []decodedSample 
 	return dedup
 }
 
-func TestSessionStoreDisabledManager(t *testing.T) {
+func TestStoreDisabledManager(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	cfg := config.Defaults()
 	cfg.HistoryRetention = 0
@@ -247,7 +247,7 @@ func TestSessionStoreDisabledManager(t *testing.T) {
 	nilSess.Close()
 }
 
-func TestManagerSessionStatusNilStoreOnEnabledManager(t *testing.T) {
+func TestManagerStatusNilStoreOnEnabledManager(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	dataDir := t.TempDir()
 	cfg := config.Defaults()
@@ -351,7 +351,7 @@ func TestManagerOpenDuplicatesAndReopen(t *testing.T) {
 	reopened.Close()
 }
 
-func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
+func TestStoreEndToEndFourStateIdentity(t *testing.T) {
 	// Pin epochID = 1000 so we can advance time cleanly past epoch close for L1 coalescing.
 	const epochID int64 = 1000
 	epochStart := time.UnixMilli(epochID * config.HistoryCoalesceSpan.Milliseconds()).UTC()
@@ -622,7 +622,7 @@ func TestSessionStoreEndToEndFourStateIdentity(t *testing.T) {
 	assertState("coalesced_L1", []float64{10.5, 20.25, 30.75, 40.0}, []int64{t1, t2, t3, t4}, 2, "t-2", 40.0, t4)
 }
 
-func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
+func TestStoreEdgeCaseSemantics(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
@@ -902,7 +902,7 @@ func TestSessionStoreEdgeCaseSemantics(t *testing.T) {
 	}
 }
 
-func TestSessionStoreSeriesCapAndSealBackpressure(t *testing.T) {
+func TestStoreSeriesCapAndSealBackpressure(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
@@ -1253,7 +1253,7 @@ func TestReadSnapshotCorruptCSGSkippedCleanly(t *testing.T) {
 	}
 }
 
-func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
+func TestStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
@@ -1368,7 +1368,7 @@ func TestSessionStorePurgeMidSealAndCloseWithPinnedSnapshot(t *testing.T) {
 	}
 }
 
-func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
+func TestStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
@@ -1435,7 +1435,7 @@ func TestSessionStoreForceSealWaitsForSpoolRefRelease(t *testing.T) {
 	}
 }
 
-func TestSessionStoreConcurrentStressRace(t *testing.T) {
+func TestStoreConcurrentStressRace(t *testing.T) {
 	const epochID int64 = 2000
 	baseTime := time.UnixMilli(epochID * config.HistoryCoalesceSpan.Milliseconds()).UTC()
 	var clockNs atomic.Int64
@@ -1833,7 +1833,7 @@ func TestManagerWorkerNoSpinWhenOverCapWithoutEvictableSegments(t *testing.T) {
 	}
 }
 
-func TestConcurrentSessionCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T) {
+func TestConcurrentStoreCloseAndManagerCloseDrainsPinnedSnapshot(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
@@ -2042,7 +2042,7 @@ func TestReadChunksSpoolNativeHistogramBytePoolAccounting(t *testing.T) {
 	}
 }
 
-func TestOpenSessionRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testing.T) {
+func TestManagerOpenRejectsReopenWhileDrainingThenSucceedsAfterRelease(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
 
