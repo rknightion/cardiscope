@@ -33,6 +33,10 @@ privately through the repository's **Security** tab. Do not open a public issue.
   [Deployment](deployment.md#shared-staging-mode).
 - One shared token carries every power. Anyone holding it can reset the workspace, edit rules, switch on
   forwarding and manage scrape targets. Treat it like any other shared credential.
+- File-backed tokens (`-auth-token-file` or `CARDISCOPE_AUTH_TOKEN_FILE`) are polled every 30 seconds
+  and swapped atomically without a restart; rotation revokes existing login cookies, and an invalid or
+  unreadable replacement file keeps the active token and logs a content-free warning naming
+  `-auth-token-file`. Value tokens (`-auth-token`, `CARDISCOPE_AUTH_TOKEN`) stay static until restart.
 
 ## Outbound features
 

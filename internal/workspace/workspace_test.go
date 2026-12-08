@@ -3,10 +3,12 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -2070,4 +2072,163 @@ func TestSetRulesIfMatch(t *testing.T) {
 	if okCount != 1 || failCount != workers-1 {
 		t.Fatalf("concurrent SetRulesIfMatch: ok=%d fail=%d, want 1 and %d", okCount, failCount, workers-1)
 	}
+}
+
+func TestWorkspaceAuthTokenReloadBehaviourAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "auth-token")
+	tok1 := "workspace-reload-tok-1-0123456789abc"
+	tok2 := "workspace-reload-tok-2-fedcba9876543"
+	if err := os.WriteFile(tokFile, []byte(tok1+"\n"), 0o600); err != nil {
+		t.Fatalf("write tok1: %v", err)
+	}
+
+	cfg, err := config.Parse([]string{"-auth-token-file", tokFile}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&lockedBuf{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	ws := New(Options{
+		Config: cfg,
+		Logger: logger,
+	})
+	defer ws.Close()
+
+	// Login cookie issued under tok1 works.
+	_, cookie1, err := ws.Login(tok1)
+	if err != nil {
+		t.Fatalf("Login(tok1): %v", err)
+	}
+
+	// Unchanged reload is a silent no-op and preserves cookies.
+	if err := ws.ReloadAuthToken(); err != nil {
+		t.Fatalf("ReloadAuthToken(unchanged): %v", err)
+	}
+	if logBuf.Len() != 0 {
+		t.Errorf("unchanged reload logged unexpectedly: %s", logBuf.String())
+	}
+	cookieReq := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
+	cookieReq.AddCookie(cookie1)
+	if _, ok := ws.AuthenticateRequest(cookieReq); !ok {
+		t.Fatal("cookie1 rejected after unchanged reload")
+	}
+
+	// Invalid reload keeps tok1 and cookie1 working, logs warning naming -auth-token-file, never logs tokens.
+	badTok := "too-short-secret-value"
+	if err := os.WriteFile(tokFile, []byte(badTok), 0o600); err != nil {
+		t.Fatalf("write bad token: %v", err)
+	}
+	if err := ws.ReloadAuthToken(); err == nil {
+		t.Fatal("ReloadAuthToken(short) succeeded, want error")
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "-auth-token-file") || !strings.Contains(logs, `"reason":"too_short"`) {
+		t.Errorf("invalid reload logs = %q, want -auth-token-file and too_short", logs)
+	}
+	if strings.Contains(logs, tok1) || strings.Contains(logs, badTok) {
+		t.Errorf("invalid reload logs leaked token material: %q", logs)
+	}
+	if _, ok := ws.AuthenticateRequest(cookieReq); !ok {
+		t.Fatal("cookie1 rejected after failed reload")
+	}
+
+	// Valid rotation swaps digest atomically, revokes cookie1, logs info once without token bytes.
+	logBuf.Reset()
+	if err := os.WriteFile(tokFile, []byte(tok2+"\r\n"), 0o600); err != nil {
+		t.Fatalf("write tok2: %v", err)
+	}
+	if err := ws.ReloadAuthToken(); err != nil {
+		t.Fatalf("ReloadAuthToken(tok2): %v", err)
+	}
+	if _, ok := ws.AuthenticateRequest(cookieReq); ok {
+		t.Error("cookie1 accepted after token rotation, want revoked")
+	}
+	oldReq := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
+	oldReq.Header.Set("Authorization", "Bearer "+tok1)
+	if _, ok := ws.AuthenticateRequest(oldReq); ok {
+		t.Error("tok1 accepted after rotation")
+	}
+	newReq := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
+	newReq.Header.Set("Authorization", "Bearer "+tok2)
+	if _, ok := ws.AuthenticateRequest(newReq); !ok {
+		t.Error("tok2 rejected after rotation")
+	}
+	logs = logBuf.String()
+	if !strings.Contains(logs, "reloaded auth token from -auth-token-file") {
+		t.Errorf("rotation logs = %q, want reload info message", logs)
+	}
+	if strings.Contains(logs, tok1) || strings.Contains(logs, tok2) {
+		t.Errorf("rotation logs leaked token material: %q", logs)
+	}
+
+	// Concurrent reads, logins, ingest auth, and reloads under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
+					r.Header.Set("Authorization", "Bearer "+tok2)
+					_, _ = ws.AuthenticateRequest(r)
+					wr := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+					wr.SetBasicAuth("alloy", tok1)
+					_, _ = ws.ResolveIngest(wr)
+					_, _, _ = ws.Login(tok2)
+				}
+			}
+		}()
+	}
+	for i := range 8 {
+		next := tok1
+		if i%2 == 0 {
+			next = tok2
+		}
+		tmp := filepath.Join(dir, "auth-token.tmp")
+		if err := os.WriteFile(tmp, []byte(next+"\n"), 0o600); err != nil {
+			t.Fatalf("write tmp: %v", err)
+		}
+		if err := os.Rename(tmp, tokFile); err != nil {
+			t.Fatalf("rename tmp: %v", err)
+		}
+		if err := ws.ReloadAuthToken(); err != nil {
+			t.Fatalf("concurrent ReloadAuthToken: %v", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	// Static token workspace ignores ReloadAuthToken.
+	staticCfg, err := config.Parse([]string{"-auth-token", tok1}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("config.Parse(static): %v", err)
+	}
+	staticWS := New(Options{Config: staticCfg})
+	defer staticWS.Close()
+	if err := staticWS.ReloadAuthToken(); err != nil {
+		t.Fatalf("static ReloadAuthToken error = %v, want nil", err)
+	}
+	if _, ok := staticWS.AuthenticateRequest(oldReq); !ok {
+		t.Error("static token rejected unexpectedly")
+	}
+}
+
+type lockedBuf struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (b *lockedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }

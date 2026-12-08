@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -216,15 +217,78 @@ func extractBearerToken(h http.Header) (token string, hasAuthHeader bool, isBear
 	return "", true, false
 }
 
-// matchToken compares raw against the shared token digest in constant time.
-// It always hashes raw, so a request takes the same time whether or not auth
-// is configured with a token.
+// matchToken compares raw against the active shared token digest in constant
+// time. It always hashes raw, so a request takes the same time whether or not
+// auth is configured with a token.
 func (w *Workspace) matchToken(raw string) bool {
+	_, ok := w.matchTokenVersion(raw)
+	return ok
+}
+
+func (w *Workspace) matchTokenVersion(raw string) (*[32]byte, bool) {
 	if raw == "" {
-		return false
+		return nil, false
 	}
 	sum := sha256.Sum256([]byte(raw))
-	return w.hasToken && matchDigest(sum, w.tokenHash)
+	expected := w.tokenHash.Load()
+	if expected == nil {
+		return nil, false
+	}
+	if !matchDigest(sum, *expected) {
+		return nil, false
+	}
+	return expected, true
+}
+
+// ReloadAuthToken re-reads the configured auth token file (-auth-token-file or
+// CARDISCOPE_AUTH_TOKEN_FILE) and atomically swaps the active SHA-256 digest
+// when the token changes, revoking login cookies minted under the previous
+// token. It is a no-op when authentication is disabled or configured from a
+// static token (-auth-token or CARDISCOPE_AUTH_TOKEN). On any read or
+// validation failure, the current token and cookies remain active and a
+// warning naming -auth-token-file (never the token value) is logged.
+func (w *Workspace) ReloadAuthToken() error {
+	if w.authTokenFile == "" {
+		return nil
+	}
+
+	w.authReloadMu.Lock()
+	defer w.authReloadMu.Unlock()
+
+	tok, err := config.ReadAuthTokenFile(w.authTokenFile)
+	if err != nil {
+		reason := authTokenReloadReason(err)
+		w.logger.Warn("failed to reload -auth-token-file; keeping current token", "reason", reason)
+		return fmt.Errorf("reload -auth-token-file failed: %s", reason)
+	}
+
+	newHash := sha256.Sum256([]byte(tok))
+	cur := w.tokenHash.Load()
+	if cur != nil && matchDigest(newHash, *cur) {
+		return nil
+	}
+
+	w.tokenHash.Store(&newHash)
+	w.cookies.clear()
+	w.logger.Info("reloaded auth token from -auth-token-file")
+	return nil
+}
+
+func authTokenReloadReason(err error) string {
+	switch {
+	case errors.Is(err, config.ErrAuthTokenFileNonRegular):
+		return "non_regular"
+	case errors.Is(err, config.ErrAuthTokenFileTooLarge):
+		return "too_large"
+	case errors.Is(err, config.ErrAuthTokenEmpty):
+		return "empty"
+	case errors.Is(err, config.ErrAuthTokenTooShort):
+		return "too_short"
+	case errors.Is(err, config.ErrAuthTokenInvalidChars):
+		return "invalid_characters"
+	default:
+		return "unreadable"
+	}
 }
 
 // AllowLogin consumes one token from the dedicated global login rate limiter
@@ -240,7 +304,8 @@ func (w *Workspace) Login(rawToken string) (Principal, *http.Cookie, error) {
 	if !w.authEnabled {
 		return Principal{}, nil, ErrAuthDisabled
 	}
-	if !w.matchToken(rawToken) {
+	expected, ok := w.matchTokenVersion(rawToken)
+	if !ok {
 		return Principal{}, nil, ErrInvalidCredentials
 	}
 
@@ -250,6 +315,10 @@ func (w *Workspace) Login(rawToken string) (Principal, *http.Cookie, error) {
 	cookieID, err := w.cookies.insert(now, expiresAt)
 	if err != nil {
 		return Principal{}, nil, err
+	}
+	if w.tokenHash.Load() != expected {
+		w.cookies.delete(cookieID)
+		return Principal{}, nil, ErrInvalidCredentials
 	}
 
 	// #nosec G124 -- HttpOnly=true and SameSite=Strict are enforced; Secure is explicitly governed by EffectiveCookieSecure (-cookie-secure or native TLS, never X-Forwarded-Proto).

@@ -19,8 +19,8 @@ must not see each other's data run two instances.
 | CLI flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `-listen` | `CARDISCOPE_LISTEN` | `127.0.0.1:8080` | HTTP listen address (`host:port`) |
-| `-auth-token-file` | `CARDISCOPE_AUTH_TOKEN_FILE` | empty | Path to the shared token file (at least 32 bytes). Set at most one of the four token sources |
-| `-auth-token` | `CARDISCOPE_AUTH_TOKEN` | empty | Shared token string (at least 32 bytes). The flag is visible in `ps`, so prefer the file or environment form |
+| `-auth-token-file` | `CARDISCOPE_AUTH_TOKEN_FILE` | empty | Path to the shared token file (at least 32 bytes). Polled every 30 seconds for rotation without a restart. Set at most one of the four token sources |
+| `-auth-token` | `CARDISCOPE_AUTH_TOKEN` | empty | Static shared token string (at least 32 bytes; stays fixed until restart). The flag is visible in `ps`, so prefer the file or environment form |
 | `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set the `Secure` attribute on login cookies. Enabled automatically when `-tls-cert` and `-tls-key` are set |
 | `-tls-cert` | `CARDISCOPE_TLS_CERT` | empty | PEM server certificate or leaf-first chain. Pair it with `-tls-key`. Polled every 60 seconds for rotation |
 | `-tls-key` | `CARDISCOPE_TLS_KEY` | empty | Unencrypted PEM private key that matches `-tls-cert` |

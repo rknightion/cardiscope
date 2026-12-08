@@ -63,8 +63,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 }
 
 type serverOptions struct {
-	onListening       func(addr string)
-	tlsReloadInterval time.Duration
+	onListening             func(addr string)
+	tlsReloadInterval       time.Duration
+	authTokenReloadInterval time.Duration
 }
 
 func runServer(
@@ -307,11 +308,12 @@ func runServerWithOptions(
 
 	boundAddr := ln.Addr().String()
 	ws = workspace.New(workspace.Options{
-		Config:        cfg,
-		History:       histMgr,
-		LifecycleHook: lifecycleHook,
-		Observer:      metrics,
-		Logger:        logger,
+		Config:                  cfg,
+		History:                 histMgr,
+		LifecycleHook:           lifecycleHook,
+		Observer:                metrics,
+		Logger:                  logger,
+		AuthTokenReloadInterval: opts.authTokenReloadInterval,
 	})
 	ws.Start(ctx)
 	defer ws.Close()

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"log/slog"
 	"math/big"
 	"os"
@@ -1087,5 +1088,114 @@ func TestSnapshotMaxBytesFlag(t *testing.T) {
 				t.Errorf("Parse(%v, %v) error = %v, want an error naming %s", tc.args, tc.env, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestReadAuthTokenFileAndFilePath(t *testing.T) {
+	if AuthTokenReloadInterval != 30*time.Second {
+		t.Errorf("AuthTokenReloadInterval = %v, want 30s", AuthTokenReloadInterval)
+	}
+
+	dir := t.TempDir()
+	validTok := "config-read-auth-token-0123456789abc"
+	validFile := filepath.Join(dir, "valid")
+	if err := os.WriteFile(validFile, []byte(validTok+"\r\n"), 0o600); err != nil {
+		t.Fatalf("write valid file: %v", err)
+	}
+
+	got, err := ReadAuthTokenFile(validFile)
+	if err != nil {
+		t.Fatalf("ReadAuthTokenFile(valid) error = %v", err)
+	}
+	if got != validTok {
+		t.Errorf("ReadAuthTokenFile(valid) = %q, want %q", got, validTok)
+	}
+
+	shortTok := "short-secret-token-value-1234"
+	shortFile := filepath.Join(dir, "short")
+	if err := os.WriteFile(shortFile, []byte(shortTok+"\n"), 0o600); err != nil {
+		t.Fatalf("write short file: %v", err)
+	}
+	emptyFile := filepath.Join(dir, "empty")
+	if err := os.WriteFile(emptyFile, []byte("\r\n"), 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	multilineTok := "line-one-0123456789abcdefghijkl\nline-two-secret"
+	multilineFile := filepath.Join(dir, "multiline")
+	if err := os.WriteFile(multilineFile, []byte(multilineTok), 0o600); err != nil {
+		t.Fatalf("write multiline file: %v", err)
+	}
+	oversizedFile := filepath.Join(dir, "oversized")
+	if err := os.WriteFile(oversizedFile, []byte(strings.Repeat("x", maxAuthTokenFileBytes+1)), 0o600); err != nil {
+		t.Fatalf("write oversized file: %v", err)
+	}
+
+	errCases := []struct {
+		name    string
+		path    string
+		wantErr error
+		noEcho  string
+	}{
+		{"missing", filepath.Join(dir, "missing"), ErrAuthTokenFileUnreadable, ""},
+		{"directory", dir, ErrAuthTokenFileNonRegular, ""},
+		{"empty CRLF", emptyFile, ErrAuthTokenEmpty, ""},
+		{"too short", shortFile, ErrAuthTokenTooShort, shortTok},
+		{"embedded LF", multilineFile, ErrAuthTokenInvalidChars, "line-two-secret"},
+		{"oversized", oversizedFile, ErrAuthTokenFileTooLarge, "xxxxxxxx"},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ReadAuthTokenFile(tc.path)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadAuthTokenFile(%s) error = %v, want errors.Is(_, %v)", tc.name, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "-auth-token-file") {
+				t.Errorf("ReadAuthTokenFile(%s) error = %q, want -auth-token-file", tc.name, err.Error())
+			}
+			if tc.noEcho != "" && strings.Contains(err.Error(), tc.noEcho) {
+				t.Errorf("ReadAuthTokenFile(%s) error echoed token bytes: %q", tc.name, err.Error())
+			}
+		})
+	}
+
+	// AuthTokenFilePath returns a path only for file-backed token sources.
+	cfgFlagFile, err := Parse([]string{"-auth-token-file", validFile}, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(-auth-token-file): %v", err)
+	}
+	if p := cfgFlagFile.AuthTokenFilePath(); p != validFile {
+		t.Errorf("AuthTokenFilePath(-auth-token-file) = %q, want %q", p, validFile)
+	}
+
+	cfgEnvFile, err := Parse(nil, envMap(map[string]string{"CARDISCOPE_AUTH_TOKEN_FILE": validFile}))
+	if err != nil {
+		t.Fatalf("Parse(CARDISCOPE_AUTH_TOKEN_FILE): %v", err)
+	}
+	if p := cfgEnvFile.AuthTokenFilePath(); p != validFile {
+		t.Errorf("AuthTokenFilePath(CARDISCOPE_AUTH_TOKEN_FILE) = %q, want %q", p, validFile)
+	}
+
+	cfgFlagStatic, err := Parse([]string{"-auth-token", validTok}, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(-auth-token): %v", err)
+	}
+	if p := cfgFlagStatic.AuthTokenFilePath(); p != "" {
+		t.Errorf("AuthTokenFilePath(-auth-token) = %q, want empty", p)
+	}
+
+	cfgEnvStatic, err := Parse(nil, envMap(map[string]string{"CARDISCOPE_AUTH_TOKEN": validTok}))
+	if err != nil {
+		t.Fatalf("Parse(CARDISCOPE_AUTH_TOKEN): %v", err)
+	}
+	if p := cfgEnvStatic.AuthTokenFilePath(); p != "" {
+		t.Errorf("AuthTokenFilePath(CARDISCOPE_AUTH_TOKEN) = %q, want empty", p)
+	}
+
+	cfgNoAuth, err := Parse(nil, envMap(nil))
+	if err != nil {
+		t.Fatalf("Parse(default): %v", err)
+	}
+	if p := cfgNoAuth.AuthTokenFilePath(); p != "" {
+		t.Errorf("AuthTokenFilePath(no auth) = %q, want empty", p)
 	}
 }
