@@ -86,12 +86,10 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	uplotCSSRe := regexp.MustCompile(`href="/assets/vendor/uplot\.min\.css\?v=([0-9a-f]{8})"`)
 	uplotJSRe := regexp.MustCompile(`src="/assets/vendor/uplot\.iife\.min\.js\?v=([0-9a-f]{8})"`)
 	chartsJSRe := regexp.MustCompile(`src="/assets/charts\.js\?v=([0-9a-f]{8})"`)
-	jsLinkRe := regexp.MustCompile(`src="/assets/app\.js\?v=([0-9a-f]{8})"`)
 	cssMatch := cssLinkRe.FindStringSubmatch(body)
 	uplotCSSMatch := uplotCSSRe.FindStringSubmatch(body)
 	uplotJSMatch := uplotJSRe.FindStringSubmatch(body)
 	chartsJSMatch := chartsJSRe.FindStringSubmatch(body)
-	jsMatch := jsLinkRe.FindStringSubmatch(body)
 	if len(cssMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/app.css?v=<8-hex> link")
 	}
@@ -104,15 +102,25 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	if len(chartsJSMatch) != 2 {
 		t.Fatalf("index page missing content-hashed /assets/charts.js?v=<8-hex> script tag")
 	}
-	if len(jsMatch) != 2 {
-		t.Fatalf("index page missing content-hashed /assets/app.js?v=<8-hex> script tag")
-	}
-	for name, hVal := range map[string]string{
+	hashes := map[string]string{
 		"uplot.min.css":     uplotCSSMatch[1],
 		"uplot.iife.min.js": uplotJSMatch[1],
 		"charts.js":         chartsJSMatch[1],
-		"app.js":            jsMatch[1],
-	} {
+	}
+	allowedScripts := []string{
+		`src="/assets/vendor/uplot.iife.min.js?v=`,
+		`src="/assets/charts.js?v=`,
+	}
+	for _, route := range appModuleRoutes() {
+		re := regexp.MustCompile(`src="` + regexp.QuoteMeta(route) + `\?v=([0-9a-f]{8})"`)
+		m := re.FindStringSubmatch(body)
+		if len(m) != 2 {
+			t.Fatalf("index page missing content-hashed %s?v=<8-hex> script tag", route)
+		}
+		hashes[route] = m[1]
+		allowedScripts = append(allowedScripts, `src="`+route+`?v=`)
+	}
+	for name, hVal := range hashes {
 		if cssMatch[1] != hVal {
 			t.Errorf("CSS hash %q != %s hash %q", cssMatch[1], name, hVal)
 		}
@@ -127,11 +135,6 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		t.Error("index HTML must not contain inline on*= event handler attributes")
 	}
 	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
-	allowedScripts := []string{
-		`src="/assets/vendor/uplot.iife.min.js?v=`,
-		`src="/assets/charts.js?v=`,
-		`src="/assets/app.js?v=`,
-	}
 	for _, m := range scriptTagRe.FindAllStringSubmatch(body, -1) {
 		attrs := m[1]
 		inner := strings.TrimSpace(m[2])
@@ -188,15 +191,26 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		}
 	}
 
-	// 2. Static embedded /assets/app.css and /assets/app.js served with immutable cache headers.
+	// 2. Static embedded /assets/app.css and frontend JS modules served with immutable cache headers.
 	assetCases := []struct {
 		path        string
 		contentType string
 		mustContain string
 	}{
 		{"/assets/app.css?v=" + cssMatch[1], "text/css; charset=utf-8", "--t2o-accent"},
-		{"/assets/app.js?v=" + jsMatch[1], "text/javascript; charset=utf-8", "X-Cardiscope-CSRF"},
+		{"/assets/core.js?v=" + hashes["/assets/core.js"], "text/javascript; charset=utf-8", "X-Cardiscope-CSRF"},
 	}
+	for _, route := range appModuleRoutes() {
+		if route == "/assets/core.js" {
+			continue
+		}
+		assetCases = append(assetCases, struct {
+			path        string
+			contentType string
+			mustContain string
+		}{route + "?v=" + hashes[route], "text/javascript; charset=utf-8", "window.Cardiscope"})
+	}
+	var combinedJS strings.Builder
 	for _, tc := range assetCases {
 		assetRec := httptest.NewRecorder()
 		h.ServeHTTP(assetRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
@@ -215,8 +229,10 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 		if !strings.Contains(assetRec.Body.String(), tc.mustContain) {
 			t.Errorf("GET %s body missing expected token %q", tc.path, tc.mustContain)
 		}
-		if strings.HasPrefix(tc.path, "/assets/app.js") {
+		if tc.contentType == "text/javascript; charset=utf-8" {
 			jsBody := assetRec.Body.String()
+			combinedJS.WriteString(jsBody)
+			combinedJS.WriteByte('\n')
 			for _, banned := range []string{
 				"innerHTML",
 				"outerHTML",
@@ -227,24 +243,25 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 				"new Function",
 			} {
 				if strings.Contains(jsBody, banned) {
-					t.Errorf("app.js must not use CSP-unsafe pattern %q", banned)
+					t.Errorf("%s must not use CSP-unsafe pattern %q", tc.path, banned)
 				}
 			}
-			for _, endpoint := range []string{
-				"/ingest/exposition",
-				"/emit/otel",
-				"/emit/adaptive-metrics",
-				"/emit/terraform",
-				"/emit/summary",
-				"/api/v1/auth/login",
-				"/api/v1/auth/logout",
-				"/api/v1/auth/me",
-				"/api/v1/workspace/reset",
-			} {
-				if !strings.Contains(jsBody, endpoint) {
-					t.Errorf("app.js missing endpoint %q", endpoint)
-				}
-			}
+		}
+	}
+	allJSSrc := combinedJS.String()
+	for _, endpoint := range []string{
+		"/ingest/exposition",
+		"/emit/otel",
+		"/emit/adaptive-metrics",
+		"/emit/terraform",
+		"/emit/summary",
+		"/api/v1/auth/login",
+		"/api/v1/auth/logout",
+		"/api/v1/auth/me",
+		"/api/v1/workspace/reset",
+	} {
+		if !strings.Contains(allJSSrc, endpoint) {
+			t.Errorf("frontend JS modules missing endpoint %q", endpoint)
 		}
 	}
 
@@ -283,7 +300,7 @@ func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 	}
 
 	loginBody := recLogin.Body.String()
-	for _, want := range []string{`data-page="login"`, `id="login-form"`, `id="login-token"`, `/assets/app.css?v=`, `/assets/app.js?v=`} {
+	for _, want := range []string{`data-page="login"`, `id="login-form"`, `id="login-token"`, `/assets/app.css?v=`, `/assets/core.js?v=`, `/assets/app.js?v=`} {
 		if !strings.Contains(loginBody, want) {
 			t.Errorf("login view missing %q", want)
 		}
@@ -298,7 +315,7 @@ func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 	}
 
 	// 2. /assets/* remains loadable unauthenticated under strict CSP.
-	for _, asset := range []string{"/assets/app.css", "/assets/app.js"} {
+	for _, asset := range []string{"/assets/app.css", "/assets/core.js", "/assets/app.js"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, asset, nil))
 		if rec.Code != http.StatusOK {
@@ -1964,13 +1981,35 @@ func TestVendoredAssetsAndFontsRouting(t *testing.T) {
 		contentType string
 		magic       []byte
 	}{
+		{"/assets/app.css", "text/css; charset=utf-8", nil},
 		{"/assets/vendor/uplot.min.css", "text/css; charset=utf-8", nil},
 		{"/assets/vendor/uplot.iife.min.js", "text/javascript; charset=utf-8", nil},
 		{"/assets/charts.js", "text/javascript; charset=utf-8", nil},
-		{"/assets/fonts/HankenGrotesk-Variable.woff2", "font/woff2", []byte("wOF2")},
-		{"/assets/fonts/JetBrainsMono-Regular.woff2", "font/woff2", []byte("wOF2")},
-		{"/assets/fonts/JetBrainsMono-SemiBold.woff2", "font/woff2", []byte("wOF2")},
 	}
+	for _, route := range appModuleRoutes() {
+		routed = append(routed, struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{route, "text/javascript; charset=utf-8", nil})
+	}
+	routed = append(routed,
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/HankenGrotesk-Variable.woff2", "font/woff2", []byte("wOF2")},
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/JetBrainsMono-Regular.woff2", "font/woff2", []byte("wOF2")},
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/JetBrainsMono-SemiBold.woff2", "font/woff2", []byte("wOF2")},
+	)
 
 	var routedBodies [][]byte
 	for _, tc := range routed {
@@ -1998,11 +2037,8 @@ func TestVendoredAssetsAndFontsRouting(t *testing.T) {
 		routedBodies = append(routedBodies, body)
 	}
 
-	// Verify assetHash covers all routed assets: app.css + app.js + every vendor/chart/font route.
-	allBodies := make([][]byte, 0, 2+len(routedBodies))
-	allBodies = append(allBodies, appCSSBody, appJSBody)
-	allBodies = append(allBodies, routedBodies...)
-	wantHash := computeAssetHash(allBodies...)
+	// Verify assetHash covers all routed assets: app.css + vendor/chart + all app modules + fonts.
+	wantHash := computeAssetHash(routedBodies...)
 	if assetHash != wantHash {
 		t.Errorf("assetHash = %q, want %q computed over all routed assets", assetHash, wantHash)
 	}
@@ -2217,7 +2253,8 @@ func TestVendoredJSStaticCSPAudit(t *testing.T) {
 	})
 
 	h := SecurityHeaders(NewHandler(Options{ListenAddr: "127.0.0.1:8080"}))
-	for _, route := range []string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js", "/assets/app.js"} {
+	jsRoutes := append([]string{"/assets/vendor/uplot.iife.min.js", "/assets/charts.js"}, appModuleRoutes()...)
+	for _, route := range jsRoutes {
 		t.Run(route, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
@@ -6315,10 +6352,8 @@ func TestAppJSForwardingUIStatusToggleAndScopeVisibility(t *testing.T) {
 		t.Skip("node not installed; skipping JS vm behavioural test")
 	}
 
-	appJSBody, err := fs.ReadFile(embeddedFiles, "assets/app.js")
-	if err != nil {
-		t.Fatalf("read app.js: %v", err)
-	}
+	// All frontend JS modules combined for the vm harness.
+	appJSBody := appJSBody
 	htmlBody, err := renderIndexForTest(t)
 	if err != nil {
 		t.Fatalf("render index: %v", err)

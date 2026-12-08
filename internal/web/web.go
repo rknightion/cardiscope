@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"html/template"
 	"net/http"
+	"strings"
 
 	"github.com/rknightion/cardiscope/internal/version"
 )
@@ -28,8 +29,24 @@ const immutableCacheControl = "public, max-age=31536000, immutable"
 // remain on disk for container/release packaging and are intentionally never
 // embedded or routed over HTTP.
 //
-//go:embed index.html.tmpl login.html.tmpl assets/app.css assets/app.js assets/charts.js assets/vendor/uplot.min.css assets/vendor/uplot.iife.min.js assets/fonts/*.woff2
+//go:embed index.html.tmpl login.html.tmpl assets/app.css assets/*.js assets/vendor/uplot.min.css assets/vendor/uplot.iife.min.js assets/fonts/*.woff2
 var embeddedFiles embed.FS
+
+// appModuleFiles lists the frontend JS modules embedded and loaded in exact
+// execution order after charts.js (and core.js -> app.js on the login page).
+var appModuleFiles = []string{
+	"assets/core.js",
+	"assets/workspace.js",
+	"assets/overflow.js",
+	"assets/overview.js",
+	"assets/metric-detail.js",
+	"assets/explore.js",
+	"assets/labels.js",
+	"assets/rules.js",
+	"assets/output.js",
+	"assets/ingest-modals.js",
+	"assets/app.js",
+}
 
 type staticAsset struct {
 	route       string
@@ -41,19 +58,32 @@ var (
 	indexTmpl    = template.Must(template.ParseFS(embeddedFiles, "index.html.tmpl"))
 	loginTmpl    = template.Must(template.ParseFS(embeddedFiles, "login.html.tmpl"))
 	appCSSBody   = mustReadEmbedded("assets/app.css")
-	appJSBody    = mustReadEmbedded("assets/app.js")
-	staticAssets = []staticAsset{
+	staticAssets = buildStaticAssets()
+	assetHash    = computeStaticAssetsHash(staticAssets)
+)
+
+func buildStaticAssets() []staticAsset {
+	assets := []staticAsset{
 		{route: "/assets/app.css", contentType: "text/css; charset=utf-8", body: appCSSBody},
-		{route: "/assets/app.js", contentType: "text/javascript; charset=utf-8", body: appJSBody},
 		{route: "/assets/vendor/uplot.min.css", contentType: "text/css; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.min.css")},
 		{route: "/assets/vendor/uplot.iife.min.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/vendor/uplot.iife.min.js")},
 		{route: "/assets/charts.js", contentType: "text/javascript; charset=utf-8", body: mustReadEmbedded("assets/charts.js")},
-		{route: "/assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
-		{route: "/assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
-		{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
 	}
-	assetHash = computeStaticAssetsHash(staticAssets)
-)
+	for _, name := range appModuleFiles {
+		route := "/assets/" + strings.TrimPrefix(name, "assets/")
+		assets = append(assets, staticAsset{
+			route:       route,
+			contentType: "text/javascript; charset=utf-8",
+			body:        mustReadEmbedded(name),
+		})
+	}
+	assets = append(assets,
+		staticAsset{route: "/assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
+		staticAsset{route: "/assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
+		staticAsset{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
+	)
+	return assets
+}
 
 func computeStaticAssetsHash(assets []staticAsset) string {
 	parts := make([][]byte, len(assets))

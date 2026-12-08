@@ -1,20 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Strict-CSP uPlot 1.6.32 charting module for cardiscope. */
-(function () {
+(() => {
   "use strict";
 
-  var DASH_PATTERNS = [
-    [],
-    [6, 3],
-    [2, 3],
-    [10, 4, 2, 4],
-    [8, 2, 2, 2],
-    [4, 4]
-  ];
+  const DASH_PATTERNS = [[], [6, 3], [2, 3], [10, 4, 2, 4], [8, 2, 2, 2], [4, 4]];
 
-  var DASH_GLYPHS = ["\u2501", "\u254C", "\u2508", "\u254D", "\u2504", "\u2500"];
+  const DASH_GLYPHS = ["\u2501", "\u254C", "\u2508", "\u254D", "\u2504", "\u2500"];
 
-  var SERIES_COLOR_CLASSES = [
+  const SERIES_COLOR_CLASSES = [
     "series-swatch-0",
     "series-swatch-1",
     "series-swatch-2",
@@ -25,22 +18,22 @@
     "series-swatch-7"
   ];
 
-  var activeHandles = new Set();
+  const activeHandles = new Set();
 
   function readCSSVar(style, name, fallback) {
     if (!style || typeof style.getPropertyValue !== "function") {
       return fallback;
     }
-    var val = style.getPropertyValue(name);
+    const val = style.getPropertyValue(name);
     if (!val) {
       return fallback;
     }
-    var trimmed = String(val).trim();
+    const trimmed = String(val).trim();
     return trimmed || fallback;
   }
 
   function readThemeTokens() {
-    var style = null;
+    let style = null;
     if (
       typeof window !== "undefined" &&
       typeof window.getComputedStyle === "function" &&
@@ -49,14 +42,14 @@
     ) {
       style = window.getComputedStyle(document.documentElement);
     }
-    var accent = readCSSVar(style, "--t2o-accent", "#1d6a8a");
-    var ok = readCSSVar(style, "--t2o-ok", "#2f7d4f");
-    var warn = readCSSVar(style, "--t2o-warn", "#8f6410");
-    var fail = readCSSVar(style, "--t2o-fail", "#a83a2e");
-    var s5 = readCSSVar(style, "--t2o-series-5", "#6a4c93");
-    var s6 = readCSSVar(style, "--t2o-series-6", "#0f766e");
-    var s7 = readCSSVar(style, "--t2o-series-7", "#9a4c16");
-    var s8 = readCSSVar(style, "--t2o-series-8", "#475569");
+    const accent = readCSSVar(style, "--t2o-accent", "#1d6a8a");
+    const ok = readCSSVar(style, "--t2o-ok", "#2f7d4f");
+    const warn = readCSSVar(style, "--t2o-warn", "#8f6410");
+    const fail = readCSSVar(style, "--t2o-fail", "#a83a2e");
+    const s5 = readCSSVar(style, "--t2o-series-5", "#6a4c93");
+    const s6 = readCSSVar(style, "--t2o-series-6", "#0f766e");
+    const s7 = readCSSVar(style, "--t2o-series-7", "#9a4c16");
+    const s8 = readCSSVar(style, "--t2o-series-8", "#475569");
     return {
       palette: [accent, ok, warn, fail, s5, s6, s7, s8],
       fg: readCSSVar(style, "--t2o-fg", "#192124"),
@@ -73,33 +66,29 @@
       return null;
     }
     if (typeof raw === "number") {
-      return isFinite(raw) ? raw : null;
+      return Number.isFinite(raw) ? raw : null;
     }
-    var s = String(raw).trim();
+    const s = String(raw).trim();
     if (!s || s === "NaN" || s === "+Inf" || s === "-Inf" || s === "Inf") {
       return null;
     }
-    var n = parseFloat(s);
-    return isFinite(n) ? n : null;
+    const n = parseFloat(s);
+    return Number.isFinite(n) ? n : null;
   }
 
   function formatSeriesLabel(metricObj, includeName) {
     if (!metricObj || typeof metricObj !== "object") {
       return "{}";
     }
-    var name = metricObj.__name__ || "";
-    var keys = Object.keys(metricObj)
-      .filter(function (k) {
-        return k !== "__name__";
-      })
+    const name = metricObj.__name__ || "";
+    const keys = Object.keys(metricObj)
+      .filter((k) => k !== "__name__")
       .sort();
-    var parts = keys.map(function (k) {
-      return k + '="' + String(metricObj[k]) + '"';
-    });
+    const parts = keys.map((k) => `${k}="${String(metricObj[k])}"`);
     if (keys.length === 0) {
       return name || "{}";
     }
-    var brace = "{" + parts.join(", ") + "}";
+    const brace = `{${parts.join(", ")}}`;
     if (includeName && name) {
       return name + brace;
     }
@@ -107,14 +96,14 @@
   }
 
   function computeSeriesStats(values) {
-    var min = null;
-    var max = null;
-    var sum = 0;
-    var count = 0;
-    var latest = null;
-    for (var i = 0; i < values.length; i++) {
-      var v = values[i];
-      if (v === null || v === undefined || !isFinite(v)) {
+    let min = null;
+    let max = null;
+    let sum = 0;
+    let count = 0;
+    let latest = null;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v === null || v === undefined || !Number.isFinite(v)) {
         continue;
       }
       if (min === null || v < min) {
@@ -137,19 +126,19 @@
   }
 
   function formatChartValue(v, unit) {
-    if (v === null || v === undefined || !isFinite(v)) {
+    if (v === null || v === undefined || !Number.isFinite(v)) {
       return "-";
     }
-    var abs = Math.abs(v);
-    var text;
+    const abs = Math.abs(v);
+    let text;
     if (abs === 0) {
       text = "0";
     } else if (abs >= 1e9) {
-      text = (v / 1e9).toFixed(2) + "G";
+      text = `${(v / 1e9).toFixed(2)}G`;
     } else if (abs >= 1e6) {
-      text = (v / 1e6).toFixed(2) + "M";
+      text = `${(v / 1e6).toFixed(2)}M`;
     } else if (abs >= 1e4) {
-      text = (v / 1e3).toFixed(1) + "k";
+      text = `${(v / 1e3).toFixed(1)}k`;
     } else if (abs >= 100) {
       text = v.toFixed(1);
     } else if (abs >= 1) {
@@ -163,63 +152,61 @@
   }
 
   function pad2(n) {
-    return n < 10 ? "0" + n : String(n);
+    return n < 10 ? `0${n}` : String(n);
   }
 
   function formatShortTime(sec, includeSeconds) {
-    if (sec === null || sec === undefined || !isFinite(sec)) {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) {
       return "";
     }
-    var d = new Date(sec * 1000);
-    var hh = pad2(d.getHours());
-    var mm = pad2(d.getMinutes());
+    const d = new Date(sec * 1000);
+    const hh = pad2(d.getHours());
+    const mm = pad2(d.getMinutes());
     if (includeSeconds) {
-      return hh + ":" + mm + ":" + pad2(d.getSeconds());
+      return `${hh}:${mm}:${pad2(d.getSeconds())}`;
     }
-    return hh + ":" + mm;
+    return `${hh}:${mm}`;
   }
 
   function formatPromMatrixToUPlot(matrixResult) {
-    var list = Array.isArray(matrixResult) ? matrixResult : [];
-    var tsSet = new Set();
-    var uniqueNames = new Set();
+    const list = Array.isArray(matrixResult) ? matrixResult : [];
+    const tsSet = new Set();
+    const uniqueNames = new Set();
 
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i];
-      if (item && item.metric && item.metric.__name__) {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item?.metric?.__name__) {
         uniqueNames.add(item.metric.__name__);
       }
-      var pairs = (item && item.values) || [];
-      for (var j = 0; j < pairs.length; j++) {
-        var ts = Number(pairs[j][0]);
-        if (isFinite(ts)) {
+      const pairs = item?.values || [];
+      for (let j = 0; j < pairs.length; j++) {
+        const ts = Number(pairs[j][0]);
+        if (Number.isFinite(ts)) {
           tsSet.add(ts);
         }
       }
     }
 
-    var xs = Array.from(tsSet).sort(function (a, b) {
-      return a - b;
-    });
-    var tsToIdx = new Map();
-    for (var t = 0; t < xs.length; t++) {
+    const xs = Array.from(tsSet).sort((a, b) => a - b);
+    const tsToIdx = new Map();
+    for (let t = 0; t < xs.length; t++) {
       tsToIdx.set(xs[t], t);
     }
 
-    var includeName = uniqueNames.size > 1;
-    var data = [xs];
-    var seriesMeta = [];
+    const includeName = uniqueNames.size > 1;
+    const data = [xs];
+    const seriesMeta = [];
 
-    for (var s = 0; s < list.length; s++) {
-      var entry = list[s] || {};
-      var arr = new Array(xs.length);
-      for (var k = 0; k < xs.length; k++) {
+    for (let s = 0; s < list.length; s++) {
+      const entry = list[s] || {};
+      const arr = new Array(xs.length);
+      for (let k = 0; k < xs.length; k++) {
         arr[k] = null;
       }
-      var pts = entry.values || [];
-      for (var p = 0; p < pts.length; p++) {
-        var pTs = Number(pts[p][0]);
-        var idx = tsToIdx.get(pTs);
+      const pts = entry.values || [];
+      for (let p = 0; p < pts.length; p++) {
+        const pTs = Number(pts[p][0]);
+        const idx = tsToIdx.get(pTs);
         if (idx !== undefined) {
           arr[idx] = parsePromValue(pts[p][1]);
         }
@@ -246,21 +233,21 @@
   }
 
   function renderTimeSeries(container, formatted, options) {
-    var opts = options || {};
-    var height = Number(opts.height) > 0 ? Number(opts.height) : 240;
-    var unit = opts.unit || "";
+    const opts = options || {};
+    const height = Number(opts.height) > 0 ? Number(opts.height) : 240;
+    const unit = opts.unit || "";
 
     if (!container) {
       return null;
     }
-    Array.from(activeHandles).forEach(function (existing) {
+    Array.from(activeHandles).forEach((existing) => {
       if (existing && existing.container === container) {
         destroy(existing);
       }
     });
     container.replaceChildren();
 
-    var hasData =
+    const hasData =
       formatted &&
       Array.isArray(formatted.data) &&
       formatted.data.length > 1 &&
@@ -268,7 +255,7 @@
       formatted.data[0].length > 0;
 
     if (!hasData || typeof window === "undefined" || typeof window.uPlot !== "function") {
-      var emptyMsg = document.createElement("div");
+      const emptyMsg = document.createElement("div");
       emptyMsg.className = "chart-empty-note";
       emptyMsg.textContent = !hasData
         ? "No time-series data points in this range."
@@ -277,16 +264,16 @@
       return null;
     }
 
-    var readoutEl = document.createElement("div");
+    const readoutEl = document.createElement("div");
     readoutEl.className = "chart-hover-readout";
     readoutEl.textContent = "Hover chart to inspect values · drag across chart to zoom";
 
-    var mountEl = document.createElement("div");
+    const mountEl = document.createElement("div");
     mountEl.className = "chart-uplot-mount";
 
     container.append(mountEl, readoutEl);
 
-    var handle = {
+    const handle = {
       uplot: null,
       observer: null,
       container: container,
@@ -302,10 +289,10 @@
     };
 
     function updateReadout(u) {
-      if (!u || !u.cursor) {
+      if (!u?.cursor) {
         return;
       }
-      var idx = u.cursor.idx;
+      const idx = u.cursor.idx;
       if (idx === null || idx === undefined || idx < 0 || idx >= formatted.data[0].length) {
         readoutEl.textContent = "Hover chart to inspect values · drag across chart to zoom";
         if (typeof opts.onHover === "function") {
@@ -313,22 +300,22 @@
         }
         return;
       }
-      var ts = formatted.data[0][idx];
-      var parts = [formatShortTime(ts, true)];
+      const ts = formatted.data[0][idx];
+      const parts = [formatShortTime(ts, true)];
       if (handle.isolatedIndex !== null) {
-        var isoIdx = handle.isolatedIndex;
+        const isoIdx = handle.isolatedIndex;
         if (isoIdx >= 0 && isoIdx < formatted.series.length) {
-          var isoVal = formatted.data[isoIdx + 1][idx];
-          parts.push(formatted.series[isoIdx].label + ": " + formatChartValue(isoVal, unit));
+          const isoVal = formatted.data[isoIdx + 1][idx];
+          parts.push(`${formatted.series[isoIdx].label}: ${formatChartValue(isoVal, unit)}`);
         }
       } else {
-        var maxShow = Math.min(formatted.series.length, 4);
-        for (var i = 0; i < maxShow; i++) {
-          var v = formatted.data[i + 1][idx];
-          parts.push(formatted.series[i].label + ": " + formatChartValue(v, unit));
+        const maxShow = Math.min(formatted.series.length, 4);
+        for (let i = 0; i < maxShow; i++) {
+          const v = formatted.data[i + 1][idx];
+          parts.push(`${formatted.series[i].label}: ${formatChartValue(v, unit)}`);
         }
         if (formatted.series.length > maxShow) {
-          parts.push("+" + (formatted.series.length - maxShow) + " more");
+          parts.push(`+${formatted.series.length - maxShow} more`);
         }
       }
       readoutEl.textContent = parts.join("  |  ");
@@ -351,14 +338,14 @@
       }
       mountEl.replaceChildren();
 
-      var theme = readThemeTokens();
-      var width = Math.max(320, Math.floor(mountEl.clientWidth || container.clientWidth || 720));
-      var fewPoints = formatted.data[0].length <= 2;
+      const theme = readThemeTokens();
+      const width = Math.max(320, Math.floor(mountEl.clientWidth || container.clientWidth || 720));
+      const fewPoints = formatted.data[0].length <= 2;
 
-      var uSeries = [{ label: "Time" }];
-      for (var i = 0; i < formatted.series.length; i++) {
-        var meta = formatted.series[i];
-        var shown = handle.isolatedIndex === null || handle.isolatedIndex === i;
+      const uSeries = [{ label: "Time" }];
+      for (let i = 0; i < formatted.series.length; i++) {
+        const meta = formatted.series[i];
+        const shown = handle.isolatedIndex === null || handle.isolatedIndex === i;
         uSeries.push({
           label: meta.label,
           stroke: theme.palette[meta.colorIndex % theme.palette.length],
@@ -373,38 +360,38 @@
         });
       }
 
-      var xRange =
+      const xRange =
         handle.zoomBounds &&
-        isFinite(handle.zoomBounds.min) &&
-        isFinite(handle.zoomBounds.max) &&
+        Number.isFinite(handle.zoomBounds.min) &&
+        Number.isFinite(handle.zoomBounds.max) &&
         handle.zoomBounds.max > handle.zoomBounds.min
           ? { min: handle.zoomBounds.min, max: handle.zoomBounds.max }
           : undefined;
 
-      var xScale = { time: true };
+      const xScale = { time: true };
       if (xRange) {
         xScale.min = xRange.min;
         xScale.max = xRange.max;
       }
 
-      var axisFont = "11px " + theme.mono;
+      const axisFont = `11px ${theme.mono}`;
 
       function formatXTicks(ticks) {
         if (!Array.isArray(ticks) || ticks.length === 0) {
           return [];
         }
-        var minGap = Infinity;
-        for (var ti = 1; ti < ticks.length; ti++) {
-          var diff = Math.abs(ticks[ti] - ticks[ti - 1]);
+        let minGap = Infinity;
+        for (let ti = 1; ti < ticks.length; ti++) {
+          const diff = Math.abs(ticks[ti] - ticks[ti - 1]);
           if (diff > 0 && diff < minGap) {
             minGap = diff;
           }
         }
-        var useSeconds = minGap < 60;
+        let useSeconds = minGap < 60;
         if (!useSeconds) {
-          var prevLabel = null;
-          for (var tj = 0; tj < ticks.length; tj++) {
-            var lbl = formatShortTime(ticks[tj], false);
+          let prevLabel = null;
+          for (let tj = 0; tj < ticks.length; tj++) {
+            const lbl = formatShortTime(ticks[tj], false);
             if (lbl && lbl === prevLabel) {
               useSeconds = true;
               break;
@@ -412,12 +399,10 @@
             prevLabel = lbl;
           }
         }
-        return ticks.map(function (t) {
-          return formatShortTime(t, useSeconds);
-        });
+        return ticks.map((t) => formatShortTime(t, useSeconds));
       }
 
-      var uOpts = {
+      const uOpts = {
         width: width,
         height: height,
         padding: [10, 32, 0, 0],
@@ -439,9 +424,7 @@
             space: 64,
             grid: { show: true, stroke: theme.line, width: 1 },
             ticks: { show: true, stroke: theme.lineStrong, width: 1, size: 5 },
-            values: function (_u, ticks) {
-              return formatXTicks(ticks);
-            }
+            values: (_u, ticks) => formatXTicks(ticks)
           },
           {
             scale: "y",
@@ -450,24 +433,20 @@
             size: 58,
             grid: { show: true, stroke: theme.line, width: 1 },
             ticks: { show: true, stroke: theme.lineStrong, width: 1, size: 5 },
-            values: function (_u, ticks) {
-              return ticks.map(function (v) {
-                return formatChartValue(v, unit);
-              });
-            }
+            values: (_u, ticks) => ticks.map((v) => formatChartValue(v, unit))
           }
         ],
         series: uSeries,
         hooks: {
           setSelect: [
-            function (u) {
+            (u) => {
               if (!u.select || u.select.width < 4) {
                 return;
               }
-              var startSec = u.posToVal(u.select.left, "x");
-              var endSec = u.posToVal(u.select.left + u.select.width, "x");
+              const startSec = u.posToVal(u.select.left, "x");
+              const endSec = u.posToVal(u.select.left + u.select.width, "x");
               u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false);
-              if (!isFinite(startSec) || !isFinite(endSec) || endSec <= startSec) {
+              if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
                 return;
               }
               handle.zoomBounds = { min: startSec, max: endSec };
@@ -487,15 +466,15 @@
     buildPlot();
 
     if (typeof window.ResizeObserver === "function") {
-      handle.observer = new window.ResizeObserver(function () {
+      handle.observer = new window.ResizeObserver(() => {
         if (handle.destroyed || !handle.uplot) {
           return;
         }
-        var rawW = mountEl.clientWidth || container.clientWidth || 0;
+        const rawW = mountEl.clientWidth || container.clientWidth || 0;
         if (rawW <= 0) {
           return;
         }
-        var nextW = Math.max(320, Math.floor(rawW));
+        const nextW = Math.max(320, Math.floor(rawW));
         if (handle.uplot.width !== nextW) {
           handle.uplot.setSize({ width: nextW, height: height });
         }
@@ -503,7 +482,7 @@
       handle.observer.observe(mountEl);
     }
 
-    handle.isolateSeries = function (seriesIdx) {
+    handle.isolateSeries = (seriesIdx) => {
       if (handle.destroyed || !handle.uplot) {
         return null;
       }
@@ -512,8 +491,8 @@
       } else {
         handle.isolatedIndex = seriesIdx;
       }
-      for (var i = 0; i < formatted.series.length; i++) {
-        var visible = handle.isolatedIndex === null || handle.isolatedIndex === i;
+      for (let i = 0; i < formatted.series.length; i++) {
+        const visible = handle.isolatedIndex === null || handle.isolatedIndex === i;
         handle.uplot.setSeries(i + 1, { show: visible });
       }
       if (typeof opts.onIsolate === "function") {
@@ -522,26 +501,24 @@
       return handle.isolatedIndex;
     };
 
-    handle.resetZoom = function () {
+    handle.resetZoom = () => {
       if (handle.destroyed || !handle.uplot) {
         return;
       }
       handle.zoomBounds = null;
       if (formatted.minTs !== null && formatted.maxTs !== null) {
-        var maxT = formatted.maxTs > formatted.minTs ? formatted.maxTs : formatted.minTs + 60;
+        const maxT = formatted.maxTs > formatted.minTs ? formatted.maxTs : formatted.minTs + 60;
         handle.uplot.setScale("x", { min: formatted.minTs, max: maxT });
       }
     };
 
-    handle.getZoomBounds = function () {
-      return handle.zoomBounds;
-    };
+    handle.getZoomBounds = () => handle.zoomBounds;
 
-    handle.redrawTheme = function () {
+    handle.redrawTheme = () => {
       buildPlot();
     };
 
-    handle.destroy = function () {
+    handle.destroy = () => {
       destroy(handle);
     };
 
@@ -574,14 +551,14 @@
   }
 
   function applyTheme() {
-    activeHandles.forEach(function (handle) {
+    activeHandles.forEach((handle) => {
       if (handle && !handle.destroyed && typeof handle.redrawTheme === "function") {
         handle.redrawTheme();
       }
     });
   }
 
-  var api = Object.freeze({
+  const api = Object.freeze({
     version: 1,
     DASH_PATTERNS: DASH_PATTERNS,
     DASH_GLYPHS: DASH_GLYPHS,
