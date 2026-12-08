@@ -397,6 +397,12 @@ func (w *Workspace) ActiveSeries() int64 {
 	return w.budget.Stats().SeriesUsed
 }
 
+// MaxSeriesPerMetricPercent returns the configured per-metric series cap as a
+// percentage of -max-series (1-100; 100 turns the cap off).
+func (w *Workspace) MaxSeriesPerMetricPercent() int {
+	return w.cfg.MaxSeriesPerMetricPercent
+}
+
 // IncludedDPM returns the configured data-points-per-minute allowance used to
 // compute billable series equivalents.
 func (w *Workspace) IncludedDPM() float64 {
