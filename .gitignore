@@ -63,6 +63,12 @@ codex/
 .tools/
 bin/
 dist/
+tools/video/node_modules/
+tools/video/out/
+tools/video/build/
+tools/video/.remotion/
+tools/video/public/audio/
+tools/video/public/captures/
 .pi/
 .superpowers/
 docs/superpowers/

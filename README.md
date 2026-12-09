@@ -11,7 +11,9 @@ cost-shape impact before metrics reach a paid backend, and export copy-ready Gra
 Cloud Adaptive Metrics JSON and Terraform HCL (`grafana-adaptive-metrics_rule`), and Markdown
 change summaries.
 
-![The cardiscope Overview: active series before and after rules, the biggest metrics by share, and each metric's rule outcome.](docs/assets/screenshots/overview.png)
+![Animated walkthrough of cardiscope: inspect live series, diagnose high-cardinality labels, preview drop and relabel rules, and export Alloy, OpenTelemetry, Adaptive Metrics, and Terraform configs.](docs/assets/readme-hero.gif)
+
+*Prefer a guided tour? Watch the narrated walkthrough videos on the [cardiscope documentation site](https://m7kni.io/cardiscope/).*
 
 > **Personal project notice:** `cardiscope` is an independent open-source project maintained by
 > `rknightion`. It is not affiliated with, endorsed by, or a product of Grafana Labs.

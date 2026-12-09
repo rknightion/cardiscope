@@ -8,6 +8,11 @@ description: Write keep, drop and relabel rules, preview their effect on series 
 A workspace holds one ordered rule set. Every number in the workbench, and every export, comes from the
 same set, so what you preview is what you ship.
 
+<video controls preload="metadata" poster="assets/screenshots/rules.png" style="width: 100%; border-radius: 6px;">
+  <source src="assets/videos/docs-rules-exports.mp4" type="video/mp4">
+  Your browser does not support embedded video. <a href="assets/videos/docs-rules-exports.mp4">Download the Rules and exports walkthrough (MP4)</a>.
+</video>
+
 ## Rules
 
 Rules apply from top to bottom. Each row shows what it does and its effect: how many series it keeps,
