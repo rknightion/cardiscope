@@ -9,6 +9,9 @@ Metrics rules.
 This is a personal open-source project maintained by Rob Knight (`rknightion`). It is not a
 Grafana Labs product.
 
+**Which guide to read:** to install, run or operate cardiscope for a user, read `docs/agents.md` and
+stop; to change this repository, keep reading and follow `CONTRIBUTING.md`.
+
 <!-- BEGIN vended: rknightion/.github -->
 ## Contributor rules (vended)
 

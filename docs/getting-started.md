@@ -162,6 +162,11 @@ Once metrics appear in the Overview, run through the core loop on the live data:
 - Add a drop rule and watch the projected series fall. See [Rules and exports](rules-and-exports.md).
 - Before you share the instance, read [Deployment](deployment.md) and [Security](security.md).
 
+## Setting it up with a coding agent
+
+Point your agent at [For coding agents](agents.md). It lists the decisions to take, the exact commands
+for each setup and how to prove the result works.
+
 ## Scripting it
 
 There is nothing to install in the browser, and no database to run. The whole API is under `/api/v1/`,

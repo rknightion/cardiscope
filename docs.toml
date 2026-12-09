@@ -28,6 +28,7 @@ Home = "index.md"
 "Getting Started" = [
     "getting-started.md",
     { "Sending Metrics" = "sending-metrics.md" },
+    { "For Coding Agents" = "agents.md" },
 ]
 
 [[site.nav]]
