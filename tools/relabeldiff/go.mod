@@ -6,7 +6,7 @@ require (
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.74.0
 	github.com/prometheus/prometheus v0.316.0
-	github.com/rknightion/cardiscope v0.0.0
+	github.com/rknightion/cardiscope v1.0.0
 	google.golang.org/protobuf v1.36.12
 )
 
