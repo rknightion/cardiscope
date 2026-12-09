@@ -21,11 +21,21 @@ videos in `docs/assets/`. It is not part of the Go binary build or CI gate.
 ```bash
 cd tools/video
 npm install
+npm run capture          # build cardiscope, seed demo data, and capture all 14 UI PNGs into public/captures/
 npm run dev              # preview in Remotion Studio
 npm run lint             # eslint + tsc
+npx remotion render ReadmeHero out/readme-hero.mp4 --license-key=free-license
 npx remotion render CardiscopeOverview out/cardiscope-overview.mp4 --license-key=free-license
 ```
 
 Captured UI screenshots (`public/captures/`) and generated audio stems (`public/audio/`) are
-gitignored to keep the repository lightweight. For new walkthrough narration and backing tracks,
-use the [Higgsfield audio recipe](audio-generation.md).
+gitignored to keep the repository lightweight:
+
+- **UI captures (`public/captures/`):** run `npm run capture` from `tools/video/` (requires Go and
+  Node.js; uses Remotion's bundled headless Chromium or `CHROME_BIN`). It builds an ephemeral
+  `cardiscope` binary, seeds realistic counters, gauges, classic histograms, and PRW 2.0 native
+  histograms with exemplars via `capture/seed_demo.go`, and writes all 14 retina screenshots.
+- **Narration and music (`public/audio/higgsfield/`):** required by the four narrated compositions
+  (`CardiscopeOverview`, `DocsWorkbench`, `DocsRulesAndExports`, and `DocsQuickstartSnapshots`);
+  follow the [Higgsfield audio recipe](audio-generation.md). `ReadmeHero` is silent and renders
+  with `npm run capture` alone.

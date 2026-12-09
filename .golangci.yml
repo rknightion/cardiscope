@@ -17,6 +17,8 @@ linters:
       locale: UK
   exclusions:
     generated: lax
+    paths:
+      - node_modules
     presets:
       - common-false-positives
       - std-error-handling
@@ -35,6 +37,9 @@ formatters:
   enable:
     - gofmt
     - goimports
+  exclusions:
+    paths:
+      - node_modules
 
 issues:
   max-issues-per-linter: 0

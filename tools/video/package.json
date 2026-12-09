@@ -26,6 +26,7 @@
     "typescript": "5.9.3"
   },
   "scripts": {
+    "capture": "node capture/capture_ui.mjs",
     "dev": "remotion studio",
     "build": "remotion bundle",
     "upgrade": "remotion upgrade",
