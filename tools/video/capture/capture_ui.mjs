@@ -60,7 +60,12 @@ async function waitForCDP(port, timeoutMs = 15000) {
 
 class CDP {
   constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
+    if (typeof globalThis.WebSocket !== "function") {
+      throw new Error(
+        "Global WebSocket is unavailable; run npm run capture with Node.js 22.13+.",
+      );
+    }
+    this.ws = new globalThis.WebSocket(wsUrl);
     this.id = 0;
     this.pending = new Map();
     this.ready = new Promise((resolve, reject) => {

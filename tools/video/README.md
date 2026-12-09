@@ -32,7 +32,7 @@ Captured UI screenshots (`public/captures/`) and generated audio stems (`public/
 gitignored to keep the repository lightweight:
 
 - **UI captures (`public/captures/`):** run `npm run capture` from `tools/video/` (requires Go and
-  Node.js; uses Remotion's bundled headless Chromium or `CHROME_BIN`). It builds an ephemeral
+  Node.js 22.13+; uses Remotion's bundled headless Chromium or `CHROME_BIN`). It builds an ephemeral
   `cardiscope` binary, seeds realistic counters, gauges, classic histograms, and PRW 2.0 native
   histograms with exemplars via `capture/seed_demo.go`, and writes all 14 retina screenshots.
 - **Narration and music (`public/audio/higgsfield/`):** required by the four narrated compositions
