@@ -38,14 +38,14 @@ To run `cardiscope` on its own in Docker (for pasting `/metrics` snapshots or po
 Alloy instance at it):
 
 ```bash
-docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
+docker run --rm -p 127.0.0.1:8080:8080 -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true \
+  ghcr.io/rknightion/cardiscope:latest
 ```
 
-`-allow-unauthenticated` is only for trusted local or private-network testing. Anything shared
-needs a token and TLS: see [Deployment](docs/deployment.md) for production sizing and
-authentication, and [Getting started](docs/getting-started.md) for the full copy-ready Compose
-files, prebuilt binaries, and building from source.
+`CARDISCOPE_ALLOW_UNAUTHENTICATED=true` is only for trusted local testing with the port bound to
+`127.0.0.1`. Anything shared needs a token and TLS: see [Deployment](docs/deployment.md) for
+production sizing and authentication, and [Getting started](docs/getting-started.md) for the full
+copy-ready Compose files, prebuilt binaries, and building from source.
 
 Using a coding agent to set it up? Point it at [`docs/agents.md`](docs/agents.md): it has the
 decisions, exact commands and success checks for each setup.

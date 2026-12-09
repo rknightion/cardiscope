@@ -50,14 +50,14 @@ into an empty directory and run the same command there. Stop it with `docker com
 ## Single container
 
 ```bash
-docker run -d --name cardiscope -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
+docker run -d --name cardiscope -p 127.0.0.1:8080:8080 -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true \
+  ghcr.io/rknightion/cardiscope:latest
 ```
 
-`-allow-unauthenticated` is acceptable here only because the published port is bound to
+`CARDISCOPE_ALLOW_UNAUTHENTICATED=true` is acceptable here only because the published port is bound to
 `127.0.0.1`. Use a version tag such as `ghcr.io/rknightion/cardiscope:<version>` when the user wants a
-reproducible install. The memory figures size a 250,000-series workspace; see
-[Sizing memory](configuration.md#sizing-memory) for larger ones.
+reproducible install. See [Sizing memory](configuration.md#sizing-memory) when sizing memory limits for
+sustained load.
 
 ## Binary
 
@@ -170,7 +170,7 @@ history is in [History and querying](history-and-querying.md).
 | You see | Cause | Fix |
 | --- | --- | --- |
 | `refusing to bind non-loopback address` at startup | Listening beyond loopback with no token | Set `-auth-token-file`, or bind `127.0.0.1` and publish the container port on `127.0.0.1` |
-| `403` `disallowed Host header` | No auth, and the `Host` is not loopback | Browse to `127.0.0.1` or `localhost`, or add the name to `-allowed-hosts`. In Compose, Alloy reaches it as `cardiscope`, which is why the example sets `-allowed-hosts=cardiscope` |
+| `403` `disallowed Host header` | No auth, and the `Host` is not loopback | Browse to `127.0.0.1` or `localhost`, share loopback (`network_mode: service:cardiscope`), or add the sender's hostname to `-allowed-hosts` |
 | `403` `missing CSRF header or bearer token` | A `POST`, `PUT` or `PATCH` with no credential header | Add `X-Cardiscope-CSRF: 1`, or send the Bearer token |
 | `401` `unauthenticated` | Token mode and no valid credential | Send `Authorization: Bearer <token>`. The Basic form works on `/api/v1/write` only |
 | `428` or `412` on `PUT /api/v1/rules` | Missing or stale `If-Match` | Read `GET /api/v1/rules` again and send its `revision` |
