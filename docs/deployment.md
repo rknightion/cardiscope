@@ -16,23 +16,32 @@ isolates them more strongly than any in-process split could.
 
 ## Containers
 
-Run the distroless image with the recommended 2 GiB memory envelope for the default one-million-series
-workspace:
+For a quick local container bound to host loopback, the image's default command already listens on
+`0.0.0.0:8080`:
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true \
+  ghcr.io/rknightion/cardiscope:latest
+```
+
+For sustained load at the default one-million-series workspace, give the container 2 GiB and set
+`GOMEMLIMIT=1600MiB`:
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 --memory=2g --cpus=4 -e GOMEMLIMIT=1600MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated
+  -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true ghcr.io/rknightion/cardiscope:latest
 ```
 
-`-allow-unauthenticated` is only for trusted local or private-network testing. For anything shared,
-use a token as described below.
+`CARDISCOPE_ALLOW_UNAUTHENTICATED=true` (`-allow-unauthenticated`) is only for trusted local or
+private-network testing. For anything shared, use a token as described below.
 
 For a smaller host, lower `-max-series` and scale memory with it. A 250,000-series workspace fits
 512 MiB:
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
+  -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true ghcr.io/rknightion/cardiscope:latest \
+  -listen 0.0.0.0:8080 -max-series=250000
 ```
 
 See [Sizing memory](configuration.md#sizing-memory) and

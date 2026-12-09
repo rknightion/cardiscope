@@ -34,23 +34,20 @@ Otherwise, save these two files in an empty directory and run `docker compose up
 services:
   cardiscope:
     image: ghcr.io/rknightion/cardiscope:latest
-    command:
-      - -listen=0.0.0.0:8080
-      - -allow-unauthenticated
-      - -allowed-hosts=cardiscope
-      - -max-series=250000
     environment:
-      GOMEMLIMIT: 400MiB
+      # Local demo only; the port below is bound to 127.0.0.1.
+      CARDISCOPE_ALLOW_UNAUTHENTICATED: "true"
     ports:
       - "127.0.0.1:8080:8080"
-    mem_limit: 512m
     restart: unless-stopped
 
   alloy:
     image: grafana/alloy:v1.22.0
+    # Share loopback so Alloy reaches cardiscope on 127.0.0.1 without extra Host allowlisting.
+    network_mode: service:cardiscope
     command:
       - run
-      - --stability.level=experimental
+      - --stability.level=experimental # needed by Alloy for Remote-Write 2.0
       - /etc/alloy/config.alloy
     volumes:
       - ./config.alloy:/etc/alloy/config.alloy:ro
@@ -68,7 +65,7 @@ services:
 prometheus.scrape "demo" {
 	targets = [
 		{
-			__address__ = "cardiscope:8080",
+			__address__ = "127.0.0.1:8080",
 			job         = "cardiscope",
 		},
 		{
@@ -83,17 +80,15 @@ prometheus.scrape "demo" {
 
 prometheus.remote_write "cardiscope" {
 	endpoint {
-		url                    = "http://cardiscope:8080/api/v1/write"
+		url                    = "http://127.0.0.1:8080/api/v1/write"
 		protobuf_message       = "io.prometheus.write.v2.Request"
 		send_native_histograms = true
 	}
 }
 ```
 
-`-allowed-hosts=cardiscope` lets Alloy reach `cardiscope` by its Compose service name while the
-loopback Host guard still restricts browser traffic to `127.0.0.1` and `localhost`.
-`-allow-unauthenticated` is only for trusted local testing; for anything shared, configure a token
-and TLS as described in [Deployment](deployment.md).
+This stack binds only to `127.0.0.1` on the host. For a shared instance, configure a token and a
+TLS-terminating reverse proxy as described in [Deployment](deployment.md).
 
 Stop and remove the stack when you are done:
 
@@ -107,12 +102,12 @@ If you already have a remote-write sender, or want to paste a `/metrics` snapsho
 Alloy, start `cardiscope` on its own:
 
 ```bash
-docker run --rm -p 127.0.0.1:8080:8080 --memory=512m -e GOMEMLIMIT=400MiB \
-  ghcr.io/rknightion/cardiscope:latest -listen 0.0.0.0:8080 -allow-unauthenticated -max-series=250000
+docker run --rm -p 127.0.0.1:8080:8080 -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true \
+  ghcr.io/rknightion/cardiscope:latest
 ```
 
-See [Deployment](deployment.md#containers) for sizing up to the default one-million-series
-workspace.
+See [Deployment](deployment.md#containers) for memory limits and sizing up to the default
+one-million-series workspace.
 
 ## Check it is running
 
