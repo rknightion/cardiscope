@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/config"
 )
 
 const (
@@ -62,8 +64,35 @@ type workspaceTracker struct {
 	FinalTruncated             bool
 	FirstTruncatedStartMs      int64
 	LastTruncatedStartMs       int64
+	lastTruncatedNowMs         int64
+	hasTruncatedStart          bool
 	RetentionStartNonMonotonic bool
 	LastDegradedError          string
+}
+
+func (st *workspaceTracker) resetTruncatedWindow() {
+	st.FirstTruncatedStartMs = 0
+	st.LastTruncatedStartMs = 0
+	st.lastTruncatedNowMs = 0
+	st.hasTruncatedStart = false
+}
+
+// legalRetentionOOOFloorMs returns the observation clock estimate and the lower
+// bound below which effective_retention_start_ms cannot legally drop. Per
+// docs/design.md, diskEvictedUntilMs is monotonic, while an in-window OOO
+// sample (<= min(configured_retention, 30m)) arriving after an idle gap or
+// eviction burst may move effective_retention_start_ms earlier into
+// [diskEvictedUntilMs, prevOldestRetainedMs).
+func legalRetentionOOOFloorMs(s summaryHistory, prevNowMs int64) (curNowMs, oooFloorMs int64) {
+	oooWindowMs := config.HistoryMaxOOOWindow.Milliseconds()
+	if s.ConfiguredRetentionSeconds > 0 {
+		oooWindowMs = min(oooWindowMs, s.ConfiguredRetentionSeconds*1000)
+	}
+	cur := *s.EffectiveRetentionStartMs
+	effSec := max(int64(0), s.EffectiveRetentionSeconds)
+	curNowMs = cur + effSec*1000
+	refNowMs := max(prevNowMs, curNowMs)
+	return curNowMs, refNowMs - oooWindowMs
 }
 
 func (st *workspaceTracker) observe(s summaryResp) {
@@ -89,15 +118,19 @@ func (st *workspaceTracker) observe(s summaryResp) {
 		st.SawTruncated = true
 		if s.History.EffectiveRetentionStartMs != nil {
 			cur := *s.History.EffectiveRetentionStartMs
-			if st.FirstTruncatedStartMs == 0 {
+			curNowMs, oooFloorMs := legalRetentionOOOFloorMs(s.History, st.lastTruncatedNowMs)
+			if !st.hasTruncatedStart {
+				st.hasTruncatedStart = true
 				st.FirstTruncatedStartMs = cur
 				st.LastTruncatedStartMs = cur
+				st.lastTruncatedNowMs = curNowMs
 			} else {
-				if cur < st.LastTruncatedStartMs {
+				if cur < st.LastTruncatedStartMs && cur < oooFloorMs {
 					st.RetentionStartNonMonotonic = true
 				}
-				if cur > st.LastTruncatedStartMs {
-					st.LastTruncatedStartMs = cur
+				st.LastTruncatedStartMs = cur
+				if curNowMs > st.lastTruncatedNowMs {
+					st.lastTruncatedNowMs = curNowMs
 				}
 			}
 		}

@@ -424,8 +424,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 			store.Purge()
 			mgr.StepBackgroundWork()
 			// Reset tracker's truncated-start window across a deliberate Purge.
-			tracker.FirstTruncatedStartMs = 0
-			tracker.LastTruncatedStartMs = 0
+			tracker.resetTruncatedWindow()
 			hasPrevStart = false
 			prevEffStart = 0
 			res.Purges++
@@ -518,6 +517,9 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 			prevEffStart = 0
 		}
 		tracker.observe(historyStatusToSummary(st))
+		if tracker.RetentionStartNonMonotonic {
+			return res, failAt(step, action, "workspaceTracker flagged non-monotonic effective_retention_start_ms past OOO floor")
+		}
 
 		_, _ = fmt.Fprintf(digest, "%d|%s|%d|%s|%d|%d|%v\n",
 			step, action, clock.Now().UnixMilli(), st.DegradedDiskError,

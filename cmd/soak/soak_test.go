@@ -1011,3 +1011,92 @@ func TestRecordQueryErrorKindSkipsSuccess(t *testing.T) {
 		t.Fatalf("kinds = %v", kinds)
 	}
 }
+
+func TestWorkspaceTrackerObserveOOOFloor(t *testing.T) {
+	t.Parallel()
+
+	mkSummary := func(retSec int64, start, now time.Time) summaryResp {
+		startMs := start.UnixMilli()
+		effSec := max(int64(0), int64(now.Sub(start)/time.Second))
+		return summaryResp{
+			History: summaryHistory{
+				Enabled:                    true,
+				StorageMode:                "disk",
+				ConfiguredRetentionSeconds: retSec,
+				EffectiveRetentionStartMs:  &startMs,
+				EffectiveRetentionSeconds:  effSec,
+				DiskCapEvictionsTotal:      1,
+				TruncatedByDiskCap:         true,
+				SegmentCount:               1,
+			},
+		}
+	}
+
+	baseNow := time.Date(2026, 12, 8, 12, 35, 0, 0, time.UTC)
+
+	t.Run("legal in-window OOO after eviction and idle gap stays valid", func(t *testing.T) {
+		t.Parallel()
+		var tr workspaceTracker
+		// Eviction burst/idle gap leaves oldest retained at 12:30:00 while diskEvictedUntilMs <= 12:10:00.
+		tr.observe(mkSummary(3600, baseNow.Add(-5*time.Minute), baseNow))
+		// 5s later, an in-window OOO sample arrives at 12:15:00 (20m05s old <= 30m OOO window).
+		t2 := baseNow.Add(5 * time.Second)
+		tr.observe(mkSummary(3600, baseNow.Add(-20*time.Minute), t2))
+		// 20m later, no new samples move start earlier; it stays steady at 12:15:00 (now 40m05s old).
+		t3 := t2.Add(20 * time.Minute)
+		tr.observe(mkSummary(3600, baseNow.Add(-20*time.Minute), t3))
+		if tr.RetentionStartNonMonotonic {
+			t.Fatalf("RetentionStartNonMonotonic = true for legal in-window OOO sample; tracker=%+v", tr)
+		}
+	})
+
+	t.Run("second legal in-window OOO sample within 30m stays valid", func(t *testing.T) {
+		t.Parallel()
+		var tr workspaceTracker
+		tr.observe(mkSummary(3600, baseNow.Add(-5*time.Minute), baseNow))
+		t2 := baseNow.Add(5 * time.Second)
+		tr.observe(mkSummary(3600, baseNow.Add(-15*time.Minute), t2))
+		t3 := t2.Add(30 * time.Second)
+		tr.observe(mkSummary(3600, baseNow.Add(-28*time.Minute), t3))
+		if tr.RetentionStartNonMonotonic {
+			t.Fatalf("RetentionStartNonMonotonic = true for second legal in-window OOO sample; tracker=%+v", tr)
+		}
+	})
+
+	t.Run("drop past 30m OOO floor is flagged non-monotonic", func(t *testing.T) {
+		t.Parallel()
+		var tr workspaceTracker
+		tr.observe(mkSummary(3600, baseNow.Add(-5*time.Minute), baseNow))
+		t2 := baseNow.Add(5 * time.Second)
+		// 12:04:00 at now=12:35:05 is 31m05s old (> 30m OOO window).
+		tr.observe(mkSummary(3600, baseNow.Add(-31*time.Minute), t2))
+		if !tr.RetentionStartNonMonotonic {
+			t.Fatalf("RetentionStartNonMonotonic = false for drop past 30m OOO floor; tracker=%+v", tr)
+		}
+	})
+
+	t.Run("drop past shorter configured retention OOO window is flagged", func(t *testing.T) {
+		t.Parallel()
+		var tr workspaceTracker
+		// 15m configured retention caps OOO window to 15m (< 30m).
+		tr.observe(mkSummary(900, baseNow.Add(-3*time.Minute), baseNow))
+		t2 := baseNow.Add(5 * time.Second)
+		// 16m05s old is inside 30m but outside 15m retention.
+		tr.observe(mkSummary(900, baseNow.Add(-16*time.Minute), t2))
+		if !tr.RetentionStartNonMonotonic {
+			t.Fatalf("RetentionStartNonMonotonic = false for drop past 15m retention window; tracker=%+v", tr)
+		}
+	})
+
+	t.Run("drop past 30m below prior start without EffectiveRetentionSeconds is flagged", func(t *testing.T) {
+		t.Parallel()
+		var tr workspaceTracker
+		s1Ms := baseNow.Add(-5 * time.Minute).UnixMilli()
+		s2Ms := baseNow.Add(-36 * time.Minute).UnixMilli()
+		tr.observe(summaryResp{History: summaryHistory{TruncatedByDiskCap: true, EffectiveRetentionStartMs: &s1Ms}})
+		tr.observe(summaryResp{History: summaryHistory{TruncatedByDiskCap: true, EffectiveRetentionStartMs: &s2Ms}})
+		if !tr.RetentionStartNonMonotonic {
+			t.Fatalf("RetentionStartNonMonotonic = false for >30m drop when EffectiveRetentionSeconds is omitted; tracker=%+v", tr)
+		}
+	})
+}
