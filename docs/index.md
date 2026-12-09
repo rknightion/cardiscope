@@ -33,7 +33,8 @@ reaches a paid backend, and export the rules you settle on.
 
 1. [Getting started](getting-started.md) starts `cardiscope` with Docker Compose and streams live
    metrics from Grafana Alloy.
-2. [Sending metrics](sending-metrics.md) covers Alloy, pasted snapshots and active scraping.
+2. [Sending metrics](sending-metrics.md) covers Alloy, pasted snapshots and active scraping. Using a
+   coding agent to set it up? Point it at [For coding agents](agents.md).
 3. [Workbench](workbench.md) tours the views, and [Rules and exports](rules-and-exports.md) shows how to
    turn what you find into config.
 4. [Configuration](configuration.md), [Deployment](deployment.md) and [Security](security.md) cover

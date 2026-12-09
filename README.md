@@ -45,6 +45,9 @@ needs a token and TLS: see [Deployment](docs/deployment.md) for production sizin
 authentication, and [Getting started](docs/getting-started.md) for the full copy-ready Compose
 files, prebuilt binaries, and building from source.
 
+Using a coding agent to set it up? Point it at [`docs/agents.md`](docs/agents.md): it has the
+decisions, exact commands and success checks for each setup.
+
 ## Sending metrics
 
 Add a `prometheus.remote_write` block to Grafana Alloy that points at your instance. `cardiscope`
