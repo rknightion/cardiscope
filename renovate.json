@@ -1,5 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "ignoreDeps": [
+    "github.com/rknightion/cardiscope"
+  ],
   "postUpdateOptions": [
     "gomodTidy"
   ],
