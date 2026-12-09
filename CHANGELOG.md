@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/rknightion/cardiscope/compare/v1.0.0...v1.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/rknightion/cardiscope to v1 ([#202](https://github.com/rknightion/cardiscope/issues/202)) ([86d6cdb](https://github.com/rknightion/cardiscope/commit/86d6cdbe2224f51c6826ed163e1e96a701b75c2d))
+
 ## 1.0.0 (2026-12-09)
 
 
