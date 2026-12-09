@@ -368,21 +368,25 @@ func (f *fileRef) Release() error {
 }
 
 // retryUnlink retries unlinking a deleted fileRef whose reference count already
-// reached zero after a previous transient root.Remove failure.
-func (f *fileRef) retryUnlink() error {
+// reached zero after a previous transient root.Remove failure. It reports
+// whether this call completed the unlink and budget deduction.
+func (f *fileRef) retryUnlink() (bool, error) {
 	if f == nil {
-		return nil
+		return false, nil
 	}
 	f.mu.Lock()
 	if !f.deleted || f.unlinked || f.refs > 0 {
 		f.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	f.unlinked = true
 	used := f.usedBytes
 	res := f.reserved
 	f.mu.Unlock()
-	return f.unlinkAndDeduct(used, res)
+	if err := f.unlinkAndDeduct(used, res); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (f *fileRef) unlinkAndDeduct(used, res int64) error {
