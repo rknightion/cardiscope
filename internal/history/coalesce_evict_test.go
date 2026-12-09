@@ -2384,3 +2384,368 @@ func TestCoalesceSegmentsRejectsDeletedInput(t *testing.T) {
 		t.Fatalf("expected invalid input error, got context.Canceled: %v", err)
 	}
 }
+
+func TestSealAndCoalesceAbortTransientTmpUnlinkRecovery(t *testing.T) {
+	newTestManager := func(t *testing.T, clock *dstVirtualClock, hooks *StorageFaultHooks) (*Manager, *Store) {
+		t.Helper()
+		cfg := config.Defaults()
+		cfg.DataDir = t.TempDir()
+		cfg.HistoryRetention = time.Hour
+		cfg.HistoryMaxDiskBytes = 16 << 20
+		cfg.MaxSeriesGlobal = 2048
+
+		hooks.ManualWorkers = true
+		hooks.StatFS = func(string) (uint64, bool, error) {
+			return dstStartupFreeBytes, false, nil
+		}
+		mgr, err := NewManager(ManagerOptions{
+			Config:     cfg,
+			Now:        clock.Now,
+			FaultHooks: hooks,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		store, err := mgr.Open()
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("mgr.Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := mgr.Close(); closeErr != nil {
+				t.Errorf("mgr.Close: %v", closeErr)
+			}
+		})
+		return mgr, store
+	}
+
+	countTmpFiles := func(t *testing.T, root *os.Root) []string {
+		t.Helper()
+		var tmps []string
+		for _, name := range listRootSubdirFiles(t, root, workspaceDirname) {
+			if strings.HasSuffix(name, ".tmp") {
+				tmps = append(tmps, name)
+			}
+		}
+		return tmps
+	}
+
+	t.Run("seal abort queues failed .tmp unlink and reclaims GlobalPendingUnlink on retry", func(t *testing.T) {
+		clock := newDSTVirtualClock(time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC))
+		var (
+			failTmpRemove     atomic.Bool
+			tmpRemoveFailures atomic.Int64
+		)
+		failTmpRemove.Store(true)
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, _, _ string) error {
+				if op == "seal_rename" {
+					return errTestIO
+				}
+				return nil
+			},
+			Remove: func(root *os.Root, relPath string) error {
+				if failTmpRemove.Load() && strings.HasSuffix(relPath, ".tmp") {
+					if _, err := root.Lstat(relPath); err == nil {
+						tmpRemoveFailures.Add(1)
+						return errTestIO
+					}
+				}
+				return root.Remove(relPath)
+			},
+		}
+
+		mgr, store := newTestManager(t, clock, hooks)
+		now := clock.Now()
+		b := makeTestFloatBatch("", now,
+			makeCanonicalLabels("__name__", "seal_abort_metric", "job", "api"),
+			[]pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: 42.5}},
+		)
+		store.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, nil)
+
+		if err := store.ForceSeal(context.Background()); err != nil {
+			t.Fatalf("ForceSeal: %v", err)
+		}
+
+		if tmpRemoveFailures.Load() == 0 {
+			t.Fatalf("expected StorageFaultHooks.Remove to fail at least one .tmp unlink during seal abort")
+		}
+		if pending := mgr.budget.GlobalPendingUnlink(); pending <= 0 {
+			t.Fatalf("GlobalPendingUnlink after failed .tmp unlink = %d, want > 0", pending)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) == 0 {
+			t.Fatalf("expected unlinked-failed .tmp file still on disk before retry")
+		}
+
+		// Clear transient unlink fault and run maintenance retry.
+		failTmpRemove.Store(false)
+		mgr.runMaintenancePass()
+
+		if pending := mgr.budget.GlobalPendingUnlink(); pending != 0 {
+			t.Fatalf("GlobalPendingUnlink after transient unlink recovery = %d, want 0", pending)
+		}
+		if total := mgr.budget.GlobalTotal(); total != 0 {
+			t.Fatalf("GlobalTotal after transient unlink recovery = %d, want 0", total)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) != 0 {
+			t.Fatalf("leftover .tmp files after retry recovery: %v", tmps)
+		}
+		if refs := store.liveRefs.Load(); refs != 0 {
+			t.Fatalf("store.liveRefs after retry recovery = %d, want 0", refs)
+		}
+		if extra := mgr.evictor.retryFailedUnlinks(); extra != 0 {
+			t.Fatalf("second retryFailedUnlinks reclaimed %d, want 0 (idempotent)", extra)
+		}
+	})
+
+	t.Run("partitioned seal abort queues failed partition and segment .tmp unlinks and reclaims on retry", func(t *testing.T) {
+		clock := newDSTVirtualClock(time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC))
+		var (
+			failTmpRemove     atomic.Bool
+			tmpRemoveFailures atomic.Int64
+		)
+		failTmpRemove.Store(true)
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, _, _ string) error {
+				if op == "seal_rename" {
+					return errTestIO
+				}
+				return nil
+			},
+			Remove: func(root *os.Root, relPath string) error {
+				if failTmpRemove.Load() && strings.HasSuffix(relPath, ".tmp") {
+					if _, err := root.Lstat(relPath); err == nil {
+						tmpRemoveFailures.Add(1)
+						return errTestIO
+					}
+				}
+				return root.Remove(relPath)
+			},
+		}
+
+		mgr, store := newTestManager(t, clock, hooks)
+		// Force partitioned sealing (totalSeries > threshold) so cleanupOnePartitionFile runs.
+		mgr.sealPartitionThreshold = 2
+
+		now := clock.Now()
+		for i := range 6 {
+			b := makeTestFloatBatch("", now,
+				makeCanonicalLabels("__name__", fmt.Sprintf("part_abort_metric_%02d", i), "job", "api"),
+				[]pipeline.FloatSample{{TimestampMs: now.UnixMilli() + int64(i), Value: float64(i)}},
+			)
+			store.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, nil)
+		}
+
+		if err := store.ForceSeal(context.Background()); err != nil {
+			t.Fatalf("ForceSeal: %v", err)
+		}
+
+		if tmpRemoveFailures.Load() < 2 {
+			t.Fatalf("tmpRemoveFailures = %d, want >= 2 (partition .tmp + segment .csg.tmp)", tmpRemoveFailures.Load())
+		}
+		if pending := mgr.budget.GlobalPendingUnlink(); pending <= 0 {
+			t.Fatalf("GlobalPendingUnlink after partitioned seal abort = %d, want > 0", pending)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) < 2 {
+			t.Fatalf("expected >= 2 .tmp files pending unlink, got %v", tmps)
+		}
+
+		failTmpRemove.Store(false)
+		mgr.runMaintenancePass()
+
+		if pending := mgr.budget.GlobalPendingUnlink(); pending != 0 {
+			t.Fatalf("GlobalPendingUnlink after recovery = %d, want 0", pending)
+		}
+		if total := mgr.budget.GlobalTotal(); total != 0 {
+			t.Fatalf("GlobalTotal after recovery = %d, want 0", total)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) != 0 {
+			t.Fatalf("leftover .tmp files after recovery: %v", tmps)
+		}
+		if refs := store.liveRefs.Load(); refs != 0 {
+			t.Fatalf("store.liveRefs after recovery = %d, want 0", refs)
+		}
+	})
+
+	t.Run("coalesce abort queues failed .tmp unlink and reclaims GlobalPendingUnlink on retry", func(t *testing.T) {
+		clock := newDSTVirtualClock(time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC))
+		var (
+			failCoalesceRename atomic.Bool
+			failTmpRemove      atomic.Bool
+			tmpRemoveFailures  atomic.Int64
+		)
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, _, _ string) error {
+				if failCoalesceRename.Load() && op == "coalesce_rename" {
+					return errTestIO
+				}
+				return nil
+			},
+			Remove: func(root *os.Root, relPath string) error {
+				if failTmpRemove.Load() && strings.HasSuffix(relPath, ".tmp") {
+					if _, err := root.Lstat(relPath); err == nil {
+						tmpRemoveFailures.Add(1)
+						return errTestIO
+					}
+				}
+				return root.Remove(relPath)
+			},
+		}
+
+		mgr, store := newTestManager(t, clock, hooks)
+
+		// Seal two L0 segments in the same ingest epoch.
+		for i := range 2 {
+			now := clock.Now()
+			b := makeTestFloatBatch("", now,
+				makeCanonicalLabels("__name__", "coalesce_abort_metric", "slot", fmt.Sprintf("%d", i)),
+				[]pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: float64(i + 1)}},
+			)
+			store.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, nil)
+			if err := store.ForceSeal(context.Background()); err != nil {
+				t.Fatalf("ForceSeal(%d): %v", i, err)
+			}
+			clock.Advance(time.Second)
+		}
+
+		l0Bytes := mgr.budget.GlobalTotal()
+		if l0Bytes <= 0 {
+			t.Fatalf("expected non-zero L0 bytes after two seals, got %d", l0Bytes)
+		}
+
+		// Close the ingest epoch (15m span + 30s grace) so coalescing becomes eligible.
+		clock.Advance(16 * time.Minute)
+		failCoalesceRename.Store(true)
+		failTmpRemove.Store(true)
+
+		mgr.StepBackgroundWork()
+
+		if tmpRemoveFailures.Load() == 0 {
+			t.Fatalf("expected StorageFaultHooks.Remove to fail .tmp unlink during coalesce abort")
+		}
+		if pending := mgr.budget.GlobalPendingUnlink(); pending <= 0 {
+			t.Fatalf("GlobalPendingUnlink after failed coalesce .tmp unlink = %d, want > 0", pending)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) == 0 {
+			t.Fatalf("expected coalesce .tmp file still on disk before retry")
+		}
+
+		// Clear transient faults and run maintenance pass (retryFailedUnlinks only).
+		failTmpRemove.Store(false)
+		failCoalesceRename.Store(false)
+		mgr.runMaintenancePass()
+
+		if pending := mgr.budget.GlobalPendingUnlink(); pending != 0 {
+			t.Fatalf("GlobalPendingUnlink after coalesce transient unlink recovery = %d, want 0", pending)
+		}
+		if total := mgr.budget.GlobalTotal(); total != l0Bytes {
+			t.Fatalf("GlobalTotal after recovery = %d, want exact L0 bytes %d", total, l0Bytes)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) != 0 {
+			t.Fatalf("leftover .tmp files after coalesce recovery: %v", tmps)
+		}
+		if refs := store.liveRefs.Load(); refs != 2 {
+			t.Fatalf("store.liveRefs after coalesce recovery = %d, want 2 (untouched L0s)", refs)
+		}
+		if extra := mgr.evictor.retryFailedUnlinks(); extra != 0 {
+			t.Fatalf("second retryFailedUnlinks reclaimed %d, want 0 (idempotent)", extra)
+		}
+	})
+
+	t.Run("coalesce retry after failed .tmp unlink does not collide with deferred unlink", func(t *testing.T) {
+		clock := newDSTVirtualClock(time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC))
+		var (
+			mu                 sync.Mutex
+			firstTmpPath       string
+			failCoalesceRename atomic.Bool
+			failFirstTmp       atomic.Bool
+		)
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, oldPath, _ string) error {
+				if failCoalesceRename.Load() && op == "coalesce_rename" {
+					mu.Lock()
+					if firstTmpPath == "" {
+						firstTmpPath = oldPath
+					}
+					mu.Unlock()
+					return errors.New("simulated transient coalesce rename error")
+				}
+				return nil
+			},
+			Remove: func(root *os.Root, relPath string) error {
+				mu.Lock()
+				target := firstTmpPath
+				mu.Unlock()
+				if failFirstTmp.Load() && target != "" && relPath == target {
+					if _, err := root.Lstat(relPath); err == nil {
+						return errTestIO
+					}
+				}
+				return root.Remove(relPath)
+			},
+		}
+
+		mgr, store := newTestManager(t, clock, hooks)
+
+		for i := range 2 {
+			now := clock.Now()
+			b := makeTestFloatBatch("", now,
+				makeCanonicalLabels("__name__", "coalesce_retry_metric", "slot", fmt.Sprintf("%d", i)),
+				[]pipeline.FloatSample{{TimestampMs: now.UnixMilli(), Value: float64(i + 1)}},
+			)
+			store.Record(context.Background(), pipeline.EvaluatedBatch{Input: b}, pipeline.ForwardResult{Accepted: true}, nil)
+			if err := store.ForceSeal(context.Background()); err != nil {
+				t.Fatalf("ForceSeal(%d): %v", i, err)
+			}
+			clock.Advance(time.Second)
+		}
+
+		clock.Advance(16 * time.Minute)
+		failCoalesceRename.Store(true)
+		failFirstTmp.Store(true)
+
+		// Attempt 1 aborts and fails to unlink its .tmp file.
+		job1, ok := mgr.claimCoalesceRun()
+		if !ok {
+			t.Fatalf("expected eligible coalesce run")
+		}
+		if mgr.coalesceRun(job1) {
+			t.Fatalf("expected coalesce attempt 1 to fail")
+		}
+		if pending := mgr.budget.GlobalPendingUnlink(); pending <= 0 {
+			t.Fatalf("GlobalPendingUnlink after attempt 1 = %d, want > 0", pending)
+		}
+
+		// Attempt 2 retries while attempt 1's .tmp is STILL queued and failing unlink.
+		failCoalesceRename.Store(false)
+		job2, ok := mgr.claimCoalesceRun()
+		if !ok {
+			t.Fatalf("expected retry coalesce run")
+		}
+		if !mgr.coalesceRun(job2) {
+			t.Fatalf("expected coalesce attempt 2 to succeed")
+		}
+
+		// Clear the fault on attempt 1's .tmp and retry failed unlinks:
+		// must reclaim attempt 1's .tmp cleanly without harming the live L1 segment.
+		failFirstTmp.Store(false)
+		mgr.runMaintenancePass()
+
+		if pending := mgr.budget.GlobalPendingUnlink(); pending != 0 {
+			t.Fatalf("GlobalPendingUnlink after retry recovery = %d, want 0", pending)
+		}
+		if tmps := countTmpFiles(t, mgr.root); len(tmps) != 0 {
+			t.Fatalf("leftover .tmp files after retry recovery: %v", tmps)
+		}
+		if st := mgr.Status(clock.Now()); st.SegmentCount != 1 {
+			t.Fatalf("Status.SegmentCount = %d, want 1 live L1 segment", st.SegmentCount)
+		}
+		if refs := store.liveRefs.Load(); refs != 1 {
+			t.Fatalf("store.liveRefs = %d, want 1 (live L1 segment)", refs)
+		}
+	})
+}
