@@ -168,17 +168,17 @@ type evictResult struct {
 type diskEvictor struct {
 	mu            sync.Mutex
 	failedUnlinks []*fileRef
-	tmpAttemptSeq atomic.Uint64
+	attemptSeq    atomic.Uint64
 }
 
-// nextTmpAttempt allocates a unique per-evictor attempt token so temporary
-// files created by a retry never collide with a failed .tmp unlink awaiting
-// retryFailedUnlinks recovery. Returns 0 when e is nil.
-func (e *diskEvictor) nextTmpAttempt() uint64 {
+// nextAttempt allocates a unique per-evictor attempt token so .tmp and final
+// .csg output paths created by a retry never collide with a failed unlink
+// awaiting retryFailedUnlinks recovery. Returns 0 when e is nil.
+func (e *diskEvictor) nextAttempt() uint64 {
 	if e == nil {
 		return 0
 	}
-	return e.tmpAttemptSeq.Add(1)
+	return e.attemptSeq.Add(1)
 }
 
 func (e *diskEvictor) recordFailedUnlinks(refs []*fileRef) {

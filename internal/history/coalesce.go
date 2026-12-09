@@ -830,11 +830,13 @@ func (e *l1SegmentEmitter) openNext(ctx context.Context) error {
 		return err
 	}
 	tmpName := fmt.Sprintf("seg-%d-l1-%d.csg.tmp", e.l1Seq, e.part)
-	if attempt := e.opts.Evictor.nextTmpAttempt(); attempt > 0 {
+	finalName := fmt.Sprintf("seg-%d-l1-%d.csg", e.l1Seq, e.part)
+	if attempt := e.opts.Evictor.nextAttempt(); attempt > 0 {
 		tmpName = fmt.Sprintf("seg-%d-l1-%d-t%d.csg.tmp", e.l1Seq, e.part, attempt)
+		finalName = fmt.Sprintf("seg-%d-l1-%d-t%d.csg", e.l1Seq, e.part, attempt)
 	}
 	tmpPath := sealRelPath(e.outDir, tmpName)
-	finalPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d-l1-%d.csg", e.l1Seq, e.part))
+	finalPath := sealRelPath(e.outDir, finalName)
 
 	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
 		segmentSeq:        e.l1Seq,
@@ -923,9 +925,6 @@ func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
 	}
 
 	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	if fi, statErr := e.opts.Root.Lstat(e.curFinalPath); statErr == nil {
-		finalRef.origFI = fi
-	}
 	finalRef.Reconcile(0, actualSize)
 
 	// curTmpPath has already been renamed to curFinalPath, so MarkDeleted +

@@ -158,7 +158,7 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 		emitter:  emitter,
 	}
 	childPrefix := fmt.Sprintf("seal-%d-p", opts.SegmentSeq)
-	if attempt := opts.Evictor.nextTmpAttempt(); attempt > 0 {
+	if attempt := opts.Evictor.nextAttempt(); attempt > 0 {
 		childPrefix = fmt.Sprintf("seal-%d-t%d-p", opts.SegmentSeq, attempt)
 	}
 	spoolRange := sealRangeFile{
@@ -393,11 +393,13 @@ func (e *sealedSegmentEmitter) openNext(ctx context.Context) error {
 	}
 
 	tmpName := fmt.Sprintf("seg-%d.csg.tmp", seq)
-	if attempt := e.opts.Evictor.nextTmpAttempt(); attempt > 0 {
+	finalName := fmt.Sprintf("seg-%d.csg", seq)
+	if attempt := e.opts.Evictor.nextAttempt(); attempt > 0 {
 		tmpName = fmt.Sprintf("seg-%d-t%d.csg.tmp", seq, attempt)
+		finalName = fmt.Sprintf("seg-%d-t%d.csg", seq, attempt)
 	}
 	tmpPath := sealRelPath(e.outDir, tmpName)
-	finalPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d.csg", seq))
+	finalPath := sealRelPath(e.outDir, finalName)
 
 	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
 		segmentSeq:        seq,
@@ -484,9 +486,6 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 	}
 
 	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	if fi, statErr := e.opts.Root.Lstat(e.curFinalPath); statErr == nil {
-		finalRef.origFI = fi
-	}
 	finalRef.Reconcile(0, env.fileSize)
 
 	// tmpPath has already been renamed to finalPath, so MarkDeleted+Release

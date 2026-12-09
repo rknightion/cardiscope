@@ -204,7 +204,6 @@ type fileRef struct {
 	liveRefs   *atomic.Int64
 	onZeroLive func()
 	hooks      *StorageFaultHooks
-	origFI     os.FileInfo
 
 	mu            sync.Mutex
 	refs          int32
@@ -392,25 +391,17 @@ func (f *fileRef) retryUnlink() (bool, error) {
 
 func (f *fileRef) unlinkAndDeduct(used, res int64) error {
 	if f.root != nil && f.relPath != "" {
-		skipRemove := false
-		if f.origFI != nil {
-			if curFI, statErr := f.root.Lstat(f.relPath); statErr == nil && !os.SameFile(curFI, f.origFI) {
-				skipRemove = true
-			}
+		var err error
+		if f.hooks != nil && f.hooks.Remove != nil {
+			err = f.hooks.Remove(f.root, f.relPath)
+		} else {
+			err = removeFileInRootFn(f.root, f.relPath)
 		}
-		if !skipRemove {
-			var err error
-			if f.hooks != nil && f.hooks.Remove != nil {
-				err = f.hooks.Remove(f.root, f.relPath)
-			} else {
-				err = removeFileInRootFn(f.root, f.relPath)
-			}
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				f.mu.Lock()
-				f.unlinked = false
-				f.mu.Unlock()
-				return err
-			}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.mu.Lock()
+			f.unlinked = false
+			f.mu.Unlock()
+			return err
 		}
 	}
 	f.mu.Lock()
