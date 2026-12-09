@@ -41,11 +41,5 @@ EXPOSE 8080
 # -auth-token-file (pair with -cookie-secure behind an external TLS proxy), or
 # -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true) is explicitly
 # enabled for trusted local or private-network testing.
-#
-# For native TLS, mount the PEM certificate chain and unencrypted private key
-# readable by nonroot user 65532:65532 (for example mode 0440 or 0400) and pass
-# -tls-cert /path/to/tls.crt -tls-key /path/to/tls.key. Native TLS sets Secure
-# login cookies automatically, reloads rotated PEM files every 60s, and serves
-# /healthz and /readyz over HTTPS on -listen.
 ENTRYPOINT ["/usr/local/bin/cardiscope"]
 CMD ["-listen", "0.0.0.0:8080"]

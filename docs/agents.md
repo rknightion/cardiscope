@@ -76,16 +76,16 @@ umask 077
 head -c 48 /dev/urandom | base64 | tr -d '=+/\n' > cardiscope-auth-token
 ```
 
-Then start `cardiscope` with the file, and either native TLS or a reverse proxy that terminates TLS:
+Then start `cardiscope` with the file and `-cookie-secure` behind a TLS-terminating reverse proxy:
 
 ```bash
-cardiscope -listen 0.0.0.0:8443 \
+cardiscope -listen 0.0.0.0:8080 \
   -auth-token-file ./cardiscope-auth-token \
-  -tls-cert /path/to/tls.crt -tls-key /path/to/tls.key
+  -cookie-secure
 ```
 
-Behind a reverse proxy, leave out `-tls-cert` and `-tls-key` and pass `-cookie-secure`. The container form,
-with a disk-backed history volume, is in [Deployment](deployment.md#docker-compose-shared-staging).
+The container form, with a disk-backed history volume, is in
+[Deployment](deployment.md#docker-compose-shared-staging).
 
 Do not paste the token into chat, logs, issues or commands. Tell the user the file path and let them
 read it. Senders send it as a Bearer token, or as the Basic password (any username) on

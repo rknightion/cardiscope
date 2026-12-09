@@ -68,10 +68,6 @@ volumes:
   cardiscope-scratch:
 ```
 
-To terminate TLS directly in `cardiscope` instead of a reverse proxy, mount the certificate and key
-readable by user `65532:65532` and replace `-cookie-secure` with `-tls-cert` and `-tls-key` (see
-[Native TLS](#native-tls)).
-
 ## Shared staging mode
 
 A non-loopback listener fails closed at startup until you configure one shared token through exactly
@@ -81,10 +77,9 @@ is visible to other local users through `ps`.
 
 ```bash
 cardiscope \
-  -listen 0.0.0.0:8443 \
+  -listen 0.0.0.0:8080 \
   -auth-token-file /run/secrets/cardiscope-auth-token \
-  -tls-cert /etc/cardiscope/tls/tls.crt \
-  -tls-key /etc/cardiscope/tls/tls.key
+  -cookie-secure
 ```
 
 The one token carries every power: reset, rule edits, `enforce_forwarding` and scrape targets. How it
@@ -108,21 +103,10 @@ Tokens set directly with `-auth-token` or `CARDISCOPE_AUTH_TOKEN` stay static fo
 the process and still need a restart to rotate. A restart discards the captured data and the
 in-memory rules, so export your rules first.
 
-### Native TLS
-
-Native TLS enforces TLS 1.2 or newer with ECDHE AEAD cipher suites (plus TLS 1.3) and negotiates HTTP/2
-through ALPN. It sets the `Secure` attribute on login cookies automatically. Certificate and key files
-are polled every 60 seconds and swapped in place for new handshakes, with no restart, so the captured
-data and scratch history survive a rotation. If a reload fails, or presents an expired leaf
-certificate, the active certificate stays in service.
-
-Point Grafana Alloy at the HTTPS endpoint, for example
-`url = "https://cardiscope.example.com:8443/api/v1/write"`.
-
 ### Behind a reverse proxy
 
-To terminate TLS at a reverse proxy, such as `https://cardiscope.example.com`, leave out `-tls-cert`
-and `-tls-key` and pass `-cookie-secure` so the login cookie still carries the `Secure` attribute.
+Terminate TLS at a reverse proxy (such as Caddy, nginx or a Kubernetes ingress) and pass
+`-cookie-secure` so the login cookie carries the `Secure` attribute.
 
 ### Loopback host guard
 
@@ -133,15 +117,13 @@ exempt.
 ## Health and self-observability
 
 - `GET /healthz` is the liveness check. It is exempt from the `Host` guard and from authentication.
-  With native TLS, health and readiness share the single HTTPS listener on `-listen`.
 - `GET /readyz` is the readiness check. It returns `503` while draining during
   `-shutdown-drain-delay`.
 - `GET /metrics` serves Prometheus 0.0.4 self-observability: `cardiscope_*` counters, histograms and
-  gauges plus Go runtime metrics. That includes the TLS certificate expiry and reload counters when
-  native TLS is on, and the per-metric overflow families
+  gauges plus Go runtime metrics, including the per-metric overflow families
   (`cardiscope_catalogue_overflow_records_total{reason}`, `cardiscope_catalogue_overflow_metrics` and
-  `cardiscope_catalogue_overflow_sketches`). It carries no incoming metric names, label values or
-  certificate subject names. It needs the Bearer token when authentication is enabled.
+  `cardiscope_catalogue_overflow_sketches`). It carries no incoming metric names or label values. It
+  needs the Bearer token when authentication is enabled.
 
 ## Workspace lifecycle
 

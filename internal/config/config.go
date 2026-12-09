@@ -110,10 +110,6 @@ const (
 	WriteAuthFailRateLimit  = 20
 	WriteAuthFailRateBurst  = 40
 
-	// Native TLS safety caps and certificate reload cadence.
-	MaxTLSPEMBytes    = 1 << 20 // 1 MiB per-file read cap for -tls-cert and -tls-key
-	TLSReloadInterval = 60 * time.Second
-
 	// History storage, spool, and eviction mechanics.
 	HistorySpoolInterval              = 2 * time.Minute
 	HistorySpoolMaxBytes        int64 = 16 << 20 // 16 MiB
@@ -241,8 +237,6 @@ type Config struct {
 	AuthTokenFileEnv             string // CARDISCOPE_AUTH_TOKEN_FILE
 	ResolvedAuthToken            string
 	CookieSecure                 bool
-	TLSCertFile                  string
-	TLSKeyFile                   string
 	DataDir                      string
 	HistoryRetention             time.Duration
 	HistoryMaxDiskBytes          int64
@@ -299,8 +293,6 @@ func newFlagSet(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string) *flag
 	fs.StringVar(&cfg.AuthTokenFile, "auth-token-file", "", "Path to file containing the shared auth token (>= 32 bytes; polled every 30s for rotation)")
 	fs.StringVar(&cfg.AuthToken, "auth-token", "", "Shared auth token (>= 32 bytes; visible in ps, prefer -auth-token-file or CARDISCOPE_AUTH_TOKEN)")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", false, "Set Secure attribute on login cookies")
-	fs.StringVar(&cfg.TLSCertFile, "tls-cert", "", "Path to PEM-encoded TLS server certificate (must be paired with -tls-key)")
-	fs.StringVar(&cfg.TLSKeyFile, "tls-key", "", "Path to unencrypted PEM-encoded TLS private key (must be paired with -tls-cert)")
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "Scratch directory for rolling metric sample history (default: OS temp directory)")
 	fs.DurationVar(&cfg.HistoryRetention, "history-retention", DefaultHistoryRetention, "Rolling metric sample history retention: 0s (disabled) or 5m-24h")
 	fs.Int64Var(&cfg.HistoryMaxDiskBytes, "history-max-disk-bytes", DefaultHistoryMaxDiskBytes, "Maximum scratch disk budget in bytes for sample history (64 MiB-100 GiB)")
@@ -430,16 +422,6 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 			return err
 		}
 	}
-	if !setFlags["tls-cert"] {
-		if v := getenv("CARDISCOPE_TLS_CERT"); v != "" {
-			cfg.TLSCertFile = v
-		}
-	}
-	if !setFlags["tls-key"] {
-		if v := getenv("CARDISCOPE_TLS_KEY"); v != "" {
-			cfg.TLSKeyFile = v
-		}
-	}
 	if !setFlags["data-dir"] {
 		if v := getenv("CARDISCOPE_DATA_DIR"); v != "" {
 			cfg.DataDir = v
@@ -524,29 +506,28 @@ func applyEnv(cfg *Config, allowedHostsRaw, scrapeAllowHostsRaw *string, setFlag
 	return nil
 }
 
-// removedEnv lists the CARDISCOPE_* variables removed by #117 with the
-// replacement an operator should use instead ("" when there is none).
-var removedEnv = []struct{ name, replacement string }{
-	{"CARDISCOPE_ADMIN_TOKEN", "CARDISCOPE_AUTH_TOKEN"},
-	{"CARDISCOPE_ADMIN_TOKEN_FILE", "CARDISCOPE_AUTH_TOKEN_FILE"},
-	{"CARDISCOPE_MAX_SERIES_GLOBAL", "CARDISCOPE_MAX_SERIES"},
-	{"CARDISCOPE_MAX_SERIES_PER_SESSION", "CARDISCOPE_MAX_SERIES"},
-	{"CARDISCOPE_MAX_SESSIONS", ""},
-	{"CARDISCOPE_DEFAULT_SESSION_TTL", ""},
+// removedEnv lists removed CARDISCOPE_* variables with the refusal message an
+// operator receives when one is set. Values are never echoed.
+var removedEnv = []struct{ name, message string }{
+	{"CARDISCOPE_ADMIN_TOKEN", "was removed with sessions (#117); use CARDISCOPE_AUTH_TOKEN instead"},
+	{"CARDISCOPE_ADMIN_TOKEN_FILE", "was removed with sessions (#117); use CARDISCOPE_AUTH_TOKEN_FILE instead"},
+	{"CARDISCOPE_MAX_SERIES_GLOBAL", "was removed with sessions (#117); use CARDISCOPE_MAX_SERIES instead"},
+	{"CARDISCOPE_MAX_SERIES_PER_SESSION", "was removed with sessions (#117); use CARDISCOPE_MAX_SERIES instead"},
+	{"CARDISCOPE_MAX_SESSIONS", "was removed with sessions (#117); unset it"},
+	{"CARDISCOPE_DEFAULT_SESSION_TTL", "was removed with sessions (#117); unset it"},
+	{"CARDISCOPE_TLS_CERT", "native TLS was removed; terminate TLS at a reverse proxy and pass -cookie-secure"},
+	{"CARDISCOPE_TLS_KEY", "native TLS was removed; terminate TLS at a reverse proxy and pass -cookie-secure"},
 }
 
-// refuseRemovedEnv fails startup when a removed session-era variable is set,
-// so an operator who set CARDISCOPE_ADMIN_TOKEN on loopback is told rather
-// than silently running without auth. It never echoes the variable's value.
+// refuseRemovedEnv fails startup when a removed variable is set, so an
+// operator is told explicitly rather than silently running with a different
+// posture. It never echoes the variable's value.
 func refuseRemovedEnv(getenv func(string) string) error {
 	for _, e := range removedEnv {
 		if getenv(e.name) == "" {
 			continue
 		}
-		if e.replacement != "" {
-			return fmt.Errorf("%s was removed with sessions (#117); use %s instead", e.name, e.replacement)
-		}
-		return fmt.Errorf("%s was removed with sessions (#117); unset it", e.name)
+		return fmt.Errorf("%s: %s", e.name, e.message)
 	}
 	return nil
 }
@@ -645,10 +626,6 @@ func (c *Config) validateAndResolve() error {
 
 	if !IsLoopbackHost(host) && !c.AllowUnauthenticated && !c.AuthEnabled() {
 		return fmt.Errorf("refusing to bind non-loopback address %q without authentication: bind to 127.0.0.1, ::1, or localhost, configure -auth-token-file, -auth-token, or -e CARDISCOPE_AUTH_TOKEN=..., or pass -allow-unauthenticated (CARDISCOPE_ALLOW_UNAUTHENTICATED=true)", c.Listen)
-	}
-
-	if (c.TLSCertFile != "") != (c.TLSKeyFile != "") {
-		return errors.New("configuration conflict: -tls-cert (CARDISCOPE_TLS_CERT) and -tls-key (CARDISCOPE_TLS_KEY) must both be set together")
 	}
 
 	if c.ShutdownDrainDelay < MinShutdownDrainDelay || c.ShutdownDrainDelay > MaxShutdownDrainDelay {
@@ -1087,18 +1064,6 @@ func (c Config) SlogLevel() slog.Level {
 // AuthEnabled reports whether shared-token authentication is active.
 func (c Config) AuthEnabled() bool {
 	return c.ResolvedAuthToken != "" || len(c.tokenSources()) > 0
-}
-
-// TLSEnabled reports whether native TLS termination is configured.
-func (c Config) TLSEnabled() bool {
-	return c.TLSCertFile != "" && c.TLSKeyFile != ""
-}
-
-// EffectiveCookieSecure reports whether login cookies must carry the Secure
-// attribute, either via explicit -cookie-secure or automatically when native
-// TLS is enabled.
-func (c Config) EffectiveCookieSecure() bool {
-	return c.CookieSecure || c.TLSEnabled()
 }
 
 // ForwardEnabled reports whether a downstream remote-write target is configured.
