@@ -63,7 +63,6 @@ type MetricsOptions struct {
 	HistoryDiskCapBytes      func() int64
 	HistoryActiveBufferBytes func() int64
 	HistoryQueriesInflight   func() int
-	TLSCertExpiryUnixSeconds func() int64
 	ForwardInflight          func() int
 	ScrapeTargetsActive      func() int
 	ScrapeInflight           func() int
@@ -156,7 +155,6 @@ type Metrics struct {
 	historyDiskCapBytesFn      func() int64
 	historyActiveBufferBytesFn func() int64
 	historyQueriesInflightFn   func() int
-	tlsCertExpiryUnixSecondsFn func() int64
 	forwardInflightFn          func() int
 	scrapeTargetsActiveFn      func() int
 	scrapeInflightFn           func() int
@@ -176,7 +174,6 @@ type Metrics struct {
 	historySamplesDropped map[string]uint64
 	historyQueries        map[queryKey]uint64
 	historyQueryDuration  durationHistogram
-	tlsCertReloads        map[string]uint64
 	forwardRequests       map[forwardRequestKey]uint64
 	forwardDuration       durationHistogram
 	forwardSeries         map[string]uint64
@@ -202,7 +199,6 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		historyDiskCapBytesFn:      opts.HistoryDiskCapBytes,
 		historyActiveBufferBytesFn: opts.HistoryActiveBufferBytes,
 		historyQueriesInflightFn:   opts.HistoryQueriesInflight,
-		tlsCertExpiryUnixSecondsFn: opts.TLSCertExpiryUnixSeconds,
 		forwardInflightFn:          opts.ForwardInflight,
 		scrapeTargetsActiveFn:      opts.ScrapeTargetsActive,
 		scrapeInflightFn:           opts.ScrapeInflight,
@@ -247,12 +243,8 @@ func NewMetrics(opts MetricsOptions) *Metrics {
 		},
 		historyQueries:       make(map[queryKey]uint64),
 		historyQueryDuration: newDurationHistogram(queryDurationBuckets, queryDurationBucketLabels),
-		tlsCertReloads: map[string]uint64{
-			"error": 0,
-			"ok":    0,
-		},
-		forwardRequests: make(map[forwardRequestKey]uint64),
-		forwardDuration: newDurationHistogram(forwardDurationBuckets, forwardDurationBucketLabels),
+		forwardRequests:      make(map[forwardRequestKey]uint64),
+		forwardDuration:      newDurationHistogram(forwardDurationBuckets, forwardDurationBucketLabels),
 		forwardSeries: map[string]uint64{
 			"dropped":             0,
 			"forwarded_mutated":   0,
@@ -360,17 +352,6 @@ func (m *Metrics) ObserveQuery(endpoint, outcome string, dur time.Duration) {
 	m.mu.Lock()
 	m.historyQueries[queryKey{endpoint: ep, outcome: out}]++
 	m.historyQueryDuration.observe(dur.Seconds())
-	m.mu.Unlock()
-}
-
-// ObserveTLSCertReload records one runtime TLS certificate reload attempt by result.
-func (m *Metrics) ObserveTLSCertReload(result string) {
-	if m == nil {
-		return
-	}
-	r := normaliseTLSReloadResult(result)
-	m.mu.Lock()
-	m.tlsCertReloads[r]++
 	m.mu.Unlock()
 }
 
@@ -530,10 +511,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	if m != nil && m.historyQueriesInflightFn != nil {
 		historyQueriesInflight = m.historyQueriesInflightFn()
 	}
-	var tlsCertExpiry int64
-	if m != nil && m.tlsCertExpiryUnixSecondsFn != nil {
-		tlsCertExpiry = m.tlsCertExpiryUnixSecondsFn()
-	}
 	var forwardInflight int
 	if m != nil && m.forwardInflightFn != nil {
 		forwardInflight = m.forwardInflightFn()
@@ -571,20 +548,19 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	scrapeH := newDurationHistogram(scrapeDurationBuckets, scrapeDurationBucketLabels)
 
 	var (
-		reqs       []requestSample
-		samples    []labelSample
-		hists      []labelSample
-		sealed     []labelSample
-		evictions  []labelSample
-		diskErrs   []labelSample
-		dropped    []labelSample
-		queries    []querySample
-		tlsReloads []labelSample
-		fwdReqs    []forwardRequestSample
-		fwdSeries  []labelSample
-		fwdBytes   []labelSample
-		scrapes    []scrapeSample
-		snapOps    = make([]uint64, len(snapshotOps)*len(snapshotOutcomes))
+		reqs      []requestSample
+		samples   []labelSample
+		hists     []labelSample
+		sealed    []labelSample
+		evictions []labelSample
+		diskErrs  []labelSample
+		dropped   []labelSample
+		queries   []querySample
+		fwdReqs   []forwardRequestSample
+		fwdSeries []labelSample
+		fwdBytes  []labelSample
+		scrapes   []scrapeSample
+		snapOps   = make([]uint64, len(snapshotOps)*len(snapshotOutcomes))
 	)
 	if m != nil {
 		m.mu.Lock()
@@ -602,7 +578,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		for k, v := range m.historyQueries {
 			queries = append(queries, querySample{key: k, count: v})
 		}
-		tlsReloads = snapshotCounterMap(m.tlsCertReloads)
 		fwdReqs = make([]forwardRequestSample, 0, len(m.forwardRequests))
 		for k, v := range m.forwardRequests {
 			fwdReqs = append(fwdReqs, forwardRequestSample{key: k, count: v})
@@ -656,7 +631,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	sortLabelSamples(evictions)
 	sortLabelSamples(diskErrs)
 	sortLabelSamples(dropped)
-	sortLabelSamples(tlsReloads)
 	sortLabelSamples(fwdSeries)
 	sortLabelSamples(fwdBytes)
 
@@ -764,18 +738,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_history_queries_inflight Current number of admitted in-flight history and PromQL queries.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_history_queries_inflight gauge\n")
 	_, _ = fmt.Fprintf(w, "cardiscope_history_queries_inflight %d\n", historyQueriesInflight)
-
-	_, _ = fmt.Fprintf(w, "# HELP cardiscope_tls_cert_expiry_timestamp_seconds Unix timestamp when the active TLS server certificate expires.\n")
-	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_tls_cert_expiry_timestamp_seconds gauge\n")
-	if tlsCertExpiry > 0 {
-		_, _ = fmt.Fprintf(w, "cardiscope_tls_cert_expiry_timestamp_seconds %d\n", tlsCertExpiry)
-	}
-
-	_, _ = fmt.Fprintf(w, "# HELP cardiscope_tls_cert_reloads_total Total number of runtime TLS certificate reload attempts by result.\n")
-	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_tls_cert_reloads_total counter\n")
-	for _, r := range tlsReloads {
-		_, _ = fmt.Fprintf(w, "cardiscope_tls_cert_reloads_total{result=%q} %d\n", r.label, r.count)
-	}
 
 	_, _ = fmt.Fprintf(w, "# HELP cardiscope_forward_requests_total Total number of downstream forwarding attempts by protocol and outcome.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE cardiscope_forward_requests_total counter\n")
@@ -898,15 +860,6 @@ func normaliseQueryOutcome(out string) string {
 	switch out {
 	case "ok", "bad_data", "limit", "timeout", "canceled", "error": //nolint:misspell // Prometheus/selfobs low-cardinality outcome contract
 		return out
-	default:
-		return "unknown"
-	}
-}
-
-func normaliseTLSReloadResult(r string) string {
-	switch r {
-	case "ok", "error":
-		return r
 	default:
 		return "unknown"
 	}

@@ -1540,15 +1540,13 @@ func TestWorkspaceMetricsGuardBearerOnly(t *testing.T) {
 	}
 }
 
-func TestWorkspaceNativeTLSCookieSecureOnLoginAndLogout(t *testing.T) {
+func TestWorkspaceCookieSecureOnLoginAndLogout(t *testing.T) {
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	t.Run("native TLS sets Secure=true without -cookie-secure", func(t *testing.T) {
+	t.Run("-cookie-secure sets Secure=true on login and logout cookies", func(t *testing.T) {
 		ws := newAuthWorkspace(t, nowFn, func(cfg *config.Config) {
-			cfg.CookieSecure = false
-			cfg.TLSCertFile = "/tmp/tls-cert.pem"
-			cfg.TLSKeyFile = "/tmp/tls-key.pem"
+			cfg.CookieSecure = true
 		})
 		_, loginCookie, err := ws.Login(testToken)
 		if err != nil {
@@ -1563,18 +1561,16 @@ func TestWorkspaceNativeTLSCookieSecureOnLoginAndLogout(t *testing.T) {
 		}
 	})
 
-	t.Run("plaintext without -cookie-secure leaves Secure=false", func(t *testing.T) {
+	t.Run("default -cookie-secure=false leaves Secure=false", func(t *testing.T) {
 		ws := newAuthWorkspace(t, nowFn, func(cfg *config.Config) {
 			cfg.CookieSecure = false
-			cfg.TLSCertFile = ""
-			cfg.TLSKeyFile = ""
 		})
 		_, loginCookie, err := ws.Login(testToken)
 		if err != nil {
 			t.Fatalf("Login error = %v", err)
 		}
 		if loginCookie.Secure || ws.ClearAuthCookie().Secure {
-			t.Errorf("plaintext cookies Secure = true, want false")
+			t.Errorf("cookies Secure = true, want false")
 		}
 	})
 

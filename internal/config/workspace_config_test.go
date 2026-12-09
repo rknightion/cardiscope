@@ -170,11 +170,34 @@ func TestWorkspaceRemovedFlagsFailAsUnknown(t *testing.T) {
 		{"-max-sessions", "4"},
 		{"-default-session-ttl", "1h"},
 		{"-admin-token-file", "/dev/null"},
+		{"-tls-cert", "/tmp/cert.pem"},
+		{"-tls-key", "/tmp/key.pem"},
 	} {
 		_, err := Parse(args, envMap(nil))
 		if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
 			t.Errorf("Parse(%v) error = %v, want an unknown-flag error", args, err)
 		}
+	}
+}
+
+func TestRefusesRemovedNativeTLSEnv(t *testing.T) {
+	for _, name := range []string{"CARDISCOPE_TLS_CERT", "CARDISCOPE_TLS_KEY"} {
+		t.Run(name, func(t *testing.T) {
+			secretPath := "/secret/path/that/must/not/echo.pem"
+			_, err := Parse(nil, envMap(map[string]string{name: secretPath}))
+			if err == nil {
+				t.Fatalf("Parse with %s set succeeded, want refusal", name)
+			}
+			msg := err.Error()
+			for _, want := range []string{name, "native TLS was removed", "reverse proxy", "-cookie-secure"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+			if strings.Contains(msg, secretPath) {
+				t.Errorf("error %q echoed the environment variable value", msg)
+			}
+		})
 	}
 }
 

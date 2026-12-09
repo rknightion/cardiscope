@@ -21,9 +21,7 @@ must not see each other's data run two instances.
 | `-listen` | `CARDISCOPE_LISTEN` | `127.0.0.1:8080` | HTTP listen address (`host:port`) |
 | `-auth-token-file` | `CARDISCOPE_AUTH_TOKEN_FILE` | empty | Path to the shared token file (at least 32 bytes). Polled every 30 seconds for rotation without a restart. Set at most one of the four token sources |
 | `-auth-token` | `CARDISCOPE_AUTH_TOKEN` | empty | Static shared token string (at least 32 bytes; stays fixed until restart). The flag is visible in `ps`, so prefer the file or environment form |
-| `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set the `Secure` attribute on login cookies. Enabled automatically when `-tls-cert` and `-tls-key` are set |
-| `-tls-cert` | `CARDISCOPE_TLS_CERT` | empty | PEM server certificate or leaf-first chain. Pair it with `-tls-key`. Polled every 60 seconds for rotation |
-| `-tls-key` | `CARDISCOPE_TLS_KEY` | empty | Unencrypted PEM private key that matches `-tls-cert` |
+| `-cookie-secure` | `CARDISCOPE_COOKIE_SECURE` | `false` | Set the `Secure` attribute on login cookies (use behind a TLS-terminating reverse proxy) |
 | `-allow-unauthenticated` | `CARDISCOPE_ALLOW_UNAUTHENTICATED` | `false` | Allow an unauthenticated non-loopback bind. Conflicts with every token source |
 | `-allowed-hosts` | `CARDISCOPE_ALLOWED_HOSTS` | empty | Comma-separated extra allowed `Host` values (or `*`) when authentication is off |
 | `-shutdown-drain-delay` | `CARDISCOPE_SHUTDOWN_DRAIN_DELAY` | `0s` | How long `/readyz` returns `503` before shutdown (`0s` to `60s`) |
@@ -102,12 +100,13 @@ Forwarding is set at startup and has no API or UI target controls. See
 
 ## Removed settings
 
-The single-workspace model removed the session-era settings. `cardiscope` refuses to start when one of
-these variables is set, and says which replacement to use, so a stale environment cannot leave you
-running without authentication by accident:
+`cardiscope` refuses to start when any removed environment variable below is set, and reports what
+to use instead, so a stale environment cannot leave you running with a weaker posture by accident.
+The matching removed CLI flags fail through the flag parser as unknown flags.
 
-| Removed variable | Use instead |
+| Removed setting | Use instead |
 | --- | --- |
 | `CARDISCOPE_ADMIN_TOKEN`, `CARDISCOPE_ADMIN_TOKEN_FILE` | `CARDISCOPE_AUTH_TOKEN`, `CARDISCOPE_AUTH_TOKEN_FILE` |
 | `CARDISCOPE_MAX_SERIES_GLOBAL`, `CARDISCOPE_MAX_SERIES_PER_SESSION` | `CARDISCOPE_MAX_SERIES` |
 | `CARDISCOPE_MAX_SESSIONS`, `CARDISCOPE_DEFAULT_SESSION_TTL` | nothing; there are no sessions |
+| `-tls-cert`, `-tls-key`, `CARDISCOPE_TLS_CERT`, `CARDISCOPE_TLS_KEY` | terminate TLS at a reverse proxy and pass `-cookie-secure` |

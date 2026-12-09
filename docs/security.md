@@ -29,7 +29,7 @@ privately through the repository's **Security** tab. Do not open a public issue.
   non-loopback listener unless you configure a token or opt in explicitly.
 - The Remote-Write endpoint enforces request-size limits, Snappy decoded-size checks, timeouts and rate
   limits.
-- Outside loopback, use native TLS or a TLS-terminating reverse proxy. See
+- Outside loopback, terminate TLS at a reverse proxy and pass `-cookie-secure`. See
   [Deployment](deployment.md#shared-staging-mode).
 - One shared token carries every power. Anyone holding it can reset the workspace, edit rules, switch on
   forwarding and manage scrape targets. Treat it like any other shared credential.

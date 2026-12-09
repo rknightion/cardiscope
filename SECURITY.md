@@ -82,10 +82,7 @@ running workbench and any files you explicitly export accordingly.
   explicit opt-in is configured.
 - **Untrusted endpoint posture**: the remote-write endpoint enforces strict request-size limits,
   pre-allocation Snappy decoded-size checks, timeouts, and rate limits. When exposing `cardiscope`
-  outside loopback, enable native TLS via `-tls-cert` and `-tls-key` (TLS 1.2+ ECDHE AEAD and
-  TLS 1.3, automatic `Secure` login cookies, cross-scheme `Origin` rejection on `/api/v1/prom/`, `60s`
-  rotation with active-certificate retention on failure, and zero PEM, private-key, or SAN data in
-  logs or errors) or deploy behind a TLS-terminating reverse proxy with `-cookie-secure`.
+  outside loopback, deploy it behind a TLS-terminating reverse proxy with `-cookie-secure`.
 - **Outbound forwarding controls**: downstream Remote-Write forwarding (`-forward-url`) is
   startup-only operator configuration with zero API or UI target controls, refuses HTTP redirects
   to prevent credential leakage, enforces verified TLS 1.2+ by default (failing closed on

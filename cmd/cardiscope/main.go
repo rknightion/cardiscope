@@ -64,7 +64,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 type serverOptions struct {
 	onListening             func(addr string)
-	tlsReloadInterval       time.Duration
 	authTokenReloadInterval time.Duration
 }
 
@@ -128,12 +127,11 @@ func runServerWithOptions(
 
 	readiness := selfobs.NewReadiness()
 	var (
-		ws           *workspace.Workspace
-		histMgr      *history.Manager
-		queryEngine  *query.Engine
-		certReloader *tlsReloader
-		fwd          *forward.RemoteWriteForwarder
-		scrapeMgr    *scrape.Manager
+		ws          *workspace.Workspace
+		histMgr     *history.Manager
+		queryEngine *query.Engine
+		fwd         *forward.RemoteWriteForwarder
+		scrapeMgr   *scrape.Manager
 	)
 	metrics := selfobs.NewMetrics(selfobs.MetricsOptions{
 		ActiveSeries: func() int64 {
@@ -165,12 +163,6 @@ func runServerWithOptions(
 				return 0
 			}
 			return queryEngine.Inflight()
-		},
-		TLSCertExpiryUnixSeconds: func() int64 {
-			if certReloader == nil {
-				return 0
-			}
-			return certReloader.ExpiryUnixSeconds()
 		},
 		ForwardInflight: func() int {
 			if fwd == nil {
@@ -209,32 +201,6 @@ func runServerWithOptions(
 			return ws.Catalogue.OverflowSketchesInUse()
 		},
 	})
-
-	// Validate and load native TLS certificate and private key BEFORE touching
-	// -data-dir or opening a listening socket so bad PEM paths fail closed cleanly.
-	if cfg.TLSEnabled() {
-		if opts.tlsReloadInterval > 0 {
-			certReloader, err = newTLSReloaderWithOptions(
-				cfg.TLSCertFile,
-				cfg.TLSKeyFile,
-				opts.tlsReloadInterval,
-				metrics.ObserveTLSCertReload,
-				logger,
-				nil,
-			)
-		} else {
-			certReloader, err = newTLSReloader(
-				cfg.TLSCertFile,
-				cfg.TLSKeyFile,
-				metrics.ObserveTLSCertReload,
-				logger,
-			)
-		}
-		if err != nil {
-			cfg.ZeroForwardSecrets()
-			return err
-		}
-	}
 
 	// Construct the downstream forwarder and zero all downstream secret fields
 	// on cfg BEFORE initialising history or the workspace so no other
@@ -345,23 +311,15 @@ func runServerWithOptions(
 	}
 	// Shutdown closes the listeners, then runs this hook.
 	srv.RegisterOnShutdown(newConns.closeAll)
-	scheme := "http"
-	if certReloader != nil {
-		scheme = "https"
-		srv.TLSConfig = certReloader.TLSConfig()
-		certReloader.Start(ctx)
-		defer certReloader.Close()
-	}
 
 	if !cfg.AuthEnabled() {
 		if host, _, splitErr := net.SplitHostPort(cfg.Listen); splitErr == nil && config.IsLoopbackHost(host) {
-			printLoopbackBanner(stdout, scheme, boundAddr)
+			printLoopbackBanner(stdout, boundAddr)
 		}
 	}
 	logAttrs := []any{
 		"addr", boundAddr,
-		"scheme", scheme,
-		"tls_enabled", cfg.TLSEnabled(),
+		"scheme", "http",
 		"version", version.Version,
 		"auth_enabled", cfg.AuthEnabled(),
 		"history_enabled", histMgr.Enabled(),
@@ -378,10 +336,6 @@ func runServerWithOptions(
 
 	errCh := make(chan error, 1)
 	go func() {
-		if certReloader != nil {
-			errCh <- srv.ServeTLS(ln, "", "")
-			return
-		}
 		errCh <- srv.Serve(ln)
 	}()
 
@@ -543,16 +497,16 @@ func buildRouter(
 	return web.SecurityHeaders(h)
 }
 
-func printLoopbackBanner(w io.Writer, scheme, boundAddr string) {
-	_, _ = fmt.Fprintf(w, `cardiscope listening on %s://%s
+func printLoopbackBanner(w io.Writer, boundAddr string) {
+	_, _ = fmt.Fprintf(w, `cardiscope listening on http://%s
 
 Point Grafana Alloy at this instance:
 
   prometheus.remote_write "cardiscope" {
     endpoint {
-      url              = "%s://%s/api/v1/write"
+      url              = "http://%s/api/v1/write"
       protobuf_message = "io.prometheus.write.v2.Request"
     }
   }
-`, scheme, boundAddr, scheme, boundAddr)
+`, boundAddr, boundAddr)
 }

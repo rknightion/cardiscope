@@ -310,7 +310,7 @@ func New(opts Options) *Workspace {
 	w := &Workspace{
 		StartedAt:               nowFn().UTC(),
 		cfg:                     cfg,
-		cookieSecure:            cfg.EffectiveCookieSecure(),
+		cookieSecure:            cfg.CookieSecure,
 		budget:                  budget,
 		lifecycleHook:           opts.LifecycleHook,
 		observer:                obs,

@@ -321,7 +321,7 @@ func (w *Workspace) Login(rawToken string) (Principal, *http.Cookie, error) {
 		return Principal{}, nil, ErrInvalidCredentials
 	}
 
-	// #nosec G124 -- HttpOnly=true and SameSite=Strict are enforced; Secure is explicitly governed by EffectiveCookieSecure (-cookie-secure or native TLS, never X-Forwarded-Proto).
+	// #nosec G124 -- HttpOnly=true and SameSite=Strict are enforced; Secure is explicitly governed by -cookie-secure (never X-Forwarded-Proto).
 	cookie := &http.Cookie{
 		Name:     CookieName,
 		Value:    cookieID,
@@ -349,7 +349,7 @@ func (w *Workspace) Logout(r *http.Request) *http.Cookie {
 // ClearAuthCookie returns an expired HttpOnly SameSite=Strict Set-Cookie
 // instructing browsers to delete the login cookie immediately (Max-Age=0).
 func (w *Workspace) ClearAuthCookie() *http.Cookie {
-	// #nosec G124 -- HttpOnly=true and SameSite=Strict are enforced; Secure is explicitly governed by EffectiveCookieSecure (-cookie-secure or native TLS, never X-Forwarded-Proto).
+	// #nosec G124 -- HttpOnly=true and SameSite=Strict are enforced; Secure is explicitly governed by -cookie-secure (never X-Forwarded-Proto).
 	return &http.Cookie{
 		Name:     CookieName,
 		Value:    "",
