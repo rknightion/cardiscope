@@ -58,6 +58,7 @@ type sealOptions struct {
 	IngestEpochID      int64
 	MetricCounts       map[string]uint32
 	DiskBudget         *diskBudget
+	Evictor            *diskEvictor
 	LiveRefs           *atomic.Int64
 	OnZeroLive         func()
 	ZstdPool           *zstdCodecPool
@@ -156,10 +157,14 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 		mem:      limit.NewBytePool(budget),
 		emitter:  emitter,
 	}
+	childPrefix := fmt.Sprintf("seal-%d-p", opts.SegmentSeq)
+	if attempt := opts.Evictor.nextTmpAttempt(); attempt > 0 {
+		childPrefix = fmt.Sprintf("seal-%d-t%d-p", opts.SegmentSeq, attempt)
+	}
 	spoolRange := sealRangeFile{
 		relPath:     opts.SpoolRelPath,
 		offset:      opts.PublishedOffset,
-		childPrefix: fmt.Sprintf("seal-%d-p", opts.SegmentSeq),
+		childPrefix: childPrefix,
 	}
 
 	var sealErr error
@@ -238,9 +243,9 @@ func (d *sealDecoder) sealParts(
 	if err != nil {
 		return err
 	}
-	defer cleanupPartitionFiles(parts)
+	defer cleanupPartitionFiles(parts, d.opts.Evictor)
 	if parent != nil {
-		cleanupOnePartitionFile(parent)
+		cleanupOnePartitionFile(parent, d.opts.Evictor)
 	}
 
 	for k, pf := range parts {
@@ -284,7 +289,7 @@ func (d *sealDecoder) sealRange(ctx context.Context, r sealRangeFile, depth int)
 	// A partition temp file has been completely scanned; unlink it and deduct
 	// its disk budget immediately before emitting.
 	if r.part != nil {
-		cleanupOnePartitionFile(r.part)
+		cleanupOnePartitionFile(r.part, d.opts.Evictor)
 	}
 
 	for i := range series {
@@ -387,7 +392,11 @@ func (e *sealedSegmentEmitter) openNext(ctx context.Context) error {
 		}
 	}
 
-	tmpPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d.csg.tmp", seq))
+	tmpName := fmt.Sprintf("seg-%d.csg.tmp", seq)
+	if attempt := e.opts.Evictor.nextTmpAttempt(); attempt > 0 {
+		tmpName = fmt.Sprintf("seg-%d-t%d.csg.tmp", seq, attempt)
+	}
+	tmpPath := sealRelPath(e.outDir, tmpName)
 	finalPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d.csg", seq))
 
 	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
@@ -431,6 +440,14 @@ func (e *sealedSegmentEmitter) reconcileCur() {
 	}
 }
 
+func (e *sealedSegmentEmitter) discardTmpRef() {
+	if e.curTmpRef != nil {
+		deleteAndReleaseFileRef(e.curTmpRef, e.opts.Evictor)
+		e.curTmpRef = nil
+	}
+	e.curAccounted = 0
+}
+
 func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 	if e.cw == nil {
 		return nil
@@ -441,12 +458,7 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 	env, err := e.cw.finish()
 	e.cw = nil
 	if err != nil {
-		if e.curTmpRef != nil {
-			_ = e.curTmpRef.MarkDeleted()
-			_ = e.curTmpRef.Release()
-			e.curTmpRef = nil
-		}
-		e.curAccounted = 0
+		e.discardTmpRef()
 		return err
 	}
 
@@ -458,46 +470,29 @@ func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
 	}
 
 	if err := ctx.Err(); err != nil {
-		if e.curTmpRef != nil {
-			_ = e.curTmpRef.MarkDeleted()
-			_ = e.curTmpRef.Release()
-			e.curTmpRef = nil
-		}
-		e.curAccounted = 0
+		e.discardTmpRef()
 		return err
 	}
 
 	if err := e.opts.FaultHooks.beforeRename("seal_rename", e.curTmpPath, e.curFinalPath); err != nil {
-		if e.curTmpRef != nil {
-			_ = e.curTmpRef.MarkDeleted()
-			_ = e.curTmpRef.Release()
-			e.curTmpRef = nil
-		}
-		e.curAccounted = 0
+		e.discardTmpRef()
 		return fmt.Errorf("history: rename sealed csg segment: %w", err)
 	}
 	if err := e.opts.Root.Rename(e.curTmpPath, e.curFinalPath); err != nil {
-		if e.curTmpRef != nil {
-			_ = e.curTmpRef.MarkDeleted()
-			_ = e.curTmpRef.Release()
-			e.curTmpRef = nil
-		}
-		e.curAccounted = 0
+		e.discardTmpRef()
 		return fmt.Errorf("history: rename sealed csg segment: %w", err)
 	}
 
 	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
+	if fi, statErr := e.opts.Root.Lstat(e.curFinalPath); statErr == nil {
+		finalRef.origFI = fi
+	}
 	finalRef.Reconcile(0, env.fileSize)
 
-	if e.curTmpRef != nil {
-		// tmpPath has already been renamed to finalPath, so MarkDeleted+Release
-		// observes ErrNotExist and deducts curTmpRef's accounting cleanly while
-		// finalRef already holds liveRefs >= 1.
-		_ = e.curTmpRef.MarkDeleted()
-		_ = e.curTmpRef.Release()
-		e.curTmpRef = nil
-	}
-	e.curAccounted = 0
+	// tmpPath has already been renamed to finalPath, so MarkDeleted+Release
+	// observes ErrNotExist and deducts curTmpRef's accounting cleanly while
+	// finalRef already holds liveRefs >= 1.
+	e.discardTmpRef()
 
 	e.results = append(e.results, sealedSegmentMeta{
 		SegmentSeq:     e.curSeq,
@@ -553,17 +548,9 @@ func (e *sealedSegmentEmitter) abortAll() {
 		_ = e.cw.abort()
 		e.cw = nil
 	}
-	if e.curTmpRef != nil {
-		_ = e.curTmpRef.MarkDeleted()
-		_ = e.curTmpRef.Release()
-		e.curTmpRef = nil
-	}
-	e.curAccounted = 0
+	e.discardTmpRef()
 	for _, r := range e.results {
-		if r.FileRef != nil {
-			_ = r.FileRef.MarkDeleted()
-			_ = r.FileRef.Release()
-		}
+		deleteAndReleaseFileRef(r.FileRef, e.opts.Evictor)
 	}
 	e.results = nil
 }
@@ -1225,23 +1212,22 @@ func (pf *sealPartitionFile) closeWriter() error {
 	return firstErr
 }
 
-func cleanupOnePartitionFile(pf *sealPartitionFile) {
+func cleanupOnePartitionFile(pf *sealPartitionFile, evictor *diskEvictor) {
 	if pf == nil {
 		return
 	}
 	// Close handle strictly before unlinking (Windows sharing safety).
 	_ = pf.closeWriter()
 	if pf.fileRef != nil {
-		_ = pf.fileRef.MarkDeleted()
-		_ = pf.fileRef.Release()
+		deleteAndReleaseFileRef(pf.fileRef, evictor)
 		pf.fileRef = nil
 	}
 }
 
-func cleanupPartitionFiles(parts []*sealPartitionFile) {
+func cleanupPartitionFiles(parts []*sealPartitionFile, evictor *diskEvictor) {
 	for i, pf := range parts {
 		if pf != nil {
-			cleanupOnePartitionFile(pf)
+			cleanupOnePartitionFile(pf, evictor)
 			parts[i] = nil
 		}
 	}
@@ -1269,7 +1255,7 @@ func splitSpoolIntoPartitions(
 	success := false
 	defer func() {
 		if !success {
-			cleanupPartitionFiles(parts)
+			cleanupPartitionFiles(parts, opts.Evictor)
 		}
 	}()
 

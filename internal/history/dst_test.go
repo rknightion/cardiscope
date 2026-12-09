@@ -277,7 +277,7 @@ func (f *dstFaultModel) remove(root *os.Root, relPath string) error {
 	f.mu.Lock()
 	f.removeCalls++
 	shouldFail := false
-	if f.mode == dstFaultTransientUnlink && f.unlinkFailuresLeft > 0 && !strings.HasSuffix(relPath, ".tmp") {
+	if f.mode == dstFaultTransientUnlink && f.unlinkFailuresLeft > 0 {
 		if _, statErr := root.Lstat(relPath); statErr == nil {
 			f.unlinkFailuresLeft--
 			f.injectedFaults++
@@ -1410,15 +1410,19 @@ func (r *dstRunner) checkInvariants(step int, action string) {
 		r.failf(step, action, "GlobalLiveTotal=%d != sum(tracked live fileRefs)=%d", live, sumLiveTracked)
 	}
 
-	// 4. On-disk workspace reconciliation: zero orphan .tmp files, exact disk match
+	// 4. On-disk workspace reconciliation: zero orphan .tmp files (outside
+	// failed unlinks already queued on diskEvictor for retry), exact disk match
 	// when no snapshots are pinned and no unlinks are queued for retry.
 	diskFiles := r.listWorkspaceFiles()
+	failedPaths := r.failedUnlinkPaths()
 	for rel := range diskFiles {
 		if strings.HasSuffix(rel, ".tmp") {
-			r.failf(step, action, "orphan temp file leaked on disk: %s", rel)
+			if _, queued := failedPaths[rel]; !queued {
+				r.failf(step, action, "orphan temp file leaked on disk: %s", rel)
+			}
 		}
 	}
-	if len(r.pinned) == 0 && r.failedUnlinkCount() == 0 {
+	if len(r.pinned) == 0 && len(failedPaths) == 0 {
 		if pendingUnlink != 0 {
 			r.failf(step, action, "GlobalPendingUnlink=%d with zero pinned snapshots and zero failedUnlinks", pendingUnlink)
 		}
@@ -1528,6 +1532,21 @@ func (r *dstRunner) failedUnlinkCount() int {
 	r.mgr.evictor.mu.Lock()
 	defer r.mgr.evictor.mu.Unlock()
 	return len(r.mgr.evictor.failedUnlinks)
+}
+
+func (r *dstRunner) failedUnlinkPaths() map[string]struct{} {
+	r.mgr.evictor.mu.Lock()
+	defer r.mgr.evictor.mu.Unlock()
+	if len(r.mgr.evictor.failedUnlinks) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(r.mgr.evictor.failedUnlinks))
+	for _, f := range r.mgr.evictor.failedUnlinks {
+		if f != nil && f.relPath != "" {
+			out[f.relPath] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (r *dstRunner) listWorkspaceFiles() map[string]int64 {

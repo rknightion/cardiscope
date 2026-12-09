@@ -2748,4 +2748,149 @@ func TestSealAndCoalesceAbortTransientTmpUnlinkRecovery(t *testing.T) {
 			t.Fatalf("store.liveRefs = %d, want 1 (live L1 segment)", refs)
 		}
 	})
+
+	t.Run("spill abort failed unlink of renamed part does not unlink replacement segment on retry", func(t *testing.T) {
+		root := openTestRoot(t)
+		budget := newDiskBudget(64 << 20)
+		var liveRefs atomic.Int64
+		var evictor diskEvictor
+
+		const epochID int64 = 450
+		baseTS := epochID * config.HistoryCoalesceSpan.Milliseconds()
+		l0a := writeTestL0Segment(t, root, "scratch/sp/seg-1.csg", budget, &liveRefs, 1, epochID, baseTS+60_000, []csgSeriesInput{
+			{Labels: makeCanonicalLabels("__name__", "m_a", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 1}}},
+			{Labels: makeCanonicalLabels("__name__", "m_b", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 2}}},
+		})
+		l0b := writeTestL0Segment(t, root, "scratch/sp/seg-2.csg", budget, &liveRefs, 2, epochID, baseTS+120_000, []csgSeriesInput{
+			{Labels: makeCanonicalLabels("__name__", "m_c", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 3}}},
+			{Labels: makeCanonicalLabels("__name__", "m_d", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 4}}},
+		})
+		l0Bytes := l0a.envelope.fileSize + l0b.envelope.fileSize
+
+		var (
+			renameCalls   atomic.Int32
+			failSecondRen atomic.Bool
+			failRemoves   atomic.Bool
+		)
+		failSecondRen.Store(true)
+		failRemoves.Store(true)
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, _, _ string) error {
+				if op == "coalesce_rename" && failSecondRen.Load() && renameCalls.Add(1) == 2 {
+					return errTestIO
+				}
+				return nil
+			},
+			Remove: func(r *os.Root, relPath string) error {
+				if failRemoves.Load() {
+					if _, err := r.Lstat(relPath); err == nil {
+						return errTestIO
+					}
+				}
+				return r.Remove(relPath)
+			},
+		}
+
+		// Attempt 1 spills part 0 (renamed to seg-2-l1-0.csg) then fails part 1 rename;
+		// abortAll fails to unlink both part 0 (.csg) and part 1 (.tmp), queuing both.
+		_, err := coalesceSegments(context.Background(), coalesceOptions{
+			Root:             root,
+			Inputs:           []*sealedSegment{l0a, l0b},
+			DiskBudget:       budget,
+			Evictor:          &evictor,
+			LiveRefs:         &liveRefs,
+			MaxSegmentSeries: 2,
+			FaultHooks:       hooks,
+		})
+		if !errors.Is(err, errTestIO) {
+			t.Fatalf("attempt 1 err = %v, want %v", err, errTestIO)
+		}
+		if pending := budget.GlobalPendingUnlink(); pending <= 0 {
+			t.Fatalf("GlobalPendingUnlink after spill abort = %d, want > 0", pending)
+		}
+
+		// Attempt 2 succeeds while attempt 1's failed unlinks are still queued,
+		// replacing seg-2-l1-0.csg with a new inode and writing seg-2-l1-1.csg.
+		failSecondRen.Store(false)
+		l1s, err := coalesceSegments(context.Background(), coalesceOptions{
+			Root:             root,
+			Inputs:           []*sealedSegment{l0a, l0b},
+			DiskBudget:       budget,
+			Evictor:          &evictor,
+			LiveRefs:         &liveRefs,
+			MaxSegmentSeries: 2,
+			FaultHooks:       hooks,
+		})
+		if err != nil {
+			t.Fatalf("attempt 2 coalesceSegments: %v", err)
+		}
+		if len(l1s) != 2 {
+			t.Fatalf("attempt 2 len(l1s) = %d, want 2", len(l1s))
+		}
+		l1Bytes := l1s[0].envelope.fileSize + l1s[1].envelope.fileSize
+
+		// Now clear Remove fault and run retryFailedUnlinks:
+		// must reclaim attempt 1's .tmp and stale part-0 accounting WITHOUT
+		// unlinking attempt 2's live seg-2-l1-0.csg replacement!
+		failRemoves.Store(false)
+		evictor.retryFailedUnlinks()
+
+		if pending := budget.GlobalPendingUnlink(); pending != 0 {
+			t.Fatalf("GlobalPendingUnlink after retry = %d, want 0", pending)
+		}
+		if total := budget.GlobalTotal(); total != l0Bytes+l1Bytes {
+			t.Fatalf("GlobalTotal = %d, want %d (L0 + live L1)", total, l0Bytes+l1Bytes)
+		}
+		if decoded := readAllSealedCSGSeries(t, root, l1s); len(decoded) != 4 {
+			t.Fatalf("live L1 segments damaged after retryFailedUnlinks: decoded %d series, want 4", len(decoded))
+		}
+		for _, name := range listRootSubdirFiles(t, root, "scratch/sp") {
+			if strings.HasSuffix(name, ".tmp") {
+				t.Fatalf("leftover .tmp file %q after retry", name)
+			}
+		}
+	})
+
+	t.Run("nil evictor handles transient .tmp unlink failure safely without panic", func(t *testing.T) {
+		root := openTestRoot(t)
+		budget := newDiskBudget(16 << 20)
+		var liveRefs atomic.Int64
+
+		const epochID int64 = 460
+		baseTS := epochID * config.HistoryCoalesceSpan.Milliseconds()
+		l0a := writeTestL0Segment(t, root, "scratch/nil/seg-1.csg", budget, &liveRefs, 1, epochID, baseTS+60_000, []csgSeriesInput{
+			{Labels: makeCanonicalLabels("__name__", "m_a", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 1000, Value: 1}}},
+		})
+		l0b := writeTestL0Segment(t, root, "scratch/nil/seg-2.csg", budget, &liveRefs, 2, epochID, baseTS+120_000, []csgSeriesInput{
+			{Labels: makeCanonicalLabels("__name__", "m_b", "i", "1"), Observations: []csgObservation{{Kind: csgObsFloat, TimestampMs: baseTS + 2000, Value: 2}}},
+		})
+
+		hooks := &StorageFaultHooks{
+			BeforeRename: func(op, _, _ string) error {
+				if op == "coalesce_rename" {
+					return errTestIO
+				}
+				return nil
+			},
+			Remove: func(r *os.Root, relPath string) error {
+				if strings.HasSuffix(relPath, ".tmp") {
+					return errTestIO
+				}
+				return r.Remove(relPath)
+			},
+		}
+
+		_, err := coalesceSegments(context.Background(), coalesceOptions{
+			Root:       root,
+			Inputs:     []*sealedSegment{l0a, l0b},
+			DiskBudget: budget,
+			Evictor:    nil,
+			LiveRefs:   &liveRefs,
+			FaultHooks: hooks,
+		})
+		if !errors.Is(err, errTestIO) {
+			t.Fatalf("err = %v, want %v", err, errTestIO)
+		}
+	})
 }

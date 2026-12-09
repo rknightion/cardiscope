@@ -209,6 +209,7 @@ type coalesceOptions struct {
 	Root             *os.Root
 	Inputs           []*sealedSegment
 	DiskBudget       *diskBudget
+	Evictor          *diskEvictor
 	LiveRefs         *atomic.Int64
 	OnZeroLive       func()
 	ZstdPool         *zstdCodecPool
@@ -828,7 +829,11 @@ func (e *l1SegmentEmitter) openNext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tmpPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d-l1-%d.csg.tmp", e.l1Seq, e.part))
+	tmpName := fmt.Sprintf("seg-%d-l1-%d.csg.tmp", e.l1Seq, e.part)
+	if attempt := e.opts.Evictor.nextTmpAttempt(); attempt > 0 {
+		tmpName = fmt.Sprintf("seg-%d-l1-%d-t%d.csg.tmp", e.l1Seq, e.part, attempt)
+	}
+	tmpPath := sealRelPath(e.outDir, tmpName)
 	finalPath := sealRelPath(e.outDir, fmt.Sprintf("seg-%d-l1-%d.csg", e.l1Seq, e.part))
 
 	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
@@ -918,6 +923,9 @@ func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
 	}
 
 	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
+	if fi, statErr := e.opts.Root.Lstat(e.curFinalPath); statErr == nil {
+		finalRef.origFI = fi
+	}
 	finalRef.Reconcile(0, actualSize)
 
 	// curTmpPath has already been renamed to curFinalPath, so MarkDeleted +
@@ -942,8 +950,7 @@ func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
 
 func (e *l1SegmentEmitter) discardTmpRef() {
 	if e.curTmpRef != nil {
-		_ = e.curTmpRef.MarkDeleted()
-		_ = e.curTmpRef.Release()
+		deleteAndReleaseFileRef(e.curTmpRef, e.opts.Evictor)
 		e.curTmpRef = nil
 	}
 	e.curAccounted = 0
@@ -994,9 +1001,8 @@ func (e *l1SegmentEmitter) abortAll() {
 	}
 	e.discardTmpRef()
 	for _, seg := range e.results {
-		if seg != nil && seg.file != nil {
-			_ = seg.file.MarkDeleted()
-			_ = seg.file.Release()
+		if seg != nil {
+			deleteAndReleaseFileRef(seg.file, e.opts.Evictor)
 		}
 	}
 	e.results = nil

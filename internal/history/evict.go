@@ -3,7 +3,9 @@
 package history
 
 import (
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
@@ -166,21 +168,57 @@ type evictResult struct {
 type diskEvictor struct {
 	mu            sync.Mutex
 	failedUnlinks []*fileRef
+	tmpAttemptSeq atomic.Uint64
+}
+
+// nextTmpAttempt allocates a unique per-evictor attempt token so temporary
+// files created by a retry never collide with a failed .tmp unlink awaiting
+// retryFailedUnlinks recovery. Returns 0 when e is nil.
+func (e *diskEvictor) nextTmpAttempt() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.tmpAttemptSeq.Add(1)
 }
 
 func (e *diskEvictor) recordFailedUnlinks(refs []*fileRef) {
-	if len(refs) == 0 {
+	if e == nil || len(refs) == 0 {
 		return
 	}
 	e.mu.Lock()
-	e.failedUnlinks = append(e.failedUnlinks, refs...)
+	for _, f := range refs {
+		if f == nil || slices.Contains(e.failedUnlinks, f) {
+			continue
+		}
+		e.failedUnlinks = append(e.failedUnlinks, f)
+	}
 	e.mu.Unlock()
+}
+
+// deleteAndReleaseFileRef marks f deleted, releases the caller's reference,
+// and queues f on evictor (when non-nil) if unlinking fails transiently so
+// retryFailedUnlinks reclaims its file and GlobalPendingUnlink accounting.
+// Must be called strictly outside diskEvictor.mu and Store.metaMu.
+func deleteAndReleaseFileRef(f *fileRef, evictor *diskEvictor) {
+	if f == nil {
+		return
+	}
+	if err := f.MarkDeleted(); err != nil {
+		evictor.recordFailedUnlinks([]*fileRef{f})
+		return
+	}
+	if err := f.Release(); err != nil {
+		evictor.recordFailedUnlinks([]*fileRef{f})
+	}
 }
 
 // retryFailedUnlinks retries unlinking any deleted zero-ref fileRefs that
 // previously failed root.Remove transiently. Runs root.Remove strictly outside
 // diskEvictor.mu and returns the number of files successfully reclaimed.
 func (e *diskEvictor) retryFailedUnlinks() int {
+	if e == nil {
+		return 0
+	}
 	e.mu.Lock()
 	if len(e.failedUnlinks) == 0 {
 		e.mu.Unlock()
@@ -198,12 +236,12 @@ func (e *diskEvictor) retryFailedUnlinks() int {
 		if f == nil {
 			continue
 		}
-		wasAccounted := f.accountedBytes() > 0
-		if err := f.retryUnlink(); err != nil {
+		ok, err := f.retryUnlink()
+		if err != nil {
 			stillFails = append(stillFails, f)
 			continue
 		}
-		if wasAccounted && f.accountedBytes() == 0 {
+		if ok {
 			reclaimed++
 		}
 	}

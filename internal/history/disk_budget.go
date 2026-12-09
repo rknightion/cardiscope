@@ -204,6 +204,7 @@ type fileRef struct {
 	liveRefs   *atomic.Int64
 	onZeroLive func()
 	hooks      *StorageFaultHooks
+	origFI     os.FileInfo
 
 	mu            sync.Mutex
 	refs          int32
@@ -368,36 +369,48 @@ func (f *fileRef) Release() error {
 }
 
 // retryUnlink retries unlinking a deleted fileRef whose reference count already
-// reached zero after a previous transient root.Remove failure.
-func (f *fileRef) retryUnlink() error {
+// reached zero after a previous transient root.Remove failure. It reports
+// whether this call completed the unlink and budget deduction.
+func (f *fileRef) retryUnlink() (bool, error) {
 	if f == nil {
-		return nil
+		return false, nil
 	}
 	f.mu.Lock()
 	if !f.deleted || f.unlinked || f.refs > 0 {
 		f.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	f.unlinked = true
 	used := f.usedBytes
 	res := f.reserved
 	f.mu.Unlock()
-	return f.unlinkAndDeduct(used, res)
+	if err := f.unlinkAndDeduct(used, res); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (f *fileRef) unlinkAndDeduct(used, res int64) error {
 	if f.root != nil && f.relPath != "" {
-		var err error
-		if f.hooks != nil && f.hooks.Remove != nil {
-			err = f.hooks.Remove(f.root, f.relPath)
-		} else {
-			err = removeFileInRootFn(f.root, f.relPath)
+		skipRemove := false
+		if f.origFI != nil {
+			if curFI, statErr := f.root.Lstat(f.relPath); statErr == nil && !os.SameFile(curFI, f.origFI) {
+				skipRemove = true
+			}
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			f.mu.Lock()
-			f.unlinked = false
-			f.mu.Unlock()
-			return err
+		if !skipRemove {
+			var err error
+			if f.hooks != nil && f.hooks.Remove != nil {
+				err = f.hooks.Remove(f.root, f.relPath)
+			} else {
+				err = removeFileInRootFn(f.root, f.relPath)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				f.mu.Lock()
+				f.unlinked = false
+				f.mu.Unlock()
+				return err
+			}
 		}
 	}
 	f.mu.Lock()
