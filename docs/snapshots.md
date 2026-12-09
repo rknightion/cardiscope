@@ -8,6 +8,11 @@ description: Save a workspace's captured series to a file, load it into any card
 A snapshot puts the workspace's captured series in a file you keep. Someone who cannot reach the live
 instance or the exporter can then load it and review rules against the same cardinality later.
 
+<video controls preload="metadata" poster="assets/screenshots/overview.png" style="width: 100%; border-radius: 6px;">
+  <source src="assets/videos/docs-quickstart-snapshots.mp4" type="video/mp4">
+  Your browser does not support embedded video. <a href="assets/videos/docs-quickstart-snapshots.mp4">Download the Quickstart and snapshots walkthrough (MP4)</a>.
+</video>
+
 Download one with **Download snapshot** in the Overview header, and load it into any `cardiscope` with
 **Import snapshot**. Or use the API:
 

@@ -10,6 +10,11 @@ Output, plus a full-page Metric Detail you reach from the Overview. It works in 
 (the **Theme** button, which starts from your system preference) and refreshes every five seconds
 unless you press **Pause**.
 
+<video controls preload="metadata" poster="assets/screenshots/overview.png" style="width: 100%; border-radius: 6px;">
+  <source src="assets/videos/docs-workbench.mp4" type="video/mp4">
+  Your browser does not support embedded video. <a href="assets/videos/docs-workbench.mp4">Download the Workbench walkthrough (MP4)</a>.
+</video>
+
 ## The sidebar
 
 The sidebar keeps the numbers that frame every view:

@@ -13,7 +13,12 @@ catalogues the incoming metrics, native histograms and label cardinality in memo
 drop and relabel rules interactively, see the effect on active series and billable cost before anything
 reaches a paid backend, and export the rules you settle on.
 
-![The Overview shows active series before and after rules, which metrics the series come from, and a table with each metric's rule outcome.](assets/screenshots/overview.png)
+<video controls preload="metadata" poster="assets/screenshots/overview.png" style="width: 100%; border-radius: 6px;">
+  <source src="assets/videos/cardiscope-overview.mp4" type="video/mp4">
+  Your browser does not support embedded video. <a href="assets/videos/cardiscope-overview.mp4">Download the cardiscope overview video (MP4)</a>.
+</video>
+
+*Full narrated introduction (2 min 50 s): live Remote-Write ingest, label cardinality diagnosis, rule previews, local PromQL, multi-backend exports, and ephemeral security.*
 
 ## What you can do
 

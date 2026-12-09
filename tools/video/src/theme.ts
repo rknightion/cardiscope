@@ -1,0 +1,33 @@
+// m7kni Design System v2 - console family tokens mirrored from internal/web/assets/app.css
+export const PALETTE = {
+  light: {
+    bg: "#eef3f6",
+    surface: "#f6fafb",
+    raised: "#ffffff",
+    fg: "#192124",
+    fgSoft: "#384146",
+    fgMuted: "#59666b",
+    accent: "#1d6a8a",
+    accentSoft: "#e4eef4",
+    line: "#d9dfe2",
+    lineStrong: "#bec5c9",
+    ok: "#2f7d4f",
+    warn: "#8f6410",
+    fail: "#a83a2e",
+  },
+  dark: {
+    bg: "#101618",
+    surface: "#161d20",
+    raised: "#1e2529",
+    fg: "#e1e5e8",
+    fgSoft: "#b7bfc3",
+    fgMuted: "#95a1a6",
+    accent: "#66aecb",
+    accentSoft: "#1f2f38",
+    line: "#2a3235",
+    lineStrong: "#40494e",
+    ok: "#5fae7f",
+    warn: "#c9a04a",
+    fail: "#d97b64",
+  },
+} as const;

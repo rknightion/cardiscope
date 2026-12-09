@@ -8,6 +8,11 @@ description: Start cardiscope with Docker Compose and Grafana Alloy streaming li
 `cardiscope` runs as one process with one workspace. The quickest way to see it working with live
 metrics is Docker Compose with Grafana Alloy.
 
+<video controls preload="metadata" poster="assets/screenshots/overview.png" style="width: 100%; border-radius: 6px;">
+  <source src="assets/videos/docs-quickstart-snapshots.mp4" type="video/mp4">
+  Your browser does not support embedded video. <a href="assets/videos/docs-quickstart-snapshots.mp4">Download the Quickstart and snapshots walkthrough (MP4)</a>.
+</video>
+
 ## Run with Docker Compose
 
 The example in [`examples/docker-compose/`](https://github.com/rknightion/cardiscope/tree/main/examples/docker-compose)
