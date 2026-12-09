@@ -25,18 +25,15 @@ privately through the repository's **Security** tab. Do not open a public issue.
 
 ## Network defaults
 
-- It binds to loopback with `Host` header validation when authentication is off, and refuses a
-  non-loopback listener unless you configure a token or opt in explicitly.
-- The Remote-Write endpoint enforces request-size limits, Snappy decoded-size checks, timeouts and rate
-  limits.
-- Outside loopback, terminate TLS at a reverse proxy and pass `-cookie-secure`. See
-  [Deployment](deployment.md#shared-staging-mode).
-- One shared token carries every power. Anyone holding it can reset the workspace, edit rules, switch on
-  forwarding and manage scrape targets. Treat it like any other shared credential.
-- File-backed tokens (`-auth-token-file` or `CARDISCOPE_AUTH_TOKEN_FILE`) are polled every 30 seconds
-  and swapped atomically without a restart; rotation revokes existing login cookies, and an invalid or
-  unreadable replacement file keeps the active token and logs a content-free warning naming
-  `-auth-token-file`. Value tokens (`-auth-token`, `CARDISCOPE_AUTH_TOKEN`) stay static until restart.
+- Loopback by default (`127.0.0.1:8080`) with the `Host` guard active when authentication is off,
+  and fail-closed startup on non-loopback binds without a token.
+- The Remote-Write endpoint enforces request-size limits, Snappy decoded-size checks, timeouts and
+  rate limits.
+- For a shared host, terminate TLS at a reverse proxy with `-cookie-secure` and one shared token
+  (Bearer everywhere, Basic on `POST /api/v1/write` only, login cookie for the UI). See
+  [Run it for a team](deployment.md#run-it-for-a-team) and
+  [Why each setting matters](deployment.md#why-each-setting-matters) for the full setup, token
+  rotation, and CSRF rules.
 
 ## Outbound features
 

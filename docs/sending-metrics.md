@@ -34,7 +34,7 @@ Grafana Alloy v1.22.0 and later needs the `experimental` stability level (the
 `protobuf_message = "prometheus.WriteRequest"`, or omit `protobuf_message`.
 
 When authentication is enabled, send the shared token as `bearer_token`, or as the `basic_auth`
-password with any username. See [Deployment](deployment.md#shared-staging-mode).
+password with any username. See [Who sends which credential where](deployment.md#who-sends-which-credential-where).
 
 Complete example pipelines live in the
 [`examples/`](https://github.com/rknightion/cardiscope/tree/main/examples) directory:

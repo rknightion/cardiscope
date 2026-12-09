@@ -29,7 +29,9 @@ must not see each other's data run two instances.
 | `-version` | none | `false` | Print version information and exit |
 
 A non-loopback listener refuses to start until you set one token source or opt in with
-`-allow-unauthenticated`. See [Deployment](deployment.md) for the shared-token setup.
+`-allow-unauthenticated`. See [Run it for a team](deployment.md#run-it-for-a-team) for the
+shared-host recipe and [Why each setting matters](deployment.md#why-each-setting-matters) for how
+tokens, `-cookie-secure`, and `-allowed-hosts` work together.
 
 ## Capacity and history
 

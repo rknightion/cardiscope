@@ -68,28 +68,15 @@ Go (the version in `go.mod`) and [`just`](https://github.com/casey/just): `just 
 
 ## Shared host
 
-A listener that is not loopback refuses to start without a token. Create one of at least 32 bytes in a
-file the process can read, without printing it:
+Follow the single recipe in [Run it for a team](deployment.md#run-it-for-a-team): create a token
+file of at least 32 bytes inside a `0700` `secrets/` directory without printing it, start
+`cardiscope` with `-auth-token-file`, `-cookie-secure`, and a disk-backed `-data-dir` volume, and
+terminate TLS at a reverse proxy (Caddy, nginx, or an ingress).
 
-```bash
-umask 077
-head -c 48 /dev/urandom | base64 | tr -d '=+/\n' > cardiscope-auth-token
-```
-
-Then start `cardiscope` with the file and `-cookie-secure` behind a TLS-terminating reverse proxy:
-
-```bash
-cardiscope -listen 0.0.0.0:8080 \
-  -auth-token-file ./cardiscope-auth-token \
-  -cookie-secure
-```
-
-The container form, with a disk-backed history volume, is in
-[Deployment](deployment.md#docker-compose-shared-staging).
-
-Do not paste the token into chat, logs, issues or commands. Tell the user the file path and let them
-read it. Senders send it as a Bearer token, or as the Basic password (any username) on
-`POST /api/v1/write` only. The file is re-read every 30 seconds, so rotating it needs no restart.
+Do not paste the token into chat, logs, issues or commands. Tell the user the file path and let
+them read it. See [Who sends which credential where](deployment.md#who-sends-which-credential-where)
+for which routes accept Bearer, Basic, and the login cookie, and
+[Why each setting matters](deployment.md#why-each-setting-matters) for token rotation.
 
 ## Verify it works
 
@@ -116,7 +103,7 @@ curl -fsS http://127.0.0.1:8080/metrics | curl -fsS -X POST http://127.0.0.1:808
 ```
 
 A `200` reply with `series_ingested` above zero is the pass. Open `http://127.0.0.1:8080/` and the
-Overview shows the metrics. In shared mode, add `-H "Authorization: Bearer $(cat cardiscope-auth-token)"`
+Overview shows the metrics. In shared mode, add `-H "Authorization: Bearer $(cat secrets/cardiscope-auth-token)"`
 from a shell where printing is safe, and use the HTTPS address.
 
 ## Point a sender at it
