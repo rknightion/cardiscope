@@ -1,0 +1,93 @@
+# Changelog
+
+## 1.0.0 (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* remove native TLS listener support ([#195](https://github.com/rknightion/cardiscope/issues/195))
+* **api:** require If-Match revision precondition on PUT /api/v1/rules ([#158](https://github.com/rknightion/cardiscope/issues/158))
+* default the workspace to 1M series (#117-E) ([#125](https://github.com/rknightion/cardiscope/issues/125))
+* replace sessions with a single workspace surface (#117-A) ([#120](https://github.com/rknightion/cardiscope/issues/120))
+
+### Features
+
+* add overview history banner, container data dir, and combined 100k load gates ([#66](https://github.com/rknightion/cardiscope/issues/66)) ([42deb72](https://github.com/rknightion/cardiscope/commit/42deb72b09127390eac68ca91269c26c8a864c43))
+* **api:** add metrics rule-outcome filter and affecting-rules attribution ([#73](https://github.com/rknightion/cardiscope/issues/73)) ([24e0cb3](https://github.com/rknightion/cardiscope/commit/24e0cb3ad132c78d8b68b8339d50ad0d9b23070e))
+* **api:** require If-Match revision precondition on PUT /api/v1/rules ([#158](https://github.com/rknightion/cardiscope/issues/158)) ([ebcff14](https://github.com/rknightion/cardiscope/commit/ebcff148495957b45da720f78500f3c2b31e36da))
+* **api:** snapshot export and import routes with guards and telemetry ([#18](https://github.com/rknightion/cardiscope/issues/18)-D) ([#137](https://github.com/rknightion/cardiscope/issues/137)) ([ad4cfe1](https://github.com/rknightion/cardiscope/commit/ad4cfe1d6960d9f9c6f72d77ffd5aa32d67e793b))
+* **api:** surface per-metric overflow in the API, UI and summary ([#19](https://github.com/rknightion/cardiscope/issues/19) PR 2) ([#130](https://github.com/rknightion/cardiscope/issues/130)) ([fce2935](https://github.com/rknightion/cardiscope/commit/fce293563272c0d9cd8f47f4d37a3e6bd0a08146))
+* **catalogue:** add RecordWithAdmissions and HasSeries seams ([#54](https://github.com/rknightion/cardiscope/issues/54)) ([986addb](https://github.com/rknightion/cardiscope/commit/986addbe1d54bf3388c859d569a9e6dd921141dc))
+* **catalogue:** deterministic DPM totals and frozen catalogue ([#18](https://github.com/rknightion/cardiscope/issues/18)-A) ([#129](https://github.com/rknightion/cardiscope/issues/129)) ([d30db8c](https://github.com/rknightion/cardiscope/commit/d30db8c0bad6af32f2d8fa895f7e015be84efea0))
+* **catalogue:** per-metric series cap and overflow tracking ([#19](https://github.com/rknightion/cardiscope/issues/19) PR 1) ([#128](https://github.com/rknightion/cardiscope/issues/128)) ([0731a6a](https://github.com/rknightion/cardiscope/commit/0731a6a7b10f49ed79f8b3a41b1812bd031c1b00))
+* **config:** add M9/M10 history and query config seam and observer interfaces ([#51](https://github.com/rknightion/cardiscope/issues/51)) ([7a9e5cf](https://github.com/rknightion/cardiscope/commit/7a9e5cf5b12ad0cded2604eee20ab75cf83a4acc))
+* **config:** reload -auth-token-file without a restart ([#159](https://github.com/rknightion/cardiscope/issues/159)) ([a4879ed](https://github.com/rknightion/cardiscope/commit/a4879edc0887ef43b54f00f95efebe75ba831f77))
+* default the workspace to 1M series ([#117](https://github.com/rknightion/cardiscope/issues/117)-E) ([#125](https://github.com/rknightion/cardiscope/issues/125)) ([5894d81](https://github.com/rknightion/cardiscope/commit/5894d81da0e680a005d1073a1a3294a86284dca8))
+* **emit:** add OpenTelemetry Collector and Terraform Adaptive Metrics emitters ([#101](https://github.com/rknightion/cardiscope/issues/101)) ([c205514](https://github.com/rknightion/cardiscope/commit/c205514b96a1a8bb4c4ed596b5e4dac1b477b069))
+* **forward:** add ModeEnforce in-flight relabelling and Remote-Write forwarding ([#104](https://github.com/rknightion/cardiscope/issues/104)) ([ea47c63](https://github.com/rknightion/cardiscope/commit/ea47c63fecbf4da941d870fb64a0a1bc1c77ad48))
+* **history:** add .csg v1 segment writer, reader, zstd pool, and FD-bounded SegmentReader ([#59](https://github.com/rknightion/cardiscope/issues/59)) ([e6df97b](https://github.com/rknightion/cardiscope/commit/e6df97b2f6ede3bce9f1b16590b5fd9da0841088))
+* **history:** add L0-to-L1 epoch coalescing, retention, eviction, and disk degradation ([#61](https://github.com/rknightion/cardiscope/issues/61)) ([70e6ba7](https://github.com/rknightion/cardiscope/commit/70e6ba7c33edeb17a61960d24833ef007e6daf02))
+* **history:** add s2-framed ActiveSpool and range-partitioned streaming seal ([#60](https://github.com/rknightion/cardiscope/issues/60)) ([f97a61e](https://github.com/rknightion/cardiscope/commit/f97a61ea64181f5389da8b790ad87d40d56dacee))
+* **history:** add scratch directory lifecycle, OS lockfile/statfs, safe wipe, and atomic disk budget ([#55](https://github.com/rknightion/cardiscope/issues/55)) ([374d831](https://github.com/rknightion/cardiscope/commit/374d831ec282010963eb41e2862b9fe952881573))
+* **history:** add SessionStore, ReadSnapshot, and Manager worker pool ([#63](https://github.com/rknightion/cardiscope/issues/63)) ([012c75a](https://github.com/rknightion/cardiscope/commit/012c75a445c91d60508c1bd3085a4bbc6c2424fe))
+* implement M1 config, pipeline seam, host guard, and PRW 2.0/1.0 receiver ([#27](https://github.com/rknightion/cardiscope/issues/27)) ([7ef87e7](https://github.com/rknightion/cardiscope/commit/7ef87e71263b955dc131f2c546c015728426ff5a))
+* implement M2 bounded sharded cardinality engine and HLL overflow ([#31](https://github.com/rknightion/cardiscope/issues/31)) ([db71549](https://github.com/rknightion/cardiscope/commit/db71549e770059b8a0a40b8856be14f8058e5c57))
+* implement M3 rule IR, relabel engine, predictor, Alloy emitter, and relabeldiff ([#32](https://github.com/rknightion/cardiscope/issues/32)) ([a1d4768](https://github.com/rknightion/cardiscope/commit/a1d4768a24f387f238b119842102f58133892b96))
+* implement M5 default session store, CSRF, JSON API v1, and embedded Web UI ([#35](https://github.com/rknightion/cardiscope/issues/35)) ([219061d](https://github.com/rknightion/cardiscope/commit/219061daf8d4bc0f7261ac45069f27bd7b6b6f42))
+* implement M6 Adaptive Metrics emitter, Markdown summary, and exposition text ingest ([#37](https://github.com/rknightion/cardiscope/issues/37)) ([e6aa8dd](https://github.com/rknightion/cardiscope/commit/e6aa8ddea06fc0e58626c86008c7daa80c92d359))
+* implement M7 multi-session auth, cookie login, rate limits, and /metrics ([#38](https://github.com/rknightion/cardiscope/issues/38)) ([331c67e](https://github.com/rknightion/cardiscope/commit/331c67e3f724973fafe580af4f277a8f5a487227))
+* **ingest:** decode and validate native histograms, exemplars, and sample payloads ([#58](https://github.com/rknightion/cardiscope/issues/58)) ([0cee2f2](https://github.com/rknightion/cardiscope/commit/0cee2f2dd80071b491e6968d0f160cb9d8273ef3))
+* **query:** add PromQL query engine, rule overlay, and differential tests ([#67](https://github.com/rknightion/cardiscope/issues/67)) ([6ead568](https://github.com/rknightion/cardiscope/commit/6ead56804198fd86926f784a16ce3e271f5a48a4))
+* remove native TLS listener support ([#195](https://github.com/rknightion/cardiscope/issues/195)) ([7041523](https://github.com/rknightion/cardiscope/commit/7041523a821340b26d2b29b38f10ffc6bb7d5753))
+* **rules:** export provenance helpers, EvalWorkspace, and fix stepMayMutateName ([#53](https://github.com/rknightion/cardiscope/issues/53)) ([771db47](https://github.com/rknightion/cardiscope/commit/771db471857bb0c73b57abae4e3d46df77a1fdae))
+* **scrape:** add SSRF-hardened active /metrics URL scraper ([#105](https://github.com/rknightion/cardiscope/issues/105)) ([d2c07c0](https://github.com/rknightion/cardiscope/commit/d2c07c0de7b8f00426c48aaa5563c637631bacd4))
+* **snapshot:** catalogue snapshot file format, export and load ([#18](https://github.com/rknightion/cardiscope/issues/18)-B) ([#135](https://github.com/rknightion/cardiscope/issues/135)) ([f446264](https://github.com/rknightion/cardiscope/commit/f44626450b19e580d6d085f60a351d0d12e52854))
+* **snapshot:** make decompressed size cap configurable ([#157](https://github.com/rknightion/cardiscope/issues/157)) ([c2460d8](https://github.com/rknightion/cardiscope/commit/c2460d82e78863a8027aae508dea27c8c0d381b5))
+* **tls:** add native TLS listener support (-tls-cert, -tls-key) ([#97](https://github.com/rknightion/cardiscope/issues/97)) ([5c30c78](https://github.com/rknightion/cardiscope/commit/5c30c78f9addfafb22630a27952df5cbdc3965f1))
+* **web:** export and import catalogue snapshots from the UI ([#18](https://github.com/rknightion/cardiscope/issues/18)) ([#139](https://github.com/rknightion/cardiscope/issues/139)) ([960faab](https://github.com/rknightion/cardiscope/commit/960faab149c2e2fdc2741d581816454787174272))
+* **web:** implement M12 desktop workbench redesign and uPlot charting ([#74](https://github.com/rknightion/cardiscope/issues/74)) ([acadb99](https://github.com/rknightion/cardiscope/commit/acadb99b98e0dade0fa704bce652b4bdcc5ba6a8))
+* **web:** vendor uPlot, self-hosted fonts, CSP font-src, and licences ([#72](https://github.com/rknightion/cardiscope/issues/72)) ([2be45ed](https://github.com/rknightion/cardiscope/commit/2be45ed06129b0d50cc6374059e5a120ca252ace))
+* wire PromQL query API, /prom/ origin guard, query selfobs, and 1h history default ([#68](https://github.com/rknightion/cardiscope/issues/68)) ([2fa2014](https://github.com/rknightion/cardiscope/commit/2fa2014ae9e4b38342ca26af57df6a0e787c06b7))
+* wire rolling sample history into config, session, api, selfobs, and main ([#64](https://github.com/rknightion/cardiscope/issues/64)) ([e3bb15d](https://github.com/rknightion/cardiscope/commit/e3bb15d1863e9d620b6b0fb305103a57264758a3))
+
+
+### Bug Fixes
+
+* **catalogue:** update metric DPM and histogram flag before releasing shard lock ([#43](https://github.com/rknightion/cardiscope/issues/43)) ([392ebd0](https://github.com/rknightion/cardiscope/commit/392ebd0235c8b14a5a8b9b95265f4a524a6cdf5d))
+* **cmd:** close unused new connections on shutdown ([#113](https://github.com/rknightion/cardiscope/issues/113)) ([b6f3b13](https://github.com/rknightion/cardiscope/commit/b6f3b130b1ac7a58e4abe66e7c4a88d7f476d110))
+* **deps:** update module github.com/prometheus/common to v0.74.0 ([#70](https://github.com/rknightion/cardiscope/issues/70)) ([5a9f821](https://github.com/rknightion/cardiscope/commit/5a9f82101de2aea2fb33e525a66ae3d6099c05da))
+* **deps:** update module golang.org/x/sys to v0.51.0 ([#200](https://github.com/rknightion/cardiscope/issues/200)) ([19d58b8](https://github.com/rknightion/cardiscope/commit/19d58b819c42d5ecaafb181845e5c17439a56dd0))
+* **history:** index spool scan series by localID, not a map ([#131](https://github.com/rknightion/cardiscope/issues/131)) ([34d0faf](https://github.com/rknightion/cardiscope/commit/34d0faf2615710cc483912a1b28a73812b81d80c))
+* **history:** queue failed .tmp unlinks on diskEvictor during seal/coalesce abort ([#183](https://github.com/rknightion/cardiscope/issues/183)) ([7ecbf09](https://github.com/rknightion/cardiscope/commit/7ecbf098893173a3ef7f63e5b12bdc009a691310))
+* **history:** synchronise sealedSegment.deleted with atomic.Bool ([#65](https://github.com/rknightion/cardiscope/issues/65)) ([eda0fea](https://github.com/rknightion/cardiscope/commit/eda0feae35d66736e4768f9071b2de35836fcd02))
+* **history:** wait for spool ref release in ForceSeal ([#90](https://github.com/rknightion/cardiscope/issues/90)) ([983ac54](https://github.com/rknightion/cardiscope/commit/983ac545595aa4c275497bac226a0fda14b69c53))
+* report degraded session history and reject bare Origin delimiters ([#77](https://github.com/rknightion/cardiscope/issues/77)) ([87c41f5](https://github.com/rknightion/cardiscope/commit/87c41f50a243fe20ab19bb53a77f27cc1f28aa3c))
+* **soak:** align workspaceTracker monotonicity check with legal OOO retention floor ([#181](https://github.com/rknightion/cardiscope/issues/181)) ([9b76a5d](https://github.com/rknightion/cardiscope/commit/9b76a5db672c1cf8bde0982ec30f8d889c3e67e2))
+* **web:** size time-series charts to inner mount width ([#80](https://github.com/rknightion/cardiscope/issues/80)) ([296da29](https://github.com/rknightion/cardiscope/commit/296da2939b2c3e2c34deda2d56622264f1d7ccbf))
+* **web:** use integer px font size for uPlot chart axes on HiDPI ([#89](https://github.com/rknightion/cardiscope/issues/89)) ([152d5c1](https://github.com/rknightion/cardiscope/commit/152d5c18b0728de0e4d1c9d498f9c4c2e910d901))
+
+
+### Performance
+
+* **catalogue:** avoid the write lock when interning an existing value ([#156](https://github.com/rknightion/cardiscope/issues/156)) ([4c696ee](https://github.com/rknightion/cardiscope/commit/4c696eea7279af1c95fe38152e2c30f99738523a))
+* **catalogue:** shorten Sweep shard lock hold at 1M series ([#162](https://github.com/rknightion/cardiscope/issues/162)) ([4d7634c](https://github.com/rknightion/cardiscope/commit/4d7634c8f590e19fbd2a0a930b89349310e5605c))
+* **catalogue:** stop reserving max-session floors from burst lending ([#115](https://github.com/rknightion/cardiscope/issues/115)) ([22826ba](https://github.com/rknightion/cardiscope/commit/22826ba9069387196ebc8eb9d2e56d8a8b439d41))
+* **emit:** parallelise drop_metric_label pass and skip unmatched metrics ([#163](https://github.com/rknightion/cardiscope/issues/163)) ([024684d](https://github.com/rknightion/cardiscope/commit/024684df775566955428f73efd2ec1cbb86cca53))
+* **history:** bound 96-segment fan-in cursor memory and stop FD churn ([#118](https://github.com/rknightion/cardiscope/issues/118)) ([6b22e4a](https://github.com/rknightion/cardiscope/commit/6b22e4a95f073ee71dc1aafb1c5096dee0517596))
+* **history:** bound seal memory per partition at 1M series ([#117](https://github.com/rknightion/cardiscope/issues/117)) ([#124](https://github.com/rknightion/cardiscope/issues/124)) ([08054ca](https://github.com/rknightion/cardiscope/commit/08054ca6189872b9ae3b63d37e1f184f7fc862d5))
+* **history:** filter spool series without per-series allocations ([#116](https://github.com/rknightion/cardiscope/issues/116)) ([ab5ac71](https://github.com/rknightion/cardiscope/commit/ab5ac717847ea640bb64d1cc64073400689a3e7b))
+* **history:** index spool blocks by metric so 1M queries skip unrelated blocks ([#110](https://github.com/rknightion/cardiscope/issues/110)) ([#134](https://github.com/rknightion/cardiscope/issues/134)) ([22cf489](https://github.com/rknightion/cardiscope/commit/22cf489f0f8ec599a221edbb8c8b3ebc3cc4a68a))
+* reduce VisitSeries locking and PredictCompiled allocations for 100k budget ([#36](https://github.com/rknightion/cardiscope/issues/36)) ([a218949](https://github.com/rknightion/cardiscope/commit/a218949c248c59e2774555ee41cab4b9db766f52))
+* **rules:** evaluate Predict in parallel across catalogue shards ([#117](https://github.com/rknightion/cardiscope/issues/117)-D) ([#123](https://github.com/rknightion/cardiscope/issues/123)) ([6fe5b13](https://github.com/rknightion/cardiscope/commit/6fe5b13793026f6383fde4dd9832e9de751caed2))
+* **rules:** overlap the Predict fold with evaluation and copy catalogue shards in chunks ([#138](https://github.com/rknightion/cardiscope/issues/138)) ([e62bab6](https://github.com/rknightion/cardiscope/commit/e62bab66f27d87005d254bb7836e9c95ed7cf2ad))
+
+
+### Refactoring
+
+* **api:** derive the per-metric percent from the workspace config ([#155](https://github.com/rknightion/cardiscope/issues/155)) ([088d6fa](https://github.com/rknightion/cardiscope/commit/088d6facbe9961d6734033aada0296cb40a30e15))
+* **limit:** extract shared CountSemaphore and BytePool with TryAcquire and ReleasePartial ([#52](https://github.com/rknightion/cardiscope/issues/52)) ([d3e84c2](https://github.com/rknightion/cardiscope/commit/d3e84c204c9ef24b34e68acc297954c4bea6aaa4))
+* one history store sized for the workspace ([#117](https://github.com/rknightion/cardiscope/issues/117)-C) ([#122](https://github.com/rknightion/cardiscope/issues/122)) ([3c40d18](https://github.com/rknightion/cardiscope/commit/3c40d185fbb14e05597cc596c98e199a9826b7d1))
+* remove runtime data redaction and secret scrubbing ([#34](https://github.com/rknightion/cardiscope/issues/34)) ([b6c1686](https://github.com/rknightion/cardiscope/commit/b6c1686856247883e51645dd68528dc52500bdec))
+* replace per-session floors with single caps ([#117](https://github.com/rknightion/cardiscope/issues/117)-B) ([#121](https://github.com/rknightion/cardiscope/issues/121)) ([f586417](https://github.com/rknightion/cardiscope/commit/f586417349a290e30580d14ac003f55d58c479b0))
+* replace sessions with a single workspace surface ([#117](https://github.com/rknightion/cardiscope/issues/117)-A) ([#120](https://github.com/rknightion/cardiscope/issues/120)) ([0f65a42](https://github.com/rknightion/cardiscope/commit/0f65a4250be4cb15bb08c8b82d65ea85aedaae61))
+* **test:** rename session-era test names to workspace/store/batch terms ([#154](https://github.com/rknightion/cardiscope/issues/154)) ([e6f5e89](https://github.com/rknightion/cardiscope/commit/e6f5e895bb3beed5a8c05ce9f579742fd9945e3e))
