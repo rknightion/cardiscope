@@ -19,7 +19,7 @@ tools := justfile_directory() / ".tools"
 golangci_lint_version := "v2.16.0"
 
 # renovate: datasource=go depName=golang.org/x/vuln
-govulncheck_version := "v1.10.0"
+govulncheck_version := "v1.11.0"
 
 # renovate: datasource=go depName=github.com/go-gremlins/gremlins
 gremlins_version := "v0.8.0"
