@@ -1,6 +1,6 @@
 module github.com/rknightion/cardiscope/tools/relabeldiff
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/prometheus/client_model v0.6.3
