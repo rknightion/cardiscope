@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.1](https://github.com/rknightion/cardiscope/compare/v1.0.0...v1.0.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** build with Go 1.27.5 for GO-2026-7052/7051/7038 ([#219](https://github.com/rknightion/cardiscope/issues/219)) ([5cbc33c](https://github.com/rknightion/cardiscope/commit/5cbc33c751c5ac26793676cd8f25a0e6c549f92b))
+* **deps:** update module github.com/prometheus/prometheus to v0.317.0 ([#220](https://github.com/rknightion/cardiscope/issues/220)) ([4d44330](https://github.com/rknightion/cardiscope/commit/4d4433051ddd2f9b241256725d42fd605d28ef79))
+* **deps:** update module github.com/rknightion/cardiscope to v1 ([#202](https://github.com/rknightion/cardiscope/issues/202)) ([86d6cdb](https://github.com/rknightion/cardiscope/commit/86d6cdbe2224f51c6826ed163e1e96a701b75c2d))
+
 ## 1.0.0 (2026-12-09)
 
 
