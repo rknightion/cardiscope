@@ -30,6 +30,32 @@
       <div class="sidebar-brand-meta" title="{{.Version}}">{{.Version}}</div>
     </div>
 
+    <nav class="sidebar-nav" role="tablist" aria-label="Workbench views">
+      <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,40V208H152V40Z" opacity="0.32"></path><path d="M224,200h-8V40a8,8,0,0,0-8-8H152a8,8,0,0,0-8,8V80H96a8,8,0,0,0-8,8v40H48a8,8,0,0,0-8,8v64H32a8,8,0,0,0,0,16H224a8,8,0,0,0,0-16ZM160,48h40V200H160ZM104,96h40V200H104ZM56,144H88v56H56Z"></path></svg>
+        <span>Overview</span>
+        <span class="tab-count" id="nav-count-overview">0</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-explore" data-tab="explore" aria-selected="false" aria-controls="view-explore">
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M128,32a96,96,0,1,0,96,96A96,96,0,0,0,128,32Zm16,112L80,176l32-64,64-32Z" opacity="0.32"></path><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216ZM172.42,72.84l-64,32a8.05,8.05,0,0,0-3.58,3.58l-32,64A8,8,0,0,0,80,184a8.1,8.1,0,0,0,3.58-.84l64-32a8.05,8.05,0,0,0,3.58-3.58l32-64a8,8,0,0,0-10.74-10.74ZM138,138,97.89,158.11,118,118l40.15-20.07Z"></path></svg>
+        <span>Explore</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-labels" data-tab="labels" aria-selected="false" aria-controls="view-labels">
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M237.66,153,153,237.66a8,8,0,0,1-11.31,0L42.34,138.34A8,8,0,0,1,40,132.69V40h92.69a8,8,0,0,1,5.65,2.34l99.32,99.32A8,8,0,0,1,237.66,153Z" opacity="0.32"></path><path d="M243.31,136,144,36.69A15.86,15.86,0,0,0,132.69,32H40a8,8,0,0,0-8,8v92.69A15.86,15.86,0,0,0,36.69,144L136,243.31a16,16,0,0,0,22.63,0l84.68-84.68a16,16,0,0,0,0-22.63Zm-96,96L48,132.69V48h84.69L232,147.31ZM96,84A12,12,0,1,1,84,72,12,12,0,0,1,96,84Z"></path></svg>
+        <span>Labels</span>
+        <span class="tab-count" id="nav-count-labels"></span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-rules" data-tab="rules" aria-selected="false" aria-controls="view-rules">
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M128,80a24,24,0,1,1-24-24A24,24,0,0,1,128,80Zm40,72a24,24,0,1,0,24,24A24,24,0,0,0,168,152Z" opacity="0.32"></path><path d="M40,88H73a32,32,0,0,0,62,0h81a8,8,0,0,0,0-16H135a32,32,0,0,0-62,0H40a8,8,0,0,0,0,16Zm64-24A16,16,0,1,1,88,80,16,16,0,0,1,104,64ZM216,168H199a32,32,0,0,0-62,0H40a8,8,0,0,0,0,16h97a32,32,0,0,0,62,0h17a8,8,0,0,0,0-16Zm-48,24a16,16,0,1,1,16-16A16,16,0,0,1,168,192Z"></path></svg>
+        <span>Rules</span>
+        <span class="tab-count" id="rules-tab-count">0</span>
+      </button>
+      <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,104V216H48V104Z" opacity="0.32"></path><path d="M216,112v96a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V112A16,16,0,0,1,56,96H80a8,8,0,0,1,0,16H56v96H200V112H176a8,8,0,0,1,0-16h24A16,16,0,0,1,216,112ZM93.66,69.66,120,43.31V136a8,8,0,0,0,16,0V43.31l26.34,26.35a8,8,0,0,0,11.32-11.32l-40-40a8,8,0,0,0-11.32,0l-40,40A8,8,0,0,0,93.66,69.66Z"></path></svg>
+        <span>Output</span>
+      </button>
+    </nav>
+
     <div class="sidebar-controls">
       <form class="sidebar-field" id="included-dpm-form">
         <label class="micro-label" for="included-dpm-input">Included DPM / series</label>
@@ -39,27 +65,6 @@
         </div>
       </form>
     </div>
-
-    <nav class="sidebar-nav" role="tablist" aria-label="Workbench views">
-      <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">
-        <span>Overview</span>
-        <span class="tab-count" id="nav-count-overview">0</span>
-      </button>
-      <button class="tab-btn" type="button" role="tab" id="tab-explore" data-tab="explore" aria-selected="false" aria-controls="view-explore">
-        <span>Explore</span>
-      </button>
-      <button class="tab-btn" type="button" role="tab" id="tab-labels" data-tab="labels" aria-selected="false" aria-controls="view-labels">
-        <span>Labels</span>
-        <span class="tab-count" id="nav-count-labels"></span>
-      </button>
-      <button class="tab-btn" type="button" role="tab" id="tab-rules" data-tab="rules" aria-selected="false" aria-controls="view-rules">
-        <span>Rules</span>
-        <span class="tab-count" id="rules-tab-count">0</span>
-      </button>
-      <button class="tab-btn" type="button" role="tab" id="tab-output" data-tab="output" aria-selected="false" aria-controls="view-output">
-        <span>Output</span>
-      </button>
-    </nav>
 
     <div class="sidebar-footer">
       <div class="sidebar-status-line" id="sidebar-snapshot-line" hidden></div>
@@ -90,7 +95,7 @@
         <button class="btn btn-sm" id="btn-refresh" type="button">Refresh</button>
       </div>
       <div class="sidebar-btn-row">
-        <button class="btn btn-sm" id="theme-toggle" type="button">Theme</button>
+        <button class="btn btn-sm" id="theme-toggle" type="button"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M116,36V32a12,12,0,0,1,24,0v4a12,12,0,0,1-24,0Zm80,92a68,68,0,1,1-68-68A68.07,68.07,0,0,1,196,128Zm-24,0a44,44,0,1,0-44,44A44.05,44.05,0,0,0,172,128ZM51.51,68.49a12,12,0,1,0,17-17l-4-4a12,12,0,0,0-17,17Zm0,119-4,4a12,12,0,0,0,17,17l4-4a12,12,0,1,0-17-17ZM196,72a12,12,0,0,0,8.49-3.51l4-4a12,12,0,0,0-17-17l-4,4A12,12,0,0,0,196,72Zm8.49,115.51a12,12,0,0,0-17,17l4,4a12,12,0,0,0,17-17ZM48,128a12,12,0,0,0-12-12H32a12,12,0,0,0,0,24h4A12,12,0,0,0,48,128Zm80,80a12,12,0,0,0-12,12v4a12,12,0,0,0,24,0v-4A12,12,0,0,0,128,208Zm96-92h-4a12,12,0,0,0,0,24h4a12,12,0,0,0,0-24Z"></path></svg>Theme</button>
         <button class="btn btn-sm" id="btn-logout" type="button" hidden>Log out</button>
       </div>
     </div>
@@ -130,10 +135,10 @@
         <button class="btn" id="btn-open-snapshot-export" type="button">Download snapshot</button>
         <button class="btn" id="btn-open-snapshot-import" type="button">Import snapshot</button>
         <button class="btn btn-danger" id="btn-reset-workspace" type="button">Reset workspace</button>
-        <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button">Copy Alloy rules</button>
+        <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M216,28H88A12,12,0,0,0,76,40V76H40A12,12,0,0,0,28,88V216a12,12,0,0,0,12,12H168a12,12,0,0,0,12-12V180h36a12,12,0,0,0,12-12V40A12,12,0,0,0,216,28ZM156,204H52V100H156Zm48-48H180V88a12,12,0,0,0-12-12H100V52H204Z"></path></svg>Copy Alloy rules</button>
       </header>
 
-      <div class="stat-strip-4" aria-label="Workspace summary">
+      <div class="stat-strip-4" role="group" aria-label="Workspace summary">
         <div class="stat-cell">
           <div class="stat-label">Active series now</div>
           <div class="stat-value" id="stat-series-before">0</div>
@@ -196,7 +201,7 @@
       <div class="empty-state" id="metrics-empty" hidden>
         <h2>Waiting for samples</h2>
         <p class="helper-note">Point Grafana Alloy at this local receiver, or paste Prometheus/OpenMetrics text to populate the catalogue.</p>
-        <pre class="code-block" id="empty-alloy-snippet">prometheus.remote_write "cardiscope" {
+        <pre class="code-block" tabindex="0" id="empty-alloy-snippet">prometheus.remote_write "cardiscope" {
   endpoint {
     url              = "{{.Scheme}}://{{.ListenAddr}}/api/v1/write"
     protobuf_message = "io.prometheus.write.v2.Request"
@@ -209,7 +214,7 @@
       </div>
 
       <div class="table-pad" id="metrics-table-wrap">
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -259,7 +264,7 @@
         <button class="btn btn-primary" id="btn-metric-drop-top-label" type="button" hidden></button>
       </header>
 
-      <div class="stat-strip-4" aria-label="Metric summary">
+      <div class="stat-strip-4" role="group" aria-label="Metric summary">
         <div class="stat-cell">
           <div class="stat-label">Active series</div>
           <div class="stat-value" id="md-stat-active">0</div>
@@ -301,7 +306,7 @@
           <button class="btn btn-sm" id="btn-metric-reset-zoom" type="button" disabled>Reset zoom</button>
         </div>
 
-        <div class="query-preview" id="metric-chart-query"></div>
+        <div class="query-preview" tabindex="0" id="metric-chart-query"></div>
         <p class="helper-note" id="metric-chart-caption"></p>
 
         <div class="banner banner-warn" id="metric-chart-warning" role="status" hidden>
@@ -311,7 +316,7 @@
 
         <div class="chart-container" id="metric-chart-container"></div>
 
-        <div class="table-wrap" id="metric-chart-stats-wrap" hidden>
+        <div class="table-wrap" tabindex="0" id="metric-chart-stats-wrap" hidden>
           <table class="data-table">
             <thead>
               <tr>
@@ -335,7 +340,7 @@
           <select class="mono" id="metric-histogram-series" aria-label="Series for bucket view"></select>
         </div>
         <p class="helper-note" id="metric-histogram-meta"></p>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -386,7 +391,7 @@
           <button class="btn" type="submit">Filter</button>
         </form>
         <div class="banner banner-warn banner-compact" id="metric-series-overflow-note" role="status" hidden></div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -482,7 +487,7 @@
           <div class="chart-empty-note">Enter a PromQL expression and press Ctrl+Enter or click Run query.</div>
         </div>
 
-        <div class="table-wrap" id="explore-instant-wrap" hidden>
+        <div class="table-wrap" tabindex="0" id="explore-instant-wrap" hidden>
           <table class="data-table">
             <thead>
               <tr>
@@ -494,7 +499,7 @@
           </table>
         </div>
 
-        <div class="table-wrap" id="explore-stats-wrap" hidden>
+        <div class="table-wrap" tabindex="0" id="explore-stats-wrap" hidden>
           <table class="data-table">
             <thead>
               <tr>
@@ -516,7 +521,7 @@
           <h2>Histogram buckets</h2>
         </div>
         <p class="helper-note" id="explore-histogram-meta"></p>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -534,7 +539,7 @@
         <div class="section-head">
           <h2>Latest exemplars</h2>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -571,7 +576,7 @@
 
       <div class="labels-split">
         <div class="labels-master">
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0">
             <table class="data-table">
               <thead>
                 <tr>
@@ -620,7 +625,7 @@
         <button class="btn btn-primary" id="btn-rules-copy-alloy" type="button">Copy Alloy rules</button>
       </header>
 
-      <div class="stat-strip-4" aria-label="Rules impact">
+      <div class="stat-strip-4" role="group" aria-label="Rules impact">
         <div class="stat-cell">
           <div class="stat-label">Before</div>
           <div class="stat-value" id="rules-stat-before">0</div>
@@ -651,7 +656,7 @@
       <ul class="error-list" id="rules-errors" hidden></ul>
 
       <div class="table-pad">
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
               <tr>
@@ -816,7 +821,7 @@
               <button class="btn btn-primary" id="btn-copy-alloy" type="button">Copy</button>
               <a class="btn" id="btn-download-alloy" href="/api/v1/emit/alloy?download=true">Download relabel.alloy</a>
             </div>
-            <pre class="code-block" id="alloy-output"></pre>
+            <pre class="code-block" tabindex="0" id="alloy-output"></pre>
           </div>
         </div>
       </div>
@@ -843,7 +848,7 @@
               <button class="btn btn-primary" id="btn-copy-otel" type="button">Copy YAML</button>
               <a class="btn" id="btn-download-otel" href="/api/v1/emit/otel?download=true">Download otel-collector-processors.yaml</a>
             </div>
-            <pre class="code-block" id="otel-output"></pre>
+            <pre class="code-block" tabindex="0" id="otel-output"></pre>
           </div>
         </div>
 
@@ -851,7 +856,7 @@
           <div class="section-head">
             <h2>Rule expressibility</h2>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0">
             <table class="data-table">
               <thead>
                 <tr>
@@ -878,7 +883,7 @@
             <span class="spacer"></span>
             <button class="btn" id="btn-refresh-am" type="button">Refresh</button>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0">
             <table class="data-table">
               <thead>
                 <tr>
@@ -900,7 +905,7 @@
             <button class="btn btn-primary" id="btn-copy-am" type="button">Copy JSON</button>
             <a class="btn" id="btn-download-am" href="/api/v1/emit/adaptive-metrics?download=true">Download adaptive-metrics-rules.json</a>
           </div>
-          <pre class="code-block" id="am-output"></pre>
+          <pre class="code-block" tabindex="0" id="am-output"></pre>
         </section>
       </div>
 
@@ -930,7 +935,7 @@
               <button class="btn btn-primary" id="btn-copy-tf" type="button">Copy HCL</button>
               <a class="btn" id="btn-download-tf" href="/api/v1/emit/terraform?download=true">Download adaptive-metrics.tf</a>
             </div>
-            <pre class="code-block" id="tf-output"></pre>
+            <pre class="code-block" tabindex="0" id="tf-output"></pre>
           </div>
         </div>
 
@@ -938,7 +943,7 @@
           <div class="section-head">
             <h2>Rule expressibility</h2>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0">
             <table class="data-table">
               <thead>
                 <tr>
@@ -963,7 +968,7 @@
             <button class="btn btn-primary" id="btn-copy-summary" type="button">Copy Markdown</button>
             <a class="btn" id="btn-download-summary" href="/api/v1/emit/summary?download=true">Download cardiscope-summary.md</a>
           </div>
-          <pre class="code-block summary-block" id="summary-output"></pre>
+          <pre class="code-block summary-block" tabindex="0" id="summary-output"></pre>
         </section>
       </div>
     </section>
@@ -1003,7 +1008,7 @@
       </form>
       <div class="banner banner-info" id="scrape-target-feedback" role="status" hidden></div>
 
-      <div class="table-wrap scrape-targets-wrap">
+      <div class="table-wrap scrape-targets-wrap" tabindex="0">
         <table class="data-table" id="scrape-targets-table">
           <thead>
             <tr>

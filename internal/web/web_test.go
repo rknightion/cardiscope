@@ -2009,6 +2009,21 @@ func TestVendoredAssetsAndFontsRouting(t *testing.T) {
 			contentType string
 			magic       []byte
 		}{"/assets/fonts/JetBrainsMono-SemiBold.woff2", "font/woff2", []byte("wOF2")},
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/space-grotesk-latin-ext.woff2", "font/woff2", []byte("wOF2")},
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/space-grotesk-latin.woff2", "font/woff2", []byte("wOF2")},
+		struct {
+			path        string
+			contentType string
+			magic       []byte
+		}{"/assets/fonts/space-grotesk-vietnamese.woff2", "font/woff2", []byte("wOF2")},
 	)
 
 	var routedBodies [][]byte
@@ -2048,6 +2063,8 @@ func TestVendoredAssetsAndFontsRouting(t *testing.T) {
 		"/assets/vendor/uPlot.LICENSE",
 		"/assets/fonts/HankenGrotesk.OFL.txt",
 		"/assets/fonts/JetBrainsMono.OFL.txt",
+		"/assets/fonts/space-grotesk-LICENCE.txt",
+		"/assets/vendor/Phosphor.LICENSE",
 		"/assets/vendor/",
 		"/assets/fonts/",
 		"/assets/vendor/..%2FuPlot.LICENSE",
@@ -2083,20 +2100,30 @@ func TestVendoredAssetsAndFontsRouting(t *testing.T) {
 	css := cssRec.Body.String()
 	for _, want := range []string{
 		`@font-face`,
-		`font-family: "Hanken Grotesk"`,
-		`font-family: "JetBrains Mono"`,
+		`font-family: "Space Grotesk"`,
+		`font-weight: 300 700`,
 		`font-display: swap`,
-		`/assets/fonts/HankenGrotesk-Variable.woff2`,
-		`/assets/fonts/JetBrainsMono-Regular.woff2`,
-		`/assets/fonts/JetBrainsMono-SemiBold.woff2`,
+		`/assets/fonts/space-grotesk-latin-ext.woff2`,
+		`/assets/fonts/space-grotesk-latin.woff2`,
+		`/assets/fonts/space-grotesk-vietnamese.woff2`,
+		`--t2o-sans: "Space Grotesk"`,
+		`--t2o-mono: "Space Grotesk"`,
+		`font-variant-numeric: tabular-nums`,
+		`--color-bg-nav: #003f40`,             //nolint:misspell // Published Orbit custom property.
+		`--color-bg-nav: #002e32`,             //nolint:misspell // Published Orbit custom property.
+		`--color-bg-action: #ffbf47`,          //nolint:misspell // Published Orbit custom property.
+		`--color-bg-nav-selected: #8cebd2`,    //nolint:misspell // Published Orbit custom property.
+		`@media (prefers-color-scheme: dark)`, //nolint:misspell // Standard CSS media feature.
+		`:root[data-theme="dark"]`,
+		`@media (prefers-reduced-motion: reduce)`,
 	} {
 		if !strings.Contains(css, want) {
 			t.Errorf("app.css missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "http://", "https://"} {
+	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com", "http://", "https://", "hanken", "jetbrains"} {
 		if strings.Contains(strings.ToLower(css), forbidden) {
-			t.Errorf("app.css must not reference external URL %q", forbidden)
+			t.Errorf("app.css must not reference a remote URL or an obsolete typeface (%q)", forbidden)
 		}
 	}
 }
@@ -2130,6 +2157,41 @@ func TestVendoredAssetChecksums(t *testing.T) {
 			sourceURL: "https://raw.githubusercontent.com/leeoniya/uPlot/1.6.32/LICENSE",
 			wantBytes: 1078,
 			wantSHA:   "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd",
+			embedded:  false,
+		},
+		{
+			path:      "assets/fonts/space-grotesk-LICENCE.txt",
+			sourceURL: "https://design.m7kni.io/fonts/space-grotesk-LICENCE.txt",
+			wantBytes: 4401,
+			wantSHA:   "18a4de52385f6b988782639d5d0cc1326e5a8c2de9a7f01d7b20d9aedcc60943",
+			embedded:  false,
+		},
+		{
+			path:      "assets/fonts/space-grotesk-latin-ext.woff2",
+			sourceURL: "https://design.m7kni.io/fonts/space-grotesk-latin-ext.woff2",
+			wantBytes: 18940,
+			wantSHA:   "952dddb45d2f96f71cbf3b7f510b24379afc3c89ea02fcf89d377b45d62c0166",
+			embedded:  true,
+		},
+		{
+			path:      "assets/fonts/space-grotesk-latin.woff2",
+			sourceURL: "https://design.m7kni.io/fonts/space-grotesk-latin.woff2",
+			wantBytes: 22288,
+			wantSHA:   "0640890476fc1198ab4de571fb658de443c4d85b66466ec09534a8737ab1ce9d",
+			embedded:  true,
+		},
+		{
+			path:      "assets/fonts/space-grotesk-vietnamese.woff2",
+			sourceURL: "https://design.m7kni.io/fonts/space-grotesk-vietnamese.woff2",
+			wantBytes: 6712,
+			wantSHA:   "8895e3d49825128bfa5238e4c96e9b432d7a3dadbe5c17c6081267398305dc71",
+			embedded:  true,
+		},
+		{
+			path:      "assets/vendor/Phosphor.LICENSE",
+			sourceURL: "https://unpkg.com/@phosphor-icons/react@2.1.10/LICENSE",
+			wantBytes: 1071,
+			wantSHA:   "6918b72504641180600cbbd4a86b0dfa9dfccf788775694325b71b9a029f6eb4",
 			embedded:  false,
 		},
 		{

@@ -24,10 +24,9 @@ const ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 
 
 const immutableCacheControl = "public, max-age=31536000, immutable"
 
-// Embed templates and routed static assets only. Licence texts
-// (vendor/uPlot.LICENSE, fonts/HankenGrotesk.OFL.txt, fonts/JetBrainsMono.OFL.txt)
-// remain on disk for container/release packaging and are intentionally never
-// embedded or routed over HTTP.
+// Embed templates and routed static assets only. Licences for uPlot,
+// Phosphor and the bundled fonts ship with images and archives but are
+// never embedded or served over HTTP.
 //
 //go:embed index.html.tmpl login.html.tmpl assets/app.css assets/*.js assets/vendor/uplot.min.css assets/vendor/uplot.iife.min.js assets/fonts/*.woff2
 var embeddedFiles embed.FS
@@ -77,10 +76,14 @@ func buildStaticAssets() []staticAsset {
 			body:        mustReadEmbedded(name),
 		})
 	}
+	// Keep previous font URLs for browsers holding the immutable v2 stylesheet.
 	assets = append(assets,
 		staticAsset{route: "/assets/fonts/HankenGrotesk-Variable.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/HankenGrotesk-Variable.woff2")},
 		staticAsset{route: "/assets/fonts/JetBrainsMono-Regular.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-Regular.woff2")},
 		staticAsset{route: "/assets/fonts/JetBrainsMono-SemiBold.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/JetBrainsMono-SemiBold.woff2")},
+		staticAsset{route: "/assets/fonts/space-grotesk-latin-ext.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/space-grotesk-latin-ext.woff2")},
+		staticAsset{route: "/assets/fonts/space-grotesk-latin.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/space-grotesk-latin.woff2")},
+		staticAsset{route: "/assets/fonts/space-grotesk-vietnamese.woff2", contentType: "font/woff2", body: mustReadEmbedded("assets/fonts/space-grotesk-vietnamese.woff2")},
 	)
 	return assets
 }
