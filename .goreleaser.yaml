@@ -42,7 +42,13 @@ archives:
       - src: internal/web/assets/vendor/uPlot.LICENSE
         dst: licenses
         strip_parent: true
+      - src: internal/web/assets/vendor/Phosphor.LICENSE
+        dst: licenses
+        strip_parent: true
       - src: internal/web/assets/fonts/HankenGrotesk.OFL.txt
+        dst: licenses
+        strip_parent: true
+      - src: internal/web/assets/fonts/space-grotesk-LICENCE.txt
         dst: licenses
         strip_parent: true
       - src: internal/web/assets/fonts/JetBrainsMono.OFL.txt

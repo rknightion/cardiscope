@@ -23,7 +23,9 @@ COPY --from=build /out/cardiscope /usr/local/bin/cardiscope
 COPY --from=build --chown=65532:65532 /out/data /var/lib/cardiscope
 COPY --from=build /src/LICENSE /licenses/LICENSE
 COPY --from=build /src/internal/web/assets/vendor/uPlot.LICENSE /licenses/uPlot.LICENSE
+COPY --from=build /src/internal/web/assets/vendor/Phosphor.LICENSE /licenses/Phosphor.LICENSE
 COPY --from=build /src/internal/web/assets/fonts/HankenGrotesk.OFL.txt /licenses/HankenGrotesk.OFL.txt
+COPY --from=build /src/internal/web/assets/fonts/space-grotesk-LICENCE.txt /licenses/space-grotesk-LICENCE.txt
 COPY --from=build /src/internal/web/assets/fonts/JetBrainsMono.OFL.txt /licenses/JetBrainsMono.OFL.txt
 LABEL org.opencontainers.image.licenses="Apache-2.0 AND MIT AND OFL-1.1"
 USER 65532:65532

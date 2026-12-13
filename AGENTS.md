@@ -110,8 +110,9 @@ The task surface is `justfile`. Run `just` with stdin from `/dev/null`.
 - **Go toolchain**: standard-library `testing` plus `pgregory.net/rapid` (zero-dependency property
   testing, authorised by #166); no third-party assertion libraries; no Node or frontend build step.
 - **UI**: server-rendered Go `html/template` embedded via `go:embed`, following the m7kni design
-  system v2 console family (petrol accent, light default honouring `prefers-color-scheme`, dark
-  mode toggle, semantic status colour paired with shape and word, AA contrast in both themes).
+  system v3 (Orbit). Use Space Grotesk for text and numbers, Deep teal navigation, mint selection
+  and Marigold actions. Preserve the theme toggle, OS preference, status words and symbols, and AA
+  contrast in both themes.
 - **Ephemeral data handling**: active catalogue state lives in ephemeral memory, and rolling
   metric sample history (`-history-retention`, default `1h`, maximum `24h`, `0s` to disable) uses
   local scratch disk only - wiped on startup, clean shutdown, session purge, and session delete
