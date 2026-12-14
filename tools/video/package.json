@@ -18,7 +18,7 @@
     "remotion": "4.0.549"
   },
   "devDependencies": {
-    "@remotion/eslint-config-flat": "4.0.549",
+    "@remotion/eslint-config-flat": "4.0.550",
     "@types/react": "19.3.3",
     "@types/web": "0.0.369",
     "eslint": "10.17.0",
