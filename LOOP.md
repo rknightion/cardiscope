@@ -24,8 +24,6 @@ addresses, emails, or account IDs anywhere in code, docs, issues, or pull reques
   `gh issue list -R rknightion/cardiscope --state open --label ready`.
 - Never queue an issue labelled `needs-owner`, `needs-triage`, `blocked`, or `blocked-upstream`.
 - Keep exactly one status label on every open issue.
-- Only the main thread or run root writes issues and labels via `gh`. A lane returns the issue
-  changes and evidence it needs.
 
 ## Checks
 
