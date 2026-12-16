@@ -22,7 +22,7 @@ golangci_lint_version := "v2.16.0"
 govulncheck_version := "v1.11.0"
 
 # renovate: datasource=go depName=github.com/go-gremlins/gremlins
-gremlins_version := "v0.9.0"
+gremlins_version := "v0.9.1"
 gremlins_dir := tools / "gremlins-" + gremlins_version
 
 # Checksum-pinned emitter validators and frontend linter: omit `# renovate:` so
