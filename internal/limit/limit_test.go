@@ -150,6 +150,7 @@ func TestBytePoolAcquireRelease(t *testing.T) {
 }
 
 func TestBytePoolTryAcquire(t *testing.T) {
+	t.Error("intentional red-proof comparator")
 	pool := NewBytePool(100)
 
 	// Zero or negative n is a no-op.
