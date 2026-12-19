@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.1](https://github.com/rknightion/cardiscope/compare/v1.1.0...v1.1.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @remotion/cli to v4.0.550 ([#242](https://github.com/rknightion/cardiscope/issues/242)) ([0e4fa97](https://github.com/rknightion/cardiscope/commit/0e4fa9712881c6dcf0ca9e26bf854390ba0f1e0c))
+* **deps:** update dependency @remotion/fonts to v4.0.550 ([#243](https://github.com/rknightion/cardiscope/issues/243)) ([e0f54c0](https://github.com/rknightion/cardiscope/commit/e0f54c07811d69955a823cd2a5cc53f0af65338a))
+* **deps:** update dependency @remotion/media to v4.0.550 ([#244](https://github.com/rknightion/cardiscope/issues/244)) ([cc71718](https://github.com/rknightion/cardiscope/commit/cc7171888a2db7fd99ab229ff1f17ac2f50bb072))
+* **deps:** update dependency @remotion/transitions to v4.0.550 ([#246](https://github.com/rknightion/cardiscope/issues/246)) ([f377486](https://github.com/rknightion/cardiscope/commit/f37748659a7f2e158f1b89bcff26f671d3d42844))
+* **deps:** update dependency remotion to v4.0.550 ([#247](https://github.com/rknightion/cardiscope/issues/247)) ([60126e8](https://github.com/rknightion/cardiscope/commit/60126e8054353473e7e21a4a1f731daad31eab6c))
+* **deps:** update module github.com/klauspost/compress to v1.21.0 ([#252](https://github.com/rknightion/cardiscope/issues/252)) ([e5601c3](https://github.com/rknightion/cardiscope/commit/e5601c3ba8f1bb7541ef3779458996ccc4004661))
+
 ## [1.1.0](https://github.com/rknightion/cardiscope/compare/v1.0.0...v1.1.0) (2026-12-13)
 
 
