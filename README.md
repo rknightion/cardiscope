@@ -1,15 +1,20 @@
-# cardiscope
+# cardiscope - Prometheus remote-write cardinality and relabel workbench
 
-**Prometheus remote-write metric preview and drop-rule workbench.**
+[![Docs](https://img.shields.io/badge/docs-m7kni.io-003f40)](https://m7kni.io/cardiscope/)
+[![Release](https://img.shields.io/github/v/release/rknightion/cardiscope)](https://github.com/rknightion/cardiscope/releases/latest)
+[![CI](https://github.com/rknightion/cardiscope/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/cardiscope/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rknightion/cardiscope/badge)](https://scorecard.dev/viewer/?uri=github.com/rknightion/cardiscope)
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-003f40)](./LICENSE)
 
 `cardiscope` is a single static Go binary with an embedded web UI and zero runtime dependencies.
-Point Grafana Alloy (or another Prometheus remote-write sender) at it, or paste a `/metrics`
-exposition snapshot, to inspect incoming metrics, native histograms, and label cardinality in
-memory. You can test keep, drop, and relabel rules interactively, preview active-series and
-cost-shape impact before metrics reach a paid backend, and export copy-ready Grafana Alloy
-`prometheus.relabel` blocks, OpenTelemetry Collector `filter`/`transform` processor YAML, Grafana
-Cloud Adaptive Metrics JSON and Terraform HCL (`grafana-adaptive-metrics_rule`), and Markdown
-change summaries.
+Point Grafana Alloy or any Prometheus remote-write sender at it - or paste a `/metrics`
+exposition snapshot - to inspect incoming metrics, native histograms, and label cardinality in
+memory before data reaches a paid backend. Test keep, drop, and relabel rules interactively,
+preview active-series and billable cost impact, and export validated configs for Grafana Alloy,
+OpenTelemetry Collector, Grafana Cloud Adaptive Metrics, and Terraform.
+
+`cardiscope` is an ephemeral preview workbench, not a long-term time-series database. It runs
+read-only and non-forwarding by default, and wipes scratch sample history on restart.
 
 ![Animated walkthrough of cardiscope: inspect live series, diagnose high-cardinality labels, preview drop and relabel rules, and export Alloy, OpenTelemetry, Adaptive Metrics, and Terraform configs.](docs/assets/readme-hero.gif)
 
@@ -42,6 +47,9 @@ docker run --rm -p 127.0.0.1:8080:8080 -e CARDISCOPE_ALLOW_UNAUTHENTICATED=true 
   ghcr.io/rknightion/cardiscope:latest
 ```
 
+Prebuilt Linux, macOS, and Windows binaries (with `SHA256SUMS`, SBOMs, and cosign signatures) are
+published on [GitHub Releases](https://github.com/rknightion/cardiscope/releases).
+
 `CARDISCOPE_ALLOW_UNAUTHENTICATED=true` is only for trusted local testing with the port bound to
 `127.0.0.1`. Anything shared needs a token and TLS: see [Deployment](docs/deployment.md) for
 production sizing and authentication, and [Getting started](docs/getting-started.md) for the full
@@ -49,6 +57,56 @@ copy-ready Compose files, prebuilt binaries, and building from source.
 
 Using a coding agent to set it up? Point it at [`docs/agents.md`](docs/agents.md): it has the
 decisions, exact commands and success checks for each setup.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph inputs["Inputs"]
+        rw["Prometheus Remote-Write 2.0 / 1.0"]
+        snap["Pasted or posted /metrics snapshots"]
+        scrape["Opt-in active HTTP scraper"]
+    end
+
+    subgraph workbench["cardiscope (single Go binary)"]
+        cat["In-memory cardinality catalogue"]
+        hist["Ephemeral scratch history and PromQL"]
+        rules["Interactive keep, drop, and relabel preview"]
+    end
+
+    subgraph outputs["Exports and APIs"]
+        alloy["Grafana Alloy prometheus.relabel"]
+        otel["OpenTelemetry Collector YAML"]
+        am["Adaptive Metrics JSON and Terraform HCL"]
+        summary["Markdown change summary"]
+        prom["Read-only Prometheus API (/api/v1/prom)"]
+    end
+
+    rw --> cat
+    snap --> cat
+    scrape --> cat
+    cat --> rules
+    cat --> hist
+    hist --> rules
+    rules --> alloy
+    rules --> otel
+    rules --> am
+    rules --> summary
+    hist --> prom
+```
+
+- **Live cardinality catalogue** - ranks metrics and labels by active series, workspace share, and
+  estimated data points per minute (DPM), including native histograms.
+- **Interactive rule preview** - test drop, keep, and `replace` relabel rules (matching Prometheus
+  `model/relabel` semantics) and see before-and-after series and billable cost projections.
+- **Rolling history and PromQL** - query recent samples in the embedded Explore view or point
+  Grafana at the read-only `/api/v1/prom` API, comparing results before and after rules.
+- **Validated multi-backend exports** - generate copy-ready Grafana Alloy `prometheus.relabel`
+  blocks, OpenTelemetry Collector OTTL `filter`/`transform` YAML, Grafana Cloud Adaptive Metrics
+  JSON, Terraform HCL (`grafana-adaptive-metrics_rule`), and Markdown change summaries.
+- **Offline snapshots and safe defaults** - save and reload catalogue snapshots for offline
+  reviews, with loopback-only unauthenticated access by default, optional shared bearer token
+  authentication, and content-free self-logs.
 
 ## Sending metrics
 
