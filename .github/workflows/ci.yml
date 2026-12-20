@@ -17,7 +17,7 @@ jobs:
   changes:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/changes.yml@328084f2c0f92919a1fb4216dd2423fe2cf05842 # v1.52.0
+    uses: rknightion/.github/.github/workflows/changes.yml@83276a5af512f579d91664ba17762c4d8cfe1319 # v1.52.3
     with:
       vended-paths: |
         .agents/skills/**
@@ -162,7 +162,7 @@ jobs:
       contents: read
       security-events: write
       actions: read
-    uses: rknightion/.github/.github/workflows/zizmor.yml@328084f2c0f92919a1fb4216dd2423fe2cf05842 # v1.52.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@83276a5af512f579d91664ba17762c4d8cfe1319 # v1.52.3
     with:
       enforce: true
       upload-sarif: ${{ github.event.repository.private == false }}
