@@ -41,17 +41,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      # This job owns the Go build and module caches and is the only one that saves
+      # them, at most once a day on main. Pull requests only restore. The action adds
+      # -count=1 to GOFLAGS, and -mod=readonly because GOFLAGS is otherwise unset here.
+      - uses: rknightion/.github/.github/actions/setup-go@10c13a8cd215620006fdf5f9ce2cdc4a78fb5334 # v1.61.0
         with:
-          go-version-file: go.mod
-          cache: true
+          scope: test
+          save: 'true'
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: '1.60.0'
 
       - name: Cache pinned tools
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('justfile') }}
+
+      - name: Restore pinned tools
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tools
           key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('justfile') }}
