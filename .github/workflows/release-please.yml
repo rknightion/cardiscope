@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Mint a scoped release token
         id: bao
-        uses: rknightion/.github/.github/actions/broker-token@571c0bfab1c6e088a482cfcaa6d4a36737136b8e # v1.54.1
+        uses: rknightion/.github/.github/actions/broker-token@5b30492761809aa9e6392295241874e1daa6dea8 # v1.54.2
         with:
           permission-set: release-please-cardiscope
           tailscale-client-id: ${{ secrets.TS_WIF_CLIENT_ID }}
@@ -82,7 +82,7 @@ jobs:
       id-token: write
       packages: write
       attestations: write
-    uses: rknightion/.github/.github/workflows/binaries.yml@571c0bfab1c6e088a482cfcaa6d4a36737136b8e # v1.54.1
+    uses: rknightion/.github/.github/workflows/binaries.yml@5b30492761809aa9e6392295241874e1daa6dea8 # v1.54.2
     with:
       release-tag: ${{ needs.release-please.outputs.tag_name }}
       install-cosign: true
