@@ -1,6 +1,8 @@
 ---
 title: Workbench
 description: A tour of the cardiscope web UI - Overview, Metric Detail, Labels, Explore, Rules and Output - and how to read what each one shows.
+kind: guide
+reader: user
 ---
 
 # Workbench

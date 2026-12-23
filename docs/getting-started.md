@@ -1,6 +1,8 @@
 ---
 title: Getting started
 description: Start cardiscope with Docker Compose and Grafana Alloy streaming live metrics, or run a single container, check it is healthy, and inspect your first series.
+kind: guide
+reader: operator
 ---
 
 # Getting started
@@ -165,5 +167,5 @@ for each setup and how to prove the result works.
 ## Scripting it
 
 There is nothing to install in the browser, and no database to run. The whole API is under `/api/v1/`,
-so a script can send metrics, set rules and fetch exports. The routes and their contracts are in
-[Section 7 of the design](design.md#7-versioned-json-api-apiv1-internalapi).
+so a script can send metrics, set rules and fetch exports. The routes are listed on
+[HTTP API](api.md).

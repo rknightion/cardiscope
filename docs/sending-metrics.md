@@ -1,6 +1,8 @@
 ---
 title: Sending metrics
 description: Send Prometheus Remote-Write 2.0 or 1.0 from Grafana Alloy to cardiscope, paste or post a metrics snapshot, or scrape a metrics URL.
+kind: guide
+reader: integrator
 ---
 
 # Sending metrics

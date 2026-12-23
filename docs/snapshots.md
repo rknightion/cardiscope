@@ -1,6 +1,8 @@
 ---
 title: Offline snapshots
 description: Save a workspace's captured series to a file, load it into any cardiscope later, and review rules against the same cardinality without the live exporter.
+kind: guide
+reader: user
 ---
 
 # Offline catalogue snapshots

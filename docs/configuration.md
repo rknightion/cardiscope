@@ -1,6 +1,8 @@
 ---
 title: Configuration
 description: Every cardiscope command-line flag and CARDISCOPE environment variable with defaults, ranges, and memory sizing.
+kind: reference
+reader: operator
 ---
 
 # Configuration

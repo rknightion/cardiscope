@@ -148,7 +148,8 @@ The documentation is published at <https://m7kni.io/cardiscope/> and lives in [`
 - [Workbench](docs/workbench.md) and [Rules and exports](docs/rules-and-exports.md)
 - [Offline snapshots](docs/snapshots.md) and [History and querying](docs/history-and-querying.md)
 - [Configuration](docs/configuration.md), [Deployment](docs/deployment.md) and [Security](docs/security.md)
-- [Design](docs/design.md): the architecture, pipeline contracts and internal limits
+- [How it works](docs/how-it-works.md), [Limits](docs/limits.md) and [HTTP API](docs/api.md)
+- [Design](docs/design.md): the design record, with the architecture and pipeline contracts
 
 [`SECURITY.md`](./SECURITY.md) covers vulnerability reporting. CLI flags take precedence over
 `CARDISCOPE_*` environment variables, which override built-in defaults; the full list is in

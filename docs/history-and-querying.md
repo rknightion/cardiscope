@@ -1,6 +1,8 @@
 ---
 title: History and querying
 description: Query cardiscope's rolling sample history with PromQL, point a Grafana data source at it, and read per-series rule outcomes through the API.
+kind: guide
+reader: user
 ---
 
 # History and querying
