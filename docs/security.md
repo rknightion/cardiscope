@@ -1,6 +1,8 @@
 ---
 title: Security
 description: How cardiscope handles the metric data it receives, what it keeps and never keeps, its network defaults, and how to report a vulnerability.
+kind: explanation
+reader: operator
 ---
 
 # Security

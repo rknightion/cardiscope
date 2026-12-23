@@ -27,6 +27,7 @@ Home = "index.md"
 [[site.nav]]
 "Getting Started" = [
     "getting-started.md",
+    { "How It Works" = "how-it-works.md" },
     { "Sending Metrics" = "sending-metrics.md" },
     { "For Coding Agents" = "agents.md" },
 ]
@@ -37,6 +38,7 @@ Home = "index.md"
     { "Rules and Exports" = "rules-and-exports.md" },
     { "Offline Snapshots" = "snapshots.md" },
     { "History and Querying" = "history-and-querying.md" },
+    { "HTTP API" = "api.md" },
 ]
 
 [[site.nav]]
@@ -44,10 +46,13 @@ Operations = [
     { Configuration = "configuration.md" },
     { Deployment = "deployment.md" },
     { Security = "security.md" },
+    { Limits = "limits.md" },
 ]
 
 [[site.nav]]
-Design = "design.md"
+"Design records" = [
+    { "Architectural Design" = "design.md" },
+]
 
 [assets]
 social_image = "assets/social-card.png"

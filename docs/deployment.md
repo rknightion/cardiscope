@@ -1,6 +1,8 @@
 ---
 title: Deployment
 description: Run cardiscope for a team behind a TLS-terminating reverse proxy with one shared token, understand why each security setting exists, and watch health and metrics.
+kind: guide
+reader: operator
 ---
 
 # Deployment

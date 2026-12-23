@@ -1,6 +1,15 @@
+---
+description: The design record of cardiscope, with its architecture, contracts, reasons and rejected alternatives.
+kind: design
+reader: contributor
+design_status: built
+---
+
 # cardiscope - Architectural Design
 
-- **Status:** Proposed
+This page records the design. For how cardiscope works today, see [How it works](how-it-works.md), [Limits](limits.md) and the [HTTP API](api.md).
+
+- **Status:** Built (this record was written as a proposal)
 - **Author:** Rob Knight (`rknightion`)
 - **Date:** 2026-12-04 (amended for [#15](https://github.com/rknightion/cardiscope/issues/15): metric sample history, charts, and querying; [#49](https://github.com/rknightion/cardiscope/issues/49) / [#17](https://github.com/rknightion/cardiscope/issues/17): approved `M12` frontend redesign, metrics outcome filter API, and self-hosted fonts; [#117](https://github.com/rknightion/cardiscope/issues/117): single workspace replacing multi-session tenancy, 2026-12-07; [#19](https://github.com/rknightion/cardiscope/issues/19): per-metric overflow sampling for the single workspace, 2026-12-07; and [#18](https://github.com/rknightion/cardiscope/issues/18): offline catalogue snapshots for the single workspace, 2026-12-07)
 - **Licence:** Apache-2.0

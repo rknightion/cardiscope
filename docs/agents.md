@@ -1,6 +1,8 @@
 ---
 title: For coding agents
 description: How a coding agent installs, runs, verifies and operates cardiscope for a user - decisions to make first, exact commands for each setup, success checks and common failures.
+kind: guide
+reader: operator
 ---
 
 # For coding agents
@@ -148,8 +150,7 @@ curl -fsS -X PUT http://127.0.0.1:8080/api/v1/rules \
 
 The `If-Match` value is the `revision` from `GET /api/v1/rules`. The reply carries the new revision and a
 prediction of the series before and after. Rule kinds and fields are in
-[Rules and exports](rules-and-exports.md). The route-by-route contract is
-[Section 7 of the design](design.md#7-versioned-json-api-apiv1-internalapi), and PromQL over recent
+[Rules and exports](rules-and-exports.md). Every route is listed on [HTTP API](api.md), and PromQL over recent
 history is in [History and querying](history-and-querying.md).
 
 ## When it fails

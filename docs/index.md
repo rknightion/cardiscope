@@ -44,7 +44,9 @@ reaches a paid backend, and export the rules you settle on.
    turn what you find into config.
 4. [Configuration](configuration.md), [Deployment](deployment.md) and [Security](security.md) cover
    running it somewhere shared.
-5. [Design](design.md) is the settled architecture, for anyone who wants the reasoning and the limits.
+5. [How it works](how-it-works.md) and [Limits](limits.md) explain what the figures mean, and
+   [HTTP API](api.md) lists the routes.
+6. [Design](design.md) is the design record, for anyone who wants the reasoning.
 
 !!! note "Personal project"
     `cardiscope` is an independent open-source project maintained by `rknightion`. It is not

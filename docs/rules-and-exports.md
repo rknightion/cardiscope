@@ -1,6 +1,8 @@
 ---
 title: Rules and exports
 description: Write keep, drop and relabel rules, preview their effect on series and cost, then export Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform and Markdown output.
+kind: guide
+reader: user
 ---
 
 # Rules and exports
