@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.2](https://github.com/rknightion/cardiscope/compare/v1.1.1...v1.1.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/prometheus/common to v0.75.0 ([#348](https://github.com/rknightion/cardiscope/issues/348)) ([afb8471](https://github.com/rknightion/cardiscope/commit/afb8471ee053620b0c770d433e48c2f7af62052e))
+
 ## [1.1.1](https://github.com/rknightion/cardiscope/compare/v1.1.0...v1.1.1) (2026-12-23)
 
 
