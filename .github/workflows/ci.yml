@@ -17,7 +17,7 @@ jobs:
   changes:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/changes.yml@282c2e532e9f25650b5e4e9d45ccd67b64c02fab # v1.64.2
+    uses: rknightion/.github/.github/workflows/changes.yml@848b7e8bd695d80eee75a85dab9ed7deb7db140f # v1.64.3
     with:
       vended-paths: |
         .agents/skills/**
@@ -44,7 +44,7 @@ jobs:
       # This job owns the Go build and module caches and is the only one that saves
       # them, at most once a day on main. Pull requests only restore. The action adds
       # -count=1 to GOFLAGS, and -mod=readonly because GOFLAGS is otherwise unset here.
-      - uses: rknightion/.github/.github/actions/setup-go@282c2e532e9f25650b5e4e9d45ccd67b64c02fab # v1.64.2
+      - uses: rknightion/.github/.github/actions/setup-go@848b7e8bd695d80eee75a85dab9ed7deb7db140f # v1.64.3
         with:
           scope: test
           save: 'true'
@@ -154,7 +154,7 @@ jobs:
           persist-credentials: false
 
       - name: Check the docs
-        uses: rknightion/.github/.github/actions/docs-check@282c2e532e9f25650b5e4e9d45ccd67b64c02fab # v1.64.2
+        uses: rknightion/.github/.github/actions/docs-check@848b7e8bd695d80eee75a85dab9ed7deb7db140f # v1.64.3
 
   docker-build:
     name: docker image build
@@ -186,7 +186,7 @@ jobs:
       contents: read
       security-events: write
       actions: read
-    uses: rknightion/.github/.github/workflows/zizmor.yml@282c2e532e9f25650b5e4e9d45ccd67b64c02fab # v1.64.2
+    uses: rknightion/.github/.github/workflows/zizmor.yml@848b7e8bd695d80eee75a85dab9ed7deb7db140f # v1.64.3
     with:
       enforce: true
       upload-sarif: ${{ github.event.repository.private == false }}
