@@ -1925,6 +1925,46 @@ func TestEvalWorkspace(t *testing.T) {
 	})
 }
 
+func TestEvalWorkspaceRegexMemoization(t *testing.T) {
+	compiled, err := rules.Compile(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{ID: "drop-dbg", Kind: rules.KindDropMetric, Enabled: true, Metric: "dbg_", MatchType: rules.MatchPrefix},
+			{ID: "drop-env", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev-.*"},
+			{ID: "rewrite-env", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "([a-z]+)-([0-9]+)", TargetLabel: "tier", Replacement: strPtr("$1_$2")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	ws := compiled.NewEvalWorkspace()
+	in := []pipeline.LabelPair{
+		{Name: "__name__", Value: "svc_requests_total"},
+		{Name: "env", Value: "prod-1"},
+		{Name: "tier", Value: "old"},
+	}
+
+	// Warm up both the workspace scratch slices and passMemo caches.
+	out, keep, mut := ws.EvalLabels(in)
+	want := compiled.Eval(in)
+	if keep != want.Keep || mut != want.Mutated || !slices.Equal(out, want.Labels) {
+		t.Fatalf("EvalLabels mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", keep, mut, out, want.Keep, want.Mutated, want.Labels)
+	}
+
+	// With passMemo active in EvalWorkspace, repeated evaluation of the same
+	// label values hits boolVals and replaceVals without re-running regex
+	// submatch/expansion allocations.
+	allocs := testing.AllocsPerRun(100, func() {
+		out, keep, mut = ws.EvalLabels(in)
+	})
+	if !keep || !mut || !slices.Equal(out, want.Labels) {
+		t.Fatalf("steady EvalLabels mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", keep, mut, out, want.Keep, want.Mutated, want.Labels)
+	}
+	if allocs != 0 {
+		t.Fatalf("warmed-up EvalLabels allocs/run = %.1f, want 0 (regex memoization skipped)", allocs)
+	}
+}
+
 func TestRuleOutcomeAndAffectingRules(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
