@@ -264,12 +264,14 @@
       return null;
     }
 
+    const prompt = "Hover or use arrows to inspect values · drag or use +/− to zoom · 0 to reset";
     const readoutEl = document.createElement("div");
     readoutEl.className = "chart-hover-readout";
-    readoutEl.textContent = "Hover chart to inspect values · drag across chart to zoom";
+    readoutEl.textContent = prompt;
 
     const mountEl = document.createElement("div");
     mountEl.className = "chart-uplot-mount";
+    mountEl.tabIndex = 0;
 
     container.append(mountEl, readoutEl);
 
@@ -285,6 +287,7 @@
       unit: unit,
       isolatedIndex: null,
       zoomBounds: opts.initialBounds || null,
+      onKeyDown: onChartKey,
       destroyed: false
     };
 
@@ -294,7 +297,7 @@
       }
       const idx = u.cursor.idx;
       if (idx === null || idx === undefined || idx < 0 || idx >= formatted.data[0].length) {
-        readoutEl.textContent = "Hover chart to inspect values · drag across chart to zoom";
+        readoutEl.textContent = prompt;
         if (typeof opts.onHover === "function") {
           opts.onHover(null);
         }
@@ -322,6 +325,91 @@
       if (typeof opts.onHover === "function") {
         opts.onHover({ idx: idx, ts: ts });
       }
+    }
+
+    function zoomTo(u, min, max) {
+      handle.zoomBounds = { min: min, max: max };
+      u.setScale("x", handle.zoomBounds);
+      if (typeof opts.onZoom === "function") {
+        opts.onZoom({ startSec: min, endSec: max });
+      }
+    }
+
+    function resetFromKeyboard() {
+      // Use the page's reset action so its button and auto-refresh state stay in sync.
+      if (opts.resetButton && !opts.resetButton.disabled) {
+        opts.resetButton.click();
+      } else if (handle.zoomBounds) {
+        handle.resetZoom();
+      }
+    }
+
+    function onChartKey(ev) {
+      const u = handle.uplot;
+      if (
+        ev.target !== mountEl ||
+        ev.defaultPrevented ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.altKey ||
+        !u
+      ) {
+        return;
+      }
+      const key = ev.key;
+      const step =
+        key === "ArrowLeft" || key === "ArrowDown"
+          ? -1
+          : key === "ArrowRight" || key === "ArrowUp"
+            ? 1
+            : 0;
+      if (!step && key !== "+" && key !== "-" && key !== "0") {
+        return;
+      }
+      ev.preventDefault();
+      if (key === "0") {
+        resetFromKeyboard();
+        return;
+      }
+
+      const xs = formatted.data[0];
+      const { min, max } = u.scales.x;
+      const nearMin = u.valToIdx(min);
+      const nearMax = u.valToIdx(max);
+      const first = nearMin + (xs[nearMin] < min ? 1 : 0);
+      const last = nearMax - (xs[nearMax] > max ? 1 : 0);
+      const idx = u.cursor.idx;
+      const hasCursor = Number.isInteger(idx) && idx >= first && idx <= last;
+
+      if (step) {
+        if (first <= last) {
+          const next = hasCursor
+            ? Math.max(first, Math.min(last, idx + step))
+            : step > 0
+              ? first
+              : last;
+          u.setCursor({ left: u.valToPos(xs[next], "x"), top: u.rect.height / 2 });
+        }
+        return;
+      }
+
+      const fullMin = xs[0];
+      const fullMax = xs[xs.length - 1];
+      if (key === "+" && first >= last) {
+        return;
+      }
+      const span = (max - min) * (key === "+" ? 0.5 : 2);
+      if (span >= fullMax - fullMin) {
+        resetFromKeyboard();
+        return;
+      }
+      const centre = hasCursor
+        ? xs[idx]
+        : first <= last
+          ? xs[Math.floor((first + last) / 2)]
+          : min + (max - min) / 2;
+      const start = Math.max(fullMin, Math.min(fullMax - span, centre - span / 2));
+      zoomTo(u, start, start + span);
     }
 
     function buildPlot() {
@@ -449,11 +537,7 @@
               if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
                 return;
               }
-              handle.zoomBounds = { min: startSec, max: endSec };
-              u.setScale("x", { min: startSec, max: endSec });
-              if (typeof opts.onZoom === "function") {
-                opts.onZoom({ startSec: startSec, endSec: endSec });
-              }
+              zoomTo(u, startSec, endSec);
             }
           ],
           setCursor: [updateReadout]
@@ -522,6 +606,7 @@
       destroy(handle);
     };
 
+    mountEl.addEventListener("keydown", onChartKey);
     activeHandles.add(handle);
     return handle;
   }
@@ -531,6 +616,8 @@
       return;
     }
     handle.destroyed = true;
+    handle.mountEl.removeEventListener("keydown", handle.onKeyDown);
+    handle.mountEl.tabIndex = -1;
     activeHandles.delete(handle);
     if (handle.observer) {
       try {

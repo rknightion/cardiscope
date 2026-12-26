@@ -91,6 +91,7 @@
     const handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
       height: 300,
       initialBounds: C.state.explore.zoomBounds || null,
+      resetButton: resetBtn,
       onZoom: (z) => {
         C.state.explore.zoomed = true;
         C.state.explore.zoomBounds = z ? { min: z.startSec, max: z.endSec } : null;

@@ -413,6 +413,7 @@
         destroyMetricChart();
         const handle = window.CardiscopeCharts.renderTimeSeries(container, formatted, {
           height: 240,
+          resetButton: resetBtn,
           onZoom: () => {
             C.state.metricDetail.zoomed = true;
             if (resetBtn) {
