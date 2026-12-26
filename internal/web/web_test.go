@@ -1171,6 +1171,21 @@ FakeElement.prototype.querySelectorAll = function (selector) {
 
 let poll, changed = false;
 let ruleGets = 0, requests = 0, revision = 0;
+let resizeSelectionBar;
+const selectionBar = getOrCreate("metrics-selection-bar");
+const overview = getOrCreate("view-overview");
+const scrollOffsets = [];
+overview.style.setProperty = (property, value) => {
+  if (property === "--selection-bar-height") scrollOffsets.push(value);
+};
+class ResizeObserver {
+  constructor(callback) { this.callback = callback; }
+  observe(el) {
+    if (el === selectionBar) {
+      resizeSelectionBar = (height) => { el.offsetHeight = height; this.callback(); };
+    }
+  }
+}
 const ruleId = "00000000-0000-4000-8000-000000000001";
 const metric = (id, name, series) => ({ metric_id: id, name, type: "counter", active_series: series, after_series: series });
 const label = (id, name, values) => ({ label_id: id, name, distinct_values: values, metric_count: 2 });
@@ -1214,7 +1229,7 @@ const window = {
   matchMedia: () => ({ matches: false }),
   setInterval: (fn) => { poll = fn; return 1; },
   clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
-  location: { hash: "#overview" }, addEventListener: () => {}
+  ResizeObserver, location: { hash: "#overview" }, addEventListener: () => {}
 };
 vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -1254,6 +1269,10 @@ async function exercise(tab, id, control, selection) {
   if (!poll) throw new Error("polling did not start");
   await exercise("overview", "metrics-tbody", (row) => row.querySelector("input"),
     (row) => row.querySelector("input").checked && row.children[3].textContent === "3");
+  check(!selectionBar.hidden, "selecting a metric should show the selection bar");
+  resizeSelectionBar?.(56);
+  resizeSelectionBar?.(90);
+  check(scrollOffsets.join() === "56px,90px", "Overview scroll offset did not follow the selection bar height");
   const pause = getOrCreate("btn-poll-toggle");
   pause.dispatch("click");
   const requestsBefore = requests;
