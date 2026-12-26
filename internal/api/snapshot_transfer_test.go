@@ -148,10 +148,8 @@ func TestSnapshotSizeCaps(t *testing.T) {
 	})
 }
 
-// transferListener shrinks each accepted connection's send buffer, so a
-// stalled reader soon holds the server's writes back, and with a non-zero
-// pace sends at most 4 KiB per pace, a slow link whose writes still honour
-// the deadlines the server sets on the real connection.
+// transferListener paces writes while preserving the deadlines the server
+// sets on the underlying connection.
 type transferListener struct {
 	net.Listener
 	pace time.Duration
@@ -160,15 +158,9 @@ type transferListener struct {
 func (l transferListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
-		return c, err
+		return nil, err
 	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetWriteBuffer(4096)
-	}
-	if l.pace > 0 {
-		return &slowLinkConn{Conn: c, pace: l.pace}, nil
-	}
-	return c, nil
+	return &slowLinkConn{Conn: c, pace: l.pace}, nil
 }
 
 type slowLinkConn struct {
@@ -188,6 +180,50 @@ func (c *slowLinkConn) Write(p []byte) (int, error) {
 		}
 	}
 	return written, nil
+}
+
+// transferPipeListener pairs HTTP clients and the server over net.Pipe.
+// A paused reader blocks the server's writes without any TCP buffering, and
+// net.Pipe still honours the write deadlines set by the HTTP server.
+type transferPipeListener struct {
+	accept chan net.Conn
+	done   <-chan struct{}
+	stop   context.CancelFunc
+}
+
+func (l *transferPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.accept:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *transferPipeListener) Close() error {
+	l.stop()
+	return nil
+}
+
+func (l *transferPipeListener) Addr() net.Addr {
+	// The dialler ignores this address, but the HTTP Host guard requires loopback.
+	return &net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
+
+func (l *transferPipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	var err error
+	select {
+	case l.accept <- server:
+		return client, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-l.done:
+		err = net.ErrClosed
+	}
+	client.Close()
+	server.Close()
+	return nil, err
 }
 
 // pacedReader yields chunk bytes per call, sleeping every between calls and
@@ -220,11 +256,10 @@ func (p *pacedReader) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-// TestSnapshotTransferDeadlines runs the server with its read and write
-// timeouts at transferTimeout, as cmd/cardiscope runs it at 30s, and the
-// handler moving its deadlines transferTimeout ahead after every 4 KiB (in
-// production: 30s after every 1 MiB). A transfer several timeouts long that
-// keeps moving completes; a peer that stalls for longer than one is dropped.
+// TestSnapshotTransferDeadlines runs the server with its timeouts scaled
+// down and the handler moving its deadlines transferTimeout ahead after
+// every 4 KiB (in production: 30s after every 1 MiB). A transfer several
+// timeouts long that keeps moving completes; a peer that stalls is dropped.
 func TestSnapshotTransferDeadlines(t *testing.T) {
 	const transferTimeout = 500 * time.Millisecond
 	src := newSnapEnv(t, snapEnvOpts{})
@@ -239,29 +274,33 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 		t.Fatalf("a paced transfer takes %v, want over %v", d, 3*transferTimeout)
 	}
 
-	serve := func(t *testing.T, e *snapEnv, linkPace time.Duration) (string, *http.Client) {
+	serve := func(t *testing.T, e *snapEnv, linkPace time.Duration, stallDownload bool) (string, *http.Client) {
 		t.Helper()
 		e.api.snap.idle = transferTimeout
 		e.api.snap.step = 4 << 10
-		srv := httptest.NewUnstartedServer(e.h)
-		srv.Listener = transferListener{Listener: srv.Listener, pace: linkPace}
+		transport := &http.Transport{DisableCompression: true, DisableKeepAlives: true}
+		var srv *httptest.Server
+		if stallDownload {
+			ctx, stop := context.WithCancel(context.Background())
+			link := &transferPipeListener{accept: make(chan net.Conn), done: ctx.Done(), stop: stop}
+			srv = &httptest.Server{Listener: link, Config: &http.Server{Handler: e.h}}
+			transport.DialContext = link.dial
+		} else {
+			srv = httptest.NewUnstartedServer(e.h)
+			if linkPace > 0 {
+				srv.Listener = transferListener{Listener: srv.Listener, pace: linkPace}
+			}
+		}
 		srv.Config.ReadHeaderTimeout = transferTimeout
 		srv.Config.ReadTimeout = transferTimeout
 		srv.Config.WriteTimeout = transferTimeout
+		if stallDownload {
+			// Only the handler's deadline should expire during the pause.
+			srv.Config.WriteTimeout = 10 * transferTimeout
+		}
 		srv.Start()
 		t.Cleanup(srv.Close)
-		dialer := &net.Dialer{}
-		client := &http.Client{Transport: &http.Transport{
-			DisableCompression: true,
-			DisableKeepAlives:  true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				c, err := dialer.DialContext(ctx, network, addr)
-				if tc, ok := c.(*net.TCPConn); ok {
-					_ = tc.SetReadBuffer(4096)
-				}
-				return c, err
-			},
-		}}
+		client := &http.Client{Transport: transport}
 		t.Cleanup(client.CloseIdleConnections)
 		return srv.URL, client
 	}
@@ -311,7 +350,7 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 
 	t.Run("slow upload completes", func(t *testing.T) {
 		e := newSnapEnv(t, snapEnvOpts{})
-		url, client := serve(t, e, 0)
+		url, client := serve(t, e, 0, false)
 		start := time.Now()
 		resp, err := upload(t, url, client, &pacedReader{data: big, chunk: chunk, every: every})
 		if err != nil {
@@ -333,7 +372,7 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 	t.Run("stalled upload is dropped", func(t *testing.T) {
 		e := newSnapEnv(t, snapEnvOpts{})
 		e.seed()
-		url, client := serve(t, e, 0)
+		url, client := serve(t, e, 0, false)
 		resp, err := upload(t, url, client, &pacedReader{data: big, chunk: chunk, every: every, stallAt: 16 << 10, stall: 3 * transferTimeout})
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
@@ -353,7 +392,7 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 		e.seedBulk()
 		// The link carries 4 KiB per every, so the server's writes, not the
 		// kernel's buffers, set the pace.
-		url, client := serve(t, e, every)
+		url, client := serve(t, e, every, false)
 		start := time.Now()
 		got, err := download(t, url, client, 0, 0)
 		if err != nil {
@@ -372,10 +411,14 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 	t.Run("stalled download is dropped", func(t *testing.T) {
 		e := newSnapEnv(t, snapEnvOpts{})
 		e.seedBulk()
-		url, client := serve(t, e, 0)
-		got, err := download(t, url, client, every, 16<<10)
+		url, client := serve(t, e, 0, true)
+		const stallAt = 16 << 10
+		got, err := download(t, url, client, every, stallAt)
 		if err == nil {
 			t.Fatalf("a stalled download completed with %d bytes", len(got))
+		}
+		if len(got) < stallAt {
+			t.Fatalf("download failed after %d bytes, before the client stalled: %v", len(got), err)
 		}
 		waitFor(t, "the stalled export to end", func() bool { return e.opCount("export", "canceled") == 1 })
 	})
