@@ -2337,8 +2337,9 @@ func putVisitScratch(s *visitSeriesScratch) {
 
 // snapshotShard copies the entry pointers of shard i, in entry order, into
 // s.entries under purgeMu and the shard read lock, and syncs names for their
-// label IDs. It reports false when the catalogue is closed.
-func (c *Catalogue) snapshotShard(i int, s *visitSeriesScratch, names *visitLabelNames) bool {
+// label IDs. A nonzero onlyMetricID selects a single metric. It reports false
+// when the catalogue is closed.
+func (c *Catalogue) snapshotShard(i int, s *visitSeriesScratch, names *visitLabelNames, onlyMetricID uint32) bool {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
 	if c.closed {
@@ -2349,7 +2350,16 @@ func (c *Catalogue) snapshotShard(i int, s *visitSeriesScratch, names *visitLabe
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
 
-	s.entries = append(s.entries[:0], shard.entries...)
+	s.entries = s.entries[:0]
+	if onlyMetricID == 0 {
+		s.entries = append(s.entries, shard.entries...)
+	} else {
+		for _, entry := range shard.entries {
+			if entry.metric.id == onlyMetricID {
+				s.entries = append(s.entries, entry)
+			}
+		}
+	}
 	if len(s.entries) > 0 {
 		// Lock order: seriesShard -> metaMu, as in recordSeries.
 		c.metaMu.RLock()
@@ -2515,11 +2525,12 @@ func (c *Catalogue) visitShard(
 	i int,
 	s *visitSeriesScratch,
 	names *visitLabelNames,
+	onlyMetricID uint32,
 	skipFlat []bool,
 	skipSparse map[uint32]struct{},
 	fn func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool,
 ) bool {
-	if !c.snapshotShard(i, s, names) {
+	if !c.snapshotShard(i, s, names, onlyMetricID) {
 		return false
 	}
 	snap := s.entries
@@ -2588,7 +2599,26 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 
 	var names visitLabelNames
 	for i := range c.shards {
-		if !c.visitShard(i, scratch, &names, nil, nil, fn) {
+		if !c.visitShard(i, scratch, &names, 0, nil, nil, fn) {
+			return
+		}
+	}
+}
+
+// VisitMetricSeries visits only captured series of metricID, without copying
+// labels from other metrics. Like VisitSeries, it calls fn with no locks held.
+// The labels slice is valid only until fn returns.
+func (c *Catalogue) VisitMetricSeries(metricID uint32, fn func(labels []pipeline.LabelPair) bool) {
+	if metricID == 0 || fn == nil {
+		return
+	}
+	scratch := getVisitScratch()
+	defer putVisitScratch(scratch)
+	var names visitLabelNames
+	for i := range c.shards {
+		if !c.visitShard(i, scratch, &names, metricID, nil, nil, func(_ uint32, _ string, labels []pipeline.LabelPair, _ []uint32) bool {
+			return fn(labels)
+		}) {
 			return
 		}
 	}
@@ -2633,7 +2663,7 @@ func (c *Catalogue) VisitShardsFiltered(
 		if shard < 0 || shard >= numSeriesShards {
 			continue
 		}
-		if !c.visitShard(shard, scratch, &names, skipFlat, skipSparse, func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		if !c.visitShard(shard, scratch, &names, 0, skipFlat, skipSparse, func(metricID uint32, metricName string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
 			return fn(shard, metricID, metricName, labels, labelIDs)
 		}) {
 			return

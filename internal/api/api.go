@@ -233,12 +233,14 @@ type TopValue struct {
 	SeriesCount int64  `json:"series_count"`
 }
 
-// MetricLabelStat reports per-label distinct cardinality and top-K values for a metric.
+// MetricLabelStat reports a metric label's distinct cardinality, top-K values,
+// and remaining captured series of that metric after appending a drop for it.
 type MetricLabelStat struct {
-	LabelID        uint64     `json:"label_id"`
-	Name           string     `json:"name"`
-	DistinctValues int        `json:"distinct_values"`
-	TopValues      []TopValue `json:"top_values"`
+	LabelID         uint64     `json:"label_id"`
+	Name            string     `json:"name"`
+	DistinctValues  int        `json:"distinct_values"`
+	TopValues       []TopValue `json:"top_values"`
+	SeriesAfterDrop int64      `json:"series_after_drop"`
 }
 
 // MetricDetailResponse is returned by GET /api/v1/metrics/{metric_id}.
@@ -887,6 +889,12 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 
 	catSnap := ws.Catalogue.Summary(now)
 	pred := ws.Predict(now)
+	compiled, revision := ws.CompiledRules()
+	if pred.RulesRevision != revision {
+		// A concurrent save landed between snapshots. Use one rule revision
+		// for both the metric row and the per-label preview.
+		pred = rules.PredictCompiled(ws.Catalogue, compiled, revision, ws.IncludedDPM(), now, nil)
+	}
 	denom := max(catSnap.CapturedSeries, detail.Metric.ActiveSeries)
 
 	labels := make([]MetricLabelStat, 0, len(detail.Labels))
@@ -898,6 +906,7 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 			TopValues:      convertTopValues(ls.TopValues),
 		})
 	}
+	previewMetricLabelDrops(r.Context(), ws.Catalogue, compiled, detail.Metric, labels)
 
 	mp, hasPred := pred.Metrics[detail.Metric.MetricID]
 	writeJSON(w, http.StatusOK, MetricDetailResponse{
