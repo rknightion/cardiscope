@@ -14,6 +14,67 @@ import (
 	"github.com/rknightion/cardiscope/internal/workspace"
 )
 
+const maxFlatScopedMetricID = 65536
+
+type scopedMetricFilter struct {
+	matchedCount   int
+	singleMetricID uint32
+	skipFlat       []bool
+	skipSparse     map[uint32]struct{}
+}
+
+type scopedFilterBuilder struct {
+	selected       map[string]struct{}
+	matchedCount   int
+	singleMetricID uint32
+	unselectedIDs  []uint32
+	maxFlatID      uint32
+	hasFlat        bool
+	skipSparse     map[uint32]struct{}
+}
+
+func (b *scopedFilterBuilder) add(metricID uint32, name string) bool {
+	if _, ok := b.selected[name]; ok {
+		b.matchedCount++
+		b.singleMetricID = metricID
+		return len(b.selected) > 1
+	}
+	if len(b.selected) <= 1 {
+		return true
+	}
+	if metricID < maxFlatScopedMetricID {
+		b.unselectedIDs = append(b.unselectedIDs, metricID)
+		if !b.hasFlat || metricID > b.maxFlatID {
+			b.maxFlatID = metricID
+			b.hasFlat = true
+		}
+		return true
+	}
+	if b.skipSparse == nil {
+		b.skipSparse = make(map[uint32]struct{})
+	}
+	b.skipSparse[metricID] = struct{}{}
+	return true
+}
+
+func (b *scopedFilterBuilder) build() scopedMetricFilter {
+	filter := scopedMetricFilter{
+		matchedCount:   b.matchedCount,
+		singleMetricID: b.singleMetricID,
+	}
+	if b.matchedCount <= 1 {
+		return filter
+	}
+	if b.hasFlat {
+		filter.skipFlat = make([]bool, b.maxFlatID+1)
+		for _, id := range b.unselectedIDs {
+			filter.skipFlat[id] = true
+		}
+	}
+	filter.skipSparse = b.skipSparse
+	return filter
+}
+
 type valueScope struct {
 	Metrics []string `json:"metrics"`
 	Label   string   `json:"label"`
@@ -71,14 +132,7 @@ func (h *Handler) routeScopedValues(w http.ResponseWriter, r *http.Request) {
 		selected[metric] = struct{}{}
 	}
 	counts := make(map[string]int64)
-	gen := ws.Catalogue.Generation()
-	ws.Catalogue.VisitSeries(func(_ uint32, metric string, labels []pipeline.LabelPair, _ []uint32) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		if _, ok := selected[metric]; !ok {
-			return true
-		}
+	collectValue := func(labels []pipeline.LabelPair) {
 		var value string
 		for _, lp := range labels {
 			if lp.Name == req.Label {
@@ -89,9 +143,52 @@ func (h *Handler) routeScopedValues(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(value, req.Search) {
 			counts[value]++
 		}
-		return true
+	}
+
+	now := h.now()
+	gen := ws.Catalogue.Generation()
+	builder := scopedFilterBuilder{selected: selected}
+	ws.Catalogue.VisitMetrics(now, func(metricID uint32, name string, _ pipeline.MetricType, _ int64, _ *float64) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		return builder.add(metricID, name)
 	})
-	coverage := draftCoverageFor(ws.State(), ws.Catalogue.Summary(h.now()))
+	filter := builder.build()
+
+	switch {
+	case ctx.Err() != nil, filter.matchedCount == 0:
+		// Skip scanning series when cancelled or no selected metric exists.
+	case filter.matchedCount == 1:
+		ws.Catalogue.VisitMetricSeries(filter.singleMetricID, func(labels []pipeline.LabelPair) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			collectValue(labels)
+			return true
+		})
+	default:
+		numShards := ws.Catalogue.NumShards()
+		shard := 0
+		ws.Catalogue.VisitShardsFiltered(func() (int, bool) {
+			if shard >= numShards {
+				return 0, false
+			}
+			s := shard
+			shard++
+			return s, true
+		}, filter.skipFlat, filter.skipSparse, func(_ int, _ uint32, metric string, labels []pipeline.LabelPair, _ []uint32) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if _, ok := selected[metric]; !ok {
+				return true
+			}
+			collectValue(labels)
+			return true
+		})
+	}
+	coverage := draftCoverageFor(ws.State(), ws.Catalogue.Summary(now))
 	if draftEnded(w, ctx) {
 		return
 	}

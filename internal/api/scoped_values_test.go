@@ -457,6 +457,46 @@ func TestScopedValuesSkipsUnselectedMetricsBeforeDecode(t *testing.T) {
 	}
 }
 
+func TestScopedFilterBuilderSparseIDs(t *testing.T) {
+	selected := map[string]struct{}{
+		"alpha_total": {},
+		"omega_total": {},
+	}
+	b := scopedFilterBuilder{selected: selected}
+	// Visit in unsorted ID order (as a frozen catalogue can) across the flat/sparse boundary.
+	entries := []struct {
+		id   uint32
+		name string
+	}{
+		{70_000, "unselected_high_total"},
+		{2, "alpha_total"},
+		{maxFlatScopedMetricID, "unselected_boundary_total"},
+		{5, "unselected_low_total"},
+		{65_600, "omega_total"},
+	}
+	for _, e := range entries {
+		if !b.add(e.id, e.name) {
+			t.Fatalf("add(%d, %q) stopped early for multi-metric selection", e.id, e.name)
+		}
+	}
+	filter := b.build()
+	if filter.matchedCount != 2 {
+		t.Fatalf("matchedCount = %d, want 2", filter.matchedCount)
+	}
+	if len(filter.skipFlat) != 6 || !filter.skipFlat[5] || filter.skipFlat[2] {
+		t.Fatalf("skipFlat = %v, want len 6 with only index 5 true", filter.skipFlat)
+	}
+	if _, ok := filter.skipSparse[maxFlatScopedMetricID]; !ok {
+		t.Fatalf("skipSparse missing boundary ID %d", maxFlatScopedMetricID)
+	}
+	if _, ok := filter.skipSparse[70_000]; !ok {
+		t.Fatalf("skipSparse missing high ID 70000")
+	}
+	if _, ok := filter.skipSparse[65_600]; ok {
+		t.Fatalf("skipSparse must not contain selected ID 65600")
+	}
+}
+
 func BenchmarkScopedValues100k(b *testing.B) {
 	const (
 		metricCount     = 500
