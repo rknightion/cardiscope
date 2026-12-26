@@ -36,6 +36,15 @@ authentication is on or a login cookie is sent.
 | `GET /api/v1/metrics/{metric_id}` | One metric |
 | `GET /api/v1/labels` | Lists label names |
 | `GET /api/v1/labels/{label_id}` | One label name |
+| `POST /api/v1/labels/values` | Searches captured label values within selected metrics |
+
+Send `{"metrics":["traffic_total","errors_total"],"label":"interface","search":"uplink"}` to
+search values. Metric names are exact; `search` is an optional case-sensitive substring. Results
+are ordered by value and support `page` and `limit`. Each entry counts the captured series across
+the selected metrics, not samples. The `""` entry counts both missing and explicitly empty labels.
+Search can find values outside the top-value lists, also on an imported snapshot. Check
+`coverage.truncated`: other values can exist outside a capped capture. Pages on a live capture can
+shift as its series change.
 
 ## Rules and exports
 
@@ -43,6 +52,7 @@ authentication is on or a login cookie is sent.
 | --- | --- |
 | `GET /api/v1/rules`, `PUT /api/v1/rules` | Reads or replaces the rules |
 | `POST /api/v1/rules/validate` | Checks rules without saving them |
+| `POST /api/v1/rules/scoped-values` | Builds an unsaved literal value filter for selected metrics |
 | `POST /api/v1/rules/preview` | Previews an unsaved candidate against the capture |
 | `POST /api/v1/rules/preview/emit/{target}` | Exports an unsaved candidate from its preview |
 | `GET /api/v1/emit/alloy` | Grafana Alloy config |
@@ -50,6 +60,20 @@ authentication is on or a login cookie is sent.
 | `GET /api/v1/emit/adaptive-metrics` | Adaptive Metrics JSON |
 | `GET /api/v1/emit/terraform` | Terraform HCL |
 | `GET /api/v1/emit/summary` | Markdown change summary |
+
+### Literal value filters
+
+Send the same `metrics` and `label` used to search, with `mode` (`include` or `exclude`) and
+`values`, an array of literal strings. Use the returned `ruleset` directly in a draft preview or
+keep its rules together and in order when adding them to another ruleset. The filter drops whole
+series, not labels. Regex punctuation in a value is literal. Within the selected metrics:
+
+- `include` keeps only listed values and drops new, unlisted ones.
+- `exclude` drops listed values and keeps new, unlisted ones.
+- Missing and empty both match `""`. With an empty list, include keeps none and exclude keeps all.
+
+Unselected metrics pass through unchanged, even when they carry the same label. A selection that
+cannot fit in one relabel expression returns `422 validation_failed`; narrow it before retrying.
 
 ### Unsaved candidates
 

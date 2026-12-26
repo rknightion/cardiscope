@@ -256,6 +256,10 @@ func translateOTelRule(r *rules.Rule, step rules.CompiledStep, diag *ruleDiag) (
 		return base, []string{rules.MetricNameLabel}, nil
 
 	case rules.KindDropSeries:
+		if r.Label == "" {
+			diag.addReason("unsupported", "multi_source_filter", "Use the Alloy export for a filter over joined source labels.")
+			return base, step.SourceLabels, nil
+		}
 		base.kind = otelKindFilter
 		base.readLabel = r.Label
 		if r.Label == rules.MetricNameLabel {

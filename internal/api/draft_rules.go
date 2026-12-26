@@ -101,13 +101,17 @@ func readDraftCapture(ctx context.Context, ws *workspace.Workspace, now time.Tim
 		ctx:        ctx,
 		generation: gen,
 		metrics:    view,
-		coverage: draftCoverage{
-			Frozen:    ws.State() == workspace.StateSnapshot,
-			Truncated: s.CapReached || s.Overflow.MetricsOverflowing > 0 || s.OverflowEstimatedSeries > 0,
-			CapReason: s.CapReason, CapturedSeries: s.CapturedSeries,
-			EstimatedDPM: s.EstimatedDPM, WindowSeconds: s.ActiveWindow.Seconds(),
-		},
-		included: ws.IncludedDPM(),
+		coverage:   draftCoverageFor(ws.State(), s),
+		included:   ws.IncludedDPM(),
+	}
+}
+
+func draftCoverageFor(state workspace.State, s catalogue.SummarySnapshot) draftCoverage {
+	return draftCoverage{
+		Frozen:    state == workspace.StateSnapshot,
+		Truncated: s.CapReached || s.Overflow.MetricsOverflowing > 0 || s.OverflowEstimatedSeries > 0,
+		CapReason: s.CapReason, CapturedSeries: s.CapturedSeries,
+		EstimatedDPM: s.EstimatedDPM, WindowSeconds: s.ActiveWindow.Seconds(),
 	}
 }
 
