@@ -21,8 +21,9 @@ import (
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
 
-// The serial reference below is the single-goroutine pass PredictCompiled ran
-// before #117-D, kept verbatim as the oracle the two-phase pass must equal.
+// The serial reference follows the single-goroutine pass PredictCompiled ran
+// before #117-D. It derives draft metadata directly from the final labels
+// and collision groups, rather than from the parallel pass's records.
 
 func predictSerialReference(
 	cat CatalogueReader,
@@ -138,6 +139,13 @@ func predictSerialReference(
 		}
 
 		mp.SurvivingPreCollapse++
+		postMetric := ws.getLabel(MetricNameLabel)
+		if postMetric == "" {
+			postMetric = metricName
+		}
+		if postMetric != metricName {
+			pred.RenamedSeries++
+		}
 		if outcome.mutated {
 			acc.mutatedSteps[0] |= outcome.mutatedSteps[0]
 			acc.mutatedSteps[1] |= outcome.mutatedSteps[1]
@@ -188,10 +196,6 @@ func predictSerialReference(
 				}
 			}
 
-			postMetric := ws.getLabel(MetricNameLabel)
-			if postMetric == "" {
-				postMetric = metricName
-			}
 			cAcc := collisions[postMetric]
 			if cAcc == nil {
 				cAcc = &collisionAccum{
@@ -232,6 +236,7 @@ func predictSerialReference(
 		pred.ReductionPercent = float64(pred.BeforeSeries-pred.AfterSeries) / float64(pred.BeforeSeries) * 100.0
 	}
 
+	pred.CollisionMetricCount = len(collisions)
 	pred.CollisionWarnings = buildCollisionWarnings(collisions)
 	recomputeDPM(&pred, cat, includedDPM, now)
 
@@ -498,6 +503,29 @@ func TestPredictParallelEqualsSerialOnCatalogue(t *testing.T) {
 			}
 		}
 		cat.Close()
+	}
+}
+
+func TestPredictParallelEqualsSerialDraftMetadata(t *testing.T) {
+	fixture := func(id uint32, name string) shardSeries {
+		return shardSeries{metricID: id, metricName: name, labels: []pipeline.LabelPair{{Name: "__name__", Value: name}}}
+	}
+	a, b := fixture(1, "a_total"), fixture(2, "b_total")
+	cat := &shardedFakeCatalogue{shards: [][]shardSeries{{a}, {b}}, metrics: []shardSeries{a, b}}
+	compiled, err := Compile(RuleSet{SchemaVersion: SchemaVersion, Rules: []Rule{{
+		ID: "rename", Kind: KindReplace, Enabled: true, SourceLabels: []string{"__name__"},
+		Regex: "a_total", TargetLabel: "__name__", Replacement: new("b_total"),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	want := predictSerialReference(cat, compiled, 1, 1, now, nil)
+	if want.CollisionMetricCount != 1 || want.RenamedSeries != 1 {
+		t.Fatalf("serial draft metadata: collision metrics = %d, renamed series = %d; want 1 each", want.CollisionMetricCount, want.RenamedSeries)
+	}
+	if got := PredictCompiled(cat, compiled, 1, 1, now, nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("draft prediction differs from serial\ngot:  %+v\nwant: %+v", got, want)
 	}
 }
 

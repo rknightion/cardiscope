@@ -393,6 +393,7 @@ type Handler struct {
 	maxBatchBytes int64
 	limits        map[string]OverflowLimit
 	mux           *http.ServeMux
+	draftKey      []byte
 
 	snapshotObserver selfobs.SnapshotObserver
 	snapshotSem      *limit.CountSemaphore
@@ -491,6 +492,7 @@ func NewHandler(opts Options) *Handler {
 		maxBatchBytes: config.MaxBatchBytes,
 		limits:        overflowLimits(opts.MaxSeries, perMetricPercent, snapshotMaxBytes),
 		mux:           http.NewServeMux(),
+		draftKey:      newDraftKey(),
 
 		snapshotObserver: snapObs,
 		snapshotSem:      newSnapshotSemaphore(),
@@ -512,9 +514,13 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/metrics", h.routeMetrics)
 	h.mux.HandleFunc("/api/v1/metrics/{metric_id}", h.routeMetricDetail)
 	h.mux.HandleFunc("/api/v1/labels", h.routeLabels)
+	h.mux.HandleFunc("/api/v1/labels/values", h.routeScopedValues)
 	h.mux.HandleFunc("/api/v1/labels/{label_id}", h.routeLabelDetail)
 	h.mux.HandleFunc("/api/v1/rules", h.routeRules)
 	h.mux.HandleFunc("/api/v1/rules/validate", h.routeRulesValidate)
+	h.mux.HandleFunc("/api/v1/rules/scoped-values", h.routeScopedValueRules)
+	h.mux.HandleFunc("/api/v1/rules/preview", h.routeRulesPreview)
+	h.mux.HandleFunc("/api/v1/rules/preview/emit/{target}", h.routeDraftEmit)
 	h.mux.HandleFunc("/api/v1/emit/alloy", h.routeEmitAlloy)
 	h.mux.HandleFunc("/api/v1/emit/otel", h.routeEmitOTel)
 	h.mux.HandleFunc("/api/v1/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)

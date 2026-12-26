@@ -153,8 +153,11 @@ func writeRuleBlock(b *strings.Builder, step rules.CompiledStep) {
 
 	switch step.Action {
 	case rules.ActionDrop, rules.ActionKeep:
+		attrs = append(attrs, alloyAttr{key: "source_labels", val: formatStringArray(step.SourceLabels)})
+		if step.SeparatorSet && step.Separator != rules.DefaultSeparator {
+			attrs = append(attrs, alloyAttr{key: "separator", val: strconv.Quote(step.Separator)})
+		}
 		attrs = append(attrs,
-			alloyAttr{key: "source_labels", val: formatStringArray(step.SourceLabels)},
 			alloyAttr{key: "regex", val: strconv.Quote(step.RawRegex)},
 			alloyAttr{key: "action", val: strconv.Quote(string(step.Action))},
 		)

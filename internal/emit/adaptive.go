@@ -1162,6 +1162,32 @@ func computeAMProjection(
 	}, baseline
 }
 
+// AdaptiveProjectionRisk explains why a metric should not count towards a
+// combined estimate, even when an explicit aggregation renders successfully.
+// Dropping a whole metric does not require interpreting its sample type.
+func AdaptiveProjectionRisk(name string, mtype pipeline.MetricType, nativeHistogram bool, emitted []AggregationRule) string {
+	i := matchSpecificityRuleIndex(name, emitted)
+	if i < 0 || emitted[i].Drop || len(emitted[i].DropLabels) == 0 {
+		return ""
+	}
+	if nativeHistogram {
+		return "native_histogram_aggregation"
+	}
+	switch mtype {
+	case pipeline.MetricTypeUnknown, pipeline.MetricTypeInfo, pipeline.MetricTypeStateset:
+		return "ambiguous_metric_type"
+	case pipeline.MetricTypeHistogram, pipeline.MetricTypeGaugeHistogram:
+		if slices.Contains(emitted[i].DropLabels, "le") {
+			return "histogram_bucket_label_removed"
+		}
+	case pipeline.MetricTypeSummary:
+		if slices.Contains(emitted[i].DropLabels, "quantile") {
+			return "summary_quantile_label_removed"
+		}
+	}
+	return ""
+}
+
 func matchSpecificityRuleIndex(metricName string, emitted []AggregationRule) int {
 	for i := range emitted {
 		if emitted[i].MatchType == "" && emitted[i].Metric == metricName {

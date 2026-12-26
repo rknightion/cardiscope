@@ -410,6 +410,7 @@ func Validate(rs RuleSet) []FieldError {
 	for i := range rs.Rules {
 		r := &rs.Rules[i]
 		rid := r.ID
+		joinedDrop := r.Kind == KindDropSeries && r.Label == ""
 
 		// Validate ID if provided.
 		if rid != "" {
@@ -487,7 +488,7 @@ func Validate(rs RuleSet) []FieldError {
 				}
 			}
 		}
-		if r.Kind != KindReplace && len(r.SourceLabels) > 0 {
+		if r.Kind != KindReplace && !joinedDrop && len(r.SourceLabels) > 0 {
 			if len(r.SourceLabels) > config.MaxRuleSourceLabels {
 				addErr(rid, "source_labels", fmt.Sprintf("source_labels count %d exceeds maximum %d", len(r.SourceLabels), config.MaxRuleSourceLabels))
 			} else {
@@ -538,7 +539,11 @@ func Validate(rs RuleSet) []FieldError {
 			}
 
 		case KindDropSeries, KindKeepSeries:
-			validateRequiredLabel(r.Label, rid, "label", addErr)
+			if joinedDrop && len(r.SourceLabels) > 0 {
+				validateSourceLabels(r, rid, addErr)
+			} else {
+				validateRequiredLabel(r.Label, rid, "label", addErr)
+			}
 			validateUserRegex(r.Regex, rid, "regex", addErr)
 
 		case KindReplace:
@@ -615,10 +620,8 @@ func validateDropMetricLabel(r *Rule, rid string, enabledAggs map[dmlKey]string,
 	}
 }
 
-func validateReplace(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
-	if len(r.SourceLabels) == 0 {
-		addErr(rid, "source_labels", "replace requires at least one source label")
-	} else if len(r.SourceLabels) > config.MaxRuleSourceLabels {
+func validateSourceLabels(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
+	if len(r.SourceLabels) > config.MaxRuleSourceLabels {
 		addErr(rid, "source_labels", fmt.Sprintf("source_labels count %d exceeds maximum %d", len(r.SourceLabels), config.MaxRuleSourceLabels))
 	} else {
 		for idx, sl := range r.SourceLabels {
@@ -631,7 +634,14 @@ func validateReplace(r *Rule, rid string, addErr func(ruleID, field, msg string)
 			}
 		}
 	}
+}
 
+func validateReplace(r *Rule, rid string, addErr func(ruleID, field, msg string)) {
+	if len(r.SourceLabels) == 0 {
+		addErr(rid, "source_labels", "replace requires at least one source label")
+	} else {
+		validateSourceLabels(r, rid, addErr)
+	}
 	validateUserRegex(r.Regex, rid, "regex", addErr)
 	validateRequiredLabel(r.TargetLabel, rid, "target_label", addErr)
 
@@ -860,7 +870,15 @@ func compileRule(r *Rule) (CompiledStep, error) {
 			return CompiledStep{}, err
 		}
 		base.Action = ActionDrop
-		base.SourceLabels = []string{r.Label}
+		if r.Label != "" {
+			base.SourceLabels = []string{r.Label}
+		} else {
+			base.SourceLabels = slices.Clone(r.SourceLabels)
+			if r.Separator != nil {
+				base.Separator = *r.Separator
+				base.SeparatorSet = true
+			}
+		}
 		base.RawRegex = r.Regex
 		base.Regex = re
 		return base, nil
