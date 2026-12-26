@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+// Package prw2 provides a Prometheus Remote-Write 2.0 protobuf and Snappy
+// encoder for internal testing and demo tools.
+package prw2
 
 import (
 	"cmp"
@@ -12,41 +14,41 @@ import (
 )
 
 const (
-	// prw2ContentType is the Prometheus Remote-Write 2.0 media type accepted by cardiscope.
-	prw2ContentType = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
-	// staleNaNBits is the IEEE-754 quiet NaN bit pattern for Prometheus staleness markers.
-	staleNaNBits uint64 = 0x7ff0000000000002
+	// ContentType is the Prometheus Remote-Write 2.0 media type accepted by cardiscope.
+	ContentType = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
+	// StaleNaNBits is the IEEE-754 quiet NaN bit pattern for Prometheus staleness markers.
+	StaleNaNBits uint64 = 0x7ff0000000000002
 )
 
-// staleNaN returns the exact Prometheus StaleNaN float64 value.
-func staleNaN() float64 {
-	return math.Float64frombits(staleNaNBits)
+// StaleNaN returns the exact Prometheus StaleNaN float64 value.
+func StaleNaN() float64 {
+	return math.Float64frombits(StaleNaNBits)
 }
 
-// metricType matches io.prometheus.write.v2.Metadata.MetricType wire enum values.
-type metricType int32
+// MetricType matches io.prometheus.write.v2.Metadata.MetricType wire enum values.
+type MetricType int32
 
 const (
-	metricTypeUnspecified metricType = 0
-	metricTypeCounter     metricType = 1
-	metricTypeGauge       metricType = 2
-	metricTypeHistogram   metricType = 3
+	MetricTypeUnspecified MetricType = 0
+	MetricTypeCounter     MetricType = 1
+	MetricTypeGauge       MetricType = 2
+	MetricTypeHistogram   MetricType = 3
 )
 
-// labelPair is a single Prometheus label name/value pair.
-type labelPair struct {
+// LabelPair is a single Prometheus label name/value pair.
+type LabelPair struct {
 	Name  string
 	Value string
 }
 
-// bucketSpan matches io.prometheus.write.v2.BucketSpan.
-type bucketSpan struct {
+// BucketSpan matches io.prometheus.write.v2.BucketSpan.
+type BucketSpan struct {
 	Offset int32
 	Length uint32
 }
 
-// nativeHistSample encodes one io.prometheus.write.v2.Histogram observation.
-type nativeHistSample struct {
+// NativeHistSample encodes one io.prometheus.write.v2.Histogram observation.
+type NativeHistSample struct {
 	TimestampMs    int64
 	StartTimestamp int64
 	Schema         int32
@@ -54,33 +56,35 @@ type nativeHistSample struct {
 	CountInt       uint64
 	ZeroCountInt   uint64
 	Sum            float64
-	PositiveSpans  []bucketSpan
+	PositiveSpans  []BucketSpan
 	PositiveDeltas []int64
 	CustomValues   []float64
 	ResetHint      int32
 }
 
-// exemplarSample encodes one io.prometheus.write.v2.Exemplar observation.
-type exemplarSample struct {
-	Labels      []labelPair
+// ExemplarSample encodes one io.prometheus.write.v2.Exemplar observation.
+type ExemplarSample struct {
+	Labels      []LabelPair
 	Value       float64
 	TimestampMs int64
 }
 
-// floatSample encodes one io.prometheus.write.v2.Sample observation.
-type floatSample struct {
+// FloatSample encodes one io.prometheus.write.v2.Sample observation.
+type FloatSample struct {
 	Value          float64
 	TimestampMs    int64
 	StartTimestamp int64
 }
 
-// prw2Series is one time series payload for PRW 2.0 encoding.
-type prw2Series struct {
-	Labels     []labelPair
-	Type       metricType
-	Samples    []floatSample
-	Histograms []nativeHistSample
-	Exemplars  []exemplarSample
+// Series is one time series payload for PRW 2.0 encoding.
+type Series struct {
+	Labels     []LabelPair
+	Type       MetricType
+	Help       string
+	Unit       string
+	Samples    []FloatSample
+	Histograms []NativeHistSample
+	Exemplars  []ExemplarSample
 }
 
 type symbolTable struct {
@@ -99,26 +103,25 @@ func (st *symbolTable) intern(s string) uint32 {
 	if i, ok := st.idx[s]; ok {
 		return i
 	}
-	i := uint32(len(st.syms)) // #nosec G115 -- symbol count is bounded well below MaxSymbols (200k)
+	i := uint32(len(st.syms)) //nolint:gosec // symbol count stays well below MaxSymbols
 	st.idx[s] = i
 	st.syms = append(st.syms, s)
 	return i
 }
 
-// encodePRW2Snappy encodes series into a Snappy-compressed io.prometheus.write.v2.Request.
-func encodePRW2Snappy(series []prw2Series) []byte {
-	raw := encodePRW2Raw(series)
+// EncodeSnappy encodes series into a Snappy-compressed io.prometheus.write.v2.Request.
+func EncodeSnappy(series []Series) []byte {
+	raw := EncodeRaw(series)
 	return snappy.Encode(nil, raw)
 }
 
-// encodePRW2Raw encodes series into an uncompressed io.prometheus.write.v2.Request protobuf.
-func encodePRW2Raw(series []prw2Series) []byte {
+// EncodeRaw encodes series into an uncompressed io.prometheus.write.v2.Request protobuf.
+func EncodeRaw(series []Series) []byte {
 	st := newSymbolTable()
-	var tsPayloads [][]byte
-	tsPayloads = make([][]byte, 0, len(series))
+	tsPayloads := make([][]byte, 0, len(series))
 
 	for i := range series {
-		tsPayloads = append(tsPayloads, encodePRW2TimeSeries(st, &series[i]))
+		tsPayloads = append(tsPayloads, encodeTimeSeries(st, &series[i]))
 	}
 
 	var out []byte
@@ -135,12 +138,12 @@ func encodePRW2Raw(series []prw2Series) []byte {
 	return out
 }
 
-func encodePRW2TimeSeries(st *symbolTable, s *prw2Series) []byte {
+func encodeTimeSeries(st *symbolTable, s *Series) []byte {
 	var out []byte
 
 	// Field 1: repeated uint32 labels_refs (packed, sorted by label name).
 	sorted := slices.Clone(s.Labels)
-	slices.SortFunc(sorted, func(a, b labelPair) int {
+	slices.SortFunc(sorted, func(a, b LabelPair) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	var refs []byte
@@ -162,11 +165,11 @@ func encodePRW2TimeSeries(st *symbolTable, s *prw2Series) []byte {
 		}
 		if smp.TimestampMs != 0 {
 			sb = protowire.AppendTag(sb, 2, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, uint64(smp.TimestampMs)) // #nosec G115 -- Unix millisecond timestamp
+			sb = protowire.AppendVarint(sb, uint64(smp.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
 		}
 		if smp.StartTimestamp != 0 {
-			sb = protowire.AppendTag(sb, 4, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, uint64(smp.StartTimestamp)) // #nosec G115 -- Unix millisecond timestamp
+			sb = protowire.AppendTag(sb, 3, protowire.VarintType)
+			sb = protowire.AppendVarint(sb, uint64(smp.StartTimestamp)) //nolint:gosec // protobuf int64 wire encoding
 		}
 		out = protowire.AppendTag(out, 2, protowire.BytesType)
 		out = protowire.AppendBytes(out, sb)
@@ -174,23 +177,33 @@ func encodePRW2TimeSeries(st *symbolTable, s *prw2Series) []byte {
 
 	// Field 3: repeated Histogram histograms
 	for i := range s.Histograms {
-		hb := encodePRW2Histogram(&s.Histograms[i])
+		hb := encodeHistogram(&s.Histograms[i])
 		out = protowire.AppendTag(out, 3, protowire.BytesType)
 		out = protowire.AppendBytes(out, hb)
 	}
 
 	// Field 4: repeated Exemplar exemplars
 	for i := range s.Exemplars {
-		eb := encodePRW2Exemplar(st, &s.Exemplars[i])
+		eb := encodeExemplar(st, &s.Exemplars[i])
 		out = protowire.AppendTag(out, 4, protowire.BytesType)
 		out = protowire.AppendBytes(out, eb)
 	}
 
 	// Field 5: Metadata metadata
-	if s.Type != metricTypeUnspecified {
+	if s.Type != MetricTypeUnspecified || s.Help != "" || s.Unit != "" {
 		var mb []byte
-		mb = protowire.AppendTag(mb, 1, protowire.VarintType)
-		mb = protowire.AppendVarint(mb, uint64(s.Type)) // #nosec G115 -- small positive enum value
+		if s.Type != MetricTypeUnspecified {
+			mb = protowire.AppendTag(mb, 1, protowire.VarintType)
+			mb = protowire.AppendVarint(mb, uint64(s.Type)) //nolint:gosec // small positive enum value
+		}
+		if s.Help != "" {
+			mb = protowire.AppendTag(mb, 3, protowire.VarintType)
+			mb = protowire.AppendVarint(mb, uint64(st.intern(s.Help)))
+		}
+		if s.Unit != "" {
+			mb = protowire.AppendTag(mb, 4, protowire.VarintType)
+			mb = protowire.AppendVarint(mb, uint64(st.intern(s.Unit)))
+		}
 		out = protowire.AppendTag(out, 5, protowire.BytesType)
 		out = protowire.AppendBytes(out, mb)
 	}
@@ -198,7 +211,7 @@ func encodePRW2TimeSeries(st *symbolTable, s *prw2Series) []byte {
 	return out
 }
 
-func encodePRW2Histogram(h *nativeHistSample) []byte {
+func encodeHistogram(h *NativeHistSample) []byte {
 	var out []byte
 	// Field 1: count_int (uint64)
 	out = protowire.AppendTag(out, 1, protowire.VarintType)
@@ -247,12 +260,12 @@ func encodePRW2Histogram(h *nativeHistSample) []byte {
 	// Field 14: reset_hint
 	if h.ResetHint != 0 {
 		out = protowire.AppendTag(out, 14, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(h.ResetHint)) // #nosec G115 -- enum 0..3
+		out = protowire.AppendVarint(out, uint64(h.ResetHint)) //nolint:gosec // enum 0..3
 	}
 	// Field 15: timestamp (int64)
 	if h.TimestampMs != 0 {
 		out = protowire.AppendTag(out, 15, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(h.TimestampMs)) // #nosec G115 -- Unix millisecond timestamp
+		out = protowire.AppendVarint(out, uint64(h.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
 	}
 	// Field 16: repeated double custom_values (packed fixed64)
 	if len(h.CustomValues) > 0 {
@@ -266,15 +279,15 @@ func encodePRW2Histogram(h *nativeHistSample) []byte {
 	// Field 17: start_timestamp (int64)
 	if h.StartTimestamp != 0 {
 		out = protowire.AppendTag(out, 17, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(h.StartTimestamp)) // #nosec G115 -- Unix millisecond timestamp
+		out = protowire.AppendVarint(out, uint64(h.StartTimestamp)) //nolint:gosec // protobuf int64 wire encoding
 	}
 	return out
 }
 
-func encodePRW2Exemplar(st *symbolTable, ex *exemplarSample) []byte {
+func encodeExemplar(st *symbolTable, ex *ExemplarSample) []byte {
 	var out []byte
 	sorted := slices.Clone(ex.Labels)
-	slices.SortFunc(sorted, func(a, b labelPair) int {
+	slices.SortFunc(sorted, func(a, b LabelPair) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	var refs []byte
@@ -290,7 +303,7 @@ func encodePRW2Exemplar(st *symbolTable, ex *exemplarSample) []byte {
 	out = protowire.AppendFixed64(out, math.Float64bits(ex.Value))
 	if ex.TimestampMs != 0 {
 		out = protowire.AppendTag(out, 3, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(ex.TimestampMs)) // #nosec G115 -- Unix millisecond timestamp
+		out = protowire.AppendVarint(out, uint64(ex.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
 	}
 	return out
 }

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/prw2"
 	"github.com/rknightion/cardiscope/internal/rules"
 )
 
@@ -40,7 +42,7 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 	// - tick 0: schema 3 exponential + -53 custom + exemplars + OOO + anchors
 	// - tick 4: StaleNaN churn retirement + replacement generation
 	// - tick 6: schema flip (3 -> 2) and shifted bucket offset
-	var sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO bool
+	var sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO, sawSampleStartTS, sawHistStartTS bool
 	baseNowMs := time.Now().UnixMilli()
 
 	for _, tick := range []int{0, 4, 6} {
@@ -53,7 +55,7 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 		// Encode in batches matching production loaderBatchSize and decode via real cardiscope ingest.
 		for start := 0; start < len(series); start += loaderBatchSize {
 			end := min(len(series), start+loaderBatchSize)
-			compressed := encodePRW2Snappy(series[start:end])
+			compressed := prw2.EncodeSnappy(series[start:end])
 			raw, err := snappy.Decode(nil, compressed)
 			if err != nil {
 				t.Fatalf("tick %d: snappy decode failed: %v", tick, err)
@@ -69,7 +71,12 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 			}
 
 			for i := range res.Batch.Histograms {
-				h := res.Batch.Histograms[i].Int
+				hs := res.Batch.Histograms[i]
+				if hs.StartTimestampMs != loader.startMs {
+					t.Fatalf("tick %d: histogram StartTimestampMs = %d, want %d", tick, hs.StartTimestampMs, loader.startMs)
+				}
+				sawHistStartTS = true
+				h := hs.Int
 				if h == nil {
 					continue
 				}
@@ -86,9 +93,24 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 					}
 				case histogram.CustomBucketsSchema:
 					sawCustom53 = true
-					if len(h.CustomValues) != len(customHistogramBounds) {
-						t.Fatalf("tick %d: -53 custom values = %d, want %d", tick, len(h.CustomValues), len(customHistogramBounds))
+					if !slices.Equal(h.CustomValues, customHistogramBounds) {
+						t.Fatalf("tick %d: -53 custom values = %v, want %v", tick, h.CustomValues, customHistogramBounds)
 					}
+				}
+			}
+			for _, rec := range res.Batch.Series {
+				if rec.Metadata == nil {
+					continue
+				}
+				if rec.Metadata.FamilyName != "soak_requests_total" && rec.Metadata.FamilyName != "soak_errors_total" {
+					continue
+				}
+				for _, smp := range res.Batch.FloatSamples[rec.SamplesOff : rec.SamplesOff+rec.SamplesLen] {
+					if smp.StartTimestampMs != loader.startMs {
+						t.Fatalf("tick %d: %s sample StartTimestampMs = %d, want %d",
+							tick, rec.Metadata.FamilyName, smp.StartTimestampMs, loader.startMs)
+					}
+					sawSampleStartTS = true
 				}
 			}
 			for i := range res.Batch.FloatSamples {
@@ -106,9 +128,9 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 		}
 	}
 
-	if !sawSchema3 || !sawSchema2 || !sawCustom53 || !sawStaleNaN || !sawExemplar || !sawOOO {
-		t.Fatalf("missing edge shape coverage: schema3=%v schema2=%v custom53=%v staleNaN=%v exemplar=%v ooo=%v",
-			sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO)
+	if !sawSchema3 || !sawSchema2 || !sawCustom53 || !sawStaleNaN || !sawExemplar || !sawOOO || !sawSampleStartTS || !sawHistStartTS {
+		t.Fatalf("missing edge shape coverage: schema3=%v schema2=%v custom53=%v staleNaN=%v exemplar=%v ooo=%v sampleStartTS=%v histStartTS=%v",
+			sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO, sawSampleStartTS, sawHistStartTS)
 	}
 }
 
@@ -510,7 +532,7 @@ func TestSynthkitProxyForwardsPromAndDiscardsLokiOTLP(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.SetBasicAuth("110", "secret-ingest-tok")
-	req.Header.Set("Content-Type", prw2ContentType)
+	req.Header.Set("Content-Type", prw2.ContentType)
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("POST /api/prom/push: %v", err)
@@ -519,7 +541,7 @@ func TestSynthkitProxyForwardsPromAndDiscardsLokiOTLP(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
-	if gotPath != "/api/v1/write" || gotUser != "110" || gotPass != "secret-ingest-tok" || gotCT != prw2ContentType || string(gotBody) != "snappy-payload" {
+	if gotPath != "/api/v1/write" || gotUser != "110" || gotPass != "secret-ingest-tok" || gotCT != prw2.ContentType || string(gotBody) != "snappy-payload" {
 		t.Fatalf("forwarded request mismatch: path=%q user=%q pass=%q ct=%q body=%q", gotPath, gotUser, gotPass, gotCT, string(gotBody))
 	}
 	if proxy.prom2xx.Load() != 1 || proxy.prom5xx.Load() != 0 {
@@ -770,10 +792,10 @@ func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		loader.sendBatched(ctx, []prw2Series{{
-			Type:    metricTypeCounter,
-			Labels:  []labelPair{{Name: "__name__", Value: "soak_cancel_test_total"}},
-			Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		loader.sendBatched(ctx, []prw2.Series{{
+			Type:    prw2.MetricTypeCounter,
+			Labels:  []prw2.LabelPair{{Name: "__name__", Value: "soak_cancel_test_total"}},
+			Samples: []prw2.FloatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 		}})
 	}()
 	<-started
@@ -792,10 +814,10 @@ func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
 
 	errStats := &loaderStats{}
 	errLoader := newEdgeLoader(newAPIClient(closedURL, ""), plan, 15*time.Second, errStats)
-	errLoader.sendBatched(context.Background(), []prw2Series{{
-		Type:    metricTypeCounter,
-		Labels:  []labelPair{{Name: "__name__", Value: "soak_err_test_total"}},
-		Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+	errLoader.sendBatched(context.Background(), []prw2.Series{{
+		Type:    prw2.MetricTypeCounter,
+		Labels:  []prw2.LabelPair{{Name: "__name__", Value: "soak_err_test_total"}},
+		Samples: []prw2.FloatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 	}})
 	if got := errStats.writeErrors.Load(); got == 0 {
 		t.Fatal("real transport error with live context must increment writeErrors")
