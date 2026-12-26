@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/relabel"
 
@@ -144,6 +145,9 @@ func scopedAlloyRelabelConfigs(t *testing.T, content string) []*relabel.Config {
 		}
 		cfg := relabel.DefaultRelabelConfig
 		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Validate(model.UTF8Validation); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, &cfg)
