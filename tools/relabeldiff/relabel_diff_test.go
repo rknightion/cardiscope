@@ -640,11 +640,12 @@ func TestPRW2DecodeParityAgainstUpstreamPrompb(t *testing.T) {
 		return sym.SymbolizeLabels(lbls, nil)
 	}
 
-	help1 := sym.Symbolize("Total HTTP requests")
-	unit1 := sym.Symbolize("requests")
-	help2 := sym.Symbolize("Native request duration histogram")
-	unit2 := sym.Symbolize("seconds")
-	help3 := sym.Symbolize("Service info")
+	symbolise := sym.Symbolize //nolint:misspell // Prometheus uses this spelling in its API.
+	help1 := symbolise("Total HTTP requests")
+	unit1 := symbolise("requests")
+	help2 := symbolise("Native request duration histogram")
+	unit2 := symbolise("seconds")
+	help3 := symbolise("Service info")
 	exLabels := symLabels("trace_id", "abc123def456")
 
 	req := &writev2.Request{
