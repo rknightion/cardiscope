@@ -139,11 +139,47 @@ func sealSpool(ctx context.Context, opts sealOptions) ([]sealedSegmentMeta, erro
 		totalSeries += int(cnt)
 	}
 
-	emitter := &sealedSegmentEmitter{
-		opts:             opts,
+	emitter := &segmentEmitter[sealedSegmentMeta]{
+		root:             opts.Root,
 		outDir:           sealOutputDir(opts.SpoolRelPath),
+		diskBudget:       opts.DiskBudget,
+		evictor:          opts.Evictor,
+		liveRefs:         opts.LiveRefs,
+		onZeroLive:       opts.OnZeroLive,
 		maxSegmentSeries: maxSegSeries,
-		nowFn:            nowFn,
+		writerOpts: csgWriterOptions{
+			zstdPool:          opts.ZstdPool,
+			subBlockMaxSeries: opts.SubBlockMaxSeries,
+			subBlockMaxBytes:  opts.SubBlockMaxBytes,
+			tocWriteCap:       opts.TOCWriteCap,
+			postingsWriteCap:  opts.PostingsWriteCap,
+			faultHooks:        opts.FaultHooks,
+			faultOp:           "seal",
+		},
+		sequence: func(ctx context.Context, part int) (uint64, error) {
+			if part == 0 {
+				return opts.SegmentSeq, nil
+			}
+			if opts.AllocSeq == nil {
+				return 0, errors.New("history: cannot spill sealed segment without sequence allocator")
+			}
+			seq := opts.AllocSeq()
+			return seq, ctx.Err()
+		},
+		name:              func(seq uint64, _ int) string { return fmt.Sprintf("seg-%d", seq) },
+		rename:            (*os.Root).Rename,
+		renameDescription: "sealed csg segment",
+		makeResult: func(env csgEnvelope, file *fileRef) sealedSegmentMeta {
+			return sealedSegmentMeta{
+				SegmentSeq:     env.segmentSeq,
+				IngestEpochID:  opts.IngestEpochID,
+				RelPath:        file.relPath,
+				FileRef:        file,
+				Envelope:       env,
+				WallSealedAtMs: nowFn().UnixMilli(),
+			}
+		},
+		resultFile: func(result sealedSegmentMeta) *fileRef { return result.FileRef },
 	}
 
 	budget := opts.DecodeBudget
@@ -196,7 +232,7 @@ type sealDecoder struct {
 	maxParts int
 	budget   int64
 	mem      *limit.BytePool
-	emitter  *sealedSegmentEmitter
+	emitter  *segmentEmitter[sealedSegmentMeta]
 }
 
 // sealRangeFile is one file a seal decodes: the spool itself, or a range
@@ -341,7 +377,7 @@ func (d *sealDecoder) splitRange(ctx context.Context, r sealRangeFile, depth int
 	return true, d.sealParts(ctx, src, r.part, plan, r.childPrefix, depth+1)
 }
 
-// --- Sealed Segment Emitter ---
+// --- Seal Output Paths ---
 
 func sealOutputDir(spoolRelPath string) string {
 	dir := path.Dir(filepath.ToSlash(spoolRelPath))
@@ -356,202 +392,6 @@ func sealRelPath(dir, name string) string {
 		return name
 	}
 	return path.Join(dir, name)
-}
-
-type sealedSegmentEmitter struct {
-	opts             sealOptions
-	outDir           string
-	maxSegmentSeries int
-	nowFn            func() time.Time
-
-	usedInitial  bool
-	curSeq       uint64
-	curTmpPath   string
-	curFinalPath string
-	curTmpRef    *fileRef
-	curAccounted int64
-	cw           *csgWriter
-	results      []sealedSegmentMeta
-}
-
-func (e *sealedSegmentEmitter) openNext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var seq uint64
-	if !e.usedInitial {
-		seq = e.opts.SegmentSeq
-		e.usedInitial = true
-	} else {
-		if e.opts.AllocSeq == nil {
-			return errors.New("history: cannot spill sealed segment without sequence allocator")
-		}
-		seq = e.opts.AllocSeq()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-
-	tmpName := fmt.Sprintf("seg-%d.csg.tmp", seq)
-	finalName := fmt.Sprintf("seg-%d.csg", seq)
-	if attempt := e.opts.Evictor.nextAttempt(); attempt > 0 {
-		tmpName = fmt.Sprintf("seg-%d-t%d.csg.tmp", seq, attempt)
-		finalName = fmt.Sprintf("seg-%d-t%d.csg", seq, attempt)
-	}
-	tmpPath := sealRelPath(e.outDir, tmpName)
-	finalPath := sealRelPath(e.outDir, finalName)
-
-	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
-		segmentSeq:        seq,
-		isL1:              false,
-		zstdPool:          e.opts.ZstdPool,
-		subBlockMaxSeries: e.opts.SubBlockMaxSeries,
-		subBlockMaxBytes:  e.opts.SubBlockMaxBytes,
-		tocWriteCap:       e.opts.TOCWriteCap,
-		postingsWriteCap:  e.opts.PostingsWriteCap,
-		faultHooks:        e.opts.FaultHooks,
-		faultOp:           "seal",
-		relPath:           tmpPath,
-	})
-	if err != nil {
-		return err
-	}
-
-	tmpRef := newFileRefWithHooks(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	if cw.written > 0 {
-		tmpRef.Reconcile(0, cw.written)
-	}
-
-	e.curSeq = seq
-	e.curTmpPath = tmpPath
-	e.curFinalPath = finalPath
-	e.curTmpRef = tmpRef
-	e.curAccounted = cw.written
-	e.cw = cw
-	return nil
-}
-
-func (e *sealedSegmentEmitter) reconcileCur() {
-	if e.cw == nil || e.curTmpRef == nil {
-		return
-	}
-	delta := e.cw.written - e.curAccounted
-	if delta != 0 {
-		e.curTmpRef.Reconcile(0, delta)
-		e.curAccounted = e.cw.written
-	}
-}
-
-func (e *sealedSegmentEmitter) discardTmpRef() {
-	if e.curTmpRef != nil {
-		deleteAndReleaseFileRef(e.curTmpRef, e.opts.Evictor)
-		e.curTmpRef = nil
-	}
-	e.curAccounted = 0
-}
-
-func (e *sealedSegmentEmitter) finishCur(ctx context.Context) error {
-	if e.cw == nil {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	env, err := e.cw.finish()
-	e.cw = nil
-	if err != nil {
-		e.discardTmpRef()
-		return err
-	}
-
-	if e.curTmpRef != nil {
-		if delta := env.fileSize - e.curAccounted; delta != 0 {
-			e.curTmpRef.Reconcile(0, delta)
-			e.curAccounted = env.fileSize
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		e.discardTmpRef()
-		return err
-	}
-
-	if err := e.opts.FaultHooks.beforeRename("seal_rename", e.curTmpPath, e.curFinalPath); err != nil {
-		e.discardTmpRef()
-		return fmt.Errorf("history: rename sealed csg segment: %w", err)
-	}
-	if err := e.opts.Root.Rename(e.curTmpPath, e.curFinalPath); err != nil {
-		e.discardTmpRef()
-		return fmt.Errorf("history: rename sealed csg segment: %w", err)
-	}
-
-	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	finalRef.Reconcile(0, env.fileSize)
-
-	// tmpPath has already been renamed to finalPath, so MarkDeleted+Release
-	// observes ErrNotExist and deducts curTmpRef's accounting cleanly while
-	// finalRef already holds liveRefs >= 1.
-	e.discardTmpRef()
-
-	e.results = append(e.results, sealedSegmentMeta{
-		SegmentSeq:     e.curSeq,
-		IngestEpochID:  e.opts.IngestEpochID,
-		RelPath:        e.curFinalPath,
-		FileRef:        finalRef,
-		Envelope:       env,
-		WallSealedAtMs: e.nowFn().UnixMilli(),
-	})
-	return nil
-}
-
-func (e *sealedSegmentEmitter) addSeries(ctx context.Context, s csgSeriesInput) error {
-	if e.cw == nil {
-		if err := e.openNext(ctx); err != nil {
-			return err
-		}
-	}
-	if int(e.cw.totalSeries) >= e.maxSegmentSeries {
-		if err := e.finishCur(ctx); err != nil {
-			return err
-		}
-		if err := e.openNext(ctx); err != nil {
-			return err
-		}
-	}
-
-	err := e.cw.addSeries(s)
-	if errors.Is(err, errTOCLimitExceeded) {
-		if e.cw.totalSeries == 0 {
-			return err
-		}
-		if finErr := e.finishCur(ctx); finErr != nil {
-			return finErr
-		}
-		if openErr := e.openNext(ctx); openErr != nil {
-			return openErr
-		}
-		err = e.cw.addSeries(s)
-	}
-	if err != nil {
-		return err
-	}
-
-	if e.cw.written-e.curAccounted >= 64<<10 {
-		e.reconcileCur()
-	}
-	return nil
-}
-
-func (e *sealedSegmentEmitter) abortAll() {
-	if e.cw != nil {
-		_ = e.cw.abort()
-		e.cw = nil
-	}
-	e.discardTmpRef()
-	for _, r := range e.results {
-		deleteAndReleaseFileRef(r.FileRef, e.opts.Evictor)
-	}
-	e.results = nil
 }
 
 // --- Contiguous Ascending Range-Partition Planner ---
