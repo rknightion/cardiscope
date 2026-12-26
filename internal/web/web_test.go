@@ -3569,7 +3569,8 @@ async function fakeFetch(path, opts) {
     });
   }
   if (path === "/api/v1/ingest/exposition" && method === "POST") {
-    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: 2 });
+    const dropped = opts.body === "test_metric 1 1000" ? 2 : 0;
+    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: dropped });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
 }
@@ -3679,11 +3680,26 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const labelsSortFetch = fetchLog.find((f) => f.path.includes("/labels?") && f.path.includes("sort=metrics_desc"));
   const labelDetailText = getOrCreate("label-detail-body").textContent;
 
-  // 7. Paste exposition reports dropped OOW samples.
-  getOrCreate("exposition-text").value = "test_metric 1 1000";
-  getOrCreate("exposition-form").dispatch("submit");
+  // 7. Paste exposition closes on normal success but keeps history warnings visible.
+  getOrCreate("tab-overview").dispatch("click");
+  const pasteBtn = getOrCreate("btn-open-exposition-modal");
+  const backdrop = getOrCreate("exposition-modal-backdrop");
+  const draft = getOrCreate("exposition-text");
+  const feedback = getOrCreate("exposition-feedback");
+  const form = getOrCreate("exposition-form");
+  pasteBtn.dispatch("click");
+  draft.value = "test_metric 1";
+  form.dispatch("submit");
   for (let i = 0; i < 15; i++) await flush();
-  const expositionFeedback = getOrCreate("exposition-feedback").textContent;
+  const expositionClosedAndCleared = backdrop.hidden && draft.value === "";
+
+  pasteBtn.dispatch("click");
+  draft.value = "test_metric 1 1000";
+  form.dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+  const expositionFeedback = feedback.textContent;
+  const expositionWarningVisible = !backdrop.hidden && !feedback.hidden;
+  const expositionWarningDismiss = getOrCreate("btn-cancel-exposition").textContent;
 
   process.stdout.write(JSON.stringify({
     dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/workspace" && f.csrf === "1"),
@@ -3708,7 +3724,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
     labelsDropGlobalBtnCount,
     hasLabelsSortFetch: Boolean(labelsSortFetch),
     labelDetailText,
+    expositionClosedAndCleared,
     expositionFeedback,
+    expositionWarningVisible,
+    expositionWarningDismiss,
     styleAttrWrites
   }));
 })().catch((err) => {
@@ -3749,7 +3768,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		LabelsDropGlobalBtnCount          int    `json:"labelsDropGlobalBtnCount"`
 		HasLabelsSortFetch                bool   `json:"hasLabelsSortFetch"`
 		LabelDetailText                   string `json:"labelDetailText"`
+		ExpositionClosedAndCleared        bool   `json:"expositionClosedAndCleared"`
 		ExpositionFeedback                string `json:"expositionFeedback"`
+		ExpositionWarningVisible          bool   `json:"expositionWarningVisible"`
+		ExpositionWarningDismiss          string `json:"expositionWarningDismiss"`
 		StyleAttrWrites                   int    `json:"styleAttrWrites"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
@@ -3821,8 +3843,14 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	if !strings.Contains(res.LabelDetailText, "app_http_requests_total") {
 		t.Errorf("Labels split-pane detail missing affected metric: %q", res.LabelDetailText)
 	}
-	if !strings.Contains(res.ExpositionFeedback, "2") {
+	if !res.ExpositionClosedAndCleared {
+		t.Error("Successful paste did not close and clear the dialog")
+	}
+	if !strings.Contains(res.ExpositionFeedback, "2 out-of-window sample(s) dropped from history") {
 		t.Errorf("Exposition ingest feedback missing dropped OOW sample count: %q", res.ExpositionFeedback)
+	}
+	if !res.ExpositionWarningVisible || res.ExpositionWarningDismiss != "Close" {
+		t.Error("History warning should keep the dialog open with a Close button")
 	}
 }
 
