@@ -470,6 +470,8 @@ let maxConcurrentPuts = 0;
 let nextPutGate = null;
 let failNextPutStatus = 0;
 
+FakeElement.prototype.focus = function () { document.activeElement = this; };
+
 function jsonResp(status, body, extraHeaders) {
   const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
   return {
@@ -529,6 +531,9 @@ async function fakeFetch(path, opts) {
         { label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "", series_count: 1 }, { value: "prod.eu+1", series_count: 1 }] }
       ]
     });
+  }
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    return jsonResp(200, {});
   }
   if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
@@ -631,10 +636,11 @@ function flush() {
 
   // 2. Failure recovery: first edit fails with 422, queued second edit still succeeds.
   failNextPutStatus = 422;
-  const clearBtn = byIdMap.get("btn-clear-rules");
+  const deleteRule = (idx) => byIdMap.get("rules-list").children[idx]
+    .querySelectorAll("button").find((b) => b.textContent === "Delete");
   let releaseFailPut;
   nextPutGate = new Promise((r) => { releaseFailPut = r; });
-  clearBtn.dispatch("click");
+  deleteRule(1).dispatch("click");
   await flush();
   const keepAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Keep");
   keepAlpha.dispatch("click");
@@ -660,12 +666,60 @@ function flush() {
   detailButtons[1].dispatch("click"); // value === "prod.eu+1"
   for (let i = 0; i < 25; i++) await flush();
 
+  const finalRuleSet = serverRules;
+
+  const clear = getOrCreate("btn-clear-rules");
+  const cancel = getOrCreate("btn-cancel-clear-rules");
+  const confirm = getOrCreate("btn-confirm-clear-rules");
+  const backdrop = getOrCreate("clear-rules-modal-backdrop");
+  backdrop.hidden = true;
+  let writes = putHistory.length;
+  clear.dispatch("click");
+  await flush();
+  if (putHistory.length !== writes) throw new Error("Clear all writes before confirmation");
+  if (backdrop.hidden || document.activeElement !== cancel) throw new Error("Clear all must open with Cancel focused");
+  cancel.dispatch("click");
+  if (!backdrop.hidden || putHistory.length !== writes) throw new Error("Cancel did not leave rules unchanged");
+
+  const undo = getOrCreate("btn-undo-delete-rule");
+  const originalIDs = finalRuleSet.rules.map((r) => r.id);
+  deleteRule(1).dispatch("click");
+  await flush();
+  if (undo.hidden || serverRules.rules.some((r) => r.id === originalIDs[1])) throw new Error("Deletion must offer Undo");
+  undo.dispatch("click");
+  await flush();
+  if (!undo.hidden || serverRules.rules.map((r) => r.id).join() !== originalIDs.join()) {
+    throw new Error("Undo did not restore the rule to its original position");
+  }
+
+  deleteRule(1).dispatch("click");
+  await flush();
+  serverRev++; // Another editor saved a revision; a normal refresh adopts it.
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  writes = putHistory.length;
+  undo.dispatch("click");
+  await flush();
+  if (!undo.hidden || putHistory.length !== writes) throw new Error("Undo survived another editor's revision");
+
+  deleteRule(0).dispatch("click");
+  await flush();
+  if (undo.hidden) throw new Error("Expected Undo before reset");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await flush();
+  if (!undo.hidden) throw new Error("Undo survived workspace reset at the same revision");
+
+  clear.dispatch("click");
+  confirm.dispatch("click");
+  await flush();
+  if (!backdrop.hidden || !clear.disabled || serverRules.rules.length !== 0) throw new Error("Confirm did not clear rules and disable Clear all");
+
   process.stdout.write(JSON.stringify({
     maxConcurrentPuts,
     putsWhileFirstPending,
     firstTwoPuts: putHistory.slice(0, 2),
     rulesAfterRecovery,
-    finalRuleSet: serverRules
+    finalRuleSet
   }));
 })().catch((err) => {
   process.stderr.write(String(err && err.stack || err) + "\n");
@@ -712,7 +766,7 @@ function flush() {
 		t.Errorf("second PUT drop_metric targets = %v, want [metric_alpha metric_beta]", secondPutMetrics)
 	}
 
-	// After failed Clear (422), the queued Keep on metric_alpha must still have removed metric_alpha's drop rule while keeping metric_beta.
+	// After failed Delete (422), the queued Keep must still remove metric_alpha's drop rule while keeping metric_beta.
 	if len(res.RulesAfterRecovery) != 1 || res.RulesAfterRecovery[0].Metric != "metric_beta" {
 		t.Errorf("rules after failed-edit recovery = %+v, want only metric_beta drop rule", res.RulesAfterRecovery)
 	}
