@@ -12,6 +12,11 @@ Output, plus a full-page Metric Detail you reach from the Overview. It works in 
 (the **Theme** button, which starts from your system preference) and refreshes every five seconds
 unless you press **Pause**.
 
+During refresh, keyboard focus stays on the same control in the Overview, Labels, Rules and scrape
+target tables when that control remains available. In a dialog, `Tab` and `Shift+Tab` stay within
+the dialog. `Escape` closes it and returns focus to the opener when available. A snapshot import
+dialog stays open while the import is in progress.
+
 <video controls preload="metadata" poster="assets/screenshots/overview.png" style="width: 100%; border-radius: 6px;">
   <source src="assets/videos/docs-workbench.mp4" type="video/mp4">
   Your browser does not support embedded video. <a href="assets/videos/docs-workbench.mp4">Download the Workbench walkthrough (MP4)</a>.
