@@ -766,12 +766,40 @@
       }
     });
 
-    C.byId("btn-clear-rules").addEventListener("click", () => {
-      C.enqueueRuleEdit(() => ({
-        ruleset: { schema_version: 1, rules: [] },
-        toast: "All rules cleared"
-      }));
+    const clearRules = C.byId("btn-clear-rules");
+    const clearBackdrop = C.byId("clear-rules-modal-backdrop");
+    let clearRevision;
+    let clearEpoch;
+    clearRules.addEventListener("click", (ev) => {
+      if (!clearRules.disabled && !activeModal) {
+        clearRevision = C.state.rulesRevision;
+        clearEpoch = C.state.workspaceEpoch;
+        openModal("clear-rules", ev, "btn-cancel-clear-rules");
+      }
     });
+    C.byId("btn-cancel-clear-rules").addEventListener("click", () => closeModal("clear-rules"));
+    clearBackdrop.addEventListener("click", (ev) => {
+      if (ev.target === clearBackdrop) {
+        closeModal("clear-rules");
+      }
+    });
+    C.byId("btn-confirm-clear-rules").addEventListener("click", () => {
+      if (activeModal?.name !== "clear-rules") {
+        return;
+      }
+      const revision = clearRevision;
+      const epoch = clearEpoch;
+      closeModal("clear-rules");
+      C.enqueueRuleEdit((next) => {
+        if (!C.isCurrentWorkspace(epoch) || C.state.rulesRevision !== revision) {
+          C.showToast("Rules changed; review them before clearing");
+          return null;
+        }
+        next.rules = [];
+        return { ruleset: next, toast: "All rules cleared" };
+      });
+    });
+    C.byId("btn-undo-delete-rule").addEventListener("click", C.undoDeleteRule);
 
     /* Output sub-tabs */
     bindTabKeys(".subtab-btn", "ArrowLeft", "ArrowRight", (btn) => {
@@ -818,6 +846,7 @@
     /* Global keyboard shortcuts: Esc closes dialogs, / focuses search, Tab traps inside modal */
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        closeModal("clear-rules");
         C.closeAllModals();
         return;
       }

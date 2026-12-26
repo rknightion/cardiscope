@@ -6,6 +6,25 @@
   const C = window.Cardiscope;
 
   let ruleEditQueue = Promise.resolve();
+  let deletedRule = null;
+
+  function isCurrentRuleRevision({ epoch, revision }) {
+    return C.isCurrentWorkspace(epoch) && C.state.rulesRevision === revision;
+  }
+
+  function undoDeleteRule() {
+    const deletion = deletedRule;
+    if (!deletion) {
+      return;
+    }
+    enqueueRuleEdit((next) => {
+      if (deletedRule !== deletion || !isCurrentRuleRevision(deletion)) {
+        return null;
+      }
+      next.rules.splice(deletion.index, 0, deletion.rule);
+      return { ruleset: next, toast: "Deleted rule restored" };
+    });
+  }
 
   function ruleUsesNonLegacyName(r) {
     let names = [];
@@ -113,6 +132,17 @@
       return;
     }
     const rules = C.state.rulesLoaded ? C.state.ruleset?.rules || [] : null;
+    if (deletedRule && !isCurrentRuleRevision(deletedRule)) {
+      deletedRule = null;
+    }
+    const clear = C.byId("btn-clear-rules");
+    const undo = C.byId("btn-undo-delete-rule");
+    if (clear) {
+      clear.disabled = !rules?.length;
+    }
+    if (undo) {
+      undo.hidden = !deletedRule;
+    }
     const pred = C.state.summary?.prediction;
     const effects = rules?.map((r) => [
       pred?.dropped_by_rule?.[r.id] || 0,
@@ -246,8 +276,8 @@
           if (targetIdx < 0) {
             return null;
           }
-          next.rules.splice(targetIdx, 1);
-          return { ruleset: next, toast: "Rule deleted" };
+          const [rule] = next.rules.splice(targetIdx, 1);
+          return { ruleset: next, toast: "Rule deleted", deletion: { rule, index: targetIdx } };
         });
       });
       actTd.append(editBtn, delBtn);
@@ -303,7 +333,7 @@
         if (!C.state.rulesLoaded || !C.isCurrentWorkspace(editEpoch)) {
           return false;
         }
-        const ok = await saveRules(plan.ruleset, plan.toast, editEpoch);
+        const ok = await saveRules(plan.ruleset, plan.toast, editEpoch, plan.deletion);
         if (ok && C.isCurrentWorkspace(editEpoch)) {
           if (typeof plan.onSuccess === "function") {
             plan.onSuccess();
@@ -343,7 +373,7 @@
     return run;
   }
 
-  async function saveRules(ruleset, toastMsg, editEpoch) {
+  async function saveRules(ruleset, toastMsg, editEpoch, deletion) {
     const targetEpoch = editEpoch === undefined ? C.state.workspaceEpoch : editEpoch;
     if (!C.isCurrentWorkspace(targetEpoch)) {
       return false;
@@ -368,6 +398,9 @@
       C.state.ruleset = resp.ruleset;
       C.state.rulesRevision = Number(resp.revision || 0);
       C.state.rulesETag = respETag || `"${String(C.state.rulesRevision)}"`;
+      deletedRule = deletion
+        ? { ...deletion, epoch: targetEpoch, revision: C.state.rulesRevision }
+        : null;
       C.state.rulesMutationSeq++;
       if (C.state.summary) {
         C.state.summary.prediction = resp.prediction;
@@ -383,6 +416,8 @@
         return false;
       }
       if (err.status === 412) {
+        deletedRule = null;
+        renderRulesList();
         C.state.needsPostEditRefresh = true;
         try {
           await loadRules(true);
@@ -891,6 +926,7 @@
     cloneRules: cloneRules,
     epochPendingEdits: epochPendingEdits,
     enqueueRuleEdit: enqueueRuleEdit,
+    undoDeleteRule: undoDeleteRule,
     saveRules: saveRules,
     loadRules: loadRules,
     actionDropMetric: actionDropMetric,

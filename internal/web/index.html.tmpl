@@ -622,7 +622,8 @@
         <button class="btn" id="btn-toggle-add-rule" type="button">Add rule</button>
         <button class="btn" id="btn-toggle-import-rules" type="button">Import JSON</button>
         <a class="btn" id="btn-export-rules" href="/api/v1/rules?download=true">Export JSON</a>
-        <button class="btn btn-danger" id="btn-clear-rules" type="button">Clear all</button>
+        <button class="btn btn-danger" id="btn-clear-rules" type="button" disabled>Clear all</button>
+        <button class="btn" id="btn-undo-delete-rule" type="button" hidden>Undo delete</button>
         <button class="btn btn-primary" id="btn-rules-copy-alloy" type="button">Copy Alloy rules</button>
       </header>
 
@@ -1064,6 +1065,18 @@
     <div class="modal-actions">
       <button class="btn btn-ghost" id="btn-cancel-reset" type="button">Cancel</button>
       <button class="btn btn-danger" id="btn-confirm-reset" type="button">Reset workspace</button>
+    </div>
+  </section>
+</div>
+
+<!-- Clear Rules Confirmation Dialog -->
+<div class="modal-backdrop" id="clear-rules-modal-backdrop" hidden>
+  <section class="modal modal-sm" id="clear-rules-modal" role="dialog" aria-modal="true" aria-labelledby="clear-rules-modal-title" aria-describedby="clear-rules-modal-desc">
+    <h2 class="modal-title" id="clear-rules-modal-title">Clear all rules?</h2>
+    <p class="helper-note" id="clear-rules-modal-desc">Removes every rule from this workspace. This cannot be undone.</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-cancel-clear-rules" type="button">Cancel</button>
+      <button class="btn btn-danger" id="btn-confirm-clear-rules" type="button">Clear all rules</button>
     </div>
   </section>
 </div>
