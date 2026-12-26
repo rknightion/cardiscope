@@ -35,8 +35,9 @@ See [Limits](limits.md).
 
 ## Rules and predictions
 
-A workspace has one ordered rule set. The preview, the **After** view of history and every export
-read that same set, so what you preview is what you export.
+A workspace has one ordered rule set. The workbench preview, the **After** view of history and
+saved-rule exports read that same set. API clients can also
+[preview and export unsaved candidates](api.md#unsaved-candidates).
 
 A prediction applies the rules to the series the catalogue holds and reports how many are kept,
 collapsed into one another or dropped. It does not change the data you captured. What the billable

@@ -7,8 +7,8 @@ reader: user
 
 # Rules and exports
 
-A workspace holds one ordered rule set. Every number in the workbench, and every export, comes from the
-same set, so what you preview is what you ship.
+A workspace holds one ordered rule set. Workbench previews and saved-rule exports use that set.
+API clients can also preview and export unsaved candidates.
 
 <video controls preload="metadata" poster="assets/screenshots/rules.png" style="width: 100%; border-radius: 6px;">
   <source src="assets/videos/docs-rules-exports.mp4" type="video/mp4">
@@ -33,7 +33,7 @@ The kinds of rule are:
 | `drop_metric_label` | Drops one label from metrics matched by exact name, prefix or suffix, collapsing series that become identical |
 | `drop_label` | Drops a label from every metric |
 | `keep_labels` | Keeps only the listed labels |
-| `drop_series` | Drops series whose value for a label matches a regex |
+| `drop_series` | Drops series whose label value or joined source-label values match a regex |
 | `keep_series` | Keeps only series whose value for a label matches a regex |
 | `replace` | A relabel `replace` with source labels, separator, regex, target label and replacement |
 
@@ -41,6 +41,13 @@ You rarely need to write these by hand. The Overview, Metric Detail and Labels v
 click. **Add rule** is for the rest. **Dry run** validates a rule and shows its predicted effect without
 saving it, and the view shows a warning when a rule collapses many series into few, so you can check the
 merge is what you meant.
+
+For a `drop_series` rule with joined sources, omit `label` and provide 1 to 16 `source_labels`
+and a `regex`. The values are joined with `separator`, which defaults to `;`. Missing labels
+contribute an empty value. The regex matches the whole joined string, including newlines. Alloy
+exports the joined filter, but the OpenTelemetry Collector and Adaptive Metrics exporters mark it
+unsupported. See [Literal value filters](api.md#literal-value-filters) to build a filter for
+selected metrics and values.
 
 API callers updating rules with `PUT /api/v1/rules` must send the matching `If-Match` revision `ETag`
 from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`). If another browser tab changes
