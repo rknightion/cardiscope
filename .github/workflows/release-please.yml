@@ -60,20 +60,6 @@ jobs:
     with:
       release_tag: ${{ needs.release-please.outputs.tag_name }}
 
-  edge:
-    name: edge (:main image)
-    needs: release-please
-    if: needs.release-please.outputs.release_created != 'true' && github.event.repository.private == false
-    uses: ./.github/workflows/publish.yml
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-      attestations: write
-      security-events: write
-    with:
-      release_tag: ""
-
   binaries:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
