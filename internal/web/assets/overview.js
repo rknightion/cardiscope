@@ -249,7 +249,9 @@
     bar.hidden = false;
   }
 
-  function renderMetricsTable(resp) {
+  let lastMetricSelection;
+
+  function renderMetricsTable(resp, forceRows = false) {
     C.state.metrics.total = resp.total;
     C.state.metrics.items = resp.items || [];
 
@@ -284,16 +286,40 @@
     }
     renderSeriesShareBar(C.state.metrics.items, totalCaptured);
 
+    const exactDrops = new Set(
+      (C.state.ruleset?.rules || [])
+        .filter((r) => r?.enabled && r.kind === "drop_metric" && r.match_type === "exact")
+        .map((r) => r.metric)
+    );
+    const items = C.state.metrics.items;
     const tbody = C.byId("metrics-tbody");
-    tbody.replaceChildren();
-    if (C.state.metrics.items.length === 0) {
+    const restore = C.beginTableUpdate(
+      tbody,
+      [items, items.map((m) => exactDrops.has(m.name))],
+      forceRows || lastMetricSelection !== C.state.selectedMetrics
+    );
+    if (restore) {
+      renderMetricsRows(tbody, items, exactDrops);
+      restore();
+      lastMetricSelection = C.state.selectedMetrics;
+    }
+
+    const totalPages = Math.max(1, Math.ceil(resp.total / C.state.metrics.limit));
+    C.byId("metrics-page-info").textContent = `Page ${C.state.metrics.page} of ${totalPages}`;
+    C.byId("metrics-prev").disabled = C.state.metrics.page <= 1;
+    C.byId("metrics-next").disabled = C.state.metrics.page >= totalPages;
+    updateSelectionBar();
+  }
+
+  function renderMetricsRows(tbody, items, exactDrops) {
+    if (items.length === 0) {
       const emptyRow = C.el("tr");
       const td = C.el("td", "meta", "No metrics match the current filter.");
       td.setAttribute("colspan", "8");
       emptyRow.append(td);
       tbody.append(emptyRow);
     } else {
-      C.state.metrics.items.forEach((m) => {
+      items.forEach((m) => {
         const tr = C.el("tr", "row-clickable");
         if (C.state.selectedMetrics[m.name]) {
           tr.classList.add("row-selected");
@@ -314,6 +340,7 @@
         cb.type = "checkbox";
         cb.checked = Boolean(C.state.selectedMetrics[m.name]);
         cb.setAttribute("data-select-metric", m.name);
+        cb.setAttribute("data-table-focus", `select:${m.metric_id}`);
         cb.setAttribute("aria-label", `Select ${m.name}`);
         cb.addEventListener("change", () => {
           if (cb.checked) {
@@ -330,6 +357,7 @@
         const nameTd = C.el("td", "mono-cell");
         const link = C.el("a", "metric-link", m.name);
         link.setAttribute("href", `#metric/${m.metric_id}`);
+        link.setAttribute("data-table-focus", `open:${m.metric_id}`);
         link.addEventListener("click", (ev) => {
           ev.preventDefault();
           C.openMetricDetail(m.metric_id, true);
@@ -410,16 +438,11 @@
           outcome === "dropped" ||
           (Array.isArray(m.affecting_rules) &&
             m.affecting_rules.some((ar) => ar?.kind === "drop_metric")) ||
-          (C.state.ruleset?.rules || []).some(
-            (r) =>
-              r?.enabled &&
-              r.kind === "drop_metric" &&
-              r.match_type === "exact" &&
-              r.metric === m.name
-          );
+          exactDrops.has(m.name);
         if (hasDropRule) {
           const keepBtn = C.el("button", "btn btn-sm rule-keep-inline", "Keep");
           keepBtn.type = "button";
+          keepBtn.setAttribute("data-table-focus", `keep:${m.metric_id}`);
           keepBtn.addEventListener("click", (ev) => {
             C.stopEv(ev);
             C.actionKeepMetric(m.name);
@@ -431,12 +454,6 @@
         tbody.append(tr);
       });
     }
-
-    const totalPages = Math.max(1, Math.ceil(resp.total / C.state.metrics.limit));
-    C.byId("metrics-page-info").textContent = `Page ${C.state.metrics.page} of ${totalPages}`;
-    C.byId("metrics-prev").disabled = C.state.metrics.page <= 1;
-    C.byId("metrics-next").disabled = C.state.metrics.page >= totalPages;
-    updateSelectionBar();
   }
 
   async function loadSummary() {

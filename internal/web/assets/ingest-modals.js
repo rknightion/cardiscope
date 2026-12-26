@@ -22,20 +22,13 @@
     box.hidden = false;
   }
 
-  function openExpositionModal() {
+  function openExpositionModal(ev) {
     setExpositionFeedback("", false);
-    C.byId("exposition-modal-backdrop").hidden = false;
-    const ta = C.byId("exposition-text");
-    if (ta && typeof ta.focus === "function") {
-      ta.focus();
-    }
+    C.openModal("exposition", ev, "exposition-text");
   }
 
   function closeExpositionModal() {
-    const bd = C.byId("exposition-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("exposition");
   }
 
   async function submitExpositionPayload(ev) {
@@ -95,28 +88,18 @@
     return Boolean(bd && !bd.hidden);
   }
 
-  function openScrapeModal() {
+  function openScrapeModal(ev) {
     if (!C.state.scrapeEnabled) {
       return;
     }
     setScrapeFeedback("scrape-once-feedback", "", false);
     setScrapeFeedback("scrape-target-feedback", "", false);
-    const bd = C.byId("scrape-modal-backdrop");
-    if (bd) {
-      bd.hidden = false;
-    }
-    const inp = C.byId("scrape-once-url");
-    if (inp && typeof inp.focus === "function") {
-      inp.focus();
-    }
+    C.openModal("scrape", ev, "scrape-once-url");
     loadScrapeTargets();
   }
 
   function closeScrapeModal() {
-    const bd = C.byId("scrape-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("scrape");
   }
 
   function buildScrapeStatusCell(target) {
@@ -151,12 +134,16 @@
       return;
     }
     const targets = Array.isArray(C.state.scrapeTargets) ? C.state.scrapeTargets : [];
+    const restore = C.beginTableUpdate(tbody, targets);
+    if (!restore) {
+      return;
+    }
     if (targets.length === 0) {
       const emptyTr = C.el("tr");
       const emptyTd = C.el("td", "meta", "No active interval scrape targets.");
       emptyTd.setAttribute("colspan", "5");
       emptyTr.append(emptyTd);
-      tbody.replaceChildren(emptyTr);
+      tbody.append(emptyTr);
       return;
     }
     const rows = targets.map((t) => {
@@ -169,6 +156,7 @@
       const actTd = C.el("td", "col-num");
       const stopBtn = C.el("button", "btn btn-sm btn-danger", "Stop");
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-table-focus", `stop:${t.id}`);
       stopBtn.addEventListener("click", () => {
         deleteScrapeTarget(t.id, stopBtn);
       });
@@ -176,7 +164,8 @@
       tr.append(actTd);
       return tr;
     });
-    tbody.replaceChildren(...rows);
+    tbody.append(...rows);
+    restore();
   }
 
   async function loadScrapeTargets() {

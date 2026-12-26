@@ -73,7 +73,7 @@
     switchTab(target, false);
   }
 
-  async function refreshActiveTab() {
+  async function refreshActiveTab(rulesAlreadyLoaded = false) {
     const reqEpoch = C.state.workspaceEpoch;
     try {
       if (C.state.activeTab === "overview") {
@@ -81,7 +81,9 @@
       } else if (C.state.activeTab === "labels") {
         await C.loadLabels();
       } else if (C.state.activeTab === "rules") {
-        await C.loadRules();
+        if (!rulesAlreadyLoaded) {
+          await C.loadRules();
+        }
       } else if (C.state.activeTab === "output") {
         await C.refreshOutputSubTab();
       } else if (C.state.activeTab === "explore") {
@@ -102,7 +104,9 @@
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
-      await refreshActiveTab();
+      // The rules request may have rendered before the new prediction arrived.
+      C.renderRulesList();
+      await refreshActiveTab(true);
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
@@ -119,6 +123,28 @@
       C.setErrorBanner(`Could not refresh: ${err.message}.${at}`);
       C.setPollStatus("error");
     }
+  }
+
+  const tableKeys = new WeakMap();
+
+  function beginTableUpdate(tbody, data, force = false) {
+    const key = JSON.stringify([C.state.workspaceEpoch, data]);
+    if (!force && tableKeys.get(tbody) === key) {
+      return null;
+    }
+    const active = document.activeElement;
+    const focusKey = active?.getAttribute?.("data-table-focus");
+    const restore = focusKey && tbody.contains(active);
+    tbody.replaceChildren();
+    tableKeys.set(tbody, key);
+    return () => {
+      if (restore) {
+        const control = Array.from(tbody.querySelectorAll("[data-table-focus]")).find(
+          (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
+        );
+        control?.focus({ preventScroll: true });
+      }
+    };
   }
 
   function startPolling() {
@@ -139,6 +165,61 @@
     });
   }
 
+  let activeModal = null;
+
+  function openModal(name, event, initialFocusId) {
+    const backdrop = C.byId(`${name}-modal-backdrop`);
+    if (!backdrop || activeModal) {
+      return;
+    }
+    activeModal = { name, backdrop, opener: event?.currentTarget || document.activeElement };
+    backdrop.hidden = false;
+    const shell = C.byId("app-shell");
+    if (shell) {
+      shell.inert = true;
+    }
+    C.byId(initialFocusId)?.focus?.();
+  }
+
+  function availableForFocus(el) {
+    return (
+      !el.matches(":disabled") && !el.closest("[hidden], [inert]") && el.getClientRects().length > 0
+    );
+  }
+
+  function closeModal(name) {
+    if (activeModal?.name !== name) {
+      return;
+    }
+    const { backdrop, opener } = activeModal;
+    activeModal = null;
+    backdrop.hidden = true;
+    const shell = C.byId("app-shell");
+    if (shell) {
+      shell.inert = false;
+    }
+    if (opener?.isConnected && availableForFocus(opener)) {
+      opener.focus({ preventScroll: true });
+    } else {
+      const tab = C.state.activeTab === "metric" ? "overview" : C.state.activeTab;
+      C.byId(`tab-${tab}`)?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function trapModalTab(ev) {
+    const { backdrop } = activeModal;
+    const focusables = Array.from(
+      backdrop.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")
+    ).filter((el) => el.tabIndex >= 0 && availableForFocus(el));
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const focused = document.activeElement;
+    if (!focusables.includes(focused) || focused === (ev.shiftKey ? first : last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first)?.focus();
+    }
+  }
+
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -146,7 +227,14 @@
       });
     });
 
-    window.addEventListener("hashchange", navigateFromHash);
+    window.addEventListener("hashchange", () => {
+      // Tab clicks activate the view before their hashchange event arrives.
+      const active = C.state.activeTab;
+      if (active !== "metric" && window.location.hash === `#${active}`) {
+        return;
+      }
+      navigateFromHash();
+    });
 
     C.byId("btn-poll-toggle").addEventListener("click", () => {
       C.state.paused = !C.state.paused;
@@ -321,12 +409,7 @@
           delete C.state.selectedMetrics[m.name];
         }
       });
-      C.renderMetricsTable({
-        total: C.state.metrics.total,
-        page: C.state.metrics.page,
-        limit: C.state.metrics.limit,
-        items: C.state.metrics.items
-      });
+      C.renderMetricsTable({ total: C.state.metrics.total, items: C.state.metrics.items }, true);
     });
 
     C.byId("btn-bulk-drop").addEventListener("click", () => {
@@ -707,35 +790,9 @@
         C.closeAllModals();
         return;
       }
-      if (ev.key === "Tab") {
-        let openModal = null;
-        [
-          "scrape-modal-backdrop",
-          "exposition-modal-backdrop",
-          "reset-modal-backdrop",
-          "snapshot-export-modal-backdrop",
-          "snapshot-import-modal-backdrop"
-        ].forEach((id) => {
-          const bd = C.byId(id);
-          if (bd && !bd.hidden) {
-            openModal = bd;
-          }
-        });
-        if (openModal && typeof openModal.querySelectorAll === "function") {
-          const focusables = Array.from(
-            openModal.querySelectorAll("button, input, select, textarea, a[href]")
-          ).filter((elNode) => !elNode.disabled && !elNode.hidden);
-          if (focusables.length > 0) {
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            if (ev.shiftKey && document.activeElement === first) {
-              ev.preventDefault();
-              last.focus();
-            } else if (!ev.shiftKey && document.activeElement === last) {
-              ev.preventDefault();
-              first.focus();
-            }
-          }
+      if (activeModal) {
+        if (ev.key === "Tab") {
+          trapModalTab(ev);
         }
         return;
       }
@@ -813,6 +870,9 @@
     navigateFromHash: navigateFromHash,
     refreshActiveTab: refreshActiveTab,
     refreshAll: refreshAll,
+    beginTableUpdate: beginTableUpdate,
+    openModal: openModal,
+    closeModal: closeModal,
     startPolling: startPolling,
     bindEvents: bindEvents,
     updateEmptyAlloySnippetOrigin: updateEmptyAlloySnippetOrigin,

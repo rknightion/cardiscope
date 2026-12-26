@@ -22,7 +22,7 @@
 <script src="/assets/app.js?v={{.AssetHash}}" defer></script>
 </head>
 <body data-page="workbench" data-listen-addr="{{.ListenAddr}}">
-<div class="app-shell">
+<div class="app-shell" id="app-shell">
   <aside class="sidebar" aria-label="Workbench navigation">
     <div class="sidebar-brand">
       <div class="sidebar-brand-title">cardiscope</div>
@@ -1082,7 +1082,7 @@
 
 <!-- Import Snapshot Dialog (#18) -->
 <div class="modal-backdrop" id="snapshot-import-modal-backdrop" hidden>
-  <section class="modal" id="snapshot-import-modal" role="dialog" aria-modal="true" aria-labelledby="snapshot-import-modal-title">
+  <section class="modal" id="snapshot-import-modal" role="dialog" aria-modal="true" aria-labelledby="snapshot-import-modal-title" tabindex="-1">
     <div class="modal-head">
       <h2 class="modal-title" id="snapshot-import-modal-title">Import snapshot</h2>
       <button class="btn btn-sm" id="btn-close-snapshot-import" type="button">Close</button>

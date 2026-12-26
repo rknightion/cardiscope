@@ -1113,6 +1113,251 @@ function flush() {
 	}
 }
 
+func TestAppJSPollPreservesTableFocus(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+const replaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.focus = function () {
+  if (!this.disabled && !this.hidden) document.activeElement = this;
+};
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  if (this !== document.activeElement && this.contains(document.activeElement)) {
+    document.activeElement = document.body;
+  }
+  replaceChildren.call(this, ...nodes);
+};
+const querySelectorAll = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (selector) {
+  const attr = /^\[([\w-]+)\]$/.exec(selector);
+  if (!attr) return querySelectorAll.call(this, selector);
+  const matches = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      if (typeof child === "string") continue;
+      if (child.getAttribute(attr[1]) !== null) matches.push(child);
+      walk(child);
+    }
+  };
+  walk(this);
+  return matches;
+};
+
+let poll, changed = false;
+let ruleGets = 0, requests = 0, revision = 0;
+const ruleId = "00000000-0000-4000-8000-000000000001";
+const metric = (id, name, series) => ({ metric_id: id, name, type: "counter", active_series: series, after_series: series });
+const label = (id, name, values) => ({ label_id: id, name, distinct_values: values, metric_count: 2 });
+const zone = label(1, "zone", 2);
+const rules = [
+  { id: ruleId, kind: "drop_metric", metric: "metric_gamma", match_type: "exact", enabled: true },
+  { id: "00000000-0000-4000-8000-000000000002", kind: "drop_metric", metric: "metric_delta", match_type: "exact", enabled: true }
+];
+async function fetch(path, options) {
+  requests++;
+  if (path === "/api/v1/rules" && options?.method === "PUT") {
+    return jsonResp(422, { error: { code: "invalid_rules", message: "Rule rejected" } });
+  }
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1 },
+      ingest: { metric_count: 2, captured_series: 8 },
+      prediction: { dropped_by_rule: changed ? { [ruleId]: 7 } : {} }
+    });
+  }
+  if (path === "/api/v1/rules") {
+    ruleGets++;
+    return jsonResp(200, { revision, ruleset: { rules: changed ? [...rules].reverse() : rules } });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    const beta = metric(2, "metric_beta", 4);
+    const alpha = metric(1, "metric_alpha", changed ? 3 : 1);
+    return jsonResp(200, { total: 2, items: changed ? [beta, alpha] : [alpha, beta] });
+  }
+  if (path.startsWith("/api/v1/labels?")) {
+    const region = label(2, "region", 4);
+    return jsonResp(200, { total: 2, items: changed ? [region, label(1, "zone", 3)] : [zone, region] });
+  }
+  if (path.startsWith("/api/v1/labels/1?")) return jsonResp(200, { label: zone });
+  throw new Error("unexpected request: " + path);
+}
+const window = {
+  document, fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: (fn) => { poll = fn; return 1; },
+  clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#overview" }, addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+
+async function exercise(tab, id, control, selection) {
+  changed = false;
+  revision++;
+  getOrCreate("tab-" + tab).dispatch("click");
+  await flush();
+  poll(); // Settle the summary too before the unchanged-data check.
+  await flush();
+  const body = getOrCreate(id);
+  const before = control(body.children[0]);
+  before.focus();
+  if (tab === "overview") {
+    before.checked = true;
+    before.dispatch("change");
+  }
+  poll();
+  await flush();
+  check(document.activeElement === before && body.contains(before), tab + ": unchanged poll replaced the focused control");
+  const getsBefore = ruleGets;
+  changed = true;
+  revision++;
+  poll();
+  await flush();
+  const after = control(body.children[1]);
+  check(after !== before && document.activeElement === after, tab + ": changed poll lost focus on the same row control");
+  check(selection(body.children[1]), tab + ": changed poll lost the selection or did not render fresh data");
+  check(ruleGets - getsBefore === 1, tab + ": poll fetched rules more than once");
+}
+
+(async () => {
+  await flush();
+  if (!poll) throw new Error("polling did not start");
+  await exercise("overview", "metrics-tbody", (row) => row.querySelector("input"),
+    (row) => row.querySelector("input").checked && row.children[3].textContent === "3");
+  const pause = getOrCreate("btn-poll-toggle");
+  pause.dispatch("click");
+  const requestsBefore = requests;
+  poll();
+  await flush();
+  check(requests === requestsBefore, "paused interval made API requests");
+  pause.dispatch("click");
+  await flush();
+  check(requests > requestsBefore, "resume did not refresh the page");
+  await exercise("labels", "labels-tbody", (row) => row.querySelector("a"),
+    (row) => row.classList.contains("row-selected") && row.children[1].textContent === "3");
+  await exercise("rules", "rules-list", (row) => row.querySelector("input"),
+    (row) => row.children[4].textContent.includes("7 dropped"));
+  const ruleToggle = () => getOrCreate("rules-list").children[1].querySelector("input");
+  ruleToggle().checked = false;
+  ruleToggle().dispatch("change");
+  await flush();
+  poll();
+  await flush();
+  check(ruleToggle().checked, "rejected rule change left a stale toggle");
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("table focus: %v\n%s", err, out)
+	}
+}
+
+func TestAppJSTabClickFetchesOnce(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+const E = getOrCreate;
+const requests = [];
+async function fetch(path) {
+  requests.push(path);
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: { metric_count: 0 }, prediction: {} });
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { rules: [] }, revision: 0 });
+  if (path.startsWith("/api/v1/labels?")) return jsonResp(200, { total: 0, items: [] });
+  throw new Error("unexpected request: " + path);
+}
+
+const entries = ["#labels"];
+let cursor = 0;
+let onHashChange;
+function queueHashChange(from, to) {
+  if (from === to) return;
+  setImmediate(() => onHashChange({ type: "hashchange", oldURL: "https://example.com/" + from, newURL: "https://example.com/" + to }));
+}
+const location = {
+  get hash() { return entries[cursor]; },
+  set hash(hash) {
+    const previous = this.hash;
+    if (hash === previous) return;
+    entries.splice(++cursor, Infinity, hash);
+    queueHashChange(previous, hash);
+  }
+};
+function traverse(offset) {
+  const previous = location.hash;
+  cursor += offset;
+  queueHashChange(previous, location.hash);
+}
+const window = {
+  document, fetch, location,
+  history: { back: () => traverse(-1), forward: () => traverse(1) },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  addEventListener: (event, fn) => { if (event === "hashchange") onHashChange = fn; }
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+
+function checkTab(action, tab, endpoint) {
+  check(location.hash === "#" + tab && !E("view-" + tab).hidden && E("tab-" + tab).getAttribute("aria-selected") === "true",
+    action + " did not show " + tab);
+  const count = requests.filter((path) => path.startsWith(endpoint)).length;
+  check(count === 1, action + " fetched " + tab + " " + count + " times, want 1");
+  requests.length = 0;
+}
+
+(async () => {
+  await flush();
+  check(!E("view-labels").hidden && E("view-rules").hidden && requests.some((p) => p.startsWith("/api/v1/labels?")),
+    "direct Labels link did not load Labels");
+  requests.length = 0;
+
+  E("tab-rules").dispatch("click");
+  await flush();
+  checkTab("tab click", "rules", "/api/v1/rules");
+  E("tab-rules").dispatch("click");
+  await flush();
+  checkTab("selected tab click", "rules", "/api/v1/rules");
+
+  window.history.back();
+  await flush();
+  checkTab("back", "labels", "/api/v1/labels?");
+  window.history.forward();
+  await flush();
+  checkTab("forward", "rules", "/api/v1/rules");
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("tab navigation: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSRejectsStaleRulePolls(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -6654,6 +6899,216 @@ func renderIndexForTest(t *testing.T) (string, error) {
 	return rec.Body.String(), nil
 }
 
+func TestAppJSModalKeyboardFocus(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	markup, err := renderIndexForTest(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const harness = uiHarnessPrelude + `
+const markup = process.argv[1];
+const E = getOrCreate;
+const attr = (tag, name) => tag?.match(new RegExp('\\s' + name + '="([^"]*)"'))?.[1];
+const parentOf = new Map();
+function add(parent, tag, id) {
+  const node = E(id);
+  node.tagName = tag.toUpperCase();
+  parent.append(node);
+  parentOf.set(node, parent);
+  return node;
+}
+function ancestors(node) {
+  const path = [];
+  for (let el = node; el; el = parentOf.get(el)) path.push(el);
+  return path;
+}
+FakeElement.prototype.getClientRects = function () {
+  return ancestors(this).some((el) => el.hidden) ? [] : [{}];
+};
+FakeElement.prototype.closest = function (selector) {
+  return ancestors(this).find((el) => selector.split(",").some((s) =>
+    (s.trim() === "[hidden]" && el.hidden) || (s.trim() === "[inert]" && el.inert))) || null;
+};
+FakeElement.prototype.matches = function (selector) { return selector === ":disabled" && this.disabled; };
+Object.defineProperties(FakeElement.prototype, {
+  isConnected: { get() { return ancestors(this).includes(document.body); } },
+  tabIndex: { get() {
+    const attr = this.getAttribute("tabindex");
+    if (attr !== null) return Number(attr);
+    return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
+  } },
+  hidden: {
+    get() { return this._hidden; },
+    set(value) {
+      this._hidden = value;
+      if (value && this.contains(document.activeElement)) document.activeElement = document.body;
+    }
+  }
+});
+FakeElement.prototype.focus = function () {
+  if (this.isConnected && (this.tabIndex >= 0 || this.getAttribute("tabindex") !== null) &&
+      !this.disabled && !this.closest("[hidden], [inert]")) document.activeElement = this;
+};
+const simpleQuery = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (selector) {
+  if (!selector.includes(",")) return simpleQuery.call(this, selector);
+  const matches = [];
+  const walk = (node) => {
+    for (const el of node.children) {
+      if (typeof el === "string") continue;
+      if (selector.split(",").some((s) => {
+        const [, tag, attr] = /^(\w+)?(?:\[([\w-]+)\])?$/.exec(s.trim()) || [];
+        return (tag || attr) && (!tag || el.tagName === tag.toUpperCase()) && (!attr || el.getAttribute(attr) !== null);
+      })) matches.push(el);
+      walk(el);
+    }
+  };
+  walk(this);
+  return matches;
+};
+
+const shellTag = markup.match(/<div\b[^>]* class="app-shell"[^>]*>/)?.[0];
+const shell = add(document.body, "div", attr(shellTag, "id") || "test-shell");
+shell.className = "app-shell";
+const nav = add(shell, "button", "tab-overview");
+const search = add(shell, "input", "metrics-search");
+const empty = add(shell, "div", "metrics-empty");
+const emptyPaste = add(empty, "button", "btn-empty-paste");
+function dialog(name, openerID, controls) {
+  const opener = add(shell, "button", openerID);
+  const backdrop = add(document.body, "div", name + "-modal-backdrop");
+  backdrop.hidden = true;
+  const panel = add(backdrop, "section", name + "-modal");
+  const panelTag = markup.match(new RegExp('<section\\b[^>]* id="' + panel.id + '"[^>]*>'))?.[0];
+  for (const name of ["role", "tabindex"]) {
+    const value = attr(panelTag, name);
+    if (value !== undefined) panel.setAttribute(name, value);
+  }
+  for (const [tag, id] of controls) add(panel, tag, id);
+  return { opener, backdrop };
+}
+const scrape = dialog("scrape", "btn-open-scrape-modal", [
+  ["button", "btn-close-scrape-modal"], ["input", "scrape-once-url"],
+  ["button", "btn-add-scrape-target"], ["div", "scrape-table-wrap"]
+]);
+const table = E("scrape-table-wrap");
+const tableTag = markup.match(/<div\b[^>]* class="[^"]*\bscrape-targets-wrap\b[^"]*"[^>]*>/)?.[0];
+const tableTabIndex = attr(tableTag, "tabindex");
+if (tableTabIndex !== undefined) table.setAttribute("tabindex", tableTabIndex);
+const paste = dialog("exposition", "btn-open-exposition-modal", [
+  ["textarea", "exposition-text"], ["button", "btn-cancel-exposition"]
+]);
+const reset = dialog("reset", "btn-reset-workspace", [["button", "btn-cancel-reset"]]);
+const download = dialog("snapshot-export", "btn-open-snapshot-export", [
+  ["button", "btn-cancel-snapshot-export"], ["a", "btn-snapshot-download"]
+]);
+E("btn-snapshot-download").setAttribute("href", "/api/v1/workspace/snapshot");
+const upload = dialog("snapshot-import", "btn-open-snapshot-import", [
+  ["button", "btn-close-snapshot-import"], ["input", "snapshot-import-file"],
+  ["button", "btn-submit-snapshot-import"]
+]);
+
+let keydown, finishImport;
+document.addEventListener = (event, callback) => { if (event === "keydown") keydown = callback; };
+function key(key, shiftKey = false) {
+  const event = { key, shiftKey, preventDefault() { this.defaultPrevented = true; } };
+  keydown(event);
+  return event.defaultPrevented;
+}
+function click(el) { el.dispatch("click", { target: el, currentTarget: el }); }
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { scrape_enabled: true });
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: { metric_count: 0 }, prediction: {} });
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { rules: [] }, revision: 0 });
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, items: [] });
+  if (path === "/api/v1/scrape/targets") return jsonResp(200, { targets: [] });
+  if (path.startsWith("/api/v1/workspace/import?")) return new Promise((resolve) => { finishImport = () => resolve(jsonResp(200, {})); });
+  throw new Error("unexpected request: " + path);
+}
+const window = {
+  document, fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#overview" }, addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+function opened(dialog) {
+  check(!dialog.backdrop.hidden && dialog.backdrop.contains(document.activeElement), dialog.backdrop.id + ": did not move focus inside");
+  check(shell.inert, dialog.backdrop.id + ": background is not inert");
+}
+function closed(dialog, expected = dialog.opener) {
+  check(dialog.backdrop.hidden && document.activeElement === expected, dialog.backdrop.id + ": did not restore focus");
+  check(!shell.inert, dialog.backdrop.id + ": background still inert after close");
+}
+
+(async () => {
+  await flush();
+  nav.focus();
+  click(scrape.opener); // A pointer click need not focus the trigger first.
+  opened(scrape);
+  const close = E("btn-close-scrape-modal");
+  close.focus();
+  search.focus();
+  check(document.activeElement === close, "background accepted focus while scrape dialog was open");
+  close.focus();
+  check(!key("/") && document.activeElement === close, "slash shortcut ran while scrape dialog was open");
+  check(key("Tab", true) && document.activeElement === table, "Shift+Tab did not wrap to the scrape table");
+  table.focus();
+  check(key("Tab") && document.activeElement === close, "Tab did not wrap from the scrape table");
+  key("Escape");
+  closed(scrape);
+  check(key("/") && document.activeElement === search, "slash shortcut did not work after closing the dialog");
+
+  for (const [d, dismiss] of [[paste, E("btn-cancel-exposition")], [reset, reset.backdrop], [download, E("btn-snapshot-download")]]) {
+    d.opener.focus();
+    click(d.opener);
+    opened(d);
+    click(dismiss);
+    closed(d);
+  }
+
+  emptyPaste.focus();
+  click(emptyPaste);
+  empty.hidden = true;
+  key("Escape");
+  closed(paste, nav);
+
+  upload.opener.focus();
+  click(upload.opener);
+  opened(upload);
+  E("snapshot-import-file").files = [{}];
+  E("snapshot-import-form").dispatch("submit");
+  await flush();
+  if (!finishImport) throw new Error("expected an in-flight import");
+  key("Escape");
+  click(upload.backdrop);
+  check(!upload.backdrop.hidden && shell.inert, "busy import did not keep the background inert");
+  check(key("Tab") && document.activeElement === E("snapshot-import-modal"), "Tab escaped the busy import dialog");
+  finishImport();
+  await flush();
+  closed(upload);
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness, markup)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("modal keyboard focus: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSScrapeModalVisibilityAndTextContentRendering(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -6696,12 +7151,20 @@ function runScenario(scrapeEnabled) {
         else if (n) this.children.push(n);
       }
     }
-    replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
+    contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
+    focus() { if (!this.disabled) doc.activeElement = this; }
+    replaceChildren(...nodes) {
+      if (this !== doc.activeElement && this.contains(doc.activeElement)) doc.activeElement = null;
+      this.children = [];
+      this.textContent = "";
+      this.append(...nodes);
+    }
     querySelectorAll(sel) {
       const out = [];
+      const attr = /^\[([\w-]+)\]$/.exec(sel);
       const walk = (node) => {
         for (const ch of node.children) {
-          if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+          if (ch.tagName === sel.toUpperCase() || (attr && ch.getAttribute(attr[1]) !== null)) out.push(ch);
           walk(ch);
         }
       };
@@ -6774,12 +7237,13 @@ function runScenario(scrapeEnabled) {
     return jsonResp(404, { error: { code: "not_found", message: "not found" } });
   }
 
+  let poll;
   const win = {
     document: doc,
     localStorage: { getItem: () => null, setItem: () => {} },
     matchMedia: () => ({ matches: false }),
     fetch: fakeFetch,
-    setInterval: () => 1,
+    setInterval: (fn) => { poll = fn; return 1; },
     clearInterval: () => {},
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -6800,6 +7264,7 @@ function runScenario(scrapeEnabled) {
     let renderedErrorCode = "";
     let onceFeedback = "";
     let targetsAfterDelete = -1;
+    let pollReadTargets = false, unchangedPollKeptStop = false, changedPollKeptStop = false;
     if (scrapeEnabled) {
       byIdMap.get("btn-open-scrape-modal").dispatch("click");
       for (let i = 0; i < 10; i++) await flush();
@@ -6812,12 +7277,27 @@ function runScenario(scrapeEnabled) {
       for (let i = 0; i < 10; i++) await flush();
       onceFeedback = byIdMap.get("scrape-once-feedback").textContent;
 
-      const stopBtn = tbody.querySelectorAll("button").find((b) => b.textContent === "Stop");
-      stopBtn.dispatch("click");
+      const stopControl = () => tbody.querySelectorAll("button").find((b) => b.textContent === "Stop");
+      const stopBtn = stopControl();
+      stopBtn.focus();
+      const beforePoll = requests.length;
+      poll();
+      await flush();
+      pollReadTargets = requests.slice(beforePoll).some((r) => r.method === "GET" && r.path === "/api/v1/scrape/targets");
+      unchangedPollKeptStop = stopControl() === stopBtn && doc.activeElement === stopBtn;
+
+      // Changed data still updates the row without sending focus out of the table.
+      stopControl().focus();
+      targets[0].last_series_ingested = 7;
+      poll();
+      await flush();
+      changedPollKeptStop = tbody.children[0].children[3].textContent === "7" && doc.activeElement === stopControl();
+      stopControl().dispatch("click");
       for (let i = 0; i < 10; i++) await flush();
       targetsAfterDelete = targets.length;
     }
-    return { btnHidden, renderedUrlText, renderedErrorCode, onceFeedback, targetsAfterDelete, requests };
+    return { btnHidden, renderedUrlText, renderedErrorCode, onceFeedback, targetsAfterDelete, requests,
+      pollReadTargets, unchangedPollKeptStop, changedPollKeptStop };
   })();
 }
 
@@ -6845,12 +7325,15 @@ function runScenario(scrapeEnabled) {
 			BtnHidden bool `json:"btnHidden"`
 		} `json:"disabled"`
 		Enabled struct {
-			BtnHidden          bool   `json:"btnHidden"`
-			RenderedUrlText    string `json:"renderedUrlText"`
-			RenderedErrorCode  string `json:"renderedErrorCode"`
-			OnceFeedback       string `json:"onceFeedback"`
-			TargetsAfterDelete int    `json:"targetsAfterDelete"`
-			Requests           []struct {
+			BtnHidden             bool   `json:"btnHidden"`
+			RenderedUrlText       string `json:"renderedUrlText"`
+			RenderedErrorCode     string `json:"renderedErrorCode"`
+			OnceFeedback          string `json:"onceFeedback"`
+			TargetsAfterDelete    int    `json:"targetsAfterDelete"`
+			PollReadTargets       bool   `json:"pollReadTargets"`
+			UnchangedPollKeptStop bool   `json:"unchangedPollKeptStop"`
+			ChangedPollKeptStop   bool   `json:"changedPollKeptStop"`
+			Requests              []struct {
 				Method string `json:"method"`
 				Path   string `json:"path"`
 				CSRF   string `json:"csrf"`
@@ -6891,6 +7374,17 @@ function runScenario(scrapeEnabled) {
 	if !sawPostCSRF || !sawDelCSRF {
 		t.Errorf("missing X-Cardiscope-CSRF: 1 on scrape mutations: post=%v del=%v", sawPostCSRF, sawDelCSRF)
 	}
+	t.Run("StopFocusOnPoll", func(t *testing.T) {
+		if !res.Enabled.PollReadTargets {
+			t.Fatal("interval did not refresh open scrape dialog targets")
+		}
+		if !res.Enabled.UnchangedPollKeptStop {
+			t.Error("unchanged poll lost focus on the same Stop control")
+		}
+		if !res.Enabled.ChangedPollKeptStop {
+			t.Error("changed poll did not update the target and keep focus on Stop")
+		}
+	})
 }
 
 func TestAppJSSingleWorkspaceUI(t *testing.T) {
