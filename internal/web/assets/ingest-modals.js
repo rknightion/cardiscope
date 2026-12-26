@@ -134,12 +134,16 @@
       return;
     }
     const targets = Array.isArray(C.state.scrapeTargets) ? C.state.scrapeTargets : [];
+    const restore = C.beginTableUpdate(tbody, targets);
+    if (!restore) {
+      return;
+    }
     if (targets.length === 0) {
       const emptyTr = C.el("tr");
       const emptyTd = C.el("td", "meta", "No active interval scrape targets.");
       emptyTd.setAttribute("colspan", "5");
       emptyTr.append(emptyTd);
-      tbody.replaceChildren(emptyTr);
+      tbody.append(emptyTr);
       return;
     }
     const rows = targets.map((t) => {
@@ -152,6 +156,7 @@
       const actTd = C.el("td", "col-num");
       const stopBtn = C.el("button", "btn btn-sm btn-danger", "Stop");
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-table-focus", `stop:${t.id}`);
       stopBtn.addEventListener("click", () => {
         deleteScrapeTarget(t.id, stopBtn);
       });
@@ -159,7 +164,8 @@
       tr.append(actTd);
       return tr;
     });
-    tbody.replaceChildren(...rows);
+    tbody.append(...rows);
+    restore();
   }
 
   async function loadScrapeTargets() {
