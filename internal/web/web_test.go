@@ -276,6 +276,26 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 }
 
+func TestWorkbenchRowAndURLStyles(t *testing.T) {
+	h := NewHandler(Options{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/app.css", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /assets/app.css = %d, want 200", rec.Code)
+	}
+	css := rec.Body.String()
+	for _, row := range []string{"row-disabled", "series-row-dimmed"} {
+		pattern := regexp.MustCompile(`\.` + row + `\s*\{[^}]*\bopacity\s*:`)
+		if pattern.MatchString(css) {
+			t.Errorf("%s fades live row content with group opacity", row)
+		}
+	}
+	baseInput := regexp.MustCompile(`input\[type="text"\]\s*,[^{}]+\{`).FindString(css)
+	if !strings.Contains(baseInput, `input[type="url"]`) {
+		t.Error("URL inputs do not share the base text input style")
+	}
+}
+
 func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 	authed := false
 	h := SecurityHeaders(NewHandler(Options{
