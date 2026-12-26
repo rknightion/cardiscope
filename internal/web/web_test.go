@@ -8403,3 +8403,762 @@ async function settle() { for (let i = 0; i < 20; i++) await flush(); }
 		t.Errorf("final server rules = %v, want [other_browser_metric browser_metric]", res.FinalRules)
 	}
 }
+
+func TestAppJSBootstrapPollingAndSearchCoordination(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	runBootCount := func(hash string) map[string]int {
+		harness := uiHarnessPrelude + "\nconst bootHash = " + strconv.Quote(hash) + ";\n" + `
+const counts = { summary: 0, rules: 0, metrics: 0, labels: 0, labelDetail: 0, alloy: 0 };
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    counts.summary++;
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, started_at: "2026-12-26T00:00:00Z" },
+      ingest: { metric_count: 1, captured_series: 2 },
+      prediction: { rules_revision: 0, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/rules") {
+    counts.rules++;
+    return jsonResp(200, { revision: 0, ruleset: { schema_version: 1, rules: [] } });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    counts.metrics++;
+    return jsonResp(200, { total: 1, items: [{ metric_id: 1, name: "m1", type: "counter", active_series: 2, after_series: 2 }] });
+  }
+  if (path.startsWith("/api/v1/labels?")) {
+    counts.labels++;
+    return jsonResp(200, { total: 1, items: [{ label_id: 1, name: "env", distinct_values: 2, metric_count: 1 }] });
+  }
+  if (path.startsWith("/api/v1/labels/1?")) {
+    counts.labelDetail++;
+    return jsonResp(200, { label: { label_id: 1, name: "env", distinct_values: 2, metric_count: 1 }, top_values: [], metrics: [] });
+  }
+  if (path.startsWith("/api/v1/emit/alloy")) {
+    counts.alloy++;
+    return jsonResp(200, { content: "// alloy" });
+  }
+  throw new Error("unexpected request: " + path);
+}
+const windowObj = {
+  document,
+  fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: bootHash, origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+vm.runInNewContext(appCode, {
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date, AbortController
+});
+const flush = () => new Promise((r) => setImmediate(r));
+(async () => {
+  for (let i = 0; i < 20; i++) await flush();
+  process.stdout.write(JSON.stringify(counts));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+		cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+		cmd.Stdin = bytes.NewReader(appJSBody)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("boot harness %s failed: %v\nstderr:\n%s", hash, err, errBuf.String())
+		}
+		var counts map[string]int
+		if err := json.Unmarshal(outBuf.Bytes(), &counts); err != nil {
+			t.Fatalf("decode boot counts for %s (%q): %v", hash, outBuf.String(), err)
+		}
+		return counts
+	}
+
+	if got := runBootCount("#overview"); got["metrics"] != 1 {
+		t.Errorf("#overview bootstrap metrics requests = %d, want 1", got["metrics"])
+	}
+	if got := runBootCount("#labels"); got["labels"] != 1 {
+		t.Errorf("#labels bootstrap labels requests = %d, want 1", got["labels"])
+	}
+	if got := runBootCount("#output"); got["alloy"] != 1 {
+		t.Errorf("#output bootstrap alloy requests = %d, want 1", got["alloy"])
+	}
+	if got := runBootCount("#rules"); got["rules"] != 1 {
+		t.Errorf("#rules bootstrap rules requests = %d, want 1", got["rules"])
+	}
+
+	// Main coordination scenario: polling single-flight, visibilitychange coalescing,
+	// server restart serialization, debounced search, AbortController cancellation,
+	// stale out-of-order response discard, and workspace reset abort.
+	mainHarness := uiHarnessPrelude + `
+const docListeners = Object.create(null);
+document.addEventListener = (ev, fn) => {
+  if (!docListeners[ev]) docListeners[ev] = [];
+  docListeners[ev].push(fn);
+};
+getOrCreate("labels-sort").value = "values_desc";
+
+let pollCallback = null;
+let nextTimerId = 1;
+const pendingTimers = new Map();
+function runDebounceTimers() {
+  const toRun = [];
+  for (const [id, entry] of pendingTimers.entries()) {
+    if (entry.ms >= 150 && entry.ms <= 500) {
+      pendingTimers.delete(id);
+      toRun.push(entry.fn);
+    }
+  }
+  for (const fn of toRun) fn();
+}
+function debounceTimerCount() {
+  let n = 0;
+  for (const entry of pendingTimers.values()) {
+    if (entry.ms >= 150 && entry.ms <= 500) n++;
+  }
+  return n;
+}
+
+let startedAt = "2026-12-26T00:00:00Z";
+let summaryCount = 0;
+let inFlightSummary = 0;
+let maxConcurrentSummary = 0;
+let summaryGate = null;
+
+const metricsReqs = [];
+const labelsReqs = [];
+const gatedMetrics = new Map();
+const gatedLabels = new Map();
+
+function makeMetricItem(id, name) {
+  return { metric_id: id, name, type: "counter", active_series: 4, after_series: 4 };
+}
+function makeLabelItem(id, name) {
+  return { label_id: id, name, distinct_values: 4, metric_count: 1 };
+}
+
+async function fetch(path, opts) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/workspace/reset" && opts?.method === "POST") return jsonResp(200, {});
+  if (path === "/api/v1/summary") {
+    summaryCount++;
+    inFlightSummary++;
+    if (inFlightSummary > maxConcurrentSummary) maxConcurrentSummary = inFlightSummary;
+    try {
+      if (summaryGate) {
+        await summaryGate;
+      }
+      return jsonResp(200, {
+        workspace: { included_dpm: 1, started_at: startedAt },
+        ingest: { metric_count: 2, captured_series: 8 },
+        prediction: { rules_revision: 0, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+      });
+    } finally {
+      inFlightSummary--;
+    }
+  }
+  if (path === "/api/v1/rules") {
+    return jsonResp(200, { revision: 0, ruleset: { schema_version: 1, rules: [] } });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    const q = new URLSearchParams(path.split("?")[1]).get("q") || "";
+    const rec = { path, q, signal: opts?.signal || null };
+    metricsReqs.push(rec);
+    if (gatedMetrics.has(q)) {
+      const gate = gatedMetrics.get(q);
+      gatedMetrics.delete(q);
+      await gate;
+    }
+    return jsonResp(200, { total: 1, items: [makeMetricItem(q.length + 1, "metric_" + (q || "all"))] });
+  }
+  if (path.startsWith("/api/v1/labels?")) {
+    const q = new URLSearchParams(path.split("?")[1]).get("q") || "";
+    const rec = { path, q, signal: opts?.signal || null };
+    labelsReqs.push(rec);
+    if (gatedLabels.has(q)) {
+      const gate = gatedLabels.get(q);
+      gatedLabels.delete(q);
+      await gate;
+    }
+    return jsonResp(200, { total: 1, items: [makeLabelItem(q.length + 1, "label_" + (q || "all"))] });
+  }
+  if (path.startsWith("/api/v1/labels/")) {
+    return jsonResp(200, { label: makeLabelItem(1, "label_all"), top_values: [], metrics: [] });
+  }
+  throw new Error("unexpected request: " + path);
+}
+
+const windowObj = {
+  document,
+  fetch,
+  AbortController,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: (fn, ms) => { if (ms === 5000) pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers.delete(id); },
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+
+vm.runInNewContext(appCode, {
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date, AbortController
+});
+
+const flush = () => new Promise((r) => setImmediate(r));
+async function settle(n = 20) { for (let i = 0; i < n; i++) await flush(); }
+
+(async () => {
+  await settle();
+  if (typeof pollCallback !== "function") throw new Error("expected 5s poll callback");
+
+  // 1. Slow refreshAll + poll ticks + visibilitychange coalescing.
+  let releaseSlowSummary;
+  summaryGate = new Promise((r) => { releaseSlowSummary = r; });
+  const summaryBeforeSlow = summaryCount;
+  pollCallback();
+  await flush();
+  pollCallback();
+  pollCallback();
+  for (let i = 0; i < 3; i++) {
+    for (const fn of (docListeners["visibilitychange"] || [])) fn();
+  }
+  await flush();
+  const concurrentWhileSlow = maxConcurrentSummary;
+  summaryGate = null;
+  releaseSlowSummary();
+  await settle();
+  const summaryAfterSlow = summaryCount - summaryBeforeSlow;
+
+  // 2. Server restart inside loadSummary must reset and complete one clean follow-up refresh.
+  const summaryBeforeRestart = summaryCount;
+  startedAt = "2026-12-26T01:00:00Z";
+  pollCallback();
+  await settle();
+  const summaryAfterRestart = summaryCount - summaryBeforeRestart;
+  const restartBannerHidden = getOrCreate("banner-error").hidden;
+  const restartPollText = getOrCreate("poll-status").textContent;
+
+  // 3. Metrics search debounce + AbortController + stale response discard + discrete action cancel.
+  metricsReqs.length = 0;
+  const mSearch = getOrCreate("metrics-search");
+  for (const v of ["a", "ab", "abc"]) {
+    mSearch.value = v;
+    mSearch.dispatch("input");
+  }
+  const metricsReqsBeforeDebounce = metricsReqs.length;
+  runDebounceTimers();
+  await settle();
+  const metricsQueriesAfterDebounce = metricsReqs.map((r) => r.q);
+
+  metricsReqs.length = 0;
+  let releaseSlowMetric;
+  gatedMetrics.set("slow1", new Promise((r) => { releaseSlowMetric = r; }));
+  mSearch.value = "slow1";
+  mSearch.dispatch("input");
+  runDebounceTimers();
+  await flush();
+  const slowMetricSignal = metricsReqs[0]?.signal;
+
+  mSearch.value = "fast2";
+  mSearch.dispatch("input");
+  runDebounceTimers();
+  await settle();
+  const slowMetricAbortedOnNewSearch = Boolean(slowMetricSignal && slowMetricSignal.aborted);
+  // Now resolve stale "slow1" response AFTER "fast2" already rendered (simulating late arrival).
+  releaseSlowMetric();
+  await settle();
+  const metricsTextAfterLateStale = getOrCreate("metrics-tbody").textContent;
+  const metricsErrorBannerHidden = getOrCreate("banner-error").hidden;
+
+  // Discrete filter cancels pending search timer without duplicating request.
+  metricsReqs.length = 0;
+  mSearch.value = "xyz";
+  mSearch.dispatch("input");
+  const pendingBeforeDiscrete = debounceTimerCount();
+  getOrCreate("btn-metrics-overflow-only").dispatch("click");
+  await settle();
+  const pendingAfterDiscrete = debounceTimerCount();
+  runDebounceTimers();
+  await settle();
+  const metricsReqsAfterDiscrete = metricsReqs.map((r) => r.q);
+
+  // 4. Labels search debounce + AbortController + stale discard.
+  getOrCreate("tab-labels").dispatch("click");
+  await settle();
+  labelsReqs.length = 0;
+  const lSearch = getOrCreate("labels-search");
+  for (const v of ["e", "en", "env"]) {
+    lSearch.value = v;
+    lSearch.dispatch("input");
+  }
+  const labelsReqsBeforeDebounce = labelsReqs.length;
+  runDebounceTimers();
+  await settle();
+  const labelsQueriesAfterDebounce = labelsReqs.map((r) => r.q);
+
+  labelsReqs.length = 0;
+  let releaseSlowLabel;
+  gatedLabels.set("slow_lbl", new Promise((r) => { releaseSlowLabel = r; }));
+  lSearch.value = "slow_lbl";
+  lSearch.dispatch("input");
+  runDebounceTimers();
+  await flush();
+  const slowLabelSignal = labelsReqs[0]?.signal;
+
+  lSearch.value = "fast_lbl";
+  lSearch.dispatch("input");
+  runDebounceTimers();
+  await settle();
+  const slowLabelAbortedOnNewSearch = Boolean(slowLabelSignal && slowLabelSignal.aborted);
+  releaseSlowLabel();
+  await settle();
+  const labelsTextAfterLateStale = getOrCreate("labels-tbody").textContent;
+  const labelsErrorBannerHidden = getOrCreate("banner-error").hidden;
+
+  // 5. Workspace reset aborts in-flight search request cleanly with no error banner.
+  getOrCreate("tab-overview").dispatch("click");
+  await settle();
+  metricsReqs.length = 0;
+  let releaseResetMetric;
+  gatedMetrics.set("inflight_reset", new Promise((r) => { releaseResetMetric = r; }));
+  mSearch.value = "inflight_reset";
+  mSearch.dispatch("input");
+  runDebounceTimers();
+  await flush();
+  const resetSignal = metricsReqs[0]?.signal;
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  const abortedOnReset = Boolean(resetSignal && resetSignal.aborted);
+  releaseResetMetric();
+  await settle();
+  const resetErrorBannerHidden = getOrCreate("banner-error").hidden;
+
+  process.stdout.write(JSON.stringify({
+    concurrentWhileSlow,
+    summaryAfterSlow,
+    summaryAfterRestart,
+    restartBannerHidden,
+    restartPollText,
+    metricsReqsBeforeDebounce,
+    metricsQueriesAfterDebounce,
+    slowMetricAbortedOnNewSearch,
+    metricsTextAfterLateStale,
+    metricsErrorBannerHidden,
+    pendingBeforeDiscrete,
+    pendingAfterDiscrete,
+    metricsReqsAfterDiscrete,
+    labelsReqsBeforeDebounce,
+    labelsQueriesAfterDebounce,
+    slowLabelAbortedOnNewSearch,
+    labelsTextAfterLateStale,
+    labelsErrorBannerHidden,
+    abortedOnReset,
+    resetErrorBannerHidden
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", mainHarness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("main coordination harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		ConcurrentWhileSlow          int      `json:"concurrentWhileSlow"`
+		SummaryAfterSlow             int      `json:"summaryAfterSlow"`
+		SummaryAfterRestart          int      `json:"summaryAfterRestart"`
+		RestartBannerHidden          bool     `json:"restartBannerHidden"`
+		RestartPollText              string   `json:"restartPollText"`
+		MetricsReqsBeforeDebounce    int      `json:"metricsReqsBeforeDebounce"`
+		MetricsQueriesAfterDebounce  []string `json:"metricsQueriesAfterDebounce"`
+		SlowMetricAbortedOnNewSearch bool     `json:"slowMetricAbortedOnNewSearch"`
+		MetricsTextAfterLateStale    string   `json:"metricsTextAfterLateStale"`
+		MetricsErrorBannerHidden     bool     `json:"metricsErrorBannerHidden"`
+		PendingBeforeDiscrete        int      `json:"pendingBeforeDiscrete"`
+		PendingAfterDiscrete         int      `json:"pendingAfterDiscrete"`
+		MetricsReqsAfterDiscrete     []string `json:"metricsReqsAfterDiscrete"`
+		LabelsReqsBeforeDebounce     int      `json:"labelsReqsBeforeDebounce"`
+		LabelsQueriesAfterDebounce   []string `json:"labelsQueriesAfterDebounce"`
+		SlowLabelAbortedOnNewSearch  bool     `json:"slowLabelAbortedOnNewSearch"`
+		LabelsTextAfterLateStale     string   `json:"labelsTextAfterLateStale"`
+		LabelsErrorBannerHidden      bool     `json:"labelsErrorBannerHidden"`
+		AbortedOnReset               bool     `json:"abortedOnReset"`
+		ResetErrorBannerHidden       bool     `json:"resetErrorBannerHidden"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode main coordination output %q: %v", outBuf.String(), err)
+	}
+
+	if res.ConcurrentWhileSlow != 1 {
+		t.Errorf("max concurrent summary requests during slow poll = %d, want 1", res.ConcurrentWhileSlow)
+	}
+	if res.SummaryAfterSlow != 2 {
+		t.Errorf("summary requests across slow poll + coalesced visibilitychange = %d, want 2", res.SummaryAfterSlow)
+	}
+	if res.SummaryAfterRestart != 2 || !res.RestartBannerHidden || !strings.Contains(res.RestartPollText, "Live") {
+		t.Errorf("server restart refresh: count=%d bannerHidden=%v poll=%q, want 2/true/Live",
+			res.SummaryAfterRestart, res.RestartBannerHidden, res.RestartPollText)
+	}
+	if res.MetricsReqsBeforeDebounce != 0 {
+		t.Errorf("metrics requests before debounce timer = %d, want 0", res.MetricsReqsBeforeDebounce)
+	}
+	if len(res.MetricsQueriesAfterDebounce) != 1 || res.MetricsQueriesAfterDebounce[0] != "abc" {
+		t.Errorf("metrics queries after debounce = %v, want [abc]", res.MetricsQueriesAfterDebounce)
+	}
+	if !res.SlowMetricAbortedOnNewSearch {
+		t.Errorf("expected superseded metrics search request to be aborted")
+	}
+	if !strings.Contains(res.MetricsTextAfterLateStale, "metric_fast2") || strings.Contains(res.MetricsTextAfterLateStale, "metric_slow1") {
+		t.Errorf("metrics table after late stale response = %q, want metric_fast2 without metric_slow1", res.MetricsTextAfterLateStale)
+	}
+	if !res.MetricsErrorBannerHidden {
+		t.Errorf("expected error banner hidden after aborted metrics search")
+	}
+	if res.PendingBeforeDiscrete != 1 || res.PendingAfterDiscrete != 0 || len(res.MetricsReqsAfterDiscrete) != 1 || res.MetricsReqsAfterDiscrete[0] != "xyz" {
+		t.Errorf("discrete cancel: before=%d after=%d reqs=%v, want 1/0/[xyz]",
+			res.PendingBeforeDiscrete, res.PendingAfterDiscrete, res.MetricsReqsAfterDiscrete)
+	}
+	if res.LabelsReqsBeforeDebounce != 0 {
+		t.Errorf("labels requests before debounce timer = %d, want 0", res.LabelsReqsBeforeDebounce)
+	}
+	if len(res.LabelsQueriesAfterDebounce) != 1 || res.LabelsQueriesAfterDebounce[0] != "env" {
+		t.Errorf("labels queries after debounce = %v, want [env]", res.LabelsQueriesAfterDebounce)
+	}
+	if !res.SlowLabelAbortedOnNewSearch {
+		t.Errorf("expected superseded labels search request to be aborted")
+	}
+	if !strings.Contains(res.LabelsTextAfterLateStale, "label_fast_lbl") || strings.Contains(res.LabelsTextAfterLateStale, "label_slow_lbl") {
+		t.Errorf("labels table after late stale response = %q, want label_fast_lbl without label_slow_lbl", res.LabelsTextAfterLateStale)
+	}
+	if !res.LabelsErrorBannerHidden {
+		t.Errorf("expected error banner hidden after aborted labels search")
+	}
+	if !res.AbortedOnReset || !res.ResetErrorBannerHidden {
+		t.Errorf("workspace reset abort: aborted=%v bannerHidden=%v, want true/true",
+			res.AbortedOnReset, res.ResetErrorBannerHidden)
+	}
+
+	// Verify monotonic sequence fallback when AbortController is absent.
+	noAbortHarness := uiHarnessPrelude + `
+let gatedSlow;
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, started_at: "2026-12-26T00:00:00Z" },
+      ingest: { metric_count: 1, captured_series: 2 },
+      prediction: { rules_revision: 0, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/rules") return jsonResp(200, { revision: 0, ruleset: { schema_version: 1, rules: [] } });
+  if (path.startsWith("/api/v1/metrics?")) {
+    const q = new URLSearchParams(path.split("?")[1]).get("q") || "";
+    if (q === "slow") await new Promise((r) => { gatedSlow = r; });
+    return jsonResp(200, { total: 1, items: [{ metric_id: 1, name: "metric_" + (q || "init"), type: "counter", active_series: 2, after_series: 2 }] });
+  }
+  throw new Error("unexpected request: " + path);
+}
+const timers = [];
+const windowObj = {
+  document, fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+  clearTimeout: () => {},
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+vm.runInNewContext(appCode, {
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+const flush = () => new Promise((r) => setImmediate(r));
+(async () => {
+  for (let i = 0; i < 15; i++) await flush();
+  const s = getOrCreate("metrics-search");
+  s.value = "slow"; s.dispatch("input");
+  timers.splice(0).forEach((t) => { if (t.ms < 1000) t.fn(); });
+  await flush();
+  s.value = "fast"; s.dispatch("input");
+  timers.splice(0).forEach((t) => { if (t.ms < 1000) t.fn(); });
+  for (let i = 0; i < 15; i++) await flush();
+  gatedSlow();
+  for (let i = 0; i < 15; i++) await flush();
+  process.stdout.write(getOrCreate("metrics-tbody").textContent);
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+	noAbortCmd := exec.CommandContext(t.Context(), nodeBin, "-e", noAbortHarness)
+	noAbortCmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := noAbortCmd.CombinedOutput(); err != nil {
+		t.Fatalf("no-AbortController harness failed: %v\n%s", err, out)
+	} else if !strings.Contains(string(out), "metric_fast") || strings.Contains(string(out), "metric_slow") {
+		t.Errorf("without AbortController, metrics table = %q, want metric_fast without metric_slow", string(out))
+	}
+}
+
+func TestAppJSRulesDeleteAndMoveFocus(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	harness := uiHarnessPrelude + `
+const replaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.focus = function () {
+  if (!this.disabled && !this.hidden) document.activeElement = this;
+};
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  if (this !== document.activeElement && this.contains(document.activeElement)) {
+    document.activeElement = document.body;
+  }
+  replaceChildren.call(this, ...nodes);
+};
+const querySelectorAll = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (selector) {
+  const attr = /^\[([\w-]+)\]$/.exec(selector);
+  if (!attr) return querySelectorAll.call(this, selector);
+  const matches = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      if (typeof child === "string") continue;
+      if (child.getAttribute(attr[1]) !== null) matches.push(child);
+      walk(child);
+    }
+  };
+  walk(this);
+  return matches;
+};
+
+let serverRev = 0;
+let serverRules = {
+  schema_version: 1,
+  rules: [
+    { id: "r0", kind: "drop_metric", metric: "m0", match_type: "exact", enabled: true },
+    { id: "r1", kind: "drop_metric", metric: "m1", match_type: "exact", enabled: true },
+    { id: "r2", kind: "drop_metric", metric: "m2", match_type: "exact", enabled: true }
+  ]
+};
+let putGate = null;
+let pollCallback = null;
+
+async function fetch(path, opts) {
+  const method = (opts?.method || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, started_at: "2026-12-26T00:00:00Z", last_reset_at: null },
+      ingest: { metric_count: 3, captured_series: 3 },
+      prediction: { rules_revision: serverRev, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/rules" && method === "GET") {
+    return jsonResp(200, { revision: serverRev, ruleset: serverRules });
+  }
+  if (path === "/api/v1/rules" && method === "PUT") {
+    if (putGate) {
+      const g = putGate;
+      putGate = null;
+      await g;
+    }
+    const body = JSON.parse(opts.body);
+    serverRev++;
+    serverRules = { schema_version: 1, rules: body.rules };
+    return jsonResp(200, {
+      revision: serverRev,
+      ruleset: serverRules,
+      prediction: { rules_revision: serverRev, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  throw new Error("unexpected request: " + path);
+}
+
+const windowObj = {
+  document,
+  fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: (fn, ms) => { if (ms === 5000) pollCallback = fn; return 1; },
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  location: { hash: "#rules", origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+
+vm.runInNewContext(appCode, {
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+
+const flush = () => new Promise((r) => setImmediate(r));
+async function settle(n = 20) { for (let i = 0; i < n; i++) await flush(); }
+
+function ruleFocusKey() {
+  return document.activeElement?.getAttribute?.("data-table-focus") || document.activeElement?.id || "";
+}
+function findRuleControl(key) {
+  return getOrCreate("rules-list").querySelectorAll("[data-table-focus]").find((el) => el.getAttribute("data-table-focus") === key);
+}
+
+(async () => {
+  await settle();
+
+  // 1. Delete middle rule (r1): focus moves to next rule's Delete button (delete:r2).
+  const delR1 = findRuleControl("delete:r1");
+  delR1.focus();
+  delR1.dispatch("click");
+  await settle();
+  const afterDeleteMiddle = ruleFocusKey();
+
+  // 2. Delete last rule (r2): focus moves to previous rule's Delete button (delete:r0).
+  const delR2 = findRuleControl("delete:r2");
+  delR2.focus();
+  delR2.dispatch("click");
+  await settle();
+  const afterDeleteLast = ruleFocusKey();
+
+  // 3. Delete only remaining rule (r0): focus moves to Undo delete (visible).
+  const delR0 = findRuleControl("delete:r0");
+  delR0.focus();
+  delR0.dispatch("click");
+  await settle();
+  const afterDeleteOnly = ruleFocusKey();
+
+  // 4. Remote empty update when Undo is hidden: focus falls back to Add rule (#btn-toggle-add-rule).
+  serverRev++;
+  serverRules = { schema_version: 1, rules: [{ id: "r9", kind: "drop_metric", metric: "m9", match_type: "exact", enabled: true }] };
+  pollCallback();
+  await settle();
+  const delR9 = findRuleControl("delete:r9");
+  delR9.focus();
+  serverRev++;
+  serverRules = { schema_version: 1, rules: [] };
+  pollCallback();
+  await settle();
+  const afterRemoteEmpty = ruleFocusKey();
+
+  // 5. Move focus away while DELETE PUT is in flight: focus is not stolen back into the table.
+  serverRev++;
+  serverRules = {
+    schema_version: 1,
+    rules: [
+      { id: "rA", kind: "drop_metric", metric: "mA", match_type: "exact", enabled: true },
+      { id: "rB", kind: "drop_metric", metric: "mB", match_type: "exact", enabled: true }
+    ]
+  };
+  pollCallback();
+  await settle();
+  const delRA = findRuleControl("delete:rA");
+  delRA.focus();
+  let releasePut;
+  putGate = new Promise((r) => { releasePut = r; });
+  delRA.dispatch("click");
+  await flush();
+  getOrCreate("btn-refresh").focus();
+  releasePut();
+  await settle();
+  const afterMovedFocusAway = ruleFocusKey();
+
+  // 6. Move-up reaching index 0 disables up:rD; focus moves to down:rD instead of document.body.
+  serverRev++;
+  serverRules = {
+    schema_version: 1,
+    rules: [
+      { id: "rC", kind: "drop_metric", metric: "mC", match_type: "exact", enabled: true },
+      { id: "rD", kind: "drop_metric", metric: "mD", match_type: "exact", enabled: true }
+    ]
+  };
+  pollCallback();
+  await settle();
+  const upRD = findRuleControl("up:rD");
+  upRD.focus();
+  upRD.dispatch("click");
+  await settle();
+  const afterMoveUpToTop = ruleFocusKey();
+
+  // 7. Move-down reaching last index disables down:rD; focus moves to up:rD instead of document.body.
+  const downRD = findRuleControl("down:rD");
+  downRD.focus();
+  downRD.dispatch("click");
+  await settle();
+  const afterMoveDownToBottom = ruleFocusKey();
+
+  process.stdout.write(JSON.stringify({
+    afterDeleteMiddle,
+    afterDeleteLast,
+    afterDeleteOnly,
+    afterRemoteEmpty,
+    afterMovedFocusAway,
+    afterMoveUpToTop,
+    afterMoveDownToBottom
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("rules focus harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		AfterDeleteMiddle     string `json:"afterDeleteMiddle"`
+		AfterDeleteLast       string `json:"afterDeleteLast"`
+		AfterDeleteOnly       string `json:"afterDeleteOnly"`
+		AfterRemoteEmpty      string `json:"afterRemoteEmpty"`
+		AfterMovedFocusAway   string `json:"afterMovedFocusAway"`
+		AfterMoveUpToTop      string `json:"afterMoveUpToTop"`
+		AfterMoveDownToBottom string `json:"afterMoveDownToBottom"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode rules focus output %q: %v", outBuf.String(), err)
+	}
+
+	if res.AfterDeleteMiddle != "delete:r2" {
+		t.Errorf("after deleting middle rule, focus = %q, want %q", res.AfterDeleteMiddle, "delete:r2")
+	}
+	if res.AfterDeleteLast != "delete:r0" {
+		t.Errorf("after deleting last rule, focus = %q, want %q", res.AfterDeleteLast, "delete:r0")
+	}
+	if res.AfterDeleteOnly != "btn-undo-delete-rule" {
+		t.Errorf("after deleting only rule, focus = %q, want %q", res.AfterDeleteOnly, "btn-undo-delete-rule")
+	}
+	if res.AfterRemoteEmpty != "btn-toggle-add-rule" {
+		t.Errorf("after remote empty update, focus = %q, want %q", res.AfterRemoteEmpty, "btn-toggle-add-rule")
+	}
+	if res.AfterMovedFocusAway != "btn-refresh" {
+		t.Errorf("after moving focus away before PUT completed, focus = %q, want %q", res.AfterMovedFocusAway, "btn-refresh")
+	}
+	if res.AfterMoveUpToTop != "down:rD" {
+		t.Errorf("after moving rule up to top, focus = %q, want %q", res.AfterMoveUpToTop, "down:rD")
+	}
+	if res.AfterMoveDownToBottom != "up:rD" {
+		t.Errorf("after moving rule down to bottom, focus = %q, want %q", res.AfterMoveDownToBottom, "up:rD")
+	}
+}
