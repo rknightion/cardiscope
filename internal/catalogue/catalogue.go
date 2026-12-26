@@ -3005,6 +3005,40 @@ func (c *Catalogue) Metrics(now time.Time) []MetricSnapshot {
 	return out
 }
 
+// scanLabelEntries scans live entries with their value slots pinned by the
+// series shard read lock. Read the value table in chunks to limit how long
+// writers to other series shards wait for its locks.
+func (c *Catalogue) scanLabelEntries(names *visitLabelNames, fn func(*seriesEntry, uint32)) {
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.RLock()
+		var metricNameID uint32
+		if names != nil && len(shard.entries) > 0 {
+			c.metaMu.RLock()
+			names.syncLocked(c)
+			if le := c.labelsByName["__name__"]; le != nil {
+				metricNameID = le.id
+			}
+			c.metaMu.RUnlock()
+		}
+		for chunk := range slices.Chunk(shard.entries, visitChunkSeries) {
+			c.values.rlockAll()
+			for _, entry := range chunk {
+				fn(entry, metricNameID)
+			}
+			c.values.runlockAll()
+		}
+		shard.mu.RUnlock()
+	}
+}
+
+func (n *visitLabelNames) name(id uint32) string {
+	if int(id) < len(n.flat) {
+		return n.flat[id]
+	}
+	return n.sparse[id]
+}
+
 // MetricDetail computes lazy exact per-label distinct counts and top-K values
 // for metricID, excluding __name__.
 func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (MetricDetailSnapshot, bool) {
@@ -3025,58 +3059,35 @@ func (c *Catalogue) MetricDetail(metricID uint32, topK int, now time.Time) (Metr
 	metricSnap := c.snapshotMetricEntry(m, now, elapsedMin, dpmOK)
 	c.metaMu.RUnlock()
 
-	labelNames := make(map[uint32]string)
+	var labelNames visitLabelNames
 	byLabel := make(map[uint32]map[string]int64)
-
-	for i := range c.shards {
-		shard := &c.shards[i]
-		shard.mu.RLock()
-		processEntry := func(entry *seriesEntry) {
-			if entry.metric.id != metricID {
-				return
-			}
-			for _, lp := range entry.labels {
-				name, ok := labelNames[lp.labelID]
-				if !ok {
-					c.metaMu.RLock()
-					if le := c.labelsByID[lp.labelID]; le != nil {
-						name = le.name
-					}
-					c.metaMu.RUnlock()
-					labelNames[lp.labelID] = name
-				}
-				if name == "" || name == "__name__" {
-					continue
-				}
-				val := c.values.get(lp.valueID)
-				vals := byLabel[lp.labelID]
-				if vals == nil {
-					vals = make(map[string]int64)
-					byLabel[lp.labelID] = vals
-				}
-				vals[val]++
-			}
+	c.scanLabelEntries(&labelNames, func(entry *seriesEntry, metricNameID uint32) {
+		if entry.metric.id != metricID {
+			return
 		}
-		for _, b := range shard.buckets {
-			if b.first != nil {
-				processEntry(b.first)
+		for _, lp := range entry.labels {
+			if lp.labelID == metricNameID {
+				continue
 			}
-			for _, e := range b.extra {
-				processEntry(e)
+			vals := byLabel[lp.labelID]
+			if vals == nil {
+				vals = make(map[string]int64)
+				byLabel[lp.labelID] = vals
 			}
+			vals[c.values.getLocked(lp.valueID)]++
 		}
-		shard.mu.RUnlock()
-	}
+	})
 
 	stats := make([]LabelValueStat, 0, len(byLabel))
 	for labelID, vals := range byLabel {
-		top := rankTopValues(vals, topK)
-		stats = append(stats, LabelValueStat{
-			LabelID:        labelID,
-			Name:           labelNames[labelID],
-			DistinctValues: len(vals),
-			TopValues:      top,
-		})
+		if name := labelNames.name(labelID); name != "" {
+			stats = append(stats, LabelValueStat{
+				LabelID:        labelID,
+				Name:           name,
+				DistinctValues: len(vals),
+				TopValues:      rankTopValues(vals, topK),
+			})
+		}
 	}
 	slices.SortFunc(stats, func(a, b LabelValueStat) int {
 		if c := cmp.Compare(b.DistinctValues, a.DistinctValues); c != 0 {
@@ -3095,23 +3106,38 @@ func rankTopValues(vals map[string]int64, topK int) []ValueCount {
 	if topK <= 0 || len(vals) == 0 {
 		return nil
 	}
-	all := make([]ValueCount, 0, len(vals))
-	for val, count := range vals {
-		all = append(all, ValueCount{
-			Value:       val,
-			SeriesCount: count,
-		})
-	}
-	slices.SortFunc(all, func(a, b ValueCount) int {
+	compare := func(a, b ValueCount) int {
 		if c := cmp.Compare(b.SeriesCount, a.SeriesCount); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Value, b.Value)
-	})
-	if len(all) > topK {
-		all = all[:topK]
 	}
-	return all
+	top := make([]ValueCount, 0, min(len(vals), topK))
+	for val, count := range vals {
+		item := ValueCount{Value: val, SeriesCount: count}
+		if len(top) < topK {
+			top = append(top, item)
+			if len(top) == topK && len(vals) > topK {
+				// Worst first is a valid heap and gives an O(1) cutoff.
+				slices.SortFunc(top, func(a, b ValueCount) int { return compare(b, a) })
+			}
+		} else if compare(item, top[0]) < 0 {
+			i := 0
+			for child := 1; child < len(top); child = 2*i + 1 {
+				if right := child + 1; right < len(top) && compare(top[right], top[child]) > 0 {
+					child = right
+				}
+				if compare(item, top[child]) >= 0 {
+					break
+				}
+				top[i] = top[child]
+				i = child
+			}
+			top[i] = item
+		}
+	}
+	slices.SortFunc(top, compare)
+	return top
 }
 
 // LabelList returns the memoised aggregate label summary slice excluding
@@ -3142,64 +3168,39 @@ func (c *Catalogue) LabelList(now time.Time) []LabelSummary {
 	}
 
 	type labelAcc struct {
-		name    string
 		values  map[string]struct{}
 		metrics map[uint32]struct{}
 	}
-	labelNames := make(map[uint32]string)
+	var labelNames visitLabelNames
 	accByID := make(map[uint32]*labelAcc)
-
-	for i := range c.shards {
-		shard := &c.shards[i]
-		shard.mu.RLock()
-		processEntry := func(entry *seriesEntry) {
-			mid := entry.metric.id
-			for _, lp := range entry.labels {
-				name, ok := labelNames[lp.labelID]
-				if !ok {
-					c.metaMu.RLock()
-					if le := c.labelsByID[lp.labelID]; le != nil {
-						name = le.name
-					}
-					c.metaMu.RUnlock()
-					labelNames[lp.labelID] = name
-				}
-				if name == "" || name == "__name__" {
-					continue
-				}
-				val := c.values.get(lp.valueID)
-				acc := accByID[lp.labelID]
-				if acc == nil {
-					acc = &labelAcc{
-						name:    name,
-						values:  make(map[string]struct{}),
-						metrics: make(map[uint32]struct{}),
-					}
-					accByID[lp.labelID] = acc
-				}
-				acc.values[val] = struct{}{}
-				acc.metrics[mid] = struct{}{}
+	c.scanLabelEntries(&labelNames, func(entry *seriesEntry, metricNameID uint32) {
+		for _, lp := range entry.labels {
+			if lp.labelID == metricNameID {
+				continue
 			}
+			acc := accByID[lp.labelID]
+			if acc == nil {
+				acc = &labelAcc{
+					values:  make(map[string]struct{}),
+					metrics: make(map[uint32]struct{}),
+				}
+				accByID[lp.labelID] = acc
+			}
+			acc.values[c.values.getLocked(lp.valueID)] = struct{}{}
+			acc.metrics[entry.metric.id] = struct{}{}
 		}
-		for _, b := range shard.buckets {
-			if b.first != nil {
-				processEntry(b.first)
-			}
-			for _, e := range b.extra {
-				processEntry(e)
-			}
-		}
-		shard.mu.RUnlock()
-	}
+	})
 
 	out := make([]LabelSummary, 0, len(accByID))
 	for id, acc := range accByID {
-		out = append(out, LabelSummary{
-			LabelID:        id,
-			Name:           acc.name,
-			DistinctValues: len(acc.values),
-			MetricCount:    len(acc.metrics),
-		})
+		if name := labelNames.name(id); name != "" {
+			out = append(out, LabelSummary{
+				LabelID:        id,
+				Name:           name,
+				DistinctValues: len(acc.values),
+				MetricCount:    len(acc.metrics),
+			})
+		}
 	}
 	slices.SortFunc(out, func(a, b LabelSummary) int {
 		if c := cmp.Compare(b.DistinctValues, a.DistinctValues); c != 0 {
@@ -3239,30 +3240,15 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 	vals := make(map[string]int64)
 	metricSet := make(map[string]struct{})
 
-	for i := range c.shards {
-		shard := &c.shards[i]
-		shard.mu.RLock()
-		processEntry := func(entry *seriesEntry) {
-			for _, lp := range entry.labels {
-				if lp.labelID != labelID {
-					continue
-				}
-				val := c.values.get(lp.valueID)
-				vals[val]++
+	c.scanLabelEntries(nil, func(entry *seriesEntry, _ uint32) {
+		for _, lp := range entry.labels {
+			if lp.labelID == labelID {
+				vals[c.values.getLocked(lp.valueID)]++
 				metricSet[entry.metric.name] = struct{}{}
 				break
 			}
 		}
-		for _, b := range shard.buckets {
-			if b.first != nil {
-				processEntry(b.first)
-			}
-			for _, e := range b.extra {
-				processEntry(e)
-			}
-		}
-		shard.mu.RUnlock()
-	}
+	})
 
 	metrics := make([]string, 0, len(metricSet))
 	for name := range metricSet {
