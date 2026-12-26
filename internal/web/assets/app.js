@@ -35,7 +35,7 @@
     }
   }
 
-  function switchTab(name, updateHash) {
+  function switchTab(name, updateHash, options) {
     let target = name;
     if (!validTab(target)) {
       target = "overview";
@@ -58,12 +58,12 @@
       }
       C.syncExploreAutoRefresh();
     }
-    if (target !== "metric") {
+    if (target !== "metric" && !options?.skipRefresh) {
       refreshActiveTab();
     }
   }
 
-  function navigateFromHash() {
+  function navigateFromHash(options) {
     const raw = (window.location.hash || "").replace(/^#/, "");
     const metricMatch = raw.match(/^metric\/(\d+)$/);
     if (metricMatch) {
@@ -71,7 +71,7 @@
       return;
     }
     const target = validTab(raw) && raw !== "metric" ? raw : "overview";
-    switchTab(target, false);
+    switchTab(target, false, options);
   }
 
   async function refreshActiveTab(rulesAlreadyLoaded = false) {
@@ -91,6 +91,9 @@
         C.populateExploreExamples();
       }
     } catch (err) {
+      if (C.isAbortError?.(err)) {
+        return;
+      }
       if (C.isCurrentWorkspace(reqEpoch)) {
         C.setErrorBanner(`Refresh failed: ${err.message}`);
         C.setPollStatus("error");
@@ -98,32 +101,59 @@
     }
   }
 
-  async function refreshAll() {
-    try {
-      const reqEpoch = C.state.workspaceEpoch;
-      await Promise.all([C.loadSummary(), C.loadRules()]);
-      if (!C.isCurrentWorkspace(reqEpoch)) {
-        return;
+  let refreshInFlight = null;
+  let refreshPending = false;
+
+  function isRefreshInFlight() {
+    return Boolean(refreshInFlight);
+  }
+
+  async function runRefreshAll() {
+    do {
+      refreshPending = false;
+      try {
+        const reqEpoch = C.state.workspaceEpoch;
+        await Promise.all([C.loadSummary(), C.loadRules()]);
+        if (!C.isCurrentWorkspace(reqEpoch)) {
+          continue;
+        }
+        // The rules request may have rendered before the new prediction arrived.
+        C.renderRulesList();
+        await refreshActiveTab(true);
+        if (!C.isCurrentWorkspace(reqEpoch)) {
+          continue;
+        }
+        if (C.state.scrapeEnabled && C.isScrapeModalOpen()) {
+          await C.loadScrapeTargets();
+        }
+        C.state.lastRefreshAt = new Date();
+        C.setErrorBanner("");
+        C.setPollStatus(C.state.paused ? "paused" : "live");
+      } catch (err) {
+        if (C.isAbortError?.(err)) {
+          continue;
+        }
+        const at = C.state.lastRefreshAt
+          ? ` Showing data from ${C.state.lastRefreshAt.toTimeString().slice(0, 8)}.`
+          : "";
+        C.setErrorBanner(`Could not refresh: ${err.message}.${at}`);
+        C.setPollStatus("error");
       }
-      // The rules request may have rendered before the new prediction arrived.
-      C.renderRulesList();
-      await refreshActiveTab(true);
-      if (!C.isCurrentWorkspace(reqEpoch)) {
-        return;
-      }
-      if (C.state.scrapeEnabled && C.isScrapeModalOpen()) {
-        await C.loadScrapeTargets();
-      }
-      C.state.lastRefreshAt = new Date();
-      C.setErrorBanner("");
-      C.setPollStatus(C.state.paused ? "paused" : "live");
-    } catch (err) {
-      const at = C.state.lastRefreshAt
-        ? ` Showing data from ${C.state.lastRefreshAt.toTimeString().slice(0, 8)}.`
-        : "";
-      C.setErrorBanner(`Could not refresh: ${err.message}.${at}`);
-      C.setPollStatus("error");
+    } while (refreshPending);
+  }
+
+  function refreshAll() {
+    if (refreshInFlight) {
+      refreshPending = true;
+      return refreshInFlight;
     }
+    const run = runRefreshAll().finally(() => {
+      if (refreshInFlight === run) {
+        refreshInFlight = null;
+      }
+    });
+    refreshInFlight = run;
+    return run;
   }
 
   const tableKeys = new WeakMap();
@@ -138,13 +168,29 @@
     const restore = focusKey && tbody.contains(active);
     tbody.replaceChildren();
     tableKeys.set(tbody, key);
-    return () => {
-      if (restore) {
-        const control = Array.from(tbody.querySelectorAll("[data-table-focus]")).find(
-          (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
-        );
-        control?.focus({ preventScroll: true });
+    return (fallback) => {
+      if (!restore) {
+        return;
       }
+      const controls = Array.from(tbody.querySelectorAll("[data-table-focus]"));
+      const isFocusable = (el) =>
+        Boolean(
+          el &&
+            el.isConnected !== false &&
+            !el.disabled &&
+            !el.hidden &&
+            (typeof el.closest !== "function" || !el.closest("[hidden], [inert]"))
+        );
+      let control = controls.find(
+        (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
+      );
+      if (!control && fallback) {
+        const candidate = typeof fallback === "function" ? fallback(focusKey, controls) : fallback;
+        if (isFocusable(candidate)) {
+          control = candidate;
+        }
+      }
+      control?.focus({ preventScroll: true });
     };
   }
 
@@ -153,7 +199,7 @@
       window.clearInterval(C.state.pollTimer);
     }
     C.state.pollTimer = window.setInterval(() => {
-      if (document.hidden || C.state.paused) {
+      if (document.hidden || C.state.paused || refreshInFlight) {
         return;
       }
       refreshAll();
@@ -165,6 +211,48 @@
       }
     });
   }
+
+  function createSearchDebouncer(loadFn) {
+    let timer = null;
+    return {
+      schedule() {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+        }
+        timer = window.setTimeout(() => {
+          timer = null;
+          loadFn();
+        }, C.SEARCH_DEBOUNCE_MS);
+      },
+      cancel() {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      }
+    };
+  }
+
+  function safeLoadMetrics() {
+    C.loadMetrics().catch((err) => {
+      if (C.isAbortError?.(err)) {
+        return;
+      }
+      C.setErrorBanner(`Failed to load metrics: ${err.message}`);
+    });
+  }
+
+  function safeLoadLabels() {
+    C.loadLabels().catch((err) => {
+      if (C.isAbortError?.(err)) {
+        return;
+      }
+      C.setErrorBanner(`Failed to load labels: ${err.message}`);
+    });
+  }
+
+  const metricsSearchDebouncer = createSearchDebouncer(safeLoadMetrics);
+  const labelsSearchDebouncer = createSearchDebouncer(safeLoadLabels);
 
   let activeModal = null;
 
@@ -374,12 +462,6 @@
     });
 
     /* Overview controls */
-    function safeLoadMetrics() {
-      C.loadMetrics().catch((err) => {
-        C.setErrorBanner(`Failed to load metrics: ${err.message}`);
-      });
-    }
-
     C.byId("btn-overview-copy-alloy").addEventListener("click", C.quickCopyAlloyRules);
     C.byId("btn-labels-copy-alloy").addEventListener("click", C.quickCopyAlloyRules);
     C.byId("btn-rules-copy-alloy").addEventListener("click", C.quickCopyAlloyRules);
@@ -406,7 +488,7 @@
     C.byId("metrics-search").addEventListener("input", (ev) => {
       C.state.metrics.q = ev.target.value;
       C.state.metrics.page = 1;
-      safeLoadMetrics();
+      metricsSearchDebouncer.schedule();
     });
     C.byId("metrics-type").addEventListener("change", (ev) => {
       C.state.metrics.type = ev.target.value;
@@ -618,15 +700,10 @@
     });
 
     /* Labels filters & split-pane actions */
-    function safeLoadLabels() {
-      C.loadLabels().catch((err) => {
-        C.setErrorBanner(`Failed to load labels: ${err.message}`);
-      });
-    }
     C.byId("labels-search").addEventListener("input", (ev) => {
       C.state.labels.q = ev.target.value;
       C.state.labels.page = 1;
-      safeLoadLabels();
+      labelsSearchDebouncer.schedule();
     });
     C.byId("labels-sort").addEventListener("change", (ev) => {
       C.state.labels.sort = ev.target.value;
@@ -934,7 +1011,7 @@
 
     updateEmptyAlloySnippetOrigin();
     C.updateExportLinks();
-    navigateFromHash();
+    navigateFromHash({ skipRefresh: true });
     await refreshAll();
     startPolling();
   }
@@ -946,6 +1023,9 @@
     navigateFromHash: navigateFromHash,
     refreshActiveTab: refreshActiveTab,
     refreshAll: refreshAll,
+    isRefreshInFlight: isRefreshInFlight,
+    cancelMetricsSearchDebounce: () => metricsSearchDebouncer.cancel(),
+    cancelLabelsSearchDebounce: () => labelsSearchDebouncer.cancel(),
     beginTableUpdate: beginTableUpdate,
     openModal: openModal,
     closeModal: closeModal,

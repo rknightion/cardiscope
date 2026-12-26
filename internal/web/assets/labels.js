@@ -4,6 +4,11 @@
   "use strict";
 
   const C = window.Cardiscope;
+  const labelsRequest = C.createLatestRequest();
+
+  function abortLabelsRequest() {
+    labelsRequest.abort();
+  }
 
   function renderLabelsTable(resp) {
     C.state.labels.total = resp.total;
@@ -213,7 +218,8 @@
   }
 
   async function loadLabels() {
-    const reqEpoch = C.state.workspaceEpoch;
+    C.cancelLabelsSearchDebounce?.();
+    const req = labelsRequest.next(C.state.workspaceEpoch);
     const p = new URLSearchParams();
     if (C.state.labels.q) {
       p.set("q", C.state.labels.q);
@@ -221,17 +227,28 @@
     p.set("sort", C.state.labels.sort);
     p.set("page", String(C.state.labels.page));
     p.set("limit", String(C.state.labels.limit));
-    const resp = await C.apiFetch(`/api/v1/labels?${p.toString()}`);
-    if (!C.isCurrentWorkspace(reqEpoch)) {
-      return;
+    try {
+      const fetchOpts = req.signal ? { signal: req.signal } : undefined;
+      const resp = await C.apiFetch(`/api/v1/labels?${p.toString()}`, fetchOpts);
+      if (!req.isCurrent()) {
+        return;
+      }
+      renderLabelsTable(resp);
+    } catch (err) {
+      if (req.wasAborted(err)) {
+        return;
+      }
+      throw err;
+    } finally {
+      req.finish();
     }
-    renderLabelsTable(resp);
   }
 
   Object.assign(C, {
     renderLabelsTable: renderLabelsTable,
     openLabelDetail: openLabelDetail,
     renderLabelDetailPane: renderLabelDetailPane,
-    loadLabels: loadLabels
+    loadLabels: loadLabels,
+    abortLabelsRequest: abortLabelsRequest
   });
 })();

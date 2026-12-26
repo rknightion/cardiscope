@@ -134,6 +134,44 @@
     renderValidationErrors([], "rule-form-errors");
   }
 
+  function resolveRuleFocusFallback(focusKey, controls, rules) {
+    const findControl = (key) =>
+      controls.find((el) => !el.disabled && el.getAttribute("data-table-focus") === key);
+
+    if (focusKey.startsWith("up:") || focusKey.startsWith("down:")) {
+      const isUp = focusKey.startsWith("up:");
+      const ruleId = focusKey.slice(isUp ? 3 : 5);
+      const pairedKey = `${isUp ? "down" : "up"}:${ruleId}`;
+      return (
+        findControl(pairedKey) ||
+        findControl(`toggle:${ruleId}`) ||
+        findControl(`edit:${ruleId}`) ||
+        findControl(`delete:${ruleId}`)
+      );
+    }
+    if (focusKey.startsWith("delete:")) {
+      if (rules.length > 0) {
+        const targetIdx =
+          deletedRule && focusKey === `delete:${deletedRule.rule.id}`
+            ? Math.min(deletedRule.index, rules.length - 1)
+            : 0;
+        const targetRule = rules[targetIdx];
+        if (targetRule) {
+          return findControl(`delete:${targetRule.id}`);
+        }
+      }
+      const undoBtn = C.byId("btn-undo-delete-rule");
+      if (undoBtn && !undoBtn.hidden && !undoBtn.disabled) {
+        return undoBtn;
+      }
+      const addBtn = C.byId("btn-toggle-add-rule");
+      if (addBtn && !addBtn.hidden && !addBtn.disabled) {
+        return addBtn;
+      }
+    }
+    return null;
+  }
+
   function renderRulesList() {
     C.renderRulesSummaryBadges();
     const container = C.byId("rules-list");
@@ -161,7 +199,7 @@
     const restore = C.beginTableUpdate(container, [rules, effects]);
     if (restore && rules) {
       renderRuleRows(container, rules, effects);
-      restore();
+      restore((focusKey, controls) => resolveRuleFocusFallback(focusKey, controls, rules));
     }
   }
 

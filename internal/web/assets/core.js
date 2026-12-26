@@ -10,6 +10,7 @@
 
   const POLL_INTERVAL_MS = 5000;
   const EXPLORE_REFRESH_MS = 15000;
+  const SEARCH_DEBOUNCE_MS = 220;
   const LEGACY_LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
   const AM_AGGREGATION_CHOICES = ["sum:counter", "sum", "min", "max", "count"];
   const SNAPSHOT_HISTORY_OFF =
@@ -368,6 +369,55 @@
     return state.workspaceEpoch === reqEpoch;
   }
 
+  function isAbortError(err) {
+    return err?.name === "AbortError";
+  }
+
+  function createLatestRequest() {
+    let seq = 0;
+    let controller = null;
+    return {
+      next(reqEpoch) {
+        seq++;
+        if (controller) {
+          controller.abort();
+          controller = null;
+        }
+        const AbortCtor =
+          typeof AbortController === "function" ? AbortController : window.AbortController;
+        const nextController = typeof AbortCtor === "function" ? new AbortCtor() : null;
+        controller = nextController;
+        const mySeq = seq;
+        return {
+          signal: nextController ? nextController.signal : undefined,
+          isCurrent() {
+            return isCurrentWorkspace(reqEpoch) && mySeq === seq;
+          },
+          wasAborted(err) {
+            return (
+              isAbortError(err) &&
+              (Boolean(nextController?.signal.aborted) ||
+                !isCurrentWorkspace(reqEpoch) ||
+                mySeq !== seq)
+            );
+          },
+          finish() {
+            if (controller === nextController) {
+              controller = null;
+            }
+          }
+        };
+      },
+      abort() {
+        seq++;
+        if (controller) {
+          controller.abort();
+          controller = null;
+        }
+      }
+    };
+  }
+
   async function apiFetch(path, options) {
     const opts = Object.assign({}, options || {});
     const onResponse = typeof opts.onResponse === "function" ? opts.onResponse : null;
@@ -516,6 +566,7 @@
   Object.assign(C, {
     POLL_INTERVAL_MS: POLL_INTERVAL_MS,
     EXPLORE_REFRESH_MS: EXPLORE_REFRESH_MS,
+    SEARCH_DEBOUNCE_MS: SEARCH_DEBOUNCE_MS,
     LEGACY_LABEL_RE: LEGACY_LABEL_RE,
     AM_AGGREGATION_CHOICES: AM_AGGREGATION_CHOICES,
     SNAPSHOT_HISTORY_OFF: SNAPSHOT_HISTORY_OFF,
@@ -543,6 +594,8 @@
     setErrorBanner: setErrorBanner,
     setPollStatus: setPollStatus,
     isCurrentWorkspace: isCurrentWorkspace,
+    isAbortError: isAbortError,
+    createLatestRequest: createLatestRequest,
     apiFetch: apiFetch,
     promPost: promPost,
     copyElementText: copyElementText,
