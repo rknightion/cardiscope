@@ -15,11 +15,13 @@ export GOFLAGS := env('GOFLAGS', '-mod=readonly')
 
 tools := justfile_directory() / ".tools"
 
-# renovate: datasource=github-releases depName=golangci/golangci-lint
+# renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
 golangci_lint_version := "v2.16.0"
+golangci_lint_dir := tools / "golangci-lint-" + golangci_lint_version
 
 # renovate: datasource=go depName=golang.org/x/vuln
 govulncheck_version := "v1.11.0"
+govulncheck_dir := tools / "govulncheck-" + govulncheck_version
 
 # renovate: datasource=go depName=github.com/go-gremlins/gremlins
 gremlins_version := "v0.10.2"
@@ -47,7 +49,7 @@ setup-validators: _emit_tools
 # Format Go sources, frontend JS and this justfile in place
 [group('dev')]
 fmt: _tools
-    {{ tools }}/golangci-lint fmt
+    '{{ golangci_lint_dir }}/golangci-lint' fmt
     {{ tools }}/biome format --write
     just --fmt
 
@@ -55,7 +57,7 @@ fmt: _tools
 [group('check')]
 [no-exit-message]
 fmt-check: _tools
-    {{ tools }}/golangci-lint fmt --diff
+    '{{ golangci_lint_dir }}/golangci-lint' fmt --diff
     {{ tools }}/biome format
     just --fmt --check
 
@@ -69,7 +71,7 @@ vet:
 [group('check')]
 [no-exit-message]
 lint: _tools
-    {{ tools }}/golangci-lint run --allow-parallel-runners ./...
+    '{{ golangci_lint_dir }}/golangci-lint' run --allow-parallel-runners ./...
     {{ tools }}/biome lint --error-on-warnings
 
 # Run the test suite with the race detector
@@ -171,7 +173,7 @@ tidy:
 [group('check')]
 [no-exit-message]
 audit: _tools
-    {{ tools }}/govulncheck ./...
+    '{{ govulncheck_dir }}/govulncheck' ./...
 
 # Refuse privately listed words in the tree, history and any extra files; prints locations only
 [group('check')]
@@ -342,9 +344,9 @@ clean:
 
 [private]
 _tools: _biome_tool
-    @mkdir -p '{{ tools }}'
-    @{ test -x '{{ tools }}/golangci-lint' && '{{ tools }}/golangci-lint' version >/dev/null 2>&1; } || curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/{{ golangci_lint_version }}/install.sh | sh -s -- -b '{{ tools }}' {{ golangci_lint_version }}
-    @{ test -x '{{ tools }}/govulncheck' && '{{ tools }}/govulncheck' -version >/dev/null 2>&1; } || GOBIN='{{ tools }}' go install golang.org/x/vuln/cmd/govulncheck@{{ govulncheck_version }}
+    @mkdir -p '{{ golangci_lint_dir }}' '{{ govulncheck_dir }}'
+    @test -x '{{ golangci_lint_dir }}/golangci-lint' || GOBIN='{{ golangci_lint_dir }}' go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@{{ golangci_lint_version }}
+    @test -x '{{ govulncheck_dir }}/govulncheck' || GOBIN='{{ govulncheck_dir }}' go install golang.org/x/vuln/cmd/govulncheck@{{ govulncheck_version }}
 
 [private]
 _biome_tool:
