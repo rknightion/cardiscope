@@ -228,8 +228,17 @@
     sec.hidden = false;
   }
 
+  const selectionBar = C.byId("metrics-selection-bar");
+  if (selectionBar && window.ResizeObserver) {
+    const overview = C.byId("view-overview");
+    const observer = new window.ResizeObserver(() => {
+      overview.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
+    });
+    observer.observe(selectionBar, { box: "border-box" });
+  }
+
   function updateSelectionBar() {
-    const bar = C.byId("metrics-selection-bar");
+    const bar = selectionBar;
     const countEl = C.byId("metrics-selection-count");
     if (!bar || !countEl) {
       return;

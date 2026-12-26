@@ -1167,6 +1167,12 @@ table.data-table td.col-num {
   font-size: var(--font-size-sm);
 }
 
+#view-overview:has(.selection-bar:not([hidden]))
+  :is(#metrics-table-wrap, #metrics-pager)
+  :is(a, button, input, [tabindex]) {
+  scroll-margin-bottom: calc(var(--selection-bar-height, 0px) + var(--space-1));
+}
+
 /* Empty state & code blocks */
 .empty-state {
   margin: 0 var(--gutter) 20px;
