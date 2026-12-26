@@ -884,6 +884,7 @@ input[type="text"],
 input[type="password"],
 input[type="search"],
 input[type="number"],
+input[type="url"],
 select,
 textarea {
   padding: 6px 8px;
@@ -1022,8 +1023,10 @@ table.data-table tbody tr.row-selected {
   background: var(--color-bg-accent-soft);
 }
 
-table.data-table tbody tr.row-disabled {
-  opacity: 0.6;
+tr.row-disabled,
+tr.series-row-dimmed {
+  color: var(--color-fg-muted);
+  font-style: italic;
 }
 
 .col-check {
@@ -1256,10 +1259,6 @@ pre.summary-block {
 tr.series-row-isolated {
   background: var(--color-bg-accent-soft);
   font-weight: var(--font-weight-semibold);
-}
-
-tr.series-row-dimmed {
-  opacity: 0.45;
 }
 
 /* Explore form strip */
