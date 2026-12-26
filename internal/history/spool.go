@@ -42,6 +42,7 @@ const (
 
 	spoolFloatFrameBytes   = 21 // 1 B tag + 4 B localID + 8 B ts + 8 B float64Bits
 	spoolFloatSTFrameBytes = 29 // 1 B tag + 4 B localID + 8 B ts + 8 B startTS + 8 B float64Bits
+	spoolHistFixedBytes    = 53 // ts(8) + startTS(8) + flags(1) + schema(4) + zeroThresh(8) + zeroCount(8) + count(8) + sum(8)
 
 	spoolHistFlagFloat  uint8 = 1 << 0
 	spoolHistResetShift       = 1
@@ -1260,191 +1261,16 @@ func readSpoolFrame(br *bufio.Reader, scratch *[]byte, scratchRes, dstRes *poolR
 		}, true, nil
 
 	case spoolTagHist:
-		var fixed [53]byte // ts(8) + startTS(8) + flags(1) + schema(4) + zeroThresh(8) + zeroCount(8) + count(8) + sum(8)
+		var fixed [spoolHistFixedBytes]byte
 		if _, err := io.ReadFull(br, fixed[:]); err != nil {
 			return spoolFrame{}, false, fmt.Errorf("%w: %w", errCorruptSpool, err)
 		}
-		ts := int64(binary.LittleEndian.Uint64(fixed[0:8]))       //nolint:gosec // int64 timestamp bit pattern
-		startTS := int64(binary.LittleEndian.Uint64(fixed[8:16])) //nolint:gosec // int64 timestamp bit pattern
-		flags := fixed[16]
-		isFloat := flags&spoolHistFlagFloat != 0
-		resetHint := histogram.CounterResetHint((flags >> spoolHistResetShift) & spoolHistResetMask)
-		schema := int32(binary.LittleEndian.Uint32(fixed[17:21])) //nolint:gosec // int32 schema bit pattern
-		zeroThresh := math.Float64frombits(binary.LittleEndian.Uint64(fixed[21:29]))
-		zeroCountBits := binary.LittleEndian.Uint64(fixed[29:37])
-		countBits := binary.LittleEndian.Uint64(fixed[37:45])
-		sumVal := math.Float64frombits(binary.LittleEndian.Uint64(fixed[45:53]))
-
-		posSpanN, err := readStreamUint32(br, &buf)
+		ts := int64(binary.LittleEndian.Uint64(fixed[0:8])) //nolint:gosec // int64 timestamp bit pattern
+		obs, err := decodeSpoolHistogram(br, &buf, dstRes, &fixed, ts)
 		if err != nil {
 			return spoolFrame{}, false, err
 		}
-		posSpans, err := readStreamSpans(br, posSpanN, &buf, dstRes)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-		negSpanN, err := readStreamUint32(br, &buf)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-		negSpans, err := readStreamSpans(br, negSpanN, &buf, dstRes)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-
-		posBktN, err := readStreamUint32(br, &buf)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-		if posBktN > config.MaxHistogramBucketsPerSample {
-			return spoolFrame{}, false, fmt.Errorf("%w: histogram positive bucket count %d exceeds cap %d", errCorruptSpool, posBktN, config.MaxHistogramBucketsPerSample)
-		}
-		var (
-			posInt []int64
-			posFlt []float64
-		)
-		if isFloat {
-			if posBktN > 0 {
-				if err := dstRes.reserveSlice(posBktN, unsafe.Sizeof(float64(0))); err != nil {
-					return spoolFrame{}, false, err
-				}
-				posFlt = make([]float64, posBktN)
-				for i := range posBktN {
-					v, err := readStreamUint64(br, &buf)
-					if err != nil {
-						return spoolFrame{}, false, err
-					}
-					posFlt[i] = math.Float64frombits(v)
-				}
-			}
-		} else if posBktN > 0 {
-			if err := dstRes.reserveSlice(posBktN, unsafe.Sizeof(int64(0))); err != nil {
-				return spoolFrame{}, false, err
-			}
-			posInt = make([]int64, posBktN)
-			for i := range posBktN {
-				v, err := readStreamUint64(br, &buf)
-				if err != nil {
-					return spoolFrame{}, false, err
-				}
-				posInt[i] = int64(v) //nolint:gosec // int64 bucket delta bit pattern
-			}
-		}
-
-		negBktN, err := readStreamUint32(br, &buf)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-		if negBktN > config.MaxHistogramBucketsPerSample || uint64(posBktN)+uint64(negBktN) > config.MaxHistogramBucketsPerSample {
-			return spoolFrame{}, false, fmt.Errorf("%w: histogram bucket count (%d+%d) exceeds cap %d", errCorruptSpool, posBktN, negBktN, config.MaxHistogramBucketsPerSample)
-		}
-		var (
-			negInt []int64
-			negFlt []float64
-		)
-		if isFloat {
-			if negBktN > 0 {
-				if err := dstRes.reserveSlice(negBktN, unsafe.Sizeof(float64(0))); err != nil {
-					return spoolFrame{}, false, err
-				}
-				negFlt = make([]float64, negBktN)
-				for i := range negBktN {
-					v, err := readStreamUint64(br, &buf)
-					if err != nil {
-						return spoolFrame{}, false, err
-					}
-					negFlt[i] = math.Float64frombits(v)
-				}
-			}
-		} else if negBktN > 0 {
-			if err := dstRes.reserveSlice(negBktN, unsafe.Sizeof(int64(0))); err != nil {
-				return spoolFrame{}, false, err
-			}
-			negInt = make([]int64, negBktN)
-			for i := range negBktN {
-				v, err := readStreamUint64(br, &buf)
-				if err != nil {
-					return spoolFrame{}, false, err
-				}
-				negInt[i] = int64(v) //nolint:gosec // int64 bucket delta bit pattern
-			}
-		}
-
-		customN, err := readStreamUint32(br, &buf)
-		if err != nil {
-			return spoolFrame{}, false, err
-		}
-		if customN > config.MaxCustomValuesPerSample {
-			return spoolFrame{}, false, fmt.Errorf("%w: histogram custom value count %d exceeds cap %d", errCorruptSpool, customN, config.MaxCustomValuesPerSample)
-		}
-		var customVals []float64
-		if customN > 0 {
-			if err := dstRes.reserveSlice(customN, unsafe.Sizeof(float64(0))); err != nil {
-				return spoolFrame{}, false, err
-			}
-			customVals = make([]float64, customN)
-			for i := range customN {
-				v, err := readStreamUint64(br, &buf)
-				if err != nil {
-					return spoolFrame{}, false, err
-				}
-				customVals[i] = math.Float64frombits(v)
-			}
-		}
-
-		if isFloat {
-			if err := dstRes.reserve(int64(unsafe.Sizeof(histogram.FloatHistogram{}))); err != nil {
-				return spoolFrame{}, false, err
-			}
-			return spoolFrame{
-				tag:     spoolTagHist,
-				localID: localID,
-				obs: csgObservation{
-					Kind:             csgObsFloatHistogram,
-					TimestampMs:      ts,
-					StartTimestampMs: startTS,
-					FloatHistogram: &histogram.FloatHistogram{
-						CounterResetHint: resetHint,
-						Schema:           schema,
-						ZeroThreshold:    zeroThresh,
-						ZeroCount:        math.Float64frombits(zeroCountBits),
-						Count:            math.Float64frombits(countBits),
-						Sum:              sumVal,
-						PositiveSpans:    posSpans,
-						NegativeSpans:    negSpans,
-						PositiveBuckets:  posFlt,
-						NegativeBuckets:  negFlt,
-						CustomValues:     customVals,
-					},
-				},
-			}, true, nil
-		}
-
-		if err := dstRes.reserve(int64(unsafe.Sizeof(histogram.Histogram{}))); err != nil {
-			return spoolFrame{}, false, err
-		}
-		return spoolFrame{
-			tag:     spoolTagHist,
-			localID: localID,
-			obs: csgObservation{
-				Kind:             csgObsHistogram,
-				TimestampMs:      ts,
-				StartTimestampMs: startTS,
-				Histogram: &histogram.Histogram{
-					CounterResetHint: resetHint,
-					Schema:           schema,
-					ZeroThreshold:    zeroThresh,
-					ZeroCount:        zeroCountBits,
-					Count:            countBits,
-					Sum:              sumVal,
-					PositiveSpans:    posSpans,
-					NegativeSpans:    negSpans,
-					PositiveBuckets:  posInt,
-					NegativeBuckets:  negInt,
-					CustomValues:     customVals,
-				},
-			},
-		}, true, nil
+		return spoolFrame{tag: spoolTagHist, localID: localID, obs: obs}, true, nil
 
 	case spoolTagExemplar:
 		var fixed [18]byte // ts(8) + valBits(8) + labelCount(2)

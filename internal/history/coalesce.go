@@ -373,14 +373,50 @@ func coalesceSegments(ctx context.Context, opts coalesceOptions) ([]*sealedSegme
 		inputs[i].relTOC = relTOC
 	}
 
-	emitter := &l1SegmentEmitter{
-		opts:             opts,
+	emitter := &segmentEmitter[*sealedSegment]{
+		root:             opts.Root,
 		outDir:           outDir,
-		l1Seq:            l1Seq,
-		ingestEpochID:    epochID,
-		wallSealedAtMs:   wallSealedMs,
+		diskBudget:       opts.DiskBudget,
+		evictor:          opts.Evictor,
+		liveRefs:         opts.LiveRefs,
+		onZeroLive:       opts.OnZeroLive,
 		maxSegmentSeries: maxSegSeries,
-		zstdPool:         zstdPool,
+		writerOpts: csgWriterOptions{
+			isL1:              true,
+			zstdPool:          zstdPool,
+			subBlockMaxSeries: opts.SubBlockMaxSeries,
+			subBlockMaxBytes:  opts.SubBlockMaxBytes,
+			tocWriteCap:       opts.TOCWriteCap,
+			postingsWriteCap:  opts.PostingsWriteCap,
+			faultHooks:        opts.FaultHooks,
+			faultOp:           "coalesce",
+		},
+		sequence: func(context.Context, int) (uint64, error) { return l1Seq, nil },
+		name: func(seq uint64, part int) string {
+			return fmt.Sprintf("seg-%d-l1-%d", seq, part)
+		},
+		statSize: func(tmpPath string) (int64, error) {
+			fi, err := opts.Root.Stat(tmpPath)
+			if err != nil {
+				return 0, fmt.Errorf("history: stat coalesced l1 segment: %w", err)
+			}
+			return fi.Size(), nil
+		},
+		rename: func(root *os.Root, oldPath, newPath string) error {
+			return renameCoalescedSegmentFn(root, oldPath, newPath)
+		},
+		renameDescription: "coalesced l1 segment",
+		makeResult: func(env csgEnvelope, file *fileRef) *sealedSegment {
+			return newSealedSegmentFromMeta(sealedSegmentMeta{
+				SegmentSeq:     env.segmentSeq,
+				IngestEpochID:  epochID,
+				RelPath:        file.relPath,
+				FileRef:        file,
+				Envelope:       env,
+				WallSealedAtMs: wallSealedMs,
+			}, segmentLevelL1)
+		},
+		resultFile: func(result *sealedSegment) *fileRef { return result.file },
 	}
 
 	active := make([]*coalesceInput, 0, len(inputs))
@@ -683,7 +719,7 @@ func coalesceMetric(
 	sr *segmentReader,
 	inputs []*coalesceInput,
 	metrics []csgTOCMetric,
-	emitter *l1SegmentEmitter,
+	emitter *segmentEmitter[*sealedSegment],
 ) error {
 	cursors := make([]subBlockSeriesCursor, len(inputs))
 	defer func() {
@@ -803,206 +839,4 @@ func coalesceMetric(
 			}
 		}
 	}
-}
-
-// --- L1 Segment Emitter ---
-
-type l1SegmentEmitter struct {
-	opts             coalesceOptions
-	outDir           string
-	l1Seq            uint64
-	ingestEpochID    int64
-	wallSealedAtMs   int64
-	maxSegmentSeries int
-	zstdPool         *zstdCodecPool
-
-	part         int
-	curTmpPath   string
-	curFinalPath string
-	curTmpRef    *fileRef
-	curAccounted int64
-	cw           *csgWriter
-	results      []*sealedSegment
-}
-
-func (e *l1SegmentEmitter) openNext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	tmpName := fmt.Sprintf("seg-%d-l1-%d.csg.tmp", e.l1Seq, e.part)
-	finalName := fmt.Sprintf("seg-%d-l1-%d.csg", e.l1Seq, e.part)
-	if attempt := e.opts.Evictor.nextAttempt(); attempt > 0 {
-		tmpName = fmt.Sprintf("seg-%d-l1-%d-t%d.csg.tmp", e.l1Seq, e.part, attempt)
-		finalName = fmt.Sprintf("seg-%d-l1-%d-t%d.csg", e.l1Seq, e.part, attempt)
-	}
-	tmpPath := sealRelPath(e.outDir, tmpName)
-	finalPath := sealRelPath(e.outDir, finalName)
-
-	cw, err := newCSGWriterInRoot(e.opts.Root, tmpPath, csgWriterOptions{
-		segmentSeq:        e.l1Seq,
-		isL1:              true,
-		zstdPool:          e.zstdPool,
-		subBlockMaxSeries: e.opts.SubBlockMaxSeries,
-		subBlockMaxBytes:  e.opts.SubBlockMaxBytes,
-		tocWriteCap:       e.opts.TOCWriteCap,
-		postingsWriteCap:  e.opts.PostingsWriteCap,
-		faultHooks:        e.opts.FaultHooks,
-		faultOp:           "coalesce",
-		relPath:           tmpPath,
-	})
-	if err != nil {
-		return err
-	}
-
-	tmpRef := newFileRefWithHooks(e.opts.Root, tmpPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	if cw.written > 0 {
-		tmpRef.Reconcile(0, cw.written)
-	}
-
-	e.curTmpPath = tmpPath
-	e.curFinalPath = finalPath
-	e.curTmpRef = tmpRef
-	e.curAccounted = cw.written
-	e.cw = cw
-	return nil
-}
-
-func (e *l1SegmentEmitter) reconcileCur() {
-	if e.cw == nil || e.curTmpRef == nil {
-		return
-	}
-	delta := e.cw.written - e.curAccounted
-	if delta != 0 {
-		e.curTmpRef.Reconcile(0, delta)
-		e.curAccounted = e.cw.written
-	}
-}
-
-func (e *l1SegmentEmitter) finishCur(ctx context.Context) error {
-	if e.cw == nil {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// csgWriter.finish() flushes the buffer and closes the file descriptor
-	// strictly before Rename for Windows compatibility.
-	env, err := e.cw.finish()
-	e.cw = nil
-	if err != nil {
-		e.discardTmpRef()
-		return err
-	}
-
-	fi, statErr := e.opts.Root.Stat(e.curTmpPath)
-	if statErr != nil {
-		e.discardTmpRef()
-		return fmt.Errorf("history: stat coalesced l1 segment: %w", statErr)
-	}
-	actualSize := fi.Size()
-	env.fileSize = actualSize
-
-	if e.curTmpRef != nil {
-		if delta := actualSize - e.curAccounted; delta != 0 {
-			e.curTmpRef.Reconcile(0, delta)
-			e.curAccounted = actualSize
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		e.discardTmpRef()
-		return err
-	}
-
-	if err := e.opts.FaultHooks.beforeRename("coalesce_rename", e.curTmpPath, e.curFinalPath); err != nil {
-		e.discardTmpRef()
-		return fmt.Errorf("history: rename coalesced l1 segment: %w", err)
-	}
-	if err := renameCoalescedSegmentFn(e.opts.Root, e.curTmpPath, e.curFinalPath); err != nil {
-		e.discardTmpRef()
-		return fmt.Errorf("history: rename coalesced l1 segment: %w", err)
-	}
-
-	finalRef := newFileRefWithHooks(e.opts.Root, e.curFinalPath, e.opts.DiskBudget, e.opts.LiveRefs, e.opts.OnZeroLive, e.opts.FaultHooks)
-	finalRef.Reconcile(0, actualSize)
-
-	// curTmpPath has already been renamed to curFinalPath, so MarkDeleted +
-	// Release observes ErrNotExist and deducts curTmpRef's accounting cleanly
-	// while finalRef already holds liveRefs >= 1.
-	e.discardTmpRef()
-
-	e.results = append(e.results, &sealedSegment{
-		relPath:        e.curFinalPath,
-		segmentSeq:     e.l1Seq,
-		ingestEpochID:  e.ingestEpochID,
-		level:          segmentLevelL1,
-		envelope:       env,
-		minTS:          env.minTS,
-		maxTS:          env.maxTS,
-		wallSealedAtMs: e.wallSealedAtMs,
-		file:           finalRef,
-	})
-	e.part++
-	return nil
-}
-
-func (e *l1SegmentEmitter) discardTmpRef() {
-	if e.curTmpRef != nil {
-		deleteAndReleaseFileRef(e.curTmpRef, e.opts.Evictor)
-		e.curTmpRef = nil
-	}
-	e.curAccounted = 0
-}
-
-func (e *l1SegmentEmitter) addSeries(ctx context.Context, s csgSeriesInput) error {
-	if e.cw == nil {
-		if err := e.openNext(ctx); err != nil {
-			return err
-		}
-	}
-	if int(e.cw.totalSeries) >= e.maxSegmentSeries {
-		if err := e.finishCur(ctx); err != nil {
-			return err
-		}
-		if err := e.openNext(ctx); err != nil {
-			return err
-		}
-	}
-
-	err := e.cw.addSeries(s)
-	if errors.Is(err, errTOCLimitExceeded) {
-		if e.cw.totalSeries == 0 {
-			return err
-		}
-		if finErr := e.finishCur(ctx); finErr != nil {
-			return finErr
-		}
-		if openErr := e.openNext(ctx); openErr != nil {
-			return openErr
-		}
-		err = e.cw.addSeries(s)
-	}
-	if err != nil {
-		return err
-	}
-
-	if e.cw.written-e.curAccounted >= 64<<10 {
-		e.reconcileCur()
-	}
-	return nil
-}
-
-func (e *l1SegmentEmitter) abortAll() {
-	if e.cw != nil {
-		_ = e.cw.abort()
-		e.cw = nil
-	}
-	e.discardTmpRef()
-	for _, seg := range e.results {
-		if seg != nil {
-			deleteAndReleaseFileRef(seg.file, e.opts.Evictor)
-		}
-	}
-	e.results = nil
 }

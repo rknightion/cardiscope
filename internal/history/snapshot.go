@@ -2530,8 +2530,8 @@ func appendFilteredObs(dst *[]orderedSpoolObs, obs csgObservation, appendOrd *ui
 
 // readHistPayload decodes one HIST frame payload after tag+localID. If ts falls
 // outside [mint, maxt] or !includeObs, variable-length arrays are skipped
-// without allocating; returns Kind == csgObsFloat (sentinel) when !includeObs
-// and ts is in range, or Kind == 0 when out of range.
+// without allocating. It returns a timestamp-only csgObsHistogram when
+// !includeObs and ts is in range, or Kind == 0 when out of range.
 func readHistPayload(
 	br *bufio.Reader,
 	buf *[8]byte,
@@ -2539,7 +2539,7 @@ func readHistPayload(
 	includeObs bool,
 	mint, maxt int64,
 ) (csgObservation, error) {
-	var fixed [53]byte
+	var fixed [spoolHistFixedBytes]byte
 	if _, err := io.ReadFull(br, fixed[:]); err != nil {
 		return csgObservation{}, fmt.Errorf("%w: %w", errCorruptSpool, err)
 	}
@@ -2603,6 +2603,12 @@ func readHistPayload(
 		return csgObservation{Kind: csgObsHistogram, TimestampMs: ts}, nil
 	}
 
+	return decodeSpoolHistogram(br, buf, dstRes, &fixed, ts)
+}
+
+// decodeSpoolHistogram decodes the full observation from the fixed header and
+// the remaining arrays in br, reserving retained bytes before allocation.
+func decodeSpoolHistogram(br *bufio.Reader, buf *[8]byte, dstRes *poolReservation, fixed *[spoolHistFixedBytes]byte, ts int64) (csgObservation, error) {
 	startTS := int64(binary.LittleEndian.Uint64(fixed[8:16])) //nolint:gosec // int64 timestamp bit pattern
 	flags := fixed[16]
 	isFloat := flags&spoolHistFlagFloat != 0
