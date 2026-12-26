@@ -714,6 +714,29 @@ function flush() {
   await flush();
   if (!backdrop.hidden || !clear.disabled || serverRules.rules.length !== 0) throw new Error("Confirm did not clear rules and disable Clear all");
 
+  const formErrors = getOrCreate("rule-form-errors");
+  const importErrors = getOrCreate("rule-import-errors");
+  getOrCreate("rule-kind").value = "replace";
+  getOrCreate("rule-kind").dispatch("change");
+  failNextPutStatus = 422;
+  getOrCreate("add-rule-form").dispatch("submit");
+  await flush();
+  if (formErrors.hidden || document.activeElement !== formErrors || formErrors.children[0]?.textContent !== "rules: bad") {
+    throw new Error("Invalid add does not show and focus errors at the form");
+  }
+  if (putHistory.at(-1).rules[0]?.kind !== "replace") throw new Error("Add changed the submitted rule kind");
+
+  getOrCreate("import-rules-panel").hidden = true;
+  getOrCreate("btn-toggle-import-rules").dispatch("click");
+  getOrCreate("import-rules-text").value = '{"schema_version":1,"rules":[{"kind":"keep_series"}]}';
+  failNextPutStatus = 422;
+  getOrCreate("btn-apply-import").dispatch("click");
+  await flush();
+  if (importErrors.hidden || document.activeElement !== importErrors || importErrors.children[0]?.textContent !== "rules: bad") {
+    throw new Error("Invalid import does not show and focus errors in the import panel");
+  }
+  if (formErrors.hidden) throw new Error("Import replaced errors for the add form");
+
   process.stdout.write(JSON.stringify({
     maxConcurrentPuts,
     putsWhileFirstPending,
