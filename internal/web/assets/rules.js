@@ -112,13 +112,20 @@
     if (!container) {
       return;
     }
-    container.replaceChildren();
-    if (!C.state.rulesLoaded) {
-      return;
+    const rules = C.state.rulesLoaded ? C.state.ruleset?.rules || [] : null;
+    const pred = C.state.summary?.prediction;
+    const effects = rules?.map((r) => [
+      pred?.dropped_by_rule?.[r.id] || 0,
+      pred?.collapsed_by_rule?.[r.id] || 0
+    ]);
+    const restore = C.beginTableUpdate(container, [rules, effects]);
+    if (restore && rules) {
+      renderRuleRows(container, rules, effects);
+      restore();
     }
-    const rules = C.state.ruleset?.rules || [];
-    const pred = C.state.summary ? C.state.summary.prediction : null;
+  }
 
+  function renderRuleRows(container, rules, effects) {
     if (rules.length === 0) {
       const trEmpty = C.el("tr");
       const tdEmpty = C.el(
@@ -142,6 +149,7 @@
       const upBtn = C.el("button", "btn btn-icon", "\u2191");
       upBtn.type = "button";
       upBtn.setAttribute("aria-label", `Move rule ${idx + 1} up`);
+      upBtn.setAttribute("data-table-focus", `up:${ruleId}`);
       upBtn.disabled = idx === 0;
       upBtn.addEventListener("click", () => {
         enqueueRuleEdit((next) => {
@@ -158,6 +166,7 @@
       const downBtn = C.el("button", "btn btn-icon", "\u2193");
       downBtn.type = "button";
       downBtn.setAttribute("aria-label", `Move rule ${idx + 1} down`);
+      downBtn.setAttribute("data-table-focus", `down:${ruleId}`);
       downBtn.disabled = idx === rules.length - 1;
       downBtn.addEventListener("click", () => {
         enqueueRuleEdit((next) => {
@@ -181,8 +190,7 @@
       const commentTd = C.el("td", "type-text", r.comment || "");
 
       const effTd = C.el("td", "col-nowrap");
-      const droppedN = pred?.dropped_by_rule ? pred.dropped_by_rule[r.id] || 0 : 0;
-      const collN = pred?.collapsed_by_rule ? pred.collapsed_by_rule[r.id] || 0 : 0;
+      const [droppedN, collN] = effects[idx];
       if (droppedN > 0) {
         effTd.append(
           C.statusBadge("fail", "\u25CF", "DROPPED"),
@@ -204,6 +212,7 @@
       toggle.type = "checkbox";
       toggle.checked = Boolean(r.enabled);
       toggle.setAttribute("aria-label", `Toggle rule ${idx + 1}`);
+      toggle.setAttribute("data-table-focus", `toggle:${ruleId}`);
       toggle.addEventListener("change", () => {
         const desired = toggle.checked;
         enqueueRuleEdit((next) => {
@@ -213,6 +222,10 @@
           }
           next.rules[targetIdx].enabled = desired;
           return { ruleset: next, toast: desired ? "Rule enabled" : "Rule disabled" };
+        }).then((ok) => {
+          if (!ok) {
+            toggle.checked = Boolean(r.enabled);
+          }
         });
       });
       onTd.append(toggle);
@@ -220,11 +233,13 @@
       const actTd = C.el("td", "actions-cell");
       const editBtn = C.el("button", "btn btn-sm btn-ghost", "Edit");
       editBtn.type = "button";
+      editBtn.setAttribute("data-table-focus", `edit:${ruleId}`);
       editBtn.addEventListener("click", () => {
         startEditRule(r);
       });
       const delBtn = C.el("button", "btn btn-sm btn-ghost", "Delete");
       delBtn.type = "button";
+      delBtn.setAttribute("data-table-focus", `delete:${ruleId}`);
       delBtn.addEventListener("click", () => {
         enqueueRuleEdit((next) => {
           const targetIdx = findRuleIndex(next.rules, ruleId, idx);

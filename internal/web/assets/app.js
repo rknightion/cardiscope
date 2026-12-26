@@ -73,7 +73,7 @@
     switchTab(target, false);
   }
 
-  async function refreshActiveTab() {
+  async function refreshActiveTab(rulesAlreadyLoaded = false) {
     const reqEpoch = C.state.workspaceEpoch;
     try {
       if (C.state.activeTab === "overview") {
@@ -81,7 +81,9 @@
       } else if (C.state.activeTab === "labels") {
         await C.loadLabels();
       } else if (C.state.activeTab === "rules") {
-        await C.loadRules();
+        if (!rulesAlreadyLoaded) {
+          await C.loadRules();
+        }
       } else if (C.state.activeTab === "output") {
         await C.refreshOutputSubTab();
       } else if (C.state.activeTab === "explore") {
@@ -102,7 +104,9 @@
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
-      await refreshActiveTab();
+      // The rules request may have rendered before the new prediction arrived.
+      C.renderRulesList();
+      await refreshActiveTab(true);
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
@@ -119,6 +123,28 @@
       C.setErrorBanner(`Could not refresh: ${err.message}.${at}`);
       C.setPollStatus("error");
     }
+  }
+
+  const tableKeys = new WeakMap();
+
+  function beginTableUpdate(tbody, data, force = false) {
+    const key = JSON.stringify([C.state.workspaceEpoch, data]);
+    if (!force && tableKeys.get(tbody) === key) {
+      return null;
+    }
+    const active = document.activeElement;
+    const focusKey = active?.getAttribute?.("data-table-focus");
+    const restore = focusKey && tbody.contains(active);
+    tbody.replaceChildren();
+    tableKeys.set(tbody, key);
+    return () => {
+      if (restore) {
+        const control = Array.from(tbody.querySelectorAll("[data-table-focus]")).find(
+          (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
+        );
+        control?.focus({ preventScroll: true });
+      }
+    };
   }
 
   function startPolling() {
@@ -321,12 +347,7 @@
           delete C.state.selectedMetrics[m.name];
         }
       });
-      C.renderMetricsTable({
-        total: C.state.metrics.total,
-        page: C.state.metrics.page,
-        limit: C.state.metrics.limit,
-        items: C.state.metrics.items
-      });
+      C.renderMetricsTable({ total: C.state.metrics.total, items: C.state.metrics.items }, true);
     });
 
     C.byId("btn-bulk-drop").addEventListener("click", () => {
@@ -813,6 +834,7 @@
     navigateFromHash: navigateFromHash,
     refreshActiveTab: refreshActiveTab,
     refreshAll: refreshAll,
+    beginTableUpdate: beginTableUpdate,
     startPolling: startPolling,
     bindEvents: bindEvents,
     updateEmptyAlloySnippetOrigin: updateEmptyAlloySnippetOrigin,

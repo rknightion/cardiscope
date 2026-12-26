@@ -20,8 +20,26 @@
     }
 
     const tbody = C.byId("labels-tbody");
-    tbody.replaceChildren();
-    if (C.state.labels.items.length === 0) {
+    const items = C.state.labels.items;
+    const totalSeries = C.state.summary?.ingest.captured_series || 0;
+    const warn = items.map((lr) => totalSeries >= 20 && lr.distinct_values >= totalSeries);
+    const restore = C.beginTableUpdate(tbody, [items, warn]);
+    if (restore) {
+      renderLabelRows(tbody, items, warn);
+      restore();
+    }
+    if (C.state.selectedLabelId === null && items.length > 0) {
+      openLabelDetail(items[0].label_id);
+    }
+
+    const totalPages = Math.max(1, Math.ceil(resp.total / C.state.labels.limit));
+    C.byId("labels-page-info").textContent = `Page ${C.state.labels.page} of ${totalPages}`;
+    C.byId("labels-prev").disabled = C.state.labels.page <= 1;
+    C.byId("labels-next").disabled = C.state.labels.page >= totalPages;
+  }
+
+  function renderLabelRows(tbody, items, warn) {
+    if (items.length === 0) {
       const tr = C.el("tr");
       const td = C.el("td", "meta", "No labels observed yet.");
       td.setAttribute("colspan", "4");
@@ -29,14 +47,12 @@
       tbody.append(tr);
     } else {
       let maxDist = 1;
-      C.state.labels.items.forEach((lr) => {
+      items.forEach((lr) => {
         if (lr.distinct_values > maxDist) {
           maxDist = lr.distinct_values;
         }
       });
-      const totalSeries = C.state.summary ? C.state.summary.ingest.captured_series : 0;
-
-      C.state.labels.items.forEach((lr) => {
+      items.forEach((lr, idx) => {
         const row = C.el("tr", "row-clickable");
         row.setAttribute("data-label-id", String(lr.label_id));
         if (C.state.selectedLabelId === lr.label_id) {
@@ -53,6 +69,7 @@
         const nameTd = C.el("td", "mono-cell");
         const link = C.el("a", "metric-link", lr.name);
         link.setAttribute("href", "#labels");
+        link.setAttribute("data-table-focus", `open:${lr.label_id}`);
         link.addEventListener("click", (ev) => {
           ev.preventDefault();
           C.stopEv(ev);
@@ -71,23 +88,14 @@
         const metricsTd = C.el("td", "col-num", C.formatInt(lr.metric_count));
 
         const noteTd = C.el("td");
-        if (totalSeries >= 20 && lr.distinct_values >= totalSeries) {
+        if (warn[idx]) {
           noteTd.append(C.statusBadge("warn", "\u25C6", "WARN"), " one series per value");
         }
 
         row.append(nameTd, distTd, metricsTd, noteTd);
         tbody.append(row);
       });
-
-      if (C.state.selectedLabelId === null && C.state.labels.items.length > 0) {
-        openLabelDetail(C.state.labels.items[0].label_id);
-      }
     }
-
-    const totalPages = Math.max(1, Math.ceil(resp.total / C.state.labels.limit));
-    C.byId("labels-page-info").textContent = `Page ${C.state.labels.page} of ${totalPages}`;
-    C.byId("labels-prev").disabled = C.state.labels.page <= 1;
-    C.byId("labels-next").disabled = C.state.labels.page >= totalPages;
   }
 
   async function openLabelDetail(labelId) {
