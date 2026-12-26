@@ -223,7 +223,7 @@ func historyStatusToSummary(st history.Status) summaryResp {
 			StorageMode:                st.StorageMode,
 			ConfiguredRetentionSeconds: st.ConfiguredRetentionSeconds,
 			EffectiveRetentionStartMs:  st.EffectiveRetentionStartMs,
-			EffectiveRetentionSeconds:  st.EffectiveRetentionSeconds,
+			EffectiveRetentionSeconds:  &st.EffectiveRetentionSeconds,
 			DiskUsedBytes:              st.DiskUsedBytes,
 			DiskCapBytes:               st.DiskCapBytes,
 			DiskCapEvictionsTotal:      st.DiskCapEvictionsTotal,

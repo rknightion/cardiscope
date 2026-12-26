@@ -243,7 +243,8 @@ func mainSoakWarmupMeasurements() soakMeasurements {
 		MaxOpenFDs:               64,
 		FDSource:                 "procfs",
 		RequireEvictions:         true,
-		Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
+		Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000},
+		FinalHistoryDrops:        map[string]uint64{"seal_backpressure": 0, "disk_degraded": 0},
 		RequireActiveSeriesFloor: 950_000,
 		WarmupPolls:              phasePolls{Scheduled: 1},
 		QueryPolls:               phasePolls{Scheduled: 10},
@@ -251,6 +252,10 @@ func mainSoakWarmupMeasurements() soakMeasurements {
 	m.observePoll(&m.WarmupPolls,
 		memSample{AnonKernelBytes: 1700 * mib, HasAnonKernel: true, KernelSource: "kernel", CurrentBytes: 2100 * mib, Source: "cgroupv2"},
 		metricsSnapshot{ActiveSeries: 1_000_000, HasActiveSeries: true})
+	seconds := int64(3600)
+	m.Workspace.observe(summaryResp{History: summaryHistory{
+		DiskCapEvictionsTotal: 5, TruncatedByDiskCap: true, EffectiveRetentionSeconds: &seconds,
+	}})
 	return m
 }
 
@@ -340,6 +345,77 @@ func TestMainSoakHistorySafeguards(t *testing.T) {
 		if _, ok := evaluateMainSoak(m); ok {
 			t.Fatal("main soak passed after post-eviction retention fell below 1800s")
 		}
+	})
+
+	check := func(t *testing.T, m soakMeasurements, name, detail string, wantPass bool) {
+		t.Helper()
+		checks, pass := evaluateMainSoak(m)
+		if pass != wantPass {
+			t.Errorf("main soak pass = %v, want %v: %+v", pass, wantPass, checks)
+		}
+		for _, c := range checks {
+			if strings.HasPrefix(c.Name, name) {
+				if c.Passed != wantPass || c.Detail != detail {
+					t.Errorf("criterion = %+v, want pass=%v with %q", c, wantPass, detail)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing %s criterion", name)
+	}
+
+	const seal = `cardiscope_history_samples_dropped_total{reason="seal_backpressure"} `
+	const disk = `cardiscope_history_samples_dropped_total{reason="disk_degraded"} `
+	for _, tc := range []struct {
+		name, metrics, detail string
+		pass                  bool
+	}{
+		{"measured zero counters", seal + "0\n" + disk + "0\n" + `cardiscope_history_samples_dropped_total{reason="out_of_window"} 2`, "seal_backpressure=0 disk_degraded=0", true},
+		{"seal backpressure drops", seal + "1\n" + disk + "0\n", "seal_backpressure=1 disk_degraded=0", false},
+		{"disk degradation drops", seal + "0\n" + disk + "1\n", "seal_backpressure=0 disk_degraded=1", false},
+		{"missing drop counter", seal + "0\n", "seal_backpressure=0 disk_degraded=unmeasured", false},
+		{"invalid drop counter", seal + "0\n" + disk + "-1\n", "seal_backpressure=0 disk_degraded=unmeasured", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := passingMainSoakMeasurements()
+			snap, err := parseMetricsText(tc.metrics)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.FinalHistoryDrops = snap.SamplesDropped
+			check(t, m, "Zero history drops", tc.detail, tc.pass)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, summary, detail string
+		pass                  bool
+	}{
+		{"retention at the floor", `,"effective_retention_seconds":1800`, "min_seconds=1800 missing=0", true},
+		{"measured zero retention", `,"effective_retention_seconds":0`, "min_seconds=0 missing=0", false},
+		{"missing retention", "", "min_seconds=unmeasured missing=1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := passingMainSoakMeasurements()
+			m.RequireEvictions = false
+			m.Workspace = &workspaceTracker{}
+			// Zero during warm-up is valid evidence, but precedes any eviction.
+			zero := int64(0)
+			m.observeSummary(summaryResp{History: summaryHistory{EffectiveRetentionSeconds: &zero}}, nil)
+			var sum summaryResp
+			raw := `{"history":{"disk_cap_evictions_total":1,"truncated_by_disk_cap":true` + tc.summary + `}}`
+			if err := json.Unmarshal([]byte(raw), &sum); err != nil {
+				t.Fatal(err)
+			}
+			m.observeSummary(sum, nil)
+			check(t, m, "Post-eviction effective retention", tc.detail, tc.pass)
+		})
+	}
+
+	t.Run("summary unavailable after evictions", func(t *testing.T) {
+		m := passingMainSoakMeasurements()
+		m.observeSummary(summaryResp{}, errors.New("unavailable"))
+		check(t, m, "Post-eviction effective retention", "min_seconds=3600 missing=1", false)
 	})
 }
 
@@ -1120,7 +1196,7 @@ func TestWorkspaceTrackerObserveOOOFloor(t *testing.T) {
 				StorageMode:                "disk",
 				ConfiguredRetentionSeconds: retSec,
 				EffectiveRetentionStartMs:  &startMs,
-				EffectiveRetentionSeconds:  effSec,
+				EffectiveRetentionSeconds:  &effSec,
 				DiskCapEvictionsTotal:      1,
 				TruncatedByDiskCap:         true,
 				SegmentCount:               1,

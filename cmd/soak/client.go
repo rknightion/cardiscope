@@ -83,7 +83,7 @@ type summaryHistory struct {
 	StorageMode                string `json:"storage_mode"`
 	ConfiguredRetentionSeconds int64  `json:"configured_retention_seconds"`
 	EffectiveRetentionStartMs  *int64 `json:"effective_retention_start_ms"`
-	EffectiveRetentionSeconds  int64  `json:"effective_retention_seconds"`
+	EffectiveRetentionSeconds  *int64 `json:"effective_retention_seconds"`
 	DiskUsedBytes              int64  `json:"disk_used_bytes"`
 	DiskCapBytes               int64  `json:"disk_cap_bytes"`
 	DiskCapEvictionsTotal      uint64 `json:"disk_cap_evictions_total"`
@@ -539,7 +539,10 @@ func parseMetricsText(raw string) (metricsSnapshot, error) {
 		case "cardiscope_history_disk_errors_total":
 			snap.DiskErrors[labels["op"]] = uval
 		case "cardiscope_history_samples_dropped_total":
-			snap.SamplesDropped[labels["reason"]] = uval
+			// The server writes these counters as unsigned decimal integers.
+			if count, err := strconv.ParseUint(valStr, 10, 64); err == nil {
+				snap.SamplesDropped[labels["reason"]] = count
+			}
 		case "cardiscope_predict_duration_seconds_bucket":
 			if le, lerr := parseLE(labels["le"]); lerr == nil {
 				snap.PredictDuration.Buckets = append(snap.PredictDuration.Buckets, histBucket{LE: le, Count: uval})

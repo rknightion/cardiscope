@@ -36,8 +36,9 @@ const (
 	maxPredictP95             = 500 * time.Millisecond
 	maxQueryP95               = 500 * time.Millisecond
 
-	soakPollInterval     = 5 * time.Second
-	minQueryPollCoverage = 90 // percent of scheduled slots with both readings
+	soakPollInterval                = 5 * time.Second
+	minQueryPollCoverage            = 90 // percent of scheduled slots with both readings
+	minPostEvictionRetentionSeconds = 1800
 )
 
 type mainSoakConfig struct {
@@ -56,21 +57,23 @@ type mainSoakConfig struct {
 }
 
 type workspaceTracker struct {
-	TargetSeries               int
-	MaxCapturedSeries          int64
-	MaxDiskUsedBytes           int64
-	MaxSegmentCount            int
-	MaxEvictions               uint64
-	SawCapReached              bool
-	LastCapReason              string
-	SawTruncated               bool
-	FinalTruncated             bool
-	FirstTruncatedStartMs      int64
-	LastTruncatedStartMs       int64
-	lastTruncatedNowMs         int64
-	hasTruncatedStart          bool
-	RetentionStartNonMonotonic bool
-	LastDegradedError          string
+	TargetSeries                 int
+	MaxCapturedSeries            int64
+	MaxDiskUsedBytes             int64
+	MaxSegmentCount              int
+	MaxEvictions                 uint64
+	SawCapReached                bool
+	LastCapReason                string
+	SawTruncated                 bool
+	FinalTruncated               bool
+	FirstTruncatedStartMs        int64
+	LastTruncatedStartMs         int64
+	lastTruncatedNowMs           int64
+	hasTruncatedStart            bool
+	RetentionStartNonMonotonic   bool
+	MinPostEvictionRetention     *int64
+	MissingPostEvictionRetention int
+	LastDegradedError            string
 }
 
 func (st *workspaceTracker) resetTruncatedWindow() {
@@ -92,7 +95,10 @@ func legalRetentionOOOFloorMs(s summaryHistory, prevNowMs int64) (curNowMs, oooF
 		oooWindowMs = min(oooWindowMs, s.ConfiguredRetentionSeconds*1000)
 	}
 	cur := *s.EffectiveRetentionStartMs
-	effSec := max(int64(0), s.EffectiveRetentionSeconds)
+	var effSec int64
+	if s.EffectiveRetentionSeconds != nil {
+		effSec = max(0, *s.EffectiveRetentionSeconds)
+	}
 	curNowMs = cur + effSec*1000
 	refNowMs := max(prevNowMs, curNowMs)
 	return curNowMs, refNowMs - oooWindowMs
@@ -138,6 +144,18 @@ func (st *workspaceTracker) observe(s summaryResp) {
 			}
 		}
 	}
+	if st.hasEvictions() {
+		seconds := s.History.EffectiveRetentionSeconds
+		if seconds == nil {
+			st.MissingPostEvictionRetention++
+		} else if st.MinPostEvictionRetention == nil || *seconds < *st.MinPostEvictionRetention {
+			st.MinPostEvictionRetention = seconds
+		}
+	}
+}
+
+func (st *workspaceTracker) hasEvictions() bool {
+	return st.MaxEvictions > 0 || st.SawTruncated
 }
 
 // memTracker records the container memory measures across samples. The pass/fail
@@ -232,6 +250,7 @@ type soakMeasurements struct {
 	MaxGlobalDiskUsedBytes   int64
 	CoalescedSegments        uint64
 	DiskCapEvictionsGlobal   uint64
+	FinalHistoryDrops        map[string]uint64
 	LeakedInStderr           []string
 	LeakedInMetrics          []string
 	Workspace                *workspaceTracker
@@ -313,6 +332,33 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	} else {
 		add("Monotonic retention watermark (smoke mode)", monoOK,
 			fmt.Sprintf("monotonic=%v ev=%d", monoOK, safeEv(ws)))
+	}
+
+	sealDrops, hasSealDrops := m.FinalHistoryDrops["seal_backpressure"]
+	diskDrops, hasDiskDrops := m.FinalHistoryDrops["disk_degraded"]
+	formatDrops := func(n uint64, observed bool) string {
+		if !observed {
+			return "unmeasured"
+		}
+		return fmt.Sprint(n)
+	}
+	add("Zero history drops from seal backpressure or disk degradation",
+		hasSealDrops && hasDiskDrops && sealDrops == 0 && diskDrops == 0,
+		fmt.Sprintf("seal_backpressure=%s disk_degraded=%s", formatDrops(sealDrops, hasSealDrops), formatDrops(diskDrops, hasDiskDrops)))
+
+	if m.DiskCapEvictionsGlobal > 0 || (ws != nil && ws.hasEvictions()) {
+		lowest := "unmeasured"
+		var missing int
+		retentionOK := false
+		if ws != nil {
+			missing = ws.MissingPostEvictionRetention
+			if ws.MinPostEvictionRetention != nil {
+				lowest = fmt.Sprint(*ws.MinPostEvictionRetention)
+				retentionOK = missing == 0 && *ws.MinPostEvictionRetention >= minPostEvictionRetentionSeconds
+			}
+		}
+		add(fmt.Sprintf("Post-eviction effective retention >= %ds", minPostEvictionRetentionSeconds), retentionOK,
+			fmt.Sprintf("min_seconds=%s missing=%d", lowest, missing))
 	}
 
 	leakOK := len(m.LeakedInStderr) == 0 && len(m.LeakedInMetrics) == 0
@@ -615,7 +661,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			meas.Ingest5xxTotal = snap.Ingest5xxTotal
 			meas.Ingest2xxTotal = snap.Ingest2xxTotal
 			meas.CoalescedSegments = snap.SegmentsSealed["coalesce"]
-			meas.DiskCapEvictionsGlobal = snap.Evictions["disk_cap"]
+			meas.DiskCapEvictionsGlobal = max(meas.DiskCapEvictionsGlobal, snap.Evictions["disk_cap"])
 			meas.PredictCountMetrics = snap.PredictDuration.Count
 			if p95, ok := snap.PredictDuration.quantile(0.95); ok {
 				meas.PredictP95Metrics = time.Duration(p95 * float64(time.Second))
@@ -632,11 +678,8 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			meas.FDSource = src
 		}
 
-		if sum, _, serr := client.getSummary(ctx); serr == nil {
-			mu.Lock()
-			tracker.observe(sum)
-			mu.Unlock()
-		}
+		sum, _, summaryErr := client.getSummary(ctx)
+		meas.observeSummary(sum, summaryErr)
 
 		// Print periodic progress every ~30s.
 		elapsed := time.Since(soakStart)
@@ -696,7 +739,10 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		meas.Ingest5xxTotal = snap.Ingest5xxTotal
 		meas.Ingest2xxTotal = snap.Ingest2xxTotal
 		meas.CoalescedSegments = snap.SegmentsSealed["coalesce"]
-		meas.DiskCapEvictionsGlobal = snap.Evictions["disk_cap"]
+		meas.DiskCapEvictionsGlobal = max(meas.DiskCapEvictionsGlobal, snap.Evictions["disk_cap"])
+		// The cumulative counters cover the run through loader shutdown. An
+		// earlier zero is not sufficient if the final counters are unreadable.
+		meas.FinalHistoryDrops = snap.SamplesDropped
 		meas.PredictCountMetrics = snap.PredictDuration.Count
 		if p95, ok := snap.PredictDuration.quantile(0.95); ok {
 			meas.PredictP95Metrics = time.Duration(p95 * float64(time.Second))
@@ -706,6 +752,8 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			meas.QueryP95Metrics = time.Duration(p95 * float64(time.Second))
 		}
 	}
+	sum, _, summaryErr := client.getSummary(context.Background())
+	meas.observeSummary(sum, summaryErr)
 	_, stderrLogs, _ := rc.logs(context.Background())
 
 	meas.Proxy2xxTotal = proxy.prom2xx.Load()
@@ -763,6 +811,14 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		return errors.New("main soak failed one or more pass criteria")
 	}
 	return nil
+}
+
+func (m *soakMeasurements) observeSummary(sum summaryResp, err error) {
+	if err == nil {
+		m.Workspace.observe(sum)
+	} else if m.DiskCapEvictionsGlobal > 0 || m.Workspace.hasEvictions() {
+		m.Workspace.MissingPostEvictionRetention++
+	}
 }
 
 // observePoll records the round's available readings. A fallback memory.current
