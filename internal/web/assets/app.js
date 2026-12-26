@@ -227,7 +227,14 @@
       });
     });
 
-    window.addEventListener("hashchange", navigateFromHash);
+    window.addEventListener("hashchange", () => {
+      // Tab clicks activate the view before their hashchange event arrives.
+      const active = C.state.activeTab;
+      if (active !== "metric" && window.location.hash === `#${active}`) {
+        return;
+      }
+      navigateFromHash();
+    });
 
     C.byId("btn-poll-toggle").addEventListener("click", () => {
       C.state.paused = !C.state.paused;
