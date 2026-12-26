@@ -76,6 +76,10 @@ worth keeping and press **Keep only ticked labels** to write the matching `drop_
 use **Dry run** to see the effect first. **Drop metric** and **Open in Explore** are in the header.
 Native histograms show their buckets here too.
 
+In the Series table, choose **Before rules** and select **Trace rules** on an active series to see
+how the saved rules change its labels. An After row can combine several inputs, so it cannot identify
+one series to trace. See [Relabel traces](api.md#relabel-traces) for the outcomes and limits.
+
 ## Labels
 
 Labels is a split view of every label name across the workspace, ranked by distinct values. It is the
