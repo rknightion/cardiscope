@@ -223,34 +223,49 @@ cardiscope_history_query_duration_seconds_count 100
 	}
 }
 
+// mainSoakWarmupMeasurements has valid warm-up gauges and enough evidence to
+// satisfy every non-coverage criterion, including query latency.
+func mainSoakWarmupMeasurements() soakMeasurements {
+	m := soakMeasurements{
+		BinaryChecked:            true,
+		BinaryBytes:              18 * mib,
+		MaxHeapLiveBytes:         1100 * mib,
+		Ingest2xxTotal:           500,
+		Proxy2xxTotal:            400,
+		Loader2xxTotal:           200,
+		PredictCountClient:       20,
+		PredictP95Client:         400 * time.Millisecond,
+		PredictCountMetrics:      20,
+		PredictP95Metrics:        450 * time.Millisecond,
+		QueryCountMetrics:        100,
+		QueryP95Metrics:          180 * time.Millisecond,
+		QueryStatusCounts:        map[int]uint64{200: 100},
+		MaxOpenFDs:               64,
+		FDSource:                 "procfs",
+		MaxGlobalSeries:          1_000_000,
+		RequireEvictions:         true,
+		Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
+		RequireActiveSeriesFloor: 950_000,
+	}
+	m.Mem.observe(memSample{AnonKernelBytes: 1700 * mib, HasAnonKernel: true, KernelSource: "kernel", CurrentBytes: 2100 * mib, Source: "cgroupv2"})
+	return m
+}
+
+func TestMainSoakQueryCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("warm-up only", func(t *testing.T) {
+		m := mainSoakWarmupMeasurements()
+		if _, ok := evaluateMainSoak(m); ok {
+			t.Fatal("main soak passed with warm-up gauges but no query-phase samples")
+		}
+	})
+}
+
 func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	t.Parallel()
 
-	good := func() soakMeasurements {
-		return soakMeasurements{
-			BinaryChecked:            true,
-			BinaryBytes:              18 * mib,
-			Mem:                      memTracker{MaxAnonKernelBytes: 1700 * mib, KernelSource: "kernel", MaxCurrentBytes: 2100 * mib, CurrentSource: "cgroupv2"},
-			MaxHeapLiveBytes:         1100 * mib,
-			Ingest2xxTotal:           500,
-			Proxy2xxTotal:            400,
-			Loader2xxTotal:           200,
-			PredictCountClient:       20,
-			PredictP95Client:         400 * time.Millisecond,
-			PredictCountMetrics:      20,
-			PredictP95Metrics:        450 * time.Millisecond,
-			QueryCountMetrics:        100,
-			QueryP95Metrics:          180 * time.Millisecond,
-			QueryStatusCounts:        map[int]uint64{200: 100},
-			MaxOpenFDs:               64,
-			FDSource:                 "procfs",
-			MaxGlobalSeries:          1_000_000,
-			RequireEvictions:         true,
-			Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
-			RequireActiveSeriesFloor: 950_000,
-		}
-	}
-
+	good := mainSoakWarmupMeasurements
 	if _, ok := evaluateMainSoak(good()); !ok {
 		t.Fatal("baseline good measurement must pass")
 	}
