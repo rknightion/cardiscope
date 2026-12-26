@@ -685,17 +685,17 @@
         </div>
         <form id="add-rule-form">
           <div class="form-row">
-            <label class="field field-narrow">
+            <label class="field">
               <span class="micro-label">Rule kind</span>
               <select id="rule-kind" aria-describedby="rule-kind-hint">
-                <option value="drop_metric">Drop matching metrics</option>
-                <option value="keep_metrics">Keep listed metrics</option>
-                <option value="drop_metric_label">Drop one label from matching metrics</option>
-                <option value="drop_label">Drop matching labels</option>
-                <option value="keep_labels">Keep matching labels</option>
-                <option value="drop_series">Drop matching series</option>
-                <option value="keep_series">Keep matching series</option>
-                <option value="replace">Set a label from other labels</option>
+                <option value="drop_metric">Drop metrics</option>
+                <option value="keep_metrics">Keep metrics</option>
+                <option value="drop_metric_label">Drop a metric label</option>
+                <option value="drop_label">Drop labels</option>
+                <option value="keep_labels">Keep labels</option>
+                <option value="drop_series">Drop series</option>
+                <option value="keep_series">Keep series</option>
+                <option value="replace">Set a label</option>
               </select>
             </label>
             <label class="field" id="field-metric">
