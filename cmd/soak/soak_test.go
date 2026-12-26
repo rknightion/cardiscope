@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 	// - tick 0: schema 3 exponential + -53 custom + exemplars + OOO + anchors
 	// - tick 4: StaleNaN churn retirement + replacement generation
 	// - tick 6: schema flip (3 -> 2) and shifted bucket offset
-	var sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO bool
+	var sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO, sawSampleStartTS, sawHistStartTS bool
 	baseNowMs := time.Now().UnixMilli()
 
 	for _, tick := range []int{0, 4, 6} {
@@ -69,7 +70,12 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 			}
 
 			for i := range res.Batch.Histograms {
-				h := res.Batch.Histograms[i].Int
+				hs := res.Batch.Histograms[i]
+				if hs.StartTimestampMs != loader.startMs {
+					t.Fatalf("tick %d: histogram StartTimestampMs = %d, want %d", tick, hs.StartTimestampMs, loader.startMs)
+				}
+				sawHistStartTS = true
+				h := hs.Int
 				if h == nil {
 					continue
 				}
@@ -86,9 +92,24 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 					}
 				case histogram.CustomBucketsSchema:
 					sawCustom53 = true
-					if len(h.CustomValues) != len(customHistogramBounds) {
-						t.Fatalf("tick %d: -53 custom values = %d, want %d", tick, len(h.CustomValues), len(customHistogramBounds))
+					if !slices.Equal(h.CustomValues, customHistogramBounds) {
+						t.Fatalf("tick %d: -53 custom values = %v, want %v", tick, h.CustomValues, customHistogramBounds)
 					}
+				}
+			}
+			for _, rec := range res.Batch.Series {
+				if rec.Metadata == nil {
+					continue
+				}
+				if rec.Metadata.FamilyName != "soak_requests_total" && rec.Metadata.FamilyName != "soak_errors_total" {
+					continue
+				}
+				for _, smp := range res.Batch.FloatSamples[rec.SamplesOff : rec.SamplesOff+rec.SamplesLen] {
+					if smp.StartTimestampMs != loader.startMs {
+						t.Fatalf("tick %d: %s sample StartTimestampMs = %d, want %d",
+							tick, rec.Metadata.FamilyName, smp.StartTimestampMs, loader.startMs)
+					}
+					sawSampleStartTS = true
 				}
 			}
 			for i := range res.Batch.FloatSamples {
@@ -106,9 +127,9 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 		}
 	}
 
-	if !sawSchema3 || !sawSchema2 || !sawCustom53 || !sawStaleNaN || !sawExemplar || !sawOOO {
-		t.Fatalf("missing edge shape coverage: schema3=%v schema2=%v custom53=%v staleNaN=%v exemplar=%v ooo=%v",
-			sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO)
+	if !sawSchema3 || !sawSchema2 || !sawCustom53 || !sawStaleNaN || !sawExemplar || !sawOOO || !sawSampleStartTS || !sawHistStartTS {
+		t.Fatalf("missing edge shape coverage: schema3=%v schema2=%v custom53=%v staleNaN=%v exemplar=%v ooo=%v sampleStartTS=%v histStartTS=%v",
+			sawSchema3, sawSchema2, sawCustom53, sawStaleNaN, sawExemplar, sawOOO, sawSampleStartTS, sawHistStartTS)
 	}
 }
 
