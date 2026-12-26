@@ -168,13 +168,29 @@
     const restore = focusKey && tbody.contains(active);
     tbody.replaceChildren();
     tableKeys.set(tbody, key);
-    return () => {
-      if (restore) {
-        const control = Array.from(tbody.querySelectorAll("[data-table-focus]")).find(
-          (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
-        );
-        control?.focus({ preventScroll: true });
+    return (fallback) => {
+      if (!restore) {
+        return;
       }
+      const controls = Array.from(tbody.querySelectorAll("[data-table-focus]"));
+      const isFocusable = (el) =>
+        Boolean(
+          el &&
+            el.isConnected !== false &&
+            !el.disabled &&
+            !el.hidden &&
+            (typeof el.closest !== "function" || !el.closest("[hidden], [inert]"))
+        );
+      let control = controls.find(
+        (el) => !el.disabled && el.getAttribute("data-table-focus") === focusKey
+      );
+      if (!control && fallback) {
+        const candidate = typeof fallback === "function" ? fallback(focusKey, controls) : fallback;
+        if (isFocusable(candidate)) {
+          control = candidate;
+        }
+      }
+      control?.focus({ preventScroll: true });
     };
   }
 

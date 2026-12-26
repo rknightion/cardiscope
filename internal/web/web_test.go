@@ -8500,7 +8500,7 @@ const flush = () => new Promise((r) => setImmediate(r));
 	}
 
 	// Main coordination scenario: polling single-flight, visibilitychange coalescing,
-	// server restart serialization, debounced search, AbortController cancellation,
+	// server restart serialisation, debounced search, AbortController cancellation,
 	// stale out-of-order response discard, and workspace reset abort.
 	mainHarness := uiHarnessPrelude + `
 const docListeners = Object.create(null);
