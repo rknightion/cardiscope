@@ -2191,6 +2191,8 @@ func TestM9NestedSliceSpareCapacityEnforcesBudget(t *testing.T) {
 	t.Run("SeriesRecord.Labels spare capacity enforced for PRW 2.0 and PRW 1.0 regardless of RetainSamples", func(t *testing.T) {
 		// 9 labels (__name__ + k0..k7) appended one by one grow Labels cap to 16
 		// (7 spare LabelPair slots = 224 B). Without spare cap: ~410-441 B; with spare: ~634-665 B.
+		// PRW 2.0 packed labels_refs pre-sizes exact capacity (#321), so use unpacked
+		// labels_refs here to exercise PRW 2.0 SeriesRecord.Labels spare-capacity accounting.
 		syms := []string{"", "__name__", "m", "v"}
 		var labelRefs []uint32
 		labelRefs = append(labelRefs, 1, 2)
@@ -2203,8 +2205,9 @@ func TestM9NestedSliceSpareCapacityEnforcesBudget(t *testing.T) {
 		}
 
 		prw2Raw := encodePRW2Request(syms, []testPRW2Series{{
-			labelRefs: labelRefs,
-			samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+			labelRefs:    labelRefs,
+			unpackedRefs: true,
+			samples:      []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
 		}}, false)
 		prw1Raw := encodePRW1Request([]testPRW1Series{{
 			labels:  prw1Labels,
@@ -2877,4 +2880,110 @@ func TestPRW2PackedLabelsExactCapacity(t *testing.T) {
 	if cap(labels) != len(labels) {
 		t.Fatalf("cap(Labels) = %d, want %d (exact labels_refs capacity)", cap(labels), len(labels))
 	}
+
+	t.Run("9 packed labels fit under MaxBatchBytes=500 with zero spare slots", func(t *testing.T) {
+		syms9 := []string{"", "__name__", "m", "v"}
+		refs9 := []uint32{1, 2}
+		for i := range 8 {
+			syms9 = append(syms9, fmt.Sprintf("k%d", i))
+			refs9 = append(refs9, uint32(4+i), 3)
+		}
+		raw9 := encodePRW2Request(syms9, []testPRW2Series{{
+			labelRefs: refs9,
+			samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+		}}, false)
+		for _, retain := range []bool{false, true} {
+			res, err := DecodePRW2WithOptions(raw9, PRW2ModeNone, DecodeOptions{
+				RetainSamples: retain,
+				MaxBatchBytes: 500,
+			})
+			if err != nil {
+				t.Fatalf("retain=%v DecodePRW2WithOptions err = %v, want nil", retain, err)
+			}
+			got := res.Batch.Series[0].Labels
+			if len(got) != 9 || cap(got) != 9 {
+				t.Fatalf("retain=%v len/cap = %d/%d, want 9/9", retain, len(got), cap(got))
+			}
+		}
+	})
+
+	t.Run("split packed labels_refs bridging odd ref and >MaxLabelsPerSeries rollback", func(t *testing.T) {
+		var chunk1, chunk2, sampleBytes []byte
+		for _, ref := range []uint32{1, 2, 4} {
+			chunk1 = protowire.AppendVarint(chunk1, uint64(ref))
+		}
+		for _, ref := range []uint32{3, 5, 3} {
+			chunk2 = protowire.AppendVarint(chunk2, uint64(ref))
+		}
+		sampleBytes = protowire.AppendTag(sampleBytes, 1, protowire.Fixed64Type)
+		sampleBytes = protowire.AppendFixed64(sampleBytes, math.Float64bits(2.5))
+		sampleBytes = protowire.AppendTag(sampleBytes, 2, protowire.VarintType)
+		sampleBytes = appendSignedVarint(sampleBytes, 2000)
+
+		var splitTS []byte
+		splitTS = protowire.AppendTag(splitTS, 1, protowire.BytesType)
+		splitTS = protowire.AppendBytes(splitTS, chunk1)
+		splitTS = protowire.AppendTag(splitTS, 1, protowire.BytesType)
+		splitTS = protowire.AppendBytes(splitTS, chunk2)
+		splitTS = protowire.AppendTag(splitTS, 2, protowire.BytesType)
+		splitTS = protowire.AppendBytes(splitTS, sampleBytes)
+
+		var overPacked []byte
+		overSyms := []string{"", "__name__", "m", "v"}
+		overRefs := []uint32{1, 2}
+		for i := range config.MaxLabelsPerSeries {
+			overSyms = append(overSyms, fmt.Sprintf("l%03d", i))
+			overRefs = append(overRefs, uint32(4+i), 3)
+		}
+		for _, ref := range overRefs {
+			overPacked = protowire.AppendVarint(overPacked, uint64(ref))
+		}
+		var overTS []byte
+		overTS = protowire.AppendTag(overTS, 1, protowire.BytesType)
+		overTS = protowire.AppendBytes(overTS, overPacked)
+		overTS = protowire.AppendTag(overTS, 2, protowire.BytesType)
+		overTS = protowire.AppendBytes(overTS, sampleBytes)
+
+		var reqRaw []byte
+		for _, sym := range overSyms {
+			reqRaw = protowire.AppendTag(reqRaw, 4, protowire.BytesType)
+			reqRaw = protowire.AppendString(reqRaw, sym)
+		}
+		reqRaw = protowire.AppendTag(reqRaw, 5, protowire.BytesType)
+		reqRaw = protowire.AppendBytes(reqRaw, overTS)
+		reqRaw = protowire.AppendTag(reqRaw, 5, protowire.BytesType)
+		reqRaw = protowire.AppendBytes(reqRaw, splitTS)
+
+		res, err := DecodePRW2WithOptions(reqRaw, PRW2ModeNone, DecodeOptions{RetainSamples: true})
+		if err != nil {
+			t.Fatalf("DecodePRW2WithOptions: %v", err)
+		}
+		if res.InvalidSeries != 1 || res.FirstInvalidReason != "label_limit_exceeded" {
+			t.Fatalf("got invalid=%d reason=%q, want 1/label_limit_exceeded", res.InvalidSeries, res.FirstInvalidReason)
+		}
+		if len(res.Batch.Series) != 1 || len(res.Batch.Series[0].Labels) != 3 {
+			t.Fatalf("surviving series = %+v, want 1 series with 3 labels", res.Batch.Series)
+		}
+	})
+
+	t.Run("overlong varint in packed labels_refs fails cleanly", func(t *testing.T) {
+		var badPacked []byte
+		for range 11 {
+			badPacked = append(badPacked, 0x80)
+		}
+		var ts []byte
+		ts = protowire.AppendTag(ts, 1, protowire.BytesType)
+		ts = protowire.AppendBytes(ts, badPacked)
+		var reqRaw []byte
+		for _, sym := range []string{"", "__name__", "m"} {
+			reqRaw = protowire.AppendTag(reqRaw, 4, protowire.BytesType)
+			reqRaw = protowire.AppendString(reqRaw, sym)
+		}
+		reqRaw = protowire.AppendTag(reqRaw, 5, protowire.BytesType)
+		reqRaw = protowire.AppendBytes(reqRaw, ts)
+
+		if _, err := DecodePRW2WithOptions(reqRaw, PRW2ModeNone, DecodeOptions{}); err == nil {
+			t.Fatal("expected error for overlong varint in packed labels_refs")
+		}
+	})
 }

@@ -5,6 +5,7 @@ package ingest
 import (
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -307,6 +308,27 @@ func decodePRW2TimeSeries(
 					return pipeline.SeriesRecord{}, false, "", errors.New("malformed packed labels_refs")
 				}
 				b = b[m:]
+				if invalidReason == "" && len(packed) > 0 {
+					pending := 0
+					if hasPendingRef {
+						pending = 1
+					}
+					maxPairs := min(config.MaxLabelsPerSeries-seriesPairs, config.MaxLabelPairsPerRequest-totals.labelPairs)
+					if maxPairs > 0 {
+						// Any count above 2*maxPairs+1-pending guarantees exceeding a label limit,
+						// so preallocating is skipped and ConsumeVarint + consumeRef handle the rejection.
+						maxRefs := 2*maxPairs + 1 - pending
+						if n := countPackedVarints(packed, maxRefs); n > 0 && n <= maxRefs {
+							if pairs := (n + pending) / 2; pairs > 0 {
+								if labels == nil {
+									labels = make([]pipeline.LabelPair, 0, pairs)
+								} else {
+									labels = slices.Grow(labels, pairs)
+								}
+							}
+						}
+					}
+				}
 				for len(packed) > 0 {
 					v, k := protowire.ConsumeVarint(packed)
 					if k < 0 {
@@ -737,6 +759,28 @@ func mapMetricType(v uint64) pipeline.MetricType {
 	default:
 		return pipeline.MetricTypeUnknown
 	}
+}
+
+// countPackedVarints counts complete varint terminators (bytes < 0x80) in
+// packed, stopping once count exceeds limit or an overlong varint is seen.
+func countPackedVarints(packed []byte, limit int) int {
+	count := 0
+	cont := 0
+	for _, c := range packed {
+		if c < 0x80 {
+			cont = 0
+			count++
+			if count > limit {
+				return count
+			}
+			continue
+		}
+		cont++
+		if cont >= 10 {
+			return 0
+		}
+	}
+	return count
 }
 
 // symbolIndex safely bounds-checks a protobuf uint32 symbol table reference
