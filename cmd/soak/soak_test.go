@@ -315,17 +315,38 @@ func TestMainSoakQueryCoverage(t *testing.T) {
 	}
 }
 
+func passingMainSoakMeasurements() soakMeasurements {
+	m := mainSoakWarmupMeasurements()
+	for range 10 {
+		m.observePoll(&m.QueryPolls, memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib},
+			metricsSnapshot{HasActiveSeries: true, ActiveSeries: 1_000_000})
+	}
+	return m
+}
+
+func TestMainSoakHistorySafeguards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retention recovers after falling below the floor", func(t *testing.T) {
+		m := passingMainSoakMeasurements()
+		for _, seconds := range []int{1799, 1800} {
+			var sum summaryResp
+			raw := fmt.Sprintf(`{"history":{"disk_cap_evictions_total":5,"truncated_by_disk_cap":true,"effective_retention_seconds":%d}}`, seconds)
+			if err := json.Unmarshal([]byte(raw), &sum); err != nil {
+				t.Fatal(err)
+			}
+			m.Workspace.observe(sum)
+		}
+		if _, ok := evaluateMainSoak(m); ok {
+			t.Fatal("main soak passed after post-eviction retention fell below 1800s")
+		}
+	})
+}
+
 func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	t.Parallel()
 
-	good := func() soakMeasurements {
-		m := mainSoakWarmupMeasurements()
-		for range 10 {
-			m.observePoll(&m.QueryPolls, memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib},
-				metricsSnapshot{HasActiveSeries: true, ActiveSeries: 1_000_000})
-		}
-		return m
-	}
+	good := passingMainSoakMeasurements
 	if _, ok := evaluateMainSoak(good()); !ok {
 		t.Fatal("baseline good measurement must pass")
 	}
