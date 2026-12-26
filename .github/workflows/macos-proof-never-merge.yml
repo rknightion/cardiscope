@@ -1,0 +1,55 @@
+name: D14 macOS proof (never merge)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-proof:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+
+      - name: 1. Base comparator on macOS (main snapshot_transfer_test.go)
+        run: |
+          set +e
+          git checkout origin/main -- internal/api/snapshot_transfer_test.go
+          go test -v -race -count=20 ./internal/api -run TestSnapshot
+          rc=$?
+          echo "base_comparator_exit=$rc"
+          git checkout HEAD -- internal/api/snapshot_transfer_test.go
+          exit 0
+
+      - name: 2. Fix proof on macOS (-race -count=20)
+        run: |
+          go test -v -race -count=20 ./internal/api -run TestSnapshot
+
+      - name: 3. Removed-deadline control on macOS (must fail)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("internal/api/snapshot_api.go")
+          s = p.read_text()
+          s2 = s.replace("func (d *transferDeadlines) moveRead()  { _ = d.rc.SetReadDeadline(d.next()) }", "func (d *transferDeadlines) moveRead()  {}")
+          s2 = s2.replace("func (d *transferDeadlines) moveWrite() { _ = d.rc.SetWriteDeadline(d.next()) }", "func (d *transferDeadlines) moveWrite() {}")
+          assert s2 != s, "deadline replacement did not match"
+          p.write_text(s2)
+          PY
+          set +e
+          go test -v -race -count=1 ./internal/api -run TestSnapshotTransferDeadlines
+          rc=$?
+          git checkout HEAD -- internal/api/snapshot_api.go
+          echo "removed_deadline_control_exit=$rc"
+          if [ "$rc" -eq 0 ]; then
+            echo "ERROR: removed-deadline control unexpectedly passed"
+            exit 1
+          fi
