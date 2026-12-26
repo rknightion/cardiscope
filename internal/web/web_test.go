@@ -469,6 +469,7 @@ let inFlightPuts = 0;
 let maxConcurrentPuts = 0;
 let nextPutGate = null;
 let failNextPutStatus = 0;
+let serverResetAt = null;
 
 FakeElement.prototype.focus = function () { document.activeElement = this; };
 
@@ -510,7 +511,7 @@ async function fakeFetch(path, opts) {
   }
   if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: serverResetAt },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
@@ -708,6 +709,18 @@ function flush() {
   getOrCreate("btn-confirm-reset").dispatch("click");
   await flush();
   if (!undo.hidden) throw new Error("Undo survived workspace reset at the same revision");
+
+  serverRules = finalRuleSet;
+  serverRev++;
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  deleteRule(0).dispatch("click");
+  await flush();
+  if (undo.hidden) throw new Error("Expected Undo before a reset by another editor");
+  serverResetAt = "2026-12-04T20:10:00Z";
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  if (!undo.hidden) throw new Error("Undo survived a remote reset at the same revision");
 
   clear.dispatch("click");
   confirm.dispatch("click");

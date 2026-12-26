@@ -8,8 +8,12 @@
   let ruleEditQueue = Promise.resolve();
   let deletedRule = null;
 
-  function isCurrentRuleRevision({ epoch, revision }) {
-    return C.isCurrentWorkspace(epoch) && C.state.rulesRevision === revision;
+  function isCurrentRuleRevision({ epoch, revision, resetAt }) {
+    return (
+      C.isCurrentWorkspace(epoch) &&
+      C.state.rulesRevision === revision &&
+      (C.state.summary?.workspace?.last_reset_at ?? null) === resetAt
+    );
   }
 
   function undoDeleteRule() {
@@ -399,6 +403,7 @@
     }
     let respETag = "";
     const ifMatch = C.state.rulesETag || `"${String(C.state.rulesRevision)}"`;
+    const resetAt = C.state.summary?.workspace?.last_reset_at ?? null;
     try {
       const resp = await C.apiFetch("/api/v1/rules", {
         method: "PUT",
@@ -417,7 +422,7 @@
       C.state.rulesRevision = Number(resp.revision || 0);
       C.state.rulesETag = respETag || `"${String(C.state.rulesRevision)}"`;
       deletedRule = deletion
-        ? { ...deletion, epoch: targetEpoch, revision: C.state.rulesRevision }
+        ? { ...deletion, epoch: targetEpoch, revision: C.state.rulesRevision, resetAt }
         : null;
       C.state.rulesMutationSeq++;
       if (C.state.summary) {
