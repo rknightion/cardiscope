@@ -457,6 +457,110 @@ func TestEmitOTelAdversarialEscapingAndValidation(t *testing.T) {
 	})
 }
 
+func TestEmitOTelJoinedDropSeriesOmitted(t *testing.T) {
+	sep := ";"
+
+	t.Run("alone", func(t *testing.T) {
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{
+					ID:           "ds-joined",
+					Kind:         rules.KindDropSeries,
+					Enabled:      true,
+					Comment:      "Drop series across joined source labels",
+					SourceLabels: []string{"__name__", "env"},
+					Separator:    &sep,
+					Regex:        "http_requests_total;dev",
+				},
+			},
+		}
+		res, err := emit.EmitOTel(rs, emit.OTelOptions{})
+		if err != nil {
+			t.Fatalf("EmitOTel failed: %v", err)
+		}
+		if !slices.Equal(res.ProcessorNames, []string{"filter/cardiscope"}) {
+			t.Errorf("ProcessorNames = %v, want [filter/cardiscope]", res.ProcessorNames)
+		}
+		if !strings.Contains(res.Content, "metric_conditions: []\n") {
+			t.Errorf("expected no-op filter processor with metric_conditions: [], got:\n%s", res.Content)
+		}
+		if strings.Contains(res.Content, "metric_statements:") {
+			t.Errorf("joined drop_series must not emit metric_statements:\n%s", res.Content)
+		}
+		if len(res.Expressibility.Items) != 1 {
+			t.Fatalf("Expressibility.Items len = %d, want 1", len(res.Expressibility.Items))
+		}
+		if got := res.Expressibility.Items[0]; got.RuleID != "ds-joined" || got.Status != "unsupported" || got.Reason != "multi_source_filter" {
+			t.Errorf("ds-joined expressibility = %+v, want unsupported/multi_source_filter", got)
+		}
+		assertNoUnescapedDollar(t, res.Content)
+		assertOTelValidate(t, res)
+	})
+
+	t.Run("mixed_with_transform", func(t *testing.T) {
+		rs := rules.RuleSet{
+			SchemaVersion: 1,
+			Rules: []rules.Rule{
+				{
+					ID:           "ds-joined",
+					Kind:         rules.KindDropSeries,
+					Enabled:      true,
+					Comment:      "Drop series across joined source labels",
+					SourceLabels: []string{"__name__", "env"},
+					Separator:    &sep,
+					Regex:        "http_requests_total;dev",
+				},
+				{
+					ID:           "rep-env",
+					Kind:         rules.KindReplace,
+					Enabled:      true,
+					SourceLabels: []string{"env"},
+					Regex:        "staging-(.*)",
+					TargetLabel:  "env",
+					Replacement:  strPtr("$1"),
+				},
+				{
+					ID:        "dml-pod",
+					Kind:      rules.KindDropMetricLabel,
+					Enabled:   true,
+					Metric:    "http_requests_total",
+					MatchType: rules.MatchExact,
+					Label:     "pod",
+				},
+			},
+		}
+		res, err := emit.EmitOTel(rs, emit.OTelOptions{})
+		if err != nil {
+			t.Fatalf("EmitOTel failed: %v", err)
+		}
+		wantProcs := []string{"transform/cardiscope"}
+		if !slices.Equal(res.ProcessorNames, wantProcs) {
+			t.Errorf("ProcessorNames = %v, want %v\n%s", res.ProcessorNames, wantProcs, res.Content)
+		}
+		if strings.Contains(res.Content, "filter/") {
+			t.Errorf("joined drop_series must be omitted from processors:\n%s", res.Content)
+		}
+		if strings.Contains(res.Content, "WARNING: depends on omitted rule") {
+			t.Errorf("omitted joined drop_series must not emit dependency warnings on later rules:\n%s", res.Content)
+		}
+		byID := make(map[string]emit.RuleExpressibility, len(res.Expressibility.Items))
+		for _, it := range res.Expressibility.Items {
+			byID[it.RuleID] = it
+		}
+		if got := byID["ds-joined"]; got.Status != "unsupported" || got.Reason != "multi_source_filter" {
+			t.Errorf("ds-joined = %+v, want unsupported/multi_source_filter", got)
+		}
+		for _, id := range []string{"rep-env", "dml-pod"} {
+			if got := byID[id]; got.Status != "exact" || got.Reason != "exact" {
+				t.Errorf("%s = %+v, want exact/exact (no false dependency warning)", id, got)
+			}
+		}
+		assertNoUnescapedDollar(t, res.Content)
+		assertOTelValidate(t, res)
+	})
+}
+
 func FuzzEmitOTel(f *testing.F) {
 	f.Add("metric_a", "label_a", "val_.*", "$1", "comment line")
 	f.Add(`${env:SECRET}`, `${file:/etc/passwd}`, `C:\\.*`, `$$1`, "bad\r\n\x00comment")
