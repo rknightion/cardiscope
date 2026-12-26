@@ -6806,6 +6806,216 @@ func renderIndexForTest(t *testing.T) (string, error) {
 	return rec.Body.String(), nil
 }
 
+func TestAppJSModalKeyboardFocus(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	markup, err := renderIndexForTest(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const harness = uiHarnessPrelude + `
+const markup = process.argv[1];
+const E = getOrCreate;
+const attr = (tag, name) => tag?.match(new RegExp('\\s' + name + '="([^"]*)"'))?.[1];
+const parentOf = new Map();
+function add(parent, tag, id) {
+  const node = E(id);
+  node.tagName = tag.toUpperCase();
+  parent.append(node);
+  parentOf.set(node, parent);
+  return node;
+}
+function ancestors(node) {
+  const path = [];
+  for (let el = node; el; el = parentOf.get(el)) path.push(el);
+  return path;
+}
+FakeElement.prototype.getClientRects = function () {
+  return ancestors(this).some((el) => el.hidden) ? [] : [{}];
+};
+FakeElement.prototype.closest = function (selector) {
+  return ancestors(this).find((el) => selector.split(",").some((s) =>
+    (s.trim() === "[hidden]" && el.hidden) || (s.trim() === "[inert]" && el.inert))) || null;
+};
+FakeElement.prototype.matches = function (selector) { return selector === ":disabled" && this.disabled; };
+Object.defineProperties(FakeElement.prototype, {
+  isConnected: { get() { return ancestors(this).includes(document.body); } },
+  tabIndex: { get() {
+    const attr = this.getAttribute("tabindex");
+    if (attr !== null) return Number(attr);
+    return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
+  } },
+  hidden: {
+    get() { return this._hidden; },
+    set(value) {
+      this._hidden = value;
+      if (value && this.contains(document.activeElement)) document.activeElement = document.body;
+    }
+  }
+});
+FakeElement.prototype.focus = function () {
+  if (this.isConnected && (this.tabIndex >= 0 || this.getAttribute("tabindex") !== null) &&
+      !this.disabled && !this.closest("[hidden], [inert]")) document.activeElement = this;
+};
+const simpleQuery = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (selector) {
+  if (!selector.includes(",")) return simpleQuery.call(this, selector);
+  const matches = [];
+  const walk = (node) => {
+    for (const el of node.children) {
+      if (typeof el === "string") continue;
+      if (selector.split(",").some((s) => {
+        const [, tag, attr] = /^(\w+)?(?:\[([\w-]+)\])?$/.exec(s.trim()) || [];
+        return (tag || attr) && (!tag || el.tagName === tag.toUpperCase()) && (!attr || el.getAttribute(attr) !== null);
+      })) matches.push(el);
+      walk(el);
+    }
+  };
+  walk(this);
+  return matches;
+};
+
+const shellTag = markup.match(/<div\b[^>]* class="app-shell"[^>]*>/)?.[0];
+const shell = add(document.body, "div", attr(shellTag, "id") || "test-shell");
+shell.className = "app-shell";
+const nav = add(shell, "button", "tab-overview");
+const search = add(shell, "input", "metrics-search");
+const empty = add(shell, "div", "metrics-empty");
+const emptyPaste = add(empty, "button", "btn-empty-paste");
+function dialog(name, openerID, controls) {
+  const opener = add(shell, "button", openerID);
+  const backdrop = add(document.body, "div", name + "-modal-backdrop");
+  backdrop.hidden = true;
+  const panel = add(backdrop, "section", name + "-modal");
+  const panelTag = markup.match(new RegExp('<section\\b[^>]* id="' + panel.id + '"[^>]*>'))?.[0];
+  for (const name of ["role", "tabindex"]) {
+    const value = attr(panelTag, name);
+    if (value !== undefined) panel.setAttribute(name, value);
+  }
+  for (const [tag, id] of controls) add(panel, tag, id);
+  return { opener, backdrop };
+}
+const scrape = dialog("scrape", "btn-open-scrape-modal", [
+  ["button", "btn-close-scrape-modal"], ["input", "scrape-once-url"],
+  ["button", "btn-add-scrape-target"], ["div", "scrape-table-wrap"]
+]);
+const table = E("scrape-table-wrap");
+const tableTag = markup.match(/<div\b[^>]* class="[^"]*\bscrape-targets-wrap\b[^"]*"[^>]*>/)?.[0];
+const tableTabIndex = attr(tableTag, "tabindex");
+if (tableTabIndex !== undefined) table.setAttribute("tabindex", tableTabIndex);
+const paste = dialog("exposition", "btn-open-exposition-modal", [
+  ["textarea", "exposition-text"], ["button", "btn-cancel-exposition"]
+]);
+const reset = dialog("reset", "btn-reset-workspace", [["button", "btn-cancel-reset"]]);
+const download = dialog("snapshot-export", "btn-open-snapshot-export", [
+  ["button", "btn-cancel-snapshot-export"], ["a", "btn-snapshot-download"]
+]);
+E("btn-snapshot-download").setAttribute("href", "/api/v1/workspace/snapshot");
+const upload = dialog("snapshot-import", "btn-open-snapshot-import", [
+  ["button", "btn-close-snapshot-import"], ["input", "snapshot-import-file"],
+  ["button", "btn-submit-snapshot-import"]
+]);
+
+let keydown, finishImport;
+document.addEventListener = (event, callback) => { if (event === "keydown") keydown = callback; };
+function key(key, shiftKey = false) {
+  const event = { key, shiftKey, preventDefault() { this.defaultPrevented = true; } };
+  keydown(event);
+  return event.defaultPrevented;
+}
+function click(el) { el.dispatch("click", { target: el, currentTarget: el }); }
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { scrape_enabled: true });
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: { metric_count: 0 }, prediction: {} });
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { rules: [] }, revision: 0 });
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, items: [] });
+  if (path === "/api/v1/scrape/targets") return jsonResp(200, { targets: [] });
+  if (path.startsWith("/api/v1/workspace/import?")) return new Promise((resolve) => { finishImport = () => resolve(jsonResp(200, {})); });
+  throw new Error("unexpected request: " + path);
+}
+const window = {
+  document, fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#overview" }, addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+function opened(dialog) {
+  check(!dialog.backdrop.hidden && dialog.backdrop.contains(document.activeElement), dialog.backdrop.id + ": did not move focus inside");
+  check(shell.inert, dialog.backdrop.id + ": background is not inert");
+}
+function closed(dialog, expected = dialog.opener) {
+  check(dialog.backdrop.hidden && document.activeElement === expected, dialog.backdrop.id + ": did not restore focus");
+  check(!shell.inert, dialog.backdrop.id + ": background still inert after close");
+}
+
+(async () => {
+  await flush();
+  nav.focus();
+  click(scrape.opener); // A pointer click need not focus the trigger first.
+  opened(scrape);
+  const close = E("btn-close-scrape-modal");
+  close.focus();
+  search.focus();
+  check(document.activeElement === close, "background accepted focus while scrape dialog was open");
+  close.focus();
+  check(!key("/") && document.activeElement === close, "slash shortcut ran while scrape dialog was open");
+  check(key("Tab", true) && document.activeElement === table, "Shift+Tab did not wrap to the scrape table");
+  table.focus();
+  check(key("Tab") && document.activeElement === close, "Tab did not wrap from the scrape table");
+  key("Escape");
+  closed(scrape);
+  check(key("/") && document.activeElement === search, "slash shortcut did not work after closing the dialog");
+
+  for (const [d, dismiss] of [[paste, E("btn-cancel-exposition")], [reset, reset.backdrop], [download, E("btn-snapshot-download")]]) {
+    d.opener.focus();
+    click(d.opener);
+    opened(d);
+    click(dismiss);
+    closed(d);
+  }
+
+  emptyPaste.focus();
+  click(emptyPaste);
+  empty.hidden = true;
+  key("Escape");
+  closed(paste, nav);
+
+  upload.opener.focus();
+  click(upload.opener);
+  opened(upload);
+  E("snapshot-import-file").files = [{}];
+  E("snapshot-import-form").dispatch("submit");
+  await flush();
+  if (!finishImport) throw new Error("expected an in-flight import");
+  key("Escape");
+  click(upload.backdrop);
+  check(!upload.backdrop.hidden && shell.inert, "busy import did not keep the background inert");
+  check(key("Tab") && document.activeElement === E("snapshot-import-modal"), "Tab escaped the busy import dialog");
+  finishImport();
+  await flush();
+  closed(upload);
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness, markup)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("modal keyboard focus: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSScrapeModalVisibilityAndTextContentRendering(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
