@@ -52,6 +52,7 @@ shift as its series change.
 | --- | --- |
 | `GET /api/v1/rules`, `PUT /api/v1/rules` | Reads or replaces the rules |
 | `POST /api/v1/rules/validate` | Checks rules without saving them |
+| `POST /api/v1/rules/trace` | Traces the saved rules on one captured series |
 | `POST /api/v1/rules/scoped-values` | Builds an unsaved literal value filter for selected metrics |
 | `POST /api/v1/rules/preview` | Previews an unsaved candidate against the capture |
 | `POST /api/v1/rules/preview/emit/{target}` | Exports an unsaved candidate from its preview |
@@ -60,6 +61,23 @@ shift as its series change.
 | `GET /api/v1/emit/adaptive-metrics` | Adaptive Metrics JSON |
 | `GET /api/v1/emit/terraform` | Terraform HCL |
 | `GET /api/v1/emit/summary` | Markdown change summary |
+
+### Relabel traces
+
+In Metric Detail, choose **Before rules** and use **Trace rules** on an active series. The original
+label set identifies the series. An After row can already combine several inputs, so it cannot
+identify which input to trace.
+
+For the API, send the original `labels` object from a Before row, including `__name__`. The result
+names the saved `rules_revision`, lists each matching step with its `before` and `after` labels,
+and includes any keep gate that rejected the series. The final `outcome` is `kept`, `mutated`, or
+`dropped`, before considering collapse with other series. If the series is no longer active, the
+trace returns `404 not_found`. Overlarge traces return `422 trace_limit_exceeded` rather than a
+partial result.
+
+The prediction's `mutated_by_rule` counts surviving input series whose labels changed at that
+rule. A series can count for more than one rule. These counts are before collapse and do not
+measure a reduction in series.
 
 ### Literal value filters
 

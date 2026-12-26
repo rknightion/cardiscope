@@ -293,6 +293,7 @@ type PredictionSummary struct {
 	AMBillableEquiv     *float64           `json:"am_billable_series_equiv"`
 	DroppedByRule       map[string]int64   `json:"dropped_by_rule"`
 	CollapsedByRule     map[string]int64   `json:"collapsed_by_rule"`
+	MutatedByRule       map[string]int64   `json:"mutated_by_rule"`
 	CollisionWarnings   []CollisionWarning `json:"collision_warnings"`
 }
 
@@ -518,6 +519,7 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/labels/{label_id}", h.routeLabelDetail)
 	h.mux.HandleFunc("/api/v1/rules", h.routeRules)
 	h.mux.HandleFunc("/api/v1/rules/validate", h.routeRulesValidate)
+	h.mux.HandleFunc("/api/v1/rules/trace", h.routeRulesTrace)
 	h.mux.HandleFunc("/api/v1/rules/scoped-values", h.routeScopedValueRules)
 	h.mux.HandleFunc("/api/v1/rules/preview", h.routeRulesPreview)
 	h.mux.HandleFunc("/api/v1/rules/preview/emit/{target}", h.routeDraftEmit)
@@ -1251,6 +1253,49 @@ func (h *Handler) routeRulesValidate(w http.ResponseWriter, r *http.Request) {
 		FieldErrors: []FieldError{},
 		Prediction:  &ps,
 	})
+}
+
+func (h *Handler) routeRulesTrace(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	ws, ok := h.authenticate(w, r)
+	if !ok || !requireJSONContentType(w, r) {
+		return
+	}
+	var req struct {
+		Labels map[string]string `json:"labels"`
+	}
+	if !decodeStrictJSON(w, http.MaxBytesReader(w, r.Body, config.MaxRulesBodyBytes), &req) {
+		return
+	}
+	if req.Labels[rules.MetricNameLabel] == "" || len(req.Labels) > config.MaxLabelsPerSeries {
+		writeError(w, http.StatusBadRequest, "invalid_request", "expected one original series label set with a metric name")
+		return
+	}
+	labels := make([]pipeline.LabelPair, 0, len(req.Labels))
+	for name, value := range req.Labels {
+		if name == "" || len(name) > config.MaxLabelNameBytes || len(value) > config.MaxLabelValueBytes {
+			writeError(w, http.StatusBadRequest, "invalid_request", "label name or value does not meet the series limits")
+			return
+		}
+		labels = append(labels, pipeline.LabelPair{Name: name, Value: value})
+	}
+	if !ws.Catalogue.HasSeries(labels) {
+		writeError(w, http.StatusNotFound, "not_found", "original series not found in the active catalogue")
+		return
+	}
+	compiled, revision := ws.CompiledRules()
+	trace, ok := compiled.Trace(labels)
+	if !ok {
+		writeError(w, http.StatusUnprocessableEntity, "trace_limit_exceeded", "series trace exceeds the size limit")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		RulesRevision uint64 `json:"rules_revision"`
+		rules.RelabelTrace
+	}{RulesRevision: revision, RelabelTrace: trace})
 }
 
 func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
@@ -2123,6 +2168,10 @@ func toPredictionSummary(pred rules.Prediction, amProj *emit.AMProjection) Predi
 	if collapsedByRule == nil {
 		collapsedByRule = map[string]int64{}
 	}
+	mutatedByRule := pred.MutatedByRule
+	if mutatedByRule == nil {
+		mutatedByRule = map[string]int64{}
+	}
 	warnings := make([]CollisionWarning, 0, len(pred.CollisionWarnings))
 	for _, cw := range pred.CollisionWarnings {
 		dl := cw.DroppedLabels
@@ -2167,6 +2216,7 @@ func toPredictionSummary(pred rules.Prediction, amProj *emit.AMProjection) Predi
 		AMBillableEquiv:     amBillable,
 		DroppedByRule:       droppedByRule,
 		CollapsedByRule:     collapsedByRule,
+		MutatedByRule:       mutatedByRule,
 		CollisionWarnings:   warnings,
 	}
 }

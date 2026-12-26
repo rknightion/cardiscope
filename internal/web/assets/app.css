@@ -545,6 +545,14 @@ a:hover {
   padding-block: 0 12px;
 }
 
+#metric-rule-trace {
+  overflow-wrap: anywhere;
+}
+
+#metric-rule-trace-steps {
+  padding-inline-start: var(--space-5);
+}
+
 /* Sections & surfaces */
 .section-band {
   padding: 16px var(--gutter);

@@ -486,6 +486,59 @@
     return out;
   }
 
+  let traceSeq = 0;
+
+  async function traceMetricSeries(labels) {
+    const seq = ++traceSeq;
+    const seriesSeq = C.state.metricDetail.seriesSeq;
+    const epoch = C.state.workspaceEpoch;
+    const current = () =>
+      seq === traceSeq &&
+      seriesSeq === C.state.metricDetail.seriesSeq &&
+      C.isCurrentWorkspace(epoch) &&
+      C.state.activeTab === "metric";
+    const panel = C.byId("metric-rule-trace");
+    const status = C.byId("metric-rule-trace-status");
+    const steps = C.byId("metric-rule-trace-steps");
+    panel.hidden = false;
+    panel.open = true;
+    C.byId("metric-rule-trace-heading").focus();
+    status.textContent = "Tracing saved rules…";
+    steps.replaceChildren();
+    try {
+      const trace = await C.apiFetch("/api/v1/rules/trace", { method: "POST", json: { labels } });
+      if (!current()) {
+        return;
+      }
+      const labelText = (values) => JSON.stringify(values);
+      trace.steps.forEach((step) => {
+        const item = C.el("li");
+        item.value = step.order;
+        item.append(
+          C.el(
+            "strong",
+            "",
+            `${step.kind.replaceAll("_", " ")}: ${step.matched ? "matched" : "did not match"}`
+          ),
+          C.el("div", "mono", `Before: ${labelText(step.before)}`),
+          C.el("div", "mono", `After: ${step.dropped ? "Series dropped" : labelText(step.after)}`)
+        );
+        steps.append(item);
+      });
+      const reason = trace.cleared_metric_name
+        ? " · Metric name removed"
+        : trace.outcome === "dropped"
+          ? ""
+          : ` · ${labelText(trace.labels)} · Before any series collapse`;
+      const noMatches = trace.steps.length ? "" : " No rules applied.";
+      status.textContent = `Revision ${trace.rules_revision} · ${trace.outcome}${reason}.${noMatches}`;
+    } catch (err) {
+      if (current()) {
+        status.textContent = `Trace unavailable: ${err.message}`;
+      }
+    }
+  }
+
   async function loadMetricDetailSeries() {
     const detail = C.state.metricDetail.data;
     if (!detail) {
@@ -498,6 +551,9 @@
     const infoEl = C.byId("metric-series-info");
     const histSection = C.byId("metric-histogram-section");
     const exSection = C.byId("metric-exemplar-section");
+    C.byId("metric-rule-trace").hidden = true;
+    C.byId("metric-rule-trace-status").textContent = "";
+    C.byId("metric-rule-trace-steps").replaceChildren();
 
     const body = {
       metric: detail.metric.name,
@@ -553,6 +609,13 @@
           }
           const ruleTd = C.el("td");
           ruleTd.append(C.outcomeBadge(it.rule_outcome || "kept"));
+          if (body.rule_mode === "before" && it.active_in_catalogue) {
+            const trace = C.el("button", "btn btn-sm", "Trace rules");
+            trace.type = "button";
+            trace.setAttribute("aria-controls", "metric-rule-trace");
+            trace.addEventListener("click", () => traceMetricSeries(it.labels));
+            ruleTd.append(" ", trace);
+          }
 
           tr.append(
             C.el("td", "mono-cell", C.formatLabelMap(it.labels, true)),

@@ -3645,6 +3645,17 @@ async function fakeFetch(path, opts) {
       }]
     });
   }
+  if (path === "/api/v1/rules/trace" && method === "POST") {
+    const { labels } = JSON.parse(opts.body);
+    if (labels?.__name__ !== "http_request_duration_seconds" || labels?.route !== "/v1/orders") {
+      throw new Error("Trace request must use the original label set");
+    }
+    const after = { ...labels, route: "/orders" };
+    return jsonResp(200, {
+      rules_revision: rulesRev, outcome: "mutated", labels: after,
+      steps: [{ rule_id: "rewrite-route", order: 1, kind: "replace", matched: true, dropped: false, before: labels, after }]
+    });
+  }
   if (path === "/api/v1/ingest/exposition" && method === "POST") {
     const dropped = opts.body === "test_metric 1 1000" ? 2 : 0;
     return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: dropped });
@@ -3728,9 +3739,21 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const histExemplarText = getOrCreate("metric-exemplar-body").textContent;
   const seriesTableText = getOrCreate("metric-series-tbody").textContent;
 
+  const findTrace = () => getOrCreate("metric-series-tbody").querySelectorAll("button").find((b) => b.textContent === "Trace rules");
+  const trace = findTrace();
+  if (!trace) throw new Error("Original series row has no trace control");
+  trace.dispatch("click");
+  await flush();
+  const traceText = getOrCreate("metric-rule-trace-steps").textContent;
+  if (getOrCreate("metric-rule-trace").hidden || !traceText.includes('/v1/orders') || !traceText.includes('"/orders"') ||
+      !getOrCreate("metric-rule-trace-status").textContent.includes("mutated")) {
+    throw new Error("Trace did not show the original and rewritten labels with the result");
+  }
+
   // Toggle After rules on Metric Detail.
   getOrCreate("metric-mode-after").dispatch("click");
   for (let i = 0; i < 15; i++) await flush();
+  if (findTrace() || !getOrCreate("metric-rule-trace").hidden) throw new Error("Trace must not use After rows");
   const afterQueryCall = fetchLog.find((f) => f.path.includes("/prom/api/v1/query_range") && f.body.includes("rule_mode=after"));
 
   // 5. Explore view query execution + auto-refresh teardown on tab switch.

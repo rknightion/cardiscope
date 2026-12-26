@@ -149,7 +149,8 @@
     const pred = C.state.summary?.prediction;
     const effects = rules?.map((r) => [
       pred?.dropped_by_rule?.[r.id] || 0,
-      pred?.collapsed_by_rule?.[r.id] || 0
+      pred?.collapsed_by_rule?.[r.id] || 0,
+      pred?.mutated_by_rule?.[r.id] || 0
     ]);
     const restore = C.beginTableUpdate(container, [rules, effects]);
     if (restore && rules) {
@@ -223,20 +224,33 @@
       const commentTd = C.el("td", "type-text", r.comment || "");
 
       const effTd = C.el("td", "col-nowrap");
-      const [droppedN, collN] = effects[idx];
+      const [droppedN, collN, mutatedN] = effects[idx];
       if (droppedN > 0) {
         effTd.append(
           C.statusBadge("fail", "\u25CF", "DROPPED"),
           " ",
           C.el("span", "mono", `${C.formatInt(droppedN)} dropped`)
         );
-      } else if (collN > 0) {
-        effTd.append(
-          C.statusBadge("warn", "\u25C6", "COLLAPSED"),
+      }
+      if (collN > 0) {
+        const collapsed = C.el("div");
+        collapsed.append(
+          C.outcomeBadge("collapsed"),
           " ",
           C.el("span", "mono", `${C.formatInt(collN)} collapsed`)
         );
-      } else {
+        effTd.append(collapsed);
+      }
+      if (mutatedN > 0) {
+        const mutated = C.el("div");
+        mutated.append(
+          C.outcomeBadge("mutated"),
+          " ",
+          C.el("span", "mono", `${C.formatInt(mutatedN)} mutated`)
+        );
+        effTd.append(mutated);
+      }
+      if (droppedN === 0 && collN === 0 && mutatedN === 0) {
         effTd.append(C.el("span", "meta", r.enabled ? "0 affected" : "Disabled"));
       }
 
