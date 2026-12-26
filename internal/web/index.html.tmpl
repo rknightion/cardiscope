@@ -373,6 +373,7 @@
           <button class="btn" id="btn-metric-labels-dryrun" type="button">Dry run</button>
         </div>
         <p class="helper-note">Untick labels to preview or create explicit drop_metric_label rules for currently observed labels. Labels added by future exporter releases are not dropped automatically.</p>
+        <p class="helper-note">Series if dropped shows how many captured series of this metric would remain after the saved rules and one label removal. Series with identical remaining labels count as one. Uncaptured series and matches with other metrics renamed to the same name are not counted.</p>
         <div id="metric-detail-labels"></div>
       </section>
 

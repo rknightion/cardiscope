@@ -731,6 +731,7 @@
       C.el("th", "col-check", "Keep"),
       C.el("th", "", "Label"),
       C.el("th", "col-num", "Distinct"),
+      C.el("th", "col-num", "Series if dropped"),
       C.el("th", "", "Most common values"),
       C.el("th", "col-num", "Action")
     );
@@ -757,6 +758,7 @@
 
       const nameTd = C.el("td", "mono-cell", ls.name);
       const distTd = C.el("td", "col-num", C.formatInt(ls.distinct_values));
+      const seriesTd = C.el("td", "col-num", C.formatInt(ls.series_after_drop));
 
       const valsTd = C.el("td");
       const topVals = ls.top_values || [];
@@ -843,7 +845,7 @@
       });
       actTd.append(dropLblBtn);
 
-      tr.append(checkTd, nameTd, distTd, valsTd, actTd);
+      tr.append(checkTd, nameTd, distTd, seriesTd, valsTd, actTd);
       tbody.append(tr);
     });
 

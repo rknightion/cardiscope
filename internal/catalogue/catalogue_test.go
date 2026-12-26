@@ -911,8 +911,11 @@ func TestLazyExactPerLabelTopKAfterEvictionAndMemoisedLabelList(t *testing.T) {
 	if len(labels1) != 2 {
 		t.Fatalf("expected 2 labels (env, id), got %+v", labels1)
 	}
-	var envLabelID uint32
+	var envLabelID, idLabelID uint32
 	for _, l := range labels1 {
+		if l.Name == "id" {
+			idLabelID = l.LabelID
+		}
 		if l.Name == "__name__" {
 			t.Fatal("LabelList must exclude __name__")
 		}
@@ -933,6 +936,19 @@ func TestLazyExactPerLabelTopKAfterEvictionAndMemoisedLabelList(t *testing.T) {
 	ldBefore, ok := cat.LabelDetail(envLabelID, 1)
 	if !ok || len(ldBefore.TopValues) != 1 || ldBefore.TopValues[0].Value != "old" || ldBefore.TopValues[0].SeriesCount != 3 {
 		t.Fatalf("unexpected LabelDetail before eviction: ok=%v %+v", ok, ldBefore)
+	}
+
+	// All id values tie. Both detail reads must keep the first two values
+	// lexically, including the tie at the cutoff.
+	wantTop := []catalogue.ValueCount{{Value: "1", SeriesCount: 1}, {Value: "2", SeriesCount: 1}}
+	ldID, ok := cat.LabelDetail(idLabelID, 2)
+	if !ok || ldID.Label.DistinctValues != 5 || !slices.Equal(ldID.TopValues, wantTop) {
+		t.Fatalf("LabelDetail(id) = %+v, %v; want 5 distinct and top %+v", ldID, ok, wantTop)
+	}
+	metric, ok := cat.MetricDetail(cat.Metrics(t3)[0].MetricID, 2, t3)
+	if !ok || len(metric.Labels) != 2 || metric.Labels[0].Name != "id" ||
+		metric.Labels[0].DistinctValues != 5 || !slices.Equal(metric.Labels[0].TopValues, wantTop) {
+		t.Fatalf("MetricDetail = %+v, %v; want id first with 5 distinct and top %+v", metric, ok, wantTop)
 	}
 
 	// Sweep at T0 + 6m: evicts all 3 "old" series, keeps 2 "fresh" series.
