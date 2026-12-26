@@ -26,7 +26,8 @@ import (
 )
 
 type draftRequest struct {
-	RuleSet rules.RuleSet `json:"ruleset"`
+	RuleSet            rules.RuleSet  `json:"ruleset"`
+	AggregationRuleSet *rules.RuleSet `json:"aggregation_ruleset,omitempty"`
 }
 
 type draftCoverage struct {
@@ -43,6 +44,7 @@ type draftPreviewResponse struct {
 	Coverage                   draftCoverage             `json:"coverage"`
 	Prediction                 PredictionSummary         `json:"prediction"`
 	Expressibility             emit.ExpressibilityReport `json:"expressibility"`
+	Pipeline                   *draftPipelinePreview     `json:"pipeline,omitempty"`
 	Partial                    bool                      `json:"partial"`
 	ClearedNameWarnings        int64                     `json:"cleared_name_warnings"`
 	CollisionWarningsTruncated bool                      `json:"collision_warnings_truncated"`
@@ -53,12 +55,13 @@ type draftPreviewResponse struct {
 }
 
 type draftEmitResponse struct {
-	PreviewID      string                     `json:"preview_id"`
-	Coverage       draftCoverage              `json:"coverage"`
-	Partial        bool                       `json:"partial"`
-	Content        *string                    `json:"content,omitempty"`
-	Rules          *[]emit.AggregationRule    `json:"rules,omitempty"`
-	Expressibility *emit.ExpressibilityReport `json:"expressibility,omitempty"`
+	PreviewID       string                     `json:"preview_id"`
+	Coverage        draftCoverage              `json:"coverage"`
+	Partial         bool                       `json:"partial"`
+	Content         *string                    `json:"content,omitempty"`
+	Rules           *[]emit.AggregationRule    `json:"rules,omitempty"`
+	Expressibility  *emit.ExpressibilityReport `json:"expressibility,omitempty"`
+	WithheldReasons []string                   `json:"withheld_reasons,omitempty"`
 }
 
 func newDraftKey() []byte {
@@ -148,15 +151,22 @@ func (h *Handler) draftID(c draftCapture, req draftRequest, stamp string) (strin
 	// Use the same clock instant for later pages and exports. The MAC covers
 	// all metric inputs, including type and DPM changes without a series-set
 	// change. A restart invalidates IDs rather than reusing a generation.
-	if err := json.NewEncoder(mac).Encode(struct {
+	enc := json.NewEncoder(mac)
+	if err := enc.Encode(struct {
 		Stamp      string
 		Generation uint64
 		Coverage   draftCoverage
-		Metrics    []draftMetric
 		Included   float64
 		Request    draftRequest
-	}{stamp, c.generation, c.coverage, c.metrics, c.included, req}); err != nil {
+	}{stamp, c.generation, c.coverage, c.included, req}); err != nil {
 		return "", err
+	}
+	// Stream metric rows into the MAC rather than encoding the whole metric
+	// catalogue into a single temporary JSON buffer.
+	for i := range c.metrics {
+		if err := enc.Encode(&c.metrics[i]); err != nil {
+			return "", err
+		}
 	}
 	return stamp + "." + hex.EncodeToString(mac.Sum(nil)), nil
 }
@@ -202,6 +212,17 @@ func (h *Handler) startDraft(w http.ResponseWriter, r *http.Request, requireID b
 			writeError(w, http.StatusBadRequest, "invalid_request", "could not compile draft rules")
 		}
 		return draftRun{}, nil, false
+	}
+
+	if req.AggregationRuleSet != nil {
+		if errs := rules.Validate(*req.AggregationRuleSet); len(errs) != 0 {
+			fields := convertFieldErrors(errs)
+			for i := range fields {
+				fields[i].Field = "aggregation_ruleset." + fields[i].Field
+			}
+			writeValidationError(w, fields)
+			return draftRun{}, nil, false
+		}
 	}
 
 	provided := r.URL.Query().Get("preview_id")
@@ -264,6 +285,18 @@ func (h *Handler) finishDraft(w http.ResponseWriter, run draftRun) bool {
 	return !draftEnded(w, ctx)
 }
 
+func (h *Handler) draftPrediction(w http.ResponseWriter, run draftRun) (rules.Prediction, bool) {
+	pred := rules.PredictCompiled(run.capture, run.compiled, 0, run.capture.included, run.now, h.observer)
+	if draftEnded(w, run.capture.ctx) {
+		return rules.Prediction{}, false
+	}
+	if pred.BeforeSeries != run.capture.coverage.CapturedSeries || run.capture.Generation() != run.capture.generation {
+		writeStaleDraft(w)
+		return rules.Prediction{}, false
+	}
+	return pred, true
+}
+
 func (h *Handler) routeRulesPreview(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -278,16 +311,12 @@ func (h *Handler) routeRulesPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	pred := rules.PredictCompiled(run.capture, run.compiled, 0, run.capture.included, run.now, h.observer)
-	if draftEnded(w, r.Context()) {
+	pred, ok := h.draftPrediction(w, run)
+	if !ok {
 		return
 	}
-	_, report, am := emit.EmitAdaptiveMetrics(run.req.RuleSet, run.capture, run.capture.included, run.now)
+	_, report, am, stages := run.adaptive(pred)
 	if !h.finishDraft(w, run) {
-		return
-	}
-	if pred.BeforeSeries != run.capture.coverage.CapturedSeries {
-		writeStaleDraft(w)
 		return
 	}
 
@@ -303,8 +332,8 @@ func (h *Handler) routeRulesPreview(w http.ResponseWriter, r *http.Request) {
 	})
 	writeJSON(w, http.StatusOK, draftPreviewResponse{
 		PreviewID: run.id, Coverage: run.capture.coverage,
-		Prediction: toPredictionSummary(pred, &am), Expressibility: report,
-		Partial:                    run.capture.coverage.Truncated || partialAdaptive(report),
+		Prediction: toPredictionSummary(pred, am), Expressibility: report, Pipeline: stages,
+		Partial:                    run.capture.coverage.Truncated || partialAdaptive(report) || stages != nil && stages.PostAggregation == nil,
 		ClearedNameWarnings:        pred.ClearedNameWarnings,
 		CollisionWarningsTruncated: pred.CollisionMetricCount > len(pred.CollisionWarnings),
 		Metrics:                    paginateSlice(rows, page, limit), Page: page, Limit: limit, Total: len(rows),
@@ -357,9 +386,20 @@ func (h *Handler) routeDraftEmit(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		amRules, report, _ := emit.EmitAdaptiveMetrics(run.req.RuleSet, run.capture, run.capture.included, run.now)
+		var pred rules.Prediction
+		if run.req.AggregationRuleSet != nil {
+			pred, ok = h.draftPrediction(w, run)
+			if !ok {
+				return
+			}
+		}
+		amRules, report, _, stages := run.adaptive(pred)
 		resp.Expressibility = &report
 		resp.Partial = run.capture.coverage.Truncated || partialAdaptive(report)
+		if stages != nil {
+			resp.WithheldReasons = stages.WithheldReasons
+			resp.Partial = resp.Partial || stages.PostAggregation == nil
+		}
 		if target == "terraform" {
 			content, emitErr := emit.EmitTerraform(amRules, opts)
 			resp.Content, err = &content, emitErr

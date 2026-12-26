@@ -107,6 +107,7 @@ type Prediction struct {
 	CollapsedByRule      map[string]int64            `json:"collapsed_by_rule"`
 	CollisionWarnings    []CollisionWarning          `json:"collision_warnings"`
 	CollisionMetricCount int                         `json:"-"`
+	RenamedSeries        int64                       `json:"-"`
 	ClearedNameWarnings  int64                       `json:"cleared_name_warnings,omitempty"`
 	ClearedNameByRule    map[string]int64            `json:"cleared_name_by_rule,omitempty"`
 	Metrics              map[uint32]MetricPrediction `json:"-"`
@@ -545,6 +546,9 @@ func PredictCompiled(
 			}
 
 			mp.SurvivingPreCollapse++
+			if rec.postName != 0 {
+				pred.RenamedSeries++
+			}
 			if rec.mutSet != 0 {
 				ms := &tab.mutSets[rec.mutSet-1]
 				acc.mutatedSteps[0] |= ms[0]

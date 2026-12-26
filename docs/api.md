@@ -96,6 +96,13 @@ A frozen imported capture works without sample history. The server does not stor
 previewing or exporting does not change the workspace. A changed capture, candidate or server
 returns `409 stale_preview`; start again at page 1. Invalid rules return `422 validation_failed`.
 
+To [preview both rollout stages](rules-and-exports.md#previewing-a-two-stage-rollout), add an
+`aggregation_ruleset` in the same rule format. `ruleset` then feeds Alloy only and
+`aggregation_ruleset` feeds Adaptive Metrics and Terraform only. The `pipeline` object returns
+`observed`, `sent` and `post_aggregation` totals, plus the `filters` and the translated
+`aggregation_rules`. If the combined projection is not safe to report, `post_aggregation` is null
+and `withheld_reasons` says why. Submit both rulesets when getting a later page or export.
+
 ## Workspace and sign-in
 
 | Method and path | Does |

@@ -63,6 +63,24 @@ Series counts are the series `cardiscope` holds.
     but can distort counters if you drop a label that splits traffic. Grafana Cloud Adaptive Metrics
     aggregates across the dropped label using the aggregation you choose on the **Output** view.
 
+### Previewing a two-stage rollout
+
+A [two-stage draft](api.md#unsaved-candidates) estimates what crosses the wire separately from
+what the backend retains. If a counter has two regions and two replicas per region, a collector
+filter keeping one region sends two of the four observed series. A backend rule that aggregates
+away replica with one function retains one series. The collector still sends both surviving
+series and their samples; removing a label in Alloy is not aggregation.
+
+Sent DPM assumes the surviving series have the same average input rate as the other series of
+their metric. Backend DPM assumes one point per minute per aggregation output; each selected
+function creates its own output. A short capture can give series counts without enough data for
+a DPM estimate. A capped capture, collector identity collision, unsafe type or label combination,
+or partial translation can leave the combined estimate unavailable. The response still reports
+coverage and identifies the problem rather than counting an unsupported change as savings.
+
+The backend rules are structured JSON. Use them when you already manage a Terraform ruleset; do
+not mix individual rule resources and a ruleset for the same segment.
+
 ## Exports
 
 The **Output** view and the `/api/v1/emit/*` endpoints (add `?download=true` for a file) emit five
