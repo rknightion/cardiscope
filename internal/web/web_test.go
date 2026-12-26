@@ -276,6 +276,26 @@ func TestIndexStaticAssetsAndContentHash(t *testing.T) {
 	}
 }
 
+func TestWorkbenchRowAndURLStyles(t *testing.T) {
+	h := NewHandler(Options{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/app.css", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /assets/app.css = %d, want 200", rec.Code)
+	}
+	css := rec.Body.String()
+	for _, row := range []string{"row-disabled", "series-row-dimmed"} {
+		pattern := regexp.MustCompile(`\.` + row + `\s*\{[^}]*\bopacity\s*:`)
+		if pattern.MatchString(css) {
+			t.Errorf("%s fades live row content with group opacity", row)
+		}
+	}
+	baseInput := regexp.MustCompile(`input\[type="text"\]\s*,[^{}]+\{`).FindString(css)
+	if !strings.Contains(baseInput, `input[type="url"]`) {
+		t.Error("URL inputs do not share the base text input style")
+	}
+}
+
 func TestLoginViewUnauthenticatedVsWorkbenchAuthenticated(t *testing.T) {
 	authed := false
 	h := SecurityHeaders(NewHandler(Options{
@@ -1151,6 +1171,21 @@ FakeElement.prototype.querySelectorAll = function (selector) {
 
 let poll, changed = false;
 let ruleGets = 0, requests = 0, revision = 0;
+let resizeSelectionBar;
+const selectionBar = getOrCreate("metrics-selection-bar");
+const overview = getOrCreate("view-overview");
+const scrollOffsets = [];
+overview.style.setProperty = (property, value) => {
+  if (property === "--selection-bar-height") scrollOffsets.push(value);
+};
+class ResizeObserver {
+  constructor(callback) { this.callback = callback; }
+  observe(el) {
+    if (el === selectionBar) {
+      resizeSelectionBar = (height) => { el.offsetHeight = height; this.callback(); };
+    }
+  }
+}
 const ruleId = "00000000-0000-4000-8000-000000000001";
 const metric = (id, name, series) => ({ metric_id: id, name, type: "counter", active_series: series, after_series: series });
 const label = (id, name, values) => ({ label_id: id, name, distinct_values: values, metric_count: 2 });
@@ -1194,7 +1229,7 @@ const window = {
   matchMedia: () => ({ matches: false }),
   setInterval: (fn) => { poll = fn; return 1; },
   clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
-  location: { hash: "#overview" }, addEventListener: () => {}
+  ResizeObserver, location: { hash: "#overview" }, addEventListener: () => {}
 };
 vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -1234,6 +1269,10 @@ async function exercise(tab, id, control, selection) {
   if (!poll) throw new Error("polling did not start");
   await exercise("overview", "metrics-tbody", (row) => row.querySelector("input"),
     (row) => row.querySelector("input").checked && row.children[3].textContent === "3");
+  check(!selectionBar.hidden, "selecting a metric should show the selection bar");
+  resizeSelectionBar?.(56);
+  resizeSelectionBar?.(90);
+  check(scrollOffsets.join() === "56px,90px", "Overview scroll offset did not follow the selection bar height");
   const pause = getOrCreate("btn-poll-toggle");
   pause.dispatch("click");
   const requestsBefore = requests;
@@ -1286,6 +1325,7 @@ async function fetch(path) {
   throw new Error("unexpected request: " + path);
 }
 
+for (const tab of tabBtns) tab.focus = () => { document.activeElement = tab; };
 const entries = ["#labels"];
 let cursor = 0;
 let onHashChange;
@@ -1347,6 +1387,14 @@ function checkTab(action, tab, endpoint) {
   window.history.forward();
   await flush();
   checkTab("forward", "rules", "/api/v1/rules");
+  E("tab-rules").focus();
+  let prevented = false;
+  E("tab-rules").dispatch("keydown", { key: "ArrowUp", preventDefault: () => { prevented = true; } });
+  await flush();
+  checkTab("ArrowUp", "labels", "/api/v1/labels?");
+  check(prevented && document.activeElement === E("tab-labels"), "ArrowUp did not move focus to Labels");
+  check(tabBtns.filter((btn) => btn.tabIndex === 0).map((btn) => btn.id).join() === "tab-labels",
+    "only the active sidebar tab should be in the tab order");
   if (errors.length) throw new Error(errors.join("\n"));
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 `
@@ -3521,7 +3569,8 @@ async function fakeFetch(path, opts) {
     });
   }
   if (path === "/api/v1/ingest/exposition" && method === "POST") {
-    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: 2 });
+    const dropped = opts.body === "test_metric 1 1000" ? 2 : 0;
+    return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: dropped });
   }
   return jsonResp(404, { error: { code: "not_found", message: "not found" } });
 }
@@ -3631,11 +3680,26 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const labelsSortFetch = fetchLog.find((f) => f.path.includes("/labels?") && f.path.includes("sort=metrics_desc"));
   const labelDetailText = getOrCreate("label-detail-body").textContent;
 
-  // 7. Paste exposition reports dropped OOW samples.
-  getOrCreate("exposition-text").value = "test_metric 1 1000";
-  getOrCreate("exposition-form").dispatch("submit");
+  // 7. Paste exposition closes on normal success but keeps history warnings visible.
+  getOrCreate("tab-overview").dispatch("click");
+  const pasteBtn = getOrCreate("btn-open-exposition-modal");
+  const backdrop = getOrCreate("exposition-modal-backdrop");
+  const draft = getOrCreate("exposition-text");
+  const feedback = getOrCreate("exposition-feedback");
+  const form = getOrCreate("exposition-form");
+  pasteBtn.dispatch("click");
+  draft.value = "test_metric 1";
+  form.dispatch("submit");
   for (let i = 0; i < 15; i++) await flush();
-  const expositionFeedback = getOrCreate("exposition-feedback").textContent;
+  const expositionClosedAndCleared = backdrop.hidden && draft.value === "";
+
+  pasteBtn.dispatch("click");
+  draft.value = "test_metric 1 1000";
+  form.dispatch("submit");
+  for (let i = 0; i < 15; i++) await flush();
+  const expositionFeedback = feedback.textContent;
+  const expositionWarningVisible = !backdrop.hidden && !feedback.hidden;
+  const expositionWarningDismiss = getOrCreate("btn-cancel-exposition").textContent;
 
   process.stdout.write(JSON.stringify({
     dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/workspace" && f.csrf === "1"),
@@ -3660,7 +3724,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
     labelsDropGlobalBtnCount,
     hasLabelsSortFetch: Boolean(labelsSortFetch),
     labelDetailText,
+    expositionClosedAndCleared,
     expositionFeedback,
+    expositionWarningVisible,
+    expositionWarningDismiss,
     styleAttrWrites
   }));
 })().catch((err) => {
@@ -3701,7 +3768,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		LabelsDropGlobalBtnCount          int    `json:"labelsDropGlobalBtnCount"`
 		HasLabelsSortFetch                bool   `json:"hasLabelsSortFetch"`
 		LabelDetailText                   string `json:"labelDetailText"`
+		ExpositionClosedAndCleared        bool   `json:"expositionClosedAndCleared"`
 		ExpositionFeedback                string `json:"expositionFeedback"`
+		ExpositionWarningVisible          bool   `json:"expositionWarningVisible"`
+		ExpositionWarningDismiss          string `json:"expositionWarningDismiss"`
 		StyleAttrWrites                   int    `json:"styleAttrWrites"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
@@ -3773,8 +3843,14 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	if !strings.Contains(res.LabelDetailText, "app_http_requests_total") {
 		t.Errorf("Labels split-pane detail missing affected metric: %q", res.LabelDetailText)
 	}
-	if !strings.Contains(res.ExpositionFeedback, "2") {
+	if !res.ExpositionClosedAndCleared {
+		t.Error("Successful paste did not close and clear the dialog")
+	}
+	if !strings.Contains(res.ExpositionFeedback, "2 out-of-window sample(s) dropped from history") {
 		t.Errorf("Exposition ingest feedback missing dropped OOW sample count: %q", res.ExpositionFeedback)
+	}
+	if !res.ExpositionWarningVisible || res.ExpositionWarningDismiss != "Close" {
+		t.Error("History warning should keep the dialog open with a Close button")
 	}
 }
 
@@ -6939,11 +7015,14 @@ FakeElement.prototype.closest = function (selector) {
 FakeElement.prototype.matches = function (selector) { return selector === ":disabled" && this.disabled; };
 Object.defineProperties(FakeElement.prototype, {
   isConnected: { get() { return ancestors(this).includes(document.body); } },
-  tabIndex: { get() {
-    const attr = this.getAttribute("tabindex");
-    if (attr !== null) return Number(attr);
-    return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
-  } },
+  tabIndex: {
+    get() {
+      const attr = this.getAttribute("tabindex");
+      if (attr !== null) return Number(attr);
+      return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
+    },
+    set(value) { this.setAttribute("tabindex", value); }
+  },
   hidden: {
     get() { return this._hidden; },
     set(value) {

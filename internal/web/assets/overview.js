@@ -228,8 +228,17 @@
     sec.hidden = false;
   }
 
+  const selectionBar = C.byId("metrics-selection-bar");
+  if (selectionBar && window.ResizeObserver) {
+    const overview = C.byId("view-overview");
+    const observer = new window.ResizeObserver(() => {
+      overview.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
+    });
+    observer.observe(selectionBar, { box: "border-box" });
+  }
+
   function updateSelectionBar() {
-    const bar = C.byId("metrics-selection-bar");
+    const bar = selectionBar;
     const countEl = C.byId("metrics-selection-count");
     if (!bar || !countEl) {
       return;
@@ -255,8 +264,6 @@
     C.state.metrics.total = resp.total;
     C.state.metrics.items = resp.items || [];
 
-    const empty = C.byId("metrics-empty");
-    const wrap = C.byId("metrics-table-wrap");
     const hasFilters = Boolean(
       C.state.metrics.q ||
         C.state.metrics.type ||
@@ -264,20 +271,10 @@
         C.state.metrics.overflow === "only"
     );
     const totalCaptured = C.state.summary ? C.state.summary.ingest.metric_count : resp.total;
-    if (totalCaptured === 0 && !hasFilters) {
-      if (empty) {
-        empty.hidden = false;
-      }
-      if (wrap) {
-        wrap.hidden = true;
-      }
-    } else {
-      if (empty) {
-        empty.hidden = true;
-      }
-      if (wrap) {
-        wrap.hidden = false;
-      }
+    const showEmpty = totalCaptured === 0 && !hasFilters;
+    C.byId("metrics-empty").hidden = !showEmpty;
+    for (const id of ["metrics-filter-bar", "metrics-table-wrap", "metrics-pager"]) {
+      C.byId(id).hidden = showEmpty;
     }
 
     const countLbl = C.byId("metrics-count-label");

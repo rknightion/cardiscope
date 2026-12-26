@@ -282,6 +282,20 @@ a:hover {
   color: var(--color-fg-muted);
 }
 
+.skip-link {
+  position: fixed;
+  z-index: 30;
+  top: var(--space-2);
+  left: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-raised);
+  border-radius: var(--radius-control);
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+}
+
 /* Console navigation */
 .app-shell {
   display: flex;
@@ -884,6 +898,7 @@ input[type="text"],
 input[type="password"],
 input[type="search"],
 input[type="number"],
+input[type="url"],
 select,
 textarea {
   padding: 6px 8px;
@@ -1022,8 +1037,10 @@ table.data-table tbody tr.row-selected {
   background: var(--color-bg-accent-soft);
 }
 
-table.data-table tbody tr.row-disabled {
-  opacity: 0.6;
+tr.row-disabled,
+tr.series-row-dimmed {
+  color: var(--color-fg-muted);
+  font-style: italic;
 }
 
 .col-check {
@@ -1150,6 +1167,12 @@ table.data-table td.col-num {
   font-size: var(--font-size-sm);
 }
 
+#view-overview:has(.selection-bar:not([hidden]))
+  :is(#metrics-table-wrap, #metrics-pager)
+  :is(a, button, input, [tabindex]) {
+  scroll-margin-bottom: calc(var(--selection-bar-height, 0px) + var(--space-1));
+}
+
 /* Empty state & code blocks */
 .empty-state {
   margin: 0 var(--gutter) 20px;
@@ -1256,10 +1279,6 @@ pre.summary-block {
 tr.series-row-isolated {
   background: var(--color-bg-accent-soft);
   font-weight: var(--font-weight-semibold);
-}
-
-tr.series-row-dimmed {
-  opacity: 0.45;
 }
 
 /* Explore form strip */

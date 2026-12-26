@@ -6,6 +6,8 @@
   const C = window.Cardiscope;
 
   /* Paste Metrics Modal */
+  let expositionOpenID = 0;
+
   function setExpositionFeedback(msg, isError) {
     const box = C.byId("exposition-feedback");
     if (!box) {
@@ -23,7 +25,9 @@
   }
 
   function openExpositionModal(ev) {
+    expositionOpenID++;
     setExpositionFeedback("", false);
+    C.byId("btn-cancel-exposition").textContent = "Cancel";
     C.openModal("exposition", ev, "exposition-text");
   }
 
@@ -34,13 +38,19 @@
   async function submitExpositionPayload(ev) {
     ev.preventDefault();
     const reqEpoch = C.state.workspaceEpoch;
+    const openID = expositionOpenID;
+    const isCurrentDialog = () => C.isCurrentWorkspace(reqEpoch) && openID === expositionOpenID;
     const ct = C.byId("exposition-content-type").value || "text/plain";
-    const body = C.byId("exposition-text").value;
+    const text = C.byId("exposition-text");
+    const body = text.value;
+    const dismissBtn = C.byId("btn-cancel-exposition");
+    dismissBtn.textContent = "Cancel";
     if (!body?.trim()) {
       setExpositionFeedback("Paste Prometheus or OpenMetrics exposition lines first.", true);
       return;
     }
     const submitBtn = C.byId("btn-submit-exposition");
+    setExpositionFeedback("", false);
     submitBtn.disabled = true;
     try {
       const resp = await C.apiFetch("/api/v1/ingest/exposition", {
@@ -51,15 +61,25 @@
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
-      let msg = `Ingested ${C.formatInt(resp.series_ingested)} series across ${C.formatInt(resp.metrics_updated)} metric(s).`;
-      if (resp.history_samples_dropped_out_of_window > 0) {
-        msg += ` ${C.formatInt(resp.history_samples_dropped_out_of_window)} out-of-window sample(s) dropped from history.`;
+      const dropped = resp.history_samples_dropped_out_of_window > 0;
+      if (isCurrentDialog()) {
+        if (text.value === body) {
+          text.value = "";
+        }
+        if (dropped) {
+          const msg = `Ingested ${C.formatInt(resp.series_ingested)} series across ${C.formatInt(resp.metrics_updated)} metric(s). ${C.formatInt(resp.history_samples_dropped_out_of_window)} out-of-window sample(s) dropped from history.`;
+          setExpositionFeedback(msg, false);
+          dismissBtn.textContent = "Close";
+        }
       }
-      setExpositionFeedback(msg, false);
       C.showToast(`Metrics ingested (${C.formatInt(resp.series_ingested)} series)`);
       await C.refreshAll();
+      if (!dropped && isCurrentDialog() && !text.value) {
+        // Refresh first so modal focus return can avoid a now-hidden empty-state opener.
+        closeExpositionModal();
+      }
     } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch)) {
+      if (isCurrentDialog()) {
         setExpositionFeedback(`Ingest failed: ${err.message}`, true);
       }
     } finally {
