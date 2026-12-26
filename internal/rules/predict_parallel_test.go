@@ -21,8 +21,9 @@ import (
 	"github.com/rknightion/cardiscope/internal/selfobs"
 )
 
-// The serial reference below is the single-goroutine pass PredictCompiled ran
-// before #117-D, kept verbatim as the oracle the two-phase pass must equal.
+// The serial reference follows the single-goroutine pass PredictCompiled ran
+// before #117-D. It derives draft metadata directly from the final labels
+// and collision groups, rather than from the parallel pass's records.
 
 func predictSerialReference(
 	cat CatalogueReader,
@@ -138,6 +139,13 @@ func predictSerialReference(
 		}
 
 		mp.SurvivingPreCollapse++
+		postMetric := ws.getLabel(MetricNameLabel)
+		if postMetric == "" {
+			postMetric = metricName
+		}
+		if postMetric != metricName {
+			pred.RenamedSeries++
+		}
 		if outcome.mutated {
 			acc.mutatedSteps[0] |= outcome.mutatedSteps[0]
 			acc.mutatedSteps[1] |= outcome.mutatedSteps[1]
@@ -188,10 +196,6 @@ func predictSerialReference(
 				}
 			}
 
-			postMetric := ws.getLabel(MetricNameLabel)
-			if postMetric == "" {
-				postMetric = metricName
-			}
 			cAcc := collisions[postMetric]
 			if cAcc == nil {
 				cAcc = &collisionAccum{
@@ -232,6 +236,7 @@ func predictSerialReference(
 		pred.ReductionPercent = float64(pred.BeforeSeries-pred.AfterSeries) / float64(pred.BeforeSeries) * 100.0
 	}
 
+	pred.CollisionMetricCount = len(collisions)
 	pred.CollisionWarnings = buildCollisionWarnings(collisions)
 	recomputeDPM(&pred, cat, includedDPM, now)
 
