@@ -22,6 +22,7 @@
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const selected = btn.getAttribute("data-tab") === navHighlight;
       btn.setAttribute("aria-selected", selected ? "true" : "false");
+      btn.tabIndex = selected ? 0 : -1;
     });
     ["overview", "metric", "explore", "labels", "rules", "output"].forEach((t) => {
       const sec = C.byId(`view-${t}`);
@@ -220,11 +221,43 @@
     }
   }
 
-  function bindEvents() {
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        switchTab(btn.getAttribute("data-tab"), true);
+  function bindTabKeys(selector, previousKey, nextKey, activate) {
+    const tabs = Array.from(document.querySelectorAll(selector));
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => activate(tab));
+      tab.addEventListener("keydown", (ev) => {
+        if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+          return;
+        }
+        let next;
+        if (ev.key === previousKey) {
+          next = (index + tabs.length - 1) % tabs.length;
+        } else if (ev.key === nextKey) {
+          next = (index + 1) % tabs.length;
+        } else if (ev.key === "Home") {
+          next = 0;
+        } else if (ev.key === "End") {
+          next = tabs.length - 1;
+        } else {
+          return;
+        }
+        ev.preventDefault();
+        if (tabs[next].getAttribute("aria-selected") !== "true") {
+          activate(tabs[next]);
+        }
+        tabs[next].focus();
       });
+    });
+  }
+
+  function bindEvents() {
+    C.byId("skip-to-main")?.addEventListener("click", (ev) => {
+      // Keep the active view's hash; only move focus.
+      ev.preventDefault();
+      C.byId("main-content").focus();
+    });
+    bindTabKeys(".tab-btn", "ArrowUp", "ArrowDown", (btn) => {
+      switchTab(btn.getAttribute("data-tab"), true);
     });
 
     window.addEventListener("hashchange", () => {
@@ -741,10 +774,8 @@
     });
 
     /* Output sub-tabs */
-    document.querySelectorAll(".subtab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        C.switchOutputSubTab(btn.getAttribute("data-output-tab"));
-      });
+    bindTabKeys(".subtab-btn", "ArrowLeft", "ArrowRight", (btn) => {
+      C.switchOutputSubTab(btn.getAttribute("data-output-tab"));
     });
     C.byId("alloy-options-form").addEventListener("submit", (ev) => {
       ev.preventDefault();

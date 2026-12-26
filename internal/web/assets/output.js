@@ -440,6 +440,7 @@
     document.querySelectorAll(".subtab-btn").forEach((btn) => {
       const selected = btn.getAttribute("data-output-tab") === target;
       btn.setAttribute("aria-selected", selected ? "true" : "false");
+      btn.tabIndex = selected ? 0 : -1;
     });
     ["alloy", "otel", "adaptive", "terraform", "summary"].forEach((name) => {
       const panel = C.byId(`output-panel-${name}`);

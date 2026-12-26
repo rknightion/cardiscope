@@ -282,6 +282,20 @@ a:hover {
   color: var(--color-fg-muted);
 }
 
+.skip-link {
+  position: fixed;
+  z-index: 30;
+  top: var(--space-2);
+  left: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-raised);
+  border-radius: var(--radius-control);
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+}
+
 /* Console navigation */
 .app-shell {
   display: flex;
