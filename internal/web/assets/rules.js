@@ -125,6 +125,7 @@
   }
 
   function cancelEditRule() {
+    clearRuleNameSuggestions();
     C.state.editingRuleId = null;
     C.byId("add-rule-heading").textContent = "Add rule";
     C.byId("btn-submit-rule").textContent = "Add rule";
@@ -804,6 +805,71 @@
   }
 
   /* Add / Edit rule form */
+  const ruleNameSuggestionLimit = 20;
+  const clearNameSuggestions = [];
+
+  function clearRuleNameSuggestions() {
+    for (const clear of clearNameSuggestions) {
+      clear();
+    }
+  }
+
+  function bindRuleNameSuggestions() {
+    [
+      ["rule-metric", "metrics"],
+      ["rule-label", "labels"],
+      ["rule-target-label", "labels"]
+    ].forEach(([id, catalogue]) => {
+      const input = C.byId(id);
+      const listId = input?.getAttribute("list");
+      const list = listId ? C.byId(listId) : null;
+      if (!list) {
+        return;
+      }
+      let timer;
+      let seq = 0;
+      const clear = () => {
+        seq++;
+        window.clearTimeout(timer);
+        list.replaceChildren();
+      };
+      clearNameSuggestions.push(clear);
+      input.addEventListener("blur", clear);
+      input.addEventListener("input", () => {
+        clear();
+        const q = input.value.trim();
+        if (!q || (catalogue === "metrics" && C.byId("rule-match-type").value === "regex")) {
+          return;
+        }
+        const epoch = C.state.workspaceEpoch;
+        const requestSeq = seq;
+        const isCurrent = () => requestSeq === seq && C.isCurrentWorkspace(epoch);
+        timer = window.setTimeout(async () => {
+          if (!isCurrent()) {
+            return;
+          }
+          const params = new URLSearchParams({ q, limit: String(ruleNameSuggestionLimit) });
+          try {
+            const { items } = await C.apiFetch(`/api/v1/${catalogue}?${params}`);
+            if (!isCurrent()) {
+              return;
+            }
+            list.replaceChildren(
+              ...(items || []).map(({ name }) => {
+                const option = C.el("option");
+                option.value = name;
+                return option;
+              })
+            );
+          } catch (_err) {
+            // A failed lookup must not interfere with typing or saving a rule.
+          }
+        }, 180);
+      });
+    });
+    C.byId("rule-match-type").addEventListener("change", clearRuleNameSuggestions);
+  }
+
   const ruleKindHints = new Map([
     ["drop_metric", "Drop all series whose metric name matches."],
     ["keep_metrics", "Keep only series from the metric names you list."],
@@ -816,6 +882,7 @@
   ]);
 
   function updateRuleFormFields() {
+    clearRuleNameSuggestions();
     const kind = C.byId("rule-kind").value;
     C.byId("rule-kind-hint").textContent = ruleKindHints.get(kind) || "";
     C.byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
@@ -995,6 +1062,7 @@
     actionDropSeriesValue: actionDropSeriesValue,
     actionDropLabelGlobally: actionDropLabelGlobally,
     updateRuleFormFields: updateRuleFormFields,
+    bindRuleNameSuggestions: bindRuleNameSuggestions,
     mergeEditedRule: mergeEditedRule,
     buildRuleFromForm: buildRuleFromForm,
     dryRunValidate: dryRunValidate

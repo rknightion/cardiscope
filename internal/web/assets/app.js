@@ -672,6 +672,7 @@
     C.byId("exposition-form").addEventListener("submit", C.submitExpositionPayload);
 
     /* Rules workbench forms */
+    C.bindRuleNameSuggestions();
     C.byId("rule-kind").addEventListener("change", C.updateRuleFormFields);
     C.updateRuleFormFields();
 
