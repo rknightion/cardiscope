@@ -7015,11 +7015,14 @@ FakeElement.prototype.closest = function (selector) {
 FakeElement.prototype.matches = function (selector) { return selector === ":disabled" && this.disabled; };
 Object.defineProperties(FakeElement.prototype, {
   isConnected: { get() { return ancestors(this).includes(document.body); } },
-  tabIndex: { get() {
-    const attr = this.getAttribute("tabindex");
-    if (attr !== null) return Number(attr);
-    return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
-  } },
+  tabIndex: {
+    get() {
+      const attr = this.getAttribute("tabindex");
+      if (attr !== null) return Number(attr);
+      return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
+    },
+    set(value) { this.setAttribute("tabindex", value); }
+  },
   hidden: {
     get() { return this._hidden; },
     set(value) {
