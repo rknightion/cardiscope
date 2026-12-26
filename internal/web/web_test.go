@@ -1265,6 +1265,99 @@ async function exercise(tab, id, control, selection) {
 	}
 }
 
+func TestAppJSTabClickFetchesOnce(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+const E = getOrCreate;
+const requests = [];
+async function fetch(path) {
+  requests.push(path);
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: { metric_count: 0 }, prediction: {} });
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { rules: [] }, revision: 0 });
+  if (path.startsWith("/api/v1/labels?")) return jsonResp(200, { total: 0, items: [] });
+  throw new Error("unexpected request: " + path);
+}
+
+const entries = ["#labels"];
+let cursor = 0;
+let onHashChange;
+function queueHashChange(from, to) {
+  if (from === to) return;
+  setImmediate(() => onHashChange({ type: "hashchange", oldURL: "https://example.com/" + from, newURL: "https://example.com/" + to }));
+}
+const location = {
+  get hash() { return entries[cursor]; },
+  set hash(hash) {
+    const previous = this.hash;
+    if (hash === previous) return;
+    entries.splice(++cursor, Infinity, hash);
+    queueHashChange(previous, hash);
+  }
+};
+function traverse(offset) {
+  const previous = location.hash;
+  cursor += offset;
+  queueHashChange(previous, location.hash);
+}
+const window = {
+  document, fetch, location,
+  history: { back: () => traverse(-1), forward: () => traverse(1) },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  addEventListener: (event, fn) => { if (event === "hashchange") onHashChange = fn; }
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+
+function checkTab(action, tab, endpoint) {
+  check(location.hash === "#" + tab && !E("view-" + tab).hidden && E("tab-" + tab).getAttribute("aria-selected") === "true",
+    action + " did not show " + tab);
+  const count = requests.filter((path) => path.startsWith(endpoint)).length;
+  check(count === 1, action + " fetched " + tab + " " + count + " times, want 1");
+  requests.length = 0;
+}
+
+(async () => {
+  await flush();
+  check(!E("view-labels").hidden && E("view-rules").hidden && requests.some((p) => p.startsWith("/api/v1/labels?")),
+    "direct Labels link did not load Labels");
+  requests.length = 0;
+
+  E("tab-rules").dispatch("click");
+  await flush();
+  checkTab("tab click", "rules", "/api/v1/rules");
+  E("tab-rules").dispatch("click");
+  await flush();
+  checkTab("selected tab click", "rules", "/api/v1/rules");
+
+  window.history.back();
+  await flush();
+  checkTab("back", "labels", "/api/v1/labels?");
+  window.history.forward();
+  await flush();
+  checkTab("forward", "rules", "/api/v1/rules");
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("tab navigation: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSRejectsStaleRulePolls(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
