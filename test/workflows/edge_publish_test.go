@@ -38,7 +38,13 @@ func TestEdgePublish(t *testing.T) {
 		}
 	}
 
-	ci := readWorkflow(t, "auto-rc.yml")
+	for name, job := range readWorkflow(t, "auto-rc.yml").Jobs {
+		if job.Uses == publisher && job.With["release_tag"] == "" {
+			t.Fatalf("auto-rc job %q can share digest artefacts with the RC publisher", name)
+		}
+	}
+
+	ci := readWorkflow(t, "edge-publish.yml")
 	run := ci.On.Run
 	if !slices.Equal(run.Workflows, []string{"CI"}) || !slices.Equal(run.Types, []string{"completed"}) || !slices.Equal(run.Branches, []string{"main"}) {
 		t.Errorf("edge publishing must follow completed CI runs on main; trigger = %+v", run)
