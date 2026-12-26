@@ -1306,6 +1306,7 @@ async function fetch(path) {
   throw new Error("unexpected request: " + path);
 }
 
+for (const tab of tabBtns) tab.focus = () => { document.activeElement = tab; };
 const entries = ["#labels"];
 let cursor = 0;
 let onHashChange;
@@ -1367,6 +1368,14 @@ function checkTab(action, tab, endpoint) {
   window.history.forward();
   await flush();
   checkTab("forward", "rules", "/api/v1/rules");
+  E("tab-rules").focus();
+  let prevented = false;
+  E("tab-rules").dispatch("keydown", { key: "ArrowUp", preventDefault: () => { prevented = true; } });
+  await flush();
+  checkTab("ArrowUp", "labels", "/api/v1/labels?");
+  check(prevented && document.activeElement === E("tab-labels"), "ArrowUp did not move focus to Labels");
+  check(tabBtns.filter((btn) => btn.tabIndex === 0).map((btn) => btn.id).join() === "tab-labels",
+    "only the active sidebar tab should be in the tab order");
   if (errors.length) throw new Error(errors.join("\n"));
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 `
