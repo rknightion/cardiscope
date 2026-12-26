@@ -49,7 +49,7 @@ func openReferenceTSDB(t *testing.T) *tsdb.DB {
 	opts.EnableSTStorage = true
 	opts.EnableHistogramSTEncoding = true
 	opts.FloatChunkEncoding = chunkenc.EncXOR2
-	opts.OutOfOrderTimeWindow = int64((30 * time.Minute).Milliseconds())
+	opts.OutOfOrderTimeWindow = (30 * time.Minute).Milliseconds()
 
 	db, err := tsdb.Open(t.TempDir(), slog.New(slog.DiscardHandler), nil, opts, nil)
 	if err != nil {

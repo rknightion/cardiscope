@@ -66,12 +66,14 @@ fmt-check: _tools
 [no-exit-message]
 vet:
     go vet ./...
+    cd tools/relabeldiff && go vet ./...
 
 # Run golangci-lint and Biome lint
 [group('check')]
 [no-exit-message]
 lint: _tools
     '{{ golangci_lint_dir }}/golangci-lint' run --allow-parallel-runners ./...
+    cd tools/relabeldiff && '{{ golangci_lint_dir }}/golangci-lint' run --allow-parallel-runners ./...
     {{ tools }}/biome lint --error-on-warnings
 
 # Run the test suite with the race detector
@@ -85,6 +87,14 @@ test filter="":
 [no-exit-message]
 tools-check:
     cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...
+
+# Install, lint and bundle the standalone video project
+[group('check')]
+[working-directory('tools/video')]
+video-check:
+    npm ci
+    npm run lint
+    npm run build
 
 # Run load-budget tests and throughput benchmarks without the race detector
 [group('check')]
@@ -163,11 +173,13 @@ mutate-diff base="origin/main": _install-gremlins
 [no-exit-message]
 tidy-check:
     go mod tidy -diff
+    cd tools/relabeldiff && go mod tidy -diff
 
 # Tidy go.mod and go.sum in place
 [group('dev')]
 tidy:
     go mod tidy
+    cd tools/relabeldiff && go mod tidy
 
 # Scan dependencies for known vulnerabilities
 [group('check')]
