@@ -256,6 +256,16 @@ func FuzzEvalRelabel(f *testing.F) {
 			t.Fatalf("EvalWorkspace mismatch: (%v, %v, %+v) vs (%v, %v, %+v)",
 				wsKeep, wsMut, wsOut, res1.Keep, res1.Mutated, res1.Labels)
 		}
+		if metricName != "" && labelName != rules.MetricNameLabel {
+			labelIDs := []uint32{1, 2}
+			for pass := range 2 {
+				esOut, esKeep, esMut := ws.EvalSeries(1, metricName, in, labelIDs)
+				if esKeep != res1.Keep || esMut != res1.Mutated || !slices.Equal(esOut, res1.Labels) {
+					t.Fatalf("EvalSeries pass %d mismatch: (%v, %v, %+v) vs (%v, %v, %+v)",
+						pass, esKeep, esMut, esOut, res1.Keep, res1.Mutated, res1.Labels)
+				}
+			}
+		}
 
 		ev := rules.NewEvaluator(func() *rules.CompiledRuleSet { return compiled })
 		batch := &pipeline.Batch{
