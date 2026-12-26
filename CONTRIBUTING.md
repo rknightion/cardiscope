@@ -12,10 +12,11 @@ facts is edited here; changes to the rest go to that repository.
 
 <!-- vended:repo-facts:begin -->
 `cardiscope` is a single-binary Go application with an embedded server-rendered web UI and no
-Node build step. `just setup` expects Go (see `go.mod`) and `just` on `PATH`, and installs pinned
-`golangci-lint` and `govulncheck` binaries into `.tools/`. `just check-fast` runs formatting,
-`go vet`, race tests, and build; `just check` adds `golangci-lint`, `go mod tidy -diff`, and
-`govulncheck`. The architectural design lives in `docs/design.md`.
+Node build step. `just setup` expects Go (see `go.mod`) and `just` on `PATH`. It uses `go install`
+for the pinned `golangci-lint` and `govulncheck` versions and caches each version under `.tools/`.
+`just check-fast` runs formatting, `go vet`, race tests, and build. `just check` adds
+`golangci-lint`, `go mod tidy -diff`, and `govulncheck`. The architectural design lives in
+`docs/design.md`.
 <!-- vended:repo-facts:end -->
 
 ## Get set up
