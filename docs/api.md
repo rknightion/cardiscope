@@ -44,7 +44,12 @@ are ordered by value and support `page` and `limit`. Each entry counts the captu
 the selected metrics, not samples. The `""` entry counts both missing and explicitly empty labels.
 Search can find values outside the top-value lists, also on an imported snapshot. Check
 `coverage.truncated`: other values can exist outside a capped capture. Pages on a live capture can
-shift as its series change.
+shift as its series change. If the capture changes during a search or an import is in progress,
+the request returns `409 conflict`; retry the search.
+
+Select 1 to 500 metric names and a label other than `__name__`. Names must be non-empty UTF-8
+without ASCII control characters and at most 4096 bytes each. Pages start at 1; the default page
+size is 50 and the maximum is 200.
 
 ## Rules and exports
 
@@ -64,7 +69,7 @@ shift as its series change.
 ### Literal value filters
 
 Send the same `metrics` and `label` used to search, with `mode` (`include` or `exclude`) and
-`values`, an array of literal strings. Use the returned `ruleset` directly in a draft preview or
+`values`, an array of up to 500 literal strings. Send the returned JSON to a draft preview or
 keep its rules together and in order when adding them to another ruleset. The filter drops whole
 series, not labels. Regex punctuation in a value is literal. Within the selected metrics:
 
@@ -74,6 +79,8 @@ series, not labels. Regex punctuation in a value is literal. Within the selected
 
 Unselected metrics pass through unchanged, even when they carry the same label. A selection that
 cannot fit in one relabel expression returns `422 validation_failed`; narrow it before retrying.
+The filter uses a [joined-source `drop_series` rule](rules-and-exports.md#rules), except when an
+empty exclude list returns no rules.
 
 ### Unsaved candidates
 
@@ -84,8 +91,8 @@ there was not enough information to estimate it. A collision reduces the distinc
 (`after_series`), not the count of surviving inputs (`surviving_pre_collapse`) crossing the wire.
 The summary lists up to 20 metrics with collisions and says if that list was truncated.
 
-Pages are ordered by metric name, with `page` starting at 1 and `limit` at most 200. Send the same
-JSON and `preview_id` query parameter for later pages. Use the same body and ID for a POST export,
+Pages are ordered by metric name and use the same pagination as the catalogue search. Send the
+same JSON and `preview_id` query parameter for later pages. Use the same body and ID for a POST export,
 with `alloy`, `adaptive-metrics` or `terraform` as the target. Alloy and Terraform return `content`;
 Adaptive Metrics returns structured `rules`. The render options are the same as the saved exports,
 except that draft exports always return JSON. For Adaptive Metrics and Terraform, `partial` flags
