@@ -2873,6 +2873,8 @@ class FakeEl {
     if (String(k).toLowerCase() === "style") styleAttrWrites++;
     this.attrs[k] = String(v);
   }
+  addEventListener() {}
+  removeEventListener() {}
   append(...nodes) {
     for (const n of nodes) {
       this.children.push(n);
@@ -3164,7 +3166,12 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-func TestChartsJSAxisFontHiDPIScaling(t *testing.T) {
+func TestChartsJSKeyboardControls(t *testing.T) {
+	runChartsJSUPlotHarness(t, "keyboard")
+}
+
+func runChartsJSUPlotHarness(t *testing.T, scenario string) []byte {
+	t.Helper()
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		if os.Getenv("CI") == "true" {
@@ -3181,11 +3188,14 @@ const fs = require("fs");
 const vm = require("vm");
 
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const assert = require("node:assert/strict");
 
-async function renderAtDPR(dpr) {
+async function renderAtDPR(dpr, scenario) {
   const drawnFonts = [];
-  class FakeHTMLElement {
+  class FakeHTMLElement extends EventTarget {
     constructor(tag) {
+      super();
+      this.tabIndex = -1;
       this.tagName = String(tag || "div").toUpperCase();
       this.className = "";
       this.style = {};
@@ -3199,8 +3209,6 @@ async function renderAtDPR(dpr) {
       };
     }
     setAttribute() {}
-    addEventListener() {}
-    removeEventListener() {}
     insertBefore(n) { this.children.push(n); return n; }
     append(...nodes) { this.children.push(...nodes); }
     appendChild(n) { this.children.push(n); return n; }
@@ -3295,6 +3303,47 @@ async function renderAtDPR(dpr) {
   const handle = C.renderTimeSeries(container, formatted, { height: 240 });
 
   await new Promise((resolve) => setImmediate(resolve));
+  if (scenario === "keyboard") {
+    try {
+      const plot = container.children.find((el) => el.tabIndex === 0);
+      assert.ok(plot, "rendered chart is not in the tab order");
+      const press = async (target, key, modifiers = {}) => {
+        const event = Object.assign(new Event("keydown", { cancelable: true }), { key, ...modifiers });
+        target.dispatchEvent(event);
+        await new Promise((resolve) => setImmediate(resolve));
+        return event.defaultPrevented;
+      };
+      const readout = () => handle.readoutEl.textContent;
+      const bounds = () => [handle.uplot.scales.x.min, handle.uplot.scales.x.max];
+      const span = () => bounds()[1] - bounds()[0];
+      const full = bounds();
+      const prompt = readout();
+      assert.equal(await press(new FakeHTMLElement("input"), "ArrowRight"), false);
+      assert.equal(await press(plot, "+", { ctrlKey: true }), false);
+      assert.equal(await press(plot, "Tab"), false);
+      assert.deepEqual(bounds(), full, "unhandled keys must not change the time window");
+      assert.equal(readout(), prompt, "an arrow outside the chart must not update the readout");
+
+      assert.equal(await press(plot, "ArrowRight"), true);
+      assert.match(readout(), /up: 1\.00$/);
+      await press(plot, "ArrowRight");
+      assert.match(readout(), /up: 2\.00$/);
+      await press(plot, "ArrowLeft");
+      assert.match(readout(), /up: 1\.00$/);
+
+      await press(plot, "+");
+      const zoomedSpan = span();
+      assert.ok(zoomedSpan < full[1] - full[0], "+ must narrow the time window");
+      await press(plot, "-");
+      assert.ok(span() > zoomedSpan, "- must widen the time window");
+      await press(plot, "+");
+      await press(plot, "0");
+      assert.deepEqual(bounds(), full, "0 must restore the full time window");
+    } finally {
+      C.destroy(handle);
+    }
+    return;
+  }
   const initialFonts = drawnFonts.slice();
   const xFont = handle.uplot.axes[0].font.slice();
   const yFont = handle.uplot.axes[1].font.slice();
@@ -3310,6 +3359,10 @@ async function renderAtDPR(dpr) {
 }
 
 (async () => {
+  if (process.argv[1] === "keyboard") {
+    await renderAtDPR(1, "keyboard");
+    return;
+  }
   const dpr1 = await renderAtDPR(1);
   const dpr2 = await renderAtDPR(2);
   process.stdout.write(JSON.stringify({ dpr1, dpr2 }));
@@ -3330,15 +3383,19 @@ async function renderAtDPR(dpr) {
 		t.Fatalf("marshal harness payload: %v", err)
 	}
 
-	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness, scenario)
 	cmd.Stdin = bytes.NewReader(inputBytes)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("charts.js uPlot HiDPI harness failed: %v\nstderr:\n%s", err, errBuf.String())
+		t.Fatalf("charts.js uPlot %s harness failed: %v\nstderr:\n%s", scenario, err, errBuf.String())
 	}
+	return outBuf.Bytes()
+}
 
+func TestChartsJSAxisFontHiDPIScaling(t *testing.T) {
+	out := runChartsJSUPlotHarness(t, "HiDPI")
 	var res struct {
 		DPR1 struct {
 			XFont           []any    `json:"xFont"`
@@ -3353,8 +3410,8 @@ async function renderAtDPR(dpr) {
 			AfterThemeFonts []string `json:"afterThemeFonts"`
 		} `json:"dpr2"`
 	}
-	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
-		t.Fatalf("decode HiDPI harness output %q: %v", outBuf.String(), err)
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("decode HiDPI harness output %q: %v", out, err)
 	}
 
 	intPxRe := regexp.MustCompile(`^(\d+)px\s`)
