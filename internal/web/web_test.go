@@ -7058,12 +7058,20 @@ function runScenario(scrapeEnabled) {
         else if (n) this.children.push(n);
       }
     }
-    replaceChildren(...nodes) { this.children = []; this.textContent = ""; this.append(...nodes); }
+    contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
+    focus() { if (!this.disabled) doc.activeElement = this; }
+    replaceChildren(...nodes) {
+      if (this !== doc.activeElement && this.contains(doc.activeElement)) doc.activeElement = null;
+      this.children = [];
+      this.textContent = "";
+      this.append(...nodes);
+    }
     querySelectorAll(sel) {
       const out = [];
+      const attr = /^\[([\w-]+)\]$/.exec(sel);
       const walk = (node) => {
         for (const ch of node.children) {
-          if (sel === "button" && ch.tagName === "BUTTON") out.push(ch);
+          if (ch.tagName === sel.toUpperCase() || (attr && ch.getAttribute(attr[1]) !== null)) out.push(ch);
           walk(ch);
         }
       };
@@ -7136,12 +7144,13 @@ function runScenario(scrapeEnabled) {
     return jsonResp(404, { error: { code: "not_found", message: "not found" } });
   }
 
+  let poll;
   const win = {
     document: doc,
     localStorage: { getItem: () => null, setItem: () => {} },
     matchMedia: () => ({ matches: false }),
     fetch: fakeFetch,
-    setInterval: () => 1,
+    setInterval: (fn) => { poll = fn; return 1; },
     clearInterval: () => {},
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -7162,6 +7171,7 @@ function runScenario(scrapeEnabled) {
     let renderedErrorCode = "";
     let onceFeedback = "";
     let targetsAfterDelete = -1;
+    let pollReadTargets = false, unchangedPollKeptStop = false, changedPollKeptStop = false;
     if (scrapeEnabled) {
       byIdMap.get("btn-open-scrape-modal").dispatch("click");
       for (let i = 0; i < 10; i++) await flush();
@@ -7174,12 +7184,27 @@ function runScenario(scrapeEnabled) {
       for (let i = 0; i < 10; i++) await flush();
       onceFeedback = byIdMap.get("scrape-once-feedback").textContent;
 
-      const stopBtn = tbody.querySelectorAll("button").find((b) => b.textContent === "Stop");
-      stopBtn.dispatch("click");
+      const stopControl = () => tbody.querySelectorAll("button").find((b) => b.textContent === "Stop");
+      const stopBtn = stopControl();
+      stopBtn.focus();
+      const beforePoll = requests.length;
+      poll();
+      await flush();
+      pollReadTargets = requests.slice(beforePoll).some((r) => r.method === "GET" && r.path === "/api/v1/scrape/targets");
+      unchangedPollKeptStop = stopControl() === stopBtn && doc.activeElement === stopBtn;
+
+      // Changed data still updates the row without sending focus out of the table.
+      stopControl().focus();
+      targets[0].last_series_ingested = 7;
+      poll();
+      await flush();
+      changedPollKeptStop = tbody.children[0].children[3].textContent === "7" && doc.activeElement === stopControl();
+      stopControl().dispatch("click");
       for (let i = 0; i < 10; i++) await flush();
       targetsAfterDelete = targets.length;
     }
-    return { btnHidden, renderedUrlText, renderedErrorCode, onceFeedback, targetsAfterDelete, requests };
+    return { btnHidden, renderedUrlText, renderedErrorCode, onceFeedback, targetsAfterDelete, requests,
+      pollReadTargets, unchangedPollKeptStop, changedPollKeptStop };
   })();
 }
 
@@ -7207,12 +7232,15 @@ function runScenario(scrapeEnabled) {
 			BtnHidden bool `json:"btnHidden"`
 		} `json:"disabled"`
 		Enabled struct {
-			BtnHidden          bool   `json:"btnHidden"`
-			RenderedUrlText    string `json:"renderedUrlText"`
-			RenderedErrorCode  string `json:"renderedErrorCode"`
-			OnceFeedback       string `json:"onceFeedback"`
-			TargetsAfterDelete int    `json:"targetsAfterDelete"`
-			Requests           []struct {
+			BtnHidden             bool   `json:"btnHidden"`
+			RenderedUrlText       string `json:"renderedUrlText"`
+			RenderedErrorCode     string `json:"renderedErrorCode"`
+			OnceFeedback          string `json:"onceFeedback"`
+			TargetsAfterDelete    int    `json:"targetsAfterDelete"`
+			PollReadTargets       bool   `json:"pollReadTargets"`
+			UnchangedPollKeptStop bool   `json:"unchangedPollKeptStop"`
+			ChangedPollKeptStop   bool   `json:"changedPollKeptStop"`
+			Requests              []struct {
 				Method string `json:"method"`
 				Path   string `json:"path"`
 				CSRF   string `json:"csrf"`
@@ -7253,6 +7281,17 @@ function runScenario(scrapeEnabled) {
 	if !sawPostCSRF || !sawDelCSRF {
 		t.Errorf("missing X-Cardiscope-CSRF: 1 on scrape mutations: post=%v del=%v", sawPostCSRF, sawDelCSRF)
 	}
+	t.Run("StopFocusOnPoll", func(t *testing.T) {
+		if !res.Enabled.PollReadTargets {
+			t.Fatal("interval did not refresh open scrape dialog targets")
+		}
+		if !res.Enabled.UnchangedPollKeptStop {
+			t.Error("unchanged poll lost focus on the same Stop control")
+		}
+		if !res.Enabled.ChangedPollKeptStop {
+			t.Error("changed poll did not update the target and keep focus on Stop")
+		}
+	})
 }
 
 func TestAppJSSingleWorkspaceUI(t *testing.T) {
