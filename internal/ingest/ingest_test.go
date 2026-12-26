@@ -2838,3 +2838,43 @@ func TestReadOnlyWorkspaceReturns409(t *testing.T) {
 		assertWrittenHeaders(t, got.Header(), "0", "0", "0")
 	})
 }
+
+func TestPRW2PackedLabelsExactCapacity(t *testing.T) {
+	syms := []string{"", "__name__", "req_total", "v"}
+	labelRefs := []uint32{1, 2}
+	for i := range 9 {
+		syms = append(syms, fmt.Sprintf("k%02d", i))
+		labelRefs = append(labelRefs, uint32(4+i), 3)
+	}
+	raw := encodePRW2Request(syms, []testPRW2Series{{
+		labelRefs: labelRefs,
+		samples:   []testPRW2Sample{{valueBits: math.Float64bits(1), timestamp: 1000}},
+	}}, false)
+
+	capRec := &captureRecorder{}
+	h := NewHandler(Options{
+		Limiter:       NewLimiter(),
+		Pipeline:      &pipeline.Pipeline{Recorder: capRec},
+		Resolver:      NewStaticResolver(capRec),
+		RetainSamples: true,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(snappy.Encode(nil, raw)))
+	req.Header.Set("Content-Type", ContentTypePRW2)
+	req.Header.Set("Content-Encoding", "snappy")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%q, want 204", rec.Code, rec.Body.String())
+	}
+	if len(capRec.batches) != 1 || len(capRec.batches[0].Series) != 1 {
+		t.Fatalf("unexpected recorded batches/series: %d", len(capRec.batches))
+	}
+	labels := capRec.batches[0].Series[0].Labels
+	if len(labels) != 10 {
+		t.Fatalf("len(Labels) = %d, want 10", len(labels))
+	}
+	if cap(labels) != len(labels) {
+		t.Fatalf("cap(Labels) = %d, want %d (exact labels_refs capacity)", cap(labels), len(labels))
+	}
+}
