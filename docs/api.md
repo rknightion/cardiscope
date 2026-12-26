@@ -69,11 +69,8 @@ size is 50 and the maximum is 200.
 
 ### Relabel traces
 
-In Metric Detail, choose **Before rules** and use **Trace rules** on an active series. The original
-label set identifies the series. An After row can already combine several inputs, so it cannot
-identify which input to trace.
-
-For the API, send the original `labels` object from a Before row, including `__name__`. The result
+For the API, POST a JSON object containing the original `labels` from a Before row, including
+`__name__`, for example `{"labels":{"__name__":"route_total","route":"blue"}}`. The result
 names the saved `rules_revision`, lists each matching step with its `before` and `after` labels,
 and includes any keep gate that rejected the series. The final `outcome` is `kept`, `mutated`, or
 `dropped`, before considering collapse with other series. If the series is no longer active, the

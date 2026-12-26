@@ -17,10 +17,12 @@ API clients can also preview and export unsaved candidates.
 
 ## Rules
 
-Rules apply from top to bottom. Each row shows what it does and its effect: how many series it keeps,
-collapses or drops. Use the arrows to reorder, the checkbox to turn a rule off without deleting it, and
-**Edit** or **Delete** to change it. **Import JSON** and **Export JSON** move a rule set in and out of
-the workspace.
+Rules apply from top to bottom. Each row shows what it does and how many series it drops, collapses or
+mutates. See [Relabel traces](api.md#relabel-traces) for how mutations are counted. Use the arrows to reorder,
+the checkbox to turn a rule off without deleting it, and **Edit** or **Delete** to change it.
+**Undo delete** restores the last deleted rule in its original position until another rule edit or
+workspace reset. **Clear all** asks for confirmation and cannot be undone. **Import JSON** and
+**Export JSON** move a rule set in and out of the workspace.
 
 ![The Rules view, with five rules and the series before and after.](assets/screenshots/rules.png)
 
