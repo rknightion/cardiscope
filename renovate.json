@@ -6,6 +6,15 @@
   "postUpdateOptions": [
     "gomodTidy"
   ],
+  "packageRules": [
+    {
+      "description": "Keep the video project within its typescript-eslint peer range",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["tools/video/package.json"],
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<6.1.0"
+    }
+  ],
   "customManagers": [
     {
       "customType": "regex",

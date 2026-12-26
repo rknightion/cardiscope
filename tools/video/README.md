@@ -1,7 +1,8 @@
 # cardiscope video compositions
 
 Standalone Remotion project used to generate the animated README hero and narrated documentation
-videos in `docs/assets/`. It is not part of the Go binary build or CI gate.
+videos in `docs/assets/`. CI runs `just video-check` when files in `tools/video/` change. The video
+project is not part of the Go binary build.
 
 ## Compositions
 
