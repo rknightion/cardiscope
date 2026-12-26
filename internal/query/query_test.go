@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
+	"github.com/rknightion/cardiscope/internal/selfobs"
 )
 
 type spyQueryObserver struct {
@@ -57,10 +60,15 @@ func newTestHistoryStore(t *testing.T, now time.Time) (*history.Manager, *histor
 	cfg.DataDir = t.TempDir()
 	cfg.HistoryRetention = time.Hour
 
-	mgr, err := history.NewManager(history.ManagerOptions{
+	return openTestHistoryStore(t, history.ManagerOptions{
 		Config: cfg,
 		Now:    func() time.Time { return now },
 	})
+}
+
+func openTestHistoryStore(t *testing.T, opts history.ManagerOptions) (*history.Manager, *history.Store) {
+	t.Helper()
+	mgr, err := history.NewManager(opts)
 	if err != nil {
 		t.Fatalf("history.NewManager: %v", err)
 	}
@@ -1411,6 +1419,121 @@ func TestHistorySeriesAfterCollapseMidChunkEndMsPicksTrueLatestSample(t *testing
 	}
 	if item.LastTimestampMs != t20 {
 		t.Errorf("LastTimestampMs = %d, want %d", item.LastTimestampMs, t20)
+	}
+}
+
+type spoolScanObserver struct {
+	selfobs.NopHistoryObserver
+	reads int
+}
+
+func (o *spoolScanObserver) ObserveDiskError(op string) {
+	if op == "read" {
+		o.reads++
+	}
+}
+
+func TestHistorySeriesAfterCollapseScanPassesDoNotGrowWithLimit(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	base := now.Add(-time.Minute).UnixMilli()
+	cfg := config.Defaults()
+	cfg.DataDir = t.TempDir()
+	cfg.HistoryRetention = time.Hour
+	obs := &spoolScanObserver{}
+	var spoolPath string
+	_, store := openTestHistoryStore(t, history.ManagerOptions{
+		Config:   cfg,
+		Now:      func() time.Time { return now },
+		Observer: obs,
+		FaultHooks: &history.StorageFaultHooks{
+			ManualWorkers: true,
+			BeforeOpen: func(op, relPath string) error {
+				if op == "spool_open" {
+					spoolPath = filepath.Join(cfg.DataDir, relPath)
+				}
+				return nil
+			},
+		},
+	})
+
+	const metric = "mid_chunk_metric"
+	zones := []string{"east", "west"}
+	latestValues := []float64{22, 44}
+	latestTS, endMs := base+20_000, base+25_000
+	for i, zone := range zones {
+		// In each row the first pod has the higher chunk bound, but its
+		// latest sample in the window is older than the second pod's.
+		for _, pod := range []string{"a", "b", "c"} {
+			samples := []pipeline.FloatSample{{TimestampMs: latestTS, Value: latestValues[i]}}
+			switch pod {
+			case "a":
+				samples = []pipeline.FloatSample{
+					{TimestampMs: base + 10_000, Value: -1},
+					{TimestampMs: base + 30_000, Value: -2},
+				}
+			case "c":
+				samples[0].Value = -3 // Loses the timestamp tie to pod b.
+			}
+			recordFloatSeries(store, now, []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "pod", Value: pod},
+				{Name: "zone", Value: zone},
+			}, samples)
+		}
+	}
+	if err := store.ForceSeal(ctx); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+
+	// A single overlapping corrupt spool reports one read error per scan
+	// without contributing rows or requiring hooks in the query engine.
+	spoolPath = ""
+	recordFloatSeries(store, now, []pipeline.LabelPair{
+		{Name: "__name__", Value: metric},
+	}, []pipeline.FloatSample{{TimestampMs: latestTS, Value: 0}})
+	spoolData, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatalf("read test spool: %v", err)
+	}
+	clear(spoolData)
+	if err := os.WriteFile(spoolPath, spoolData, 0o600); err != nil {
+		t.Fatalf("corrupt test spool: %v", err)
+	}
+
+	compiled := mustCompileRules(t, rules.RuleSet{Rules: []rules.Rule{
+		{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: metric, MatchType: rules.MatchExact, Label: "pod"},
+	}})
+	eng := NewEngine(nil)
+	defer func() { _ = eng.Close() }()
+
+	queryPage := func(page, limit int) int {
+		t.Helper()
+		obs.reads = 0
+		res, err := eng.HistorySeries(ctx, HistorySeriesRequest{
+			Store: store, CompiledRules: compiled, RuleMode: RuleModeAfter,
+			StartMs: &base, EndMs: &endMs, Page: &page, Limit: &limit,
+		})
+		if err != nil {
+			t.Fatalf("HistorySeries page %d limit %d: %v", page, limit, err)
+		}
+		if res.Total != len(zones) || len(res.Items) != limit || res.CollapsedSeriesCount != 4 {
+			t.Fatalf("page %d limit %d: total=%d items=%d collapsed=%d", page, limit, res.Total, len(res.Items), res.CollapsedSeriesCount)
+		}
+		for i, item := range res.Items {
+			want := (page-1)*limit + i
+			if item.Labels["zone"] != zones[want] || item.LastTimestampMs != latestTS || item.LatestValue == nil || float64(*item.LatestValue) != latestValues[want] {
+				t.Errorf("page %d limit %d row %d: got %+v, want zone %q value %v at %d", page, limit, i, item, zones[want], latestValues[want], latestTS)
+			}
+		}
+		return obs.reads
+	}
+
+	small, wide, next := queryPage(1, 1), queryPage(1, 2), queryPage(2, 1)
+	if small < 1 || small > 2 || wide != small || next != small {
+		t.Fatalf("history scan passes: limit 1 = %d, limit 2 = %d, next page = %d; want the same count within 1..2", small, wide, next)
 	}
 }
 
