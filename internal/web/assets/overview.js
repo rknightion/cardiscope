@@ -234,10 +234,56 @@
   }
 
   const selectionBar = C.byId("metrics-selection-bar");
+  const overviewView = C.byId("view-overview");
+  let lastSelectionBarHeight = 0;
+
+  function syncSelectionBarHeight() {
+    if (!selectionBar || !overviewView) {
+      return;
+    }
+    const rawHeight = selectionBar.hidden
+      ? 0
+      : selectionBar.getBoundingClientRect?.().height || selectionBar.offsetHeight || 0;
+    const height = Math.ceil(rawHeight);
+    if (height === lastSelectionBarHeight) {
+      return;
+    }
+    lastSelectionBarHeight = height;
+    overviewView.style?.setProperty?.("--selection-bar-height", `${height}px`);
+  }
+
+  function revealFocusedOverviewControl() {
+    if (!selectionBar || selectionBar.hidden || !overviewView || overviewView.hidden) {
+      return;
+    }
+    const active = document.activeElement;
+    if (
+      !active ||
+      (active.tagName !== "A" && active.tagName !== "BUTTON" && active.tagName !== "INPUT")
+    ) {
+      return;
+    }
+    const tableWrap = C.byId("metrics-table-wrap");
+    const pager = C.byId("metrics-pager");
+    if (!tableWrap?.contains(active) && !pager?.contains(active)) {
+      return;
+    }
+    const barRect = selectionBar.getBoundingClientRect?.();
+    const activeRect = active.getBoundingClientRect?.();
+    if (!barRect || !activeRect || barRect.height <= 0 || activeRect.height <= 0) {
+      return;
+    }
+    // Keep 4px (--space-1) clearance for the 2px focus outline + 2px offset.
+    const focusClearancePx = 4;
+    if (activeRect.bottom > barRect.top - focusClearancePx && activeRect.top < barRect.bottom) {
+      active.scrollIntoView?.({ block: "nearest" });
+    }
+  }
+
   if (selectionBar && window.ResizeObserver) {
-    const overview = C.byId("view-overview");
     const observer = new window.ResizeObserver(() => {
-      overview.style.setProperty("--selection-bar-height", `${selectionBar.offsetHeight}px`);
+      syncSelectionBarHeight();
+      revealFocusedOverviewControl();
     });
     observer.observe(selectionBar, { box: "border-box" });
   }
@@ -253,14 +299,21 @@
     );
     if (selected.length === 0) {
       bar.hidden = true;
+      syncSelectionBarHeight();
       const selectAll = C.byId("metrics-select-all");
       if (selectAll) {
         selectAll.checked = false;
       }
       return;
     }
+    const wasHidden = bar.hidden;
+    const prevHeight = lastSelectionBarHeight;
     countEl.textContent = `${selected.length}${selected.length === 1 ? " metric selected" : " metrics selected"}`;
     bar.hidden = false;
+    syncSelectionBarHeight();
+    if (wasHidden || lastSelectionBarHeight > prevHeight) {
+      revealFocusedOverviewControl();
+    }
   }
 
   let lastMetricSelection;
