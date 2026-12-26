@@ -88,6 +88,14 @@ test filter="":
 tools-check:
     cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...
 
+# Install, lint and bundle the standalone video project
+[group('check')]
+[working-directory('tools/video')]
+video-check:
+    npm ci
+    npm run lint
+    npm run build
+
 # Run load-budget tests and throughput benchmarks without the race detector
 [group('check')]
 [no-exit-message]
