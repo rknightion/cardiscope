@@ -148,27 +148,19 @@ func TestSnapshotSizeCaps(t *testing.T) {
 	})
 }
 
-// transferListener sets each accepted connection's send buffer and with a
-// non-zero pace sends at most 4 KiB per pace, a slow link whose writes still
-// honour the deadlines the server sets on the real connection.
+// transferListener paces writes while preserving the deadlines the server
+// sets on the underlying connection.
 type transferListener struct {
 	net.Listener
-	pace         time.Duration
-	socketBuffer int
+	pace time.Duration
 }
 
 func (l transferListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
-		return c, err
+		return nil, err
 	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetWriteBuffer(l.socketBuffer)
-	}
-	if l.pace > 0 {
-		return &slowLinkConn{Conn: c, pace: l.pace}, nil
-	}
-	return c, nil
+	return &slowLinkConn{Conn: c, pace: l.pace}, nil
 }
 
 type slowLinkConn struct {
@@ -188,6 +180,50 @@ func (c *slowLinkConn) Write(p []byte) (int, error) {
 		}
 	}
 	return written, nil
+}
+
+// transferPipeListener pairs HTTP clients and the server over net.Pipe.
+// A paused reader blocks the server's writes without any TCP buffering, and
+// net.Pipe still honours the write deadlines set by the HTTP server.
+type transferPipeListener struct {
+	accept chan net.Conn
+	done   <-chan struct{}
+	stop   context.CancelFunc
+}
+
+func (l *transferPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.accept:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *transferPipeListener) Close() error {
+	l.stop()
+	return nil
+}
+
+func (l *transferPipeListener) Addr() net.Addr {
+	// The dialler ignores this address, but the HTTP Host guard requires loopback.
+	return &net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
+
+func (l *transferPipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	var err error
+	select {
+	case l.accept <- server:
+		return client, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-l.done:
+		err = net.ErrClosed
+	}
+	client.Close()
+	server.Close()
+	return nil, err
 }
 
 // pacedReader yields chunk bytes per call, sleeping every between calls and
@@ -242,33 +278,29 @@ func TestSnapshotTransferDeadlines(t *testing.T) {
 		t.Helper()
 		e.api.snap.idle = transferTimeout
 		e.api.snap.step = 4 << 10
-		srv := httptest.NewUnstartedServer(e.h)
+		transport := &http.Transport{DisableCompression: true, DisableKeepAlives: true}
+		var srv *httptest.Server
+		if stallDownload {
+			ctx, stop := context.WithCancel(context.Background())
+			link := &transferPipeListener{accept: make(chan net.Conn), done: ctx.Done(), stop: stop}
+			srv = &httptest.Server{Listener: link, Config: &http.Server{Handler: e.h}}
+			transport.DialContext = link.dial
+		} else {
+			srv = httptest.NewUnstartedServer(e.h)
+			if linkPace > 0 {
+				srv.Listener = transferListener{Listener: srv.Listener, pace: linkPace}
+			}
+		}
 		srv.Config.ReadHeaderTimeout = transferTimeout
 		srv.Config.ReadTimeout = transferTimeout
 		srv.Config.WriteTimeout = transferTimeout
-		socketBuffer := 4 << 10
 		if stallDownload {
-			// Reproduce a loopback stack that can buffer the entire response
-			// while the client pauses, as reported on macOS.
-			socketBuffer = 2 * len(big)
 			// Only the handler's deadline should expire during the pause.
 			srv.Config.WriteTimeout = 10 * transferTimeout
 		}
-		srv.Listener = transferListener{Listener: srv.Listener, pace: linkPace, socketBuffer: socketBuffer}
 		srv.Start()
 		t.Cleanup(srv.Close)
-		dialer := &net.Dialer{}
-		client := &http.Client{Transport: &http.Transport{
-			DisableCompression: true,
-			DisableKeepAlives:  true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				c, err := dialer.DialContext(ctx, network, addr)
-				if tc, ok := c.(*net.TCPConn); ok {
-					_ = tc.SetReadBuffer(socketBuffer)
-				}
-				return c, err
-			},
-		}}
+		client := &http.Client{Transport: transport}
 		t.Cleanup(client.CloseIdleConnections)
 		return srv.URL, client
 	}
