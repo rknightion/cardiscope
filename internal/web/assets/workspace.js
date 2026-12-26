@@ -507,6 +507,7 @@
       "tf-expressibility-tbody",
       "metric-detail-labels",
       "metric-series-tbody",
+      "metric-rule-trace-steps",
       "metric-histogram-tbody",
       "label-detail-body",
       "series-share-bar",
@@ -528,6 +529,7 @@
       "metric-labels-dryrun-out",
       "metric-detail-title",
       "metric-detail-crumb",
+      "metric-rule-trace-status",
       "metric-chart-query",
       "metric-chart-caption",
       "metric-exemplar-body"
@@ -539,6 +541,7 @@
     });
     [
       "metric-histogram-section",
+      "metric-rule-trace",
       "metric-exemplar-section",
       "metric-chart-stats-wrap",
       "otel-warn-banner",
@@ -559,7 +562,8 @@
       labelsCount.textContent = "0 labels";
     }
     C.renderCollisions([]);
-    C.renderValidationErrors([]);
+    C.renderValidationErrors([], "rule-form-errors");
+    C.renderValidationErrors([], "rule-import-errors");
     renderHistoryStatus(null);
     C.updateSelectionBar();
   }

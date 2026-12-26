@@ -6,6 +6,30 @@
   const C = window.Cardiscope;
 
   let ruleEditQueue = Promise.resolve();
+  let deletedRule = null;
+  const latestDryRun = new WeakMap();
+
+  function isCurrentRuleRevision({ epoch, revision, resetAt }) {
+    return (
+      C.isCurrentWorkspace(epoch) &&
+      C.state.rulesRevision === revision &&
+      (C.state.summary?.workspace?.last_reset_at ?? null) === resetAt
+    );
+  }
+
+  function undoDeleteRule() {
+    const deletion = deletedRule;
+    if (!deletion) {
+      return;
+    }
+    enqueueRuleEdit((next) => {
+      if (deletedRule !== deletion || !isCurrentRuleRevision(deletion)) {
+        return null;
+      }
+      next.rules.splice(deletion.index, 0, deletion.rule);
+      return { ruleset: next, toast: "Deleted rule restored" };
+    });
+  }
 
   function ruleUsesNonLegacyName(r) {
     let names = [];
@@ -57,8 +81,8 @@
     }
   }
 
-  function renderValidationErrors(fieldErrors) {
-    const list = C.byId("rules-errors");
+  function renderValidationErrors(fieldErrors, listId) {
+    const list = C.byId(listId);
     if (!list) {
       return;
     }
@@ -69,12 +93,15 @@
     }
     fieldErrors.forEach((fe) => {
       const prefix = fe.rule_id ? `[${fe.rule_id}] ` : "";
-      list.append(C.el("li", "", `${prefix}${fe.field}: ${fe.message}`));
+      const detail = fe.field ? `${fe.field}: ${fe.message}` : fe.message;
+      list.append(C.el("li", "", `${prefix}${detail}`));
     });
     list.hidden = false;
+    list.focus();
   }
 
   function startEditRule(rule) {
+    renderValidationErrors([], "rule-form-errors");
     C.state.editingRuleId = rule.id;
     C.byId("add-rule-heading").textContent = "Edit rule";
     C.byId("btn-submit-rule").textContent = "Save changes";
@@ -103,7 +130,7 @@
     C.byId("btn-submit-rule").textContent = "Add rule";
     C.byId("btn-cancel-add-rule").hidden = true;
     C.byId("rule-dryrun-summary").textContent = "";
-    renderValidationErrors([]);
+    renderValidationErrors([], "rule-form-errors");
   }
 
   function renderRulesList() {
@@ -113,10 +140,22 @@
       return;
     }
     const rules = C.state.rulesLoaded ? C.state.ruleset?.rules || [] : null;
+    if (deletedRule && !isCurrentRuleRevision(deletedRule)) {
+      deletedRule = null;
+    }
+    const clear = C.byId("btn-clear-rules");
+    const undo = C.byId("btn-undo-delete-rule");
+    if (clear) {
+      clear.disabled = !rules?.length;
+    }
+    if (undo) {
+      undo.hidden = !deletedRule;
+    }
     const pred = C.state.summary?.prediction;
     const effects = rules?.map((r) => [
       pred?.dropped_by_rule?.[r.id] || 0,
-      pred?.collapsed_by_rule?.[r.id] || 0
+      pred?.collapsed_by_rule?.[r.id] || 0,
+      pred?.mutated_by_rule?.[r.id] || 0
     ]);
     const restore = C.beginTableUpdate(container, [rules, effects]);
     if (restore && rules) {
@@ -190,20 +229,33 @@
       const commentTd = C.el("td", "type-text", r.comment || "");
 
       const effTd = C.el("td", "col-nowrap");
-      const [droppedN, collN] = effects[idx];
+      const [droppedN, collN, mutatedN] = effects[idx];
       if (droppedN > 0) {
         effTd.append(
           C.statusBadge("fail", "\u25CF", "DROPPED"),
           " ",
           C.el("span", "mono", `${C.formatInt(droppedN)} dropped`)
         );
-      } else if (collN > 0) {
-        effTd.append(
-          C.statusBadge("warn", "\u25C6", "COLLAPSED"),
+      }
+      if (collN > 0) {
+        const collapsed = C.el("div");
+        collapsed.append(
+          C.outcomeBadge("collapsed"),
           " ",
           C.el("span", "mono", `${C.formatInt(collN)} collapsed`)
         );
-      } else {
+        effTd.append(collapsed);
+      }
+      if (mutatedN > 0) {
+        const mutated = C.el("div");
+        mutated.append(
+          C.outcomeBadge("mutated"),
+          " ",
+          C.el("span", "mono", `${C.formatInt(mutatedN)} mutated`)
+        );
+        effTd.append(mutated);
+      }
+      if (droppedN === 0 && collN === 0 && mutatedN === 0) {
         effTd.append(C.el("span", "meta", r.enabled ? "0 affected" : "Disabled"));
       }
 
@@ -246,8 +298,8 @@
           if (targetIdx < 0) {
             return null;
           }
-          next.rules.splice(targetIdx, 1);
-          return { ruleset: next, toast: "Rule deleted" };
+          const [rule] = next.rules.splice(targetIdx, 1);
+          return { ruleset: next, toast: "Rule deleted", deletion: { rule, index: targetIdx } };
         });
       });
       actTd.append(editBtn, delBtn);
@@ -303,7 +355,7 @@
         if (!C.state.rulesLoaded || !C.isCurrentWorkspace(editEpoch)) {
           return false;
         }
-        const ok = await saveRules(plan.ruleset, plan.toast, editEpoch);
+        const ok = await saveRules(plan, editEpoch);
         if (ok && C.isCurrentWorkspace(editEpoch)) {
           if (typeof plan.onSuccess === "function") {
             plan.onSuccess();
@@ -343,14 +395,16 @@
     return run;
   }
 
-  async function saveRules(ruleset, toastMsg, editEpoch) {
-    const targetEpoch = editEpoch === undefined ? C.state.workspaceEpoch : editEpoch;
+  async function saveRules({ ruleset, toast, deletion, errorsId }, targetEpoch) {
     if (!C.isCurrentWorkspace(targetEpoch)) {
       return false;
     }
-    renderValidationErrors([]);
+    if (errorsId) {
+      renderValidationErrors([], errorsId);
+    }
     let respETag = "";
     const ifMatch = C.state.rulesETag || `"${String(C.state.rulesRevision)}"`;
+    const resetAt = C.state.summary?.workspace?.last_reset_at ?? null;
     try {
       const resp = await C.apiFetch("/api/v1/rules", {
         method: "PUT",
@@ -368,14 +422,17 @@
       C.state.ruleset = resp.ruleset;
       C.state.rulesRevision = Number(resp.revision || 0);
       C.state.rulesETag = respETag || `"${String(C.state.rulesRevision)}"`;
+      deletedRule = deletion
+        ? { ...deletion, epoch: targetEpoch, revision: C.state.rulesRevision, resetAt }
+        : null;
       C.state.rulesMutationSeq++;
       if (C.state.summary) {
         C.state.summary.prediction = resp.prediction;
         C.renderSummary(C.state.summary);
       }
       renderRulesList();
-      if (toastMsg) {
-        C.showToast(toastMsg);
+      if (toast) {
+        C.showToast(toast);
       }
       return true;
     } catch (err) {
@@ -383,6 +440,8 @@
         return false;
       }
       if (err.status === 412) {
+        deletedRule = null;
+        renderRulesList();
         C.state.needsPostEditRefresh = true;
         try {
           await loadRules(true);
@@ -392,8 +451,9 @@
         }
         return false;
       }
-      if (err.status === 422 && err.payload?.field_errors) {
-        renderValidationErrors(err.payload.field_errors);
+      if (errorsId) {
+        renderValidationErrors(err.payload?.field_errors || [{ message: err.message }], errorsId);
+      } else if (err.status === 422) {
         C.showToast("Rule validation failed");
       } else {
         C.showToast(`Failed to save rules: ${err.message}`);
@@ -744,8 +804,20 @@
   }
 
   /* Add / Edit rule form */
+  const ruleKindHints = new Map([
+    ["drop_metric", "Drop all series whose metric name matches."],
+    ["keep_metrics", "Keep only series from the metric names you list."],
+    ["drop_metric_label", "Remove one named label from matching metrics."],
+    ["drop_label", "Remove labels whose names match the regex."],
+    ["keep_labels", "Keep only labels whose names match the regex. The metric name is retained."],
+    ["drop_series", "Drop series when the selected label's value matches the regex."],
+    ["keep_series", "Keep only series whose selected label value matches the regex."],
+    ["replace", "Match the joined source label values, then set or remove the target label."]
+  ]);
+
   function updateRuleFormFields() {
     const kind = C.byId("rule-kind").value;
+    C.byId("rule-kind-hint").textContent = ruleKindHints.get(kind) || "";
     C.byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-match-type").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-metrics").hidden = kind !== "keep_metrics";
@@ -859,23 +931,42 @@
     return r;
   }
 
-  async function dryRunValidate(ruleset, targetSummaryId) {
-    renderValidationErrors([]);
+  async function dryRunValidate(ruleset, targetSummaryId, errorsId) {
+    const epoch = C.state.workspaceEpoch;
     const target = C.byId(targetSummaryId);
+    const request = {};
+    latestDryRun.set(target, request);
+    const isCurrent = () => C.isCurrentWorkspace(epoch) && latestDryRun.get(target) === request;
+    if (errorsId) {
+      renderValidationErrors([], errorsId);
+    }
+    target.textContent = "";
     try {
       const res = await C.apiFetch("/api/v1/rules/validate", {
         method: "POST",
         json: ruleset
       });
+      if (!isCurrent()) {
+        return false;
+      }
       if (!res.valid) {
-        renderValidationErrors(res.field_errors);
-        target.textContent = `Invalid (${res.field_errors.length} error(s))`;
+        if (errorsId) {
+          renderValidationErrors(res.field_errors, errorsId);
+        } else {
+          target.textContent = `Invalid (${res.field_errors.length} error(s))`;
+        }
         return false;
       }
       target.textContent = `Dry run: ${C.formatInt(res.prediction.before_series)} -> ${C.formatInt(res.prediction.after_series)} series (${Number(res.prediction.reduction_percent || 0).toFixed(1)}% reduction)`;
       return true;
     } catch (err) {
-      target.textContent = `Error: ${err.message}`;
+      if (isCurrent()) {
+        if (errorsId) {
+          renderValidationErrors([{ message: err.message }], errorsId);
+        } else {
+          target.textContent = `Error: ${err.message}`;
+        }
+      }
       return false;
     }
   }
@@ -891,7 +982,7 @@
     cloneRules: cloneRules,
     epochPendingEdits: epochPendingEdits,
     enqueueRuleEdit: enqueueRuleEdit,
-    saveRules: saveRules,
+    undoDeleteRule: undoDeleteRule,
     loadRules: loadRules,
     actionDropMetric: actionDropMetric,
     actionBulkDropMetrics: actionBulkDropMetrics,

@@ -21,6 +21,7 @@ const (
 	valMemoMinHits     = 16
 	stepBitsetWords    = 4
 	stepBitsetBits     = stepBitsetWords * 64
+	maxTraceLabelBytes = 1 << 20 // cumulative label content, before JSON escaping
 )
 
 // Compile-time guarantee that [stepBitsetWords]uint64 covers config.MaxRules.
@@ -56,6 +57,91 @@ func (c *CompiledRuleSet) Eval(in []pipeline.LabelPair) EvalResult {
 		return EvalSteps(in, nil)
 	}
 	return EvalSteps(in, c.steps)
+}
+
+// RelabelTrace describes one series before any cross-series collapse.
+// A dropped series has no output labels, even if some steps changed its labels.
+type RelabelTrace struct {
+	Outcome           string             `json:"outcome"`
+	Steps             []RelabelTraceStep `json:"steps"`
+	Labels            map[string]string  `json:"labels"`
+	ClearedMetricName bool               `json:"cleared_metric_name,omitempty"`
+}
+
+// RelabelTraceStep shows a matching step or a keep gate that rejected the series.
+type RelabelTraceStep struct {
+	RuleID  string            `json:"rule_id"`
+	Order   int               `json:"order"`
+	Kind    string            `json:"kind"`
+	Matched bool              `json:"matched"`
+	Dropped bool              `json:"dropped"`
+	Before  map[string]string `json:"before"`
+	After   map[string]string `json:"after"`
+}
+
+// Trace evaluates one captured label set and records the steps that apply.
+// It returns false instead of a partial trace when the trace exceeds its bounds.
+func (c *CompiledRuleSet) Trace(in []pipeline.LabelPair) (RelabelTrace, bool) {
+	var steps []CompiledStep
+	if c != nil {
+		steps = c.steps
+	}
+	trace := &traceRecorder{steps: []RelabelTraceStep{}}
+	ws := evalWorkspace{trace: trace, enforceLimits: true}
+	result := ws.eval(in, nil, 0, "", false, steps, nil)
+	if result.limitExceeded || trace.exceeded {
+		return RelabelTrace{}, false
+	}
+	out := RelabelTrace{
+		Outcome:           RuleOutcomeKept,
+		Steps:             trace.steps,
+		Labels:            trace.previous,
+		ClearedMetricName: result.clearedMetricName,
+	}
+	switch {
+	case !result.keep:
+		out.Outcome = RuleOutcomeDropped
+		out.Labels = map[string]string{}
+	case result.mutated:
+		out.Outcome = AffectingActionMutated
+	}
+	return out, true
+}
+
+type traceRecorder struct {
+	steps    []RelabelTraceStep
+	previous map[string]string
+	used     int
+	exceeded bool
+}
+
+func (t *traceRecorder) snapshot(work []workLabel) map[string]string {
+	for _, label := range work {
+		// Each snapshot can be returned twice (as After and as the next
+		// Before or the final output), so reserve both copies up front.
+		t.used += 2 * (len(label.name) + len(label.value) + 8)
+	}
+	if t.used > maxTraceLabelBytes {
+		t.exceeded = true
+		return nil
+	}
+	out := make(map[string]string, len(work))
+	for _, label := range work {
+		out[label.name] = label.value
+	}
+	return out
+}
+
+func (t *traceRecorder) step(step *CompiledStep, work []workLabel, matched, dropped bool) {
+	after := t.snapshot(work)
+	if t.exceeded {
+		return
+	}
+	t.steps = append(t.steps, RelabelTraceStep{
+		RuleID: step.RuleID, Order: step.RuleOrder, Kind: step.RuleKind,
+		Matched: matched, Dropped: dropped, Before: t.previous, After: after,
+	})
+	t.previous = after
 }
 
 // EvalWorkspace is a per-query reusable scratch workspace for evaluating a
@@ -234,6 +320,7 @@ func newPassMemo(steps []CompiledStep) *passMemo {
 
 type evalWorkspace struct {
 	work          []workLabel
+	trace         *traceRecorder
 	joinBytes     []byte
 	expandBuf     []byte
 	trackOrigBits bool
@@ -359,6 +446,9 @@ func (ws *evalWorkspace) eval(
 
 	ws.limitExceeded = false
 	ws.load(in, labelIDs)
+	if ws.trace != nil {
+		ws.trace.previous = ws.trace.snapshot(ws.work)
+	}
 
 	var (
 		mutated               bool
@@ -379,6 +469,9 @@ func (ws *evalWorkspace) eval(
 	}
 
 	for stepIdx := startStep; stepIdx < len(steps); stepIdx++ {
+		if ws.trace != nil && ws.trace.exceeded {
+			return evalOutcome{limitExceeded: true}
+		}
 		step := &steps[stepIdx]
 
 		switch step.Action {
@@ -442,7 +535,15 @@ func (ws *evalWorkspace) eval(
 				}
 			}
 
-			if (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched) {
+			dropped := (step.Action == ActionDrop && matched) || (step.Action == ActionKeep && !matched)
+			if ws.trace != nil && (matched || dropped) {
+				work := ws.work
+				if dropped {
+					work = nil
+				}
+				ws.trace.step(step, work, matched, dropped)
+			}
+			if dropped {
 				var dropStep uint16
 				if stepIdx < math.MaxUint16 {
 					dropStep = uint16(stepIdx + 1) //nolint:gosec // stepIdx < math.MaxUint16
@@ -522,6 +623,9 @@ func (ws *evalWorkspace) eval(
 			if removed {
 				ws.work = work[:n]
 				recordMutate(stepIdx, step.RuleID)
+			}
+			if ws.trace != nil && (removed || (!isDrop && n > 0)) {
+				ws.trace.step(step, ws.work, true, false)
 			}
 
 		case ActionReplace:
@@ -610,6 +714,9 @@ func (ws *evalWorkspace) eval(
 						}
 					}
 				}
+				if ws.trace != nil {
+					ws.trace.step(step, ws.work, true, false)
+				}
 				continue
 			}
 
@@ -621,6 +728,9 @@ func (ws *evalWorkspace) eval(
 				}
 			} else if ws.limitExceeded {
 				return evalOutcome{limitExceeded: true}
+			}
+			if ws.trace != nil {
+				ws.trace.step(step, ws.work, true, false)
 			}
 		}
 	}

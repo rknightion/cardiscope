@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"hash/maphash"
+	"maps"
 	"math"
 	"math/bits"
 	"runtime"
@@ -105,6 +106,7 @@ type Prediction struct {
 	AlloyBillableEquiv   float64                     `json:"alloy_billable_series_equiv"`
 	DroppedByRule        map[string]int64            `json:"dropped_by_rule"`
 	CollapsedByRule      map[string]int64            `json:"collapsed_by_rule"`
+	MutatedByRule        map[string]int64            `json:"mutated_by_rule"`
 	CollisionWarnings    []CollisionWarning          `json:"collision_warnings"`
 	CollisionMetricCount int                         `json:"-"`
 	RenamedSeries        int64                       `json:"-"`
@@ -434,6 +436,7 @@ func PredictCompiled(
 		RulesRevision:     rulesRevision,
 		DroppedByRule:     make(map[string]int64),
 		CollapsedByRule:   make(map[string]int64),
+		MutatedByRule:     make(map[string]int64),
 		CollisionWarnings: []CollisionWarning{},
 	}
 
@@ -480,6 +483,10 @@ func PredictCompiled(
 		task := &tasks[ti]
 		<-task.done
 		tab := task.tab
+		if tab == nil {
+			continue // The catalogue closed before this shard was visited.
+		}
+		mutatedCounts := make([]int64, len(tab.mutSets))
 		for ri := range task.records {
 			if ri%seenPrefetchBlock == 0 {
 				seen.prefetch(task.records[ri:min(ri+seenPrefetchBlock, len(task.records))])
@@ -550,6 +557,7 @@ func PredictCompiled(
 				pred.RenamedSeries++
 			}
 			if rec.mutSet != 0 {
+				mutatedCounts[rec.mutSet-1]++
 				ms := &tab.mutSets[rec.mutSet-1]
 				acc.mutatedSteps[0] |= ms[0]
 				acc.mutatedSteps[1] |= ms[1]
@@ -605,6 +613,17 @@ func PredictCompiled(
 			} else {
 				pred.AfterSeries++
 				mp.AfterSeries++
+			}
+		}
+		// Attribute each surviving series once per mutating rule. Fold by
+		// interned bitset so repeated combinations only visit the bits once.
+		for i, count := range mutatedCounts {
+			for w, word := range tab.mutSets[i] {
+				for m := word; m != 0; m &= m - 1 {
+					if id := steps[w*64+bits.TrailingZeros64(m)].RuleID; id != "" {
+						pred.MutatedByRule[id] += count
+					}
+				}
 			}
 		}
 		// Hand each shard's records back for a later shard as soon as they
@@ -894,6 +913,8 @@ func clonePrediction(in Prediction) Prediction {
 	for k, v := range in.CollapsedByRule {
 		out.CollapsedByRule[k] = v
 	}
+
+	out.MutatedByRule = maps.Clone(in.MutatedByRule)
 
 	if len(in.ClearedNameByRule) > 0 {
 		out.ClearedNameByRule = make(map[string]int64, len(in.ClearedNameByRule))

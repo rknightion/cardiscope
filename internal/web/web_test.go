@@ -469,6 +469,9 @@ let inFlightPuts = 0;
 let maxConcurrentPuts = 0;
 let nextPutGate = null;
 let failNextPutStatus = 0;
+let serverResetAt = null;
+
+FakeElement.prototype.focus = function () { document.activeElement = this; };
 
 function jsonResp(status, body, extraHeaders) {
   const hdrs = Object.assign({ "content-type": "application/json; charset=utf-8" }, extraHeaders || {});
@@ -508,7 +511,7 @@ async function fakeFetch(path, opts) {
   }
   if (path === "/api/v1/summary") {
     return jsonResp(200, {
-      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: null },
+      workspace: { included_dpm: 1.0, enforce_forwarding: false, started_at: "2026-12-04T20:00:00Z", last_reset_at: serverResetAt },
       ingest: { active_window_seconds: 1200, cap_reached: false, cap_reason: "", captured_series: 2, overflow_estimated_series: 0, metric_count: 2, estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0 },
       prediction: emptyPrediction(serverRev)
     });
@@ -529,6 +532,9 @@ async function fakeFetch(path, opts) {
         { label_id: 10, name: "env", distinct_values: 2, top_values: [{ value: "", series_count: 1 }, { value: "prod.eu+1", series_count: 1 }] }
       ]
     });
+  }
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    return jsonResp(200, {});
   }
   if (path === "/api/v1/rules" && method === "GET") {
     return jsonResp(200, { ruleset: serverRules, revision: serverRev }, { etag: '"' + serverRev + '"' });
@@ -631,10 +637,11 @@ function flush() {
 
   // 2. Failure recovery: first edit fails with 422, queued second edit still succeeds.
   failNextPutStatus = 422;
-  const clearBtn = byIdMap.get("btn-clear-rules");
+  const deleteRule = (idx) => byIdMap.get("rules-list").children[idx]
+    .querySelectorAll("button").find((b) => b.textContent === "Delete");
   let releaseFailPut;
   nextPutGate = new Promise((r) => { releaseFailPut = r; });
-  clearBtn.dispatch("click");
+  deleteRule(1).dispatch("click");
   await flush();
   const keepAlpha = byIdMap.get("metrics-tbody").children[0].querySelectorAll("button").find((b) => b.textContent === "Keep");
   keepAlpha.dispatch("click");
@@ -660,12 +667,95 @@ function flush() {
   detailButtons[1].dispatch("click"); // value === "prod.eu+1"
   for (let i = 0; i < 25; i++) await flush();
 
+  const finalRuleSet = serverRules;
+
+  const clear = getOrCreate("btn-clear-rules");
+  const cancel = getOrCreate("btn-cancel-clear-rules");
+  const confirm = getOrCreate("btn-confirm-clear-rules");
+  const backdrop = getOrCreate("clear-rules-modal-backdrop");
+  backdrop.hidden = true;
+  let writes = putHistory.length;
+  clear.dispatch("click");
+  await flush();
+  if (putHistory.length !== writes) throw new Error("Clear all writes before confirmation");
+  if (backdrop.hidden || document.activeElement !== cancel) throw new Error("Clear all must open with Cancel focused");
+  cancel.dispatch("click");
+  if (!backdrop.hidden || putHistory.length !== writes) throw new Error("Cancel did not leave rules unchanged");
+
+  const undo = getOrCreate("btn-undo-delete-rule");
+  const originalIDs = finalRuleSet.rules.map((r) => r.id);
+  deleteRule(1).dispatch("click");
+  await flush();
+  if (undo.hidden || serverRules.rules.some((r) => r.id === originalIDs[1])) throw new Error("Deletion must offer Undo");
+  undo.dispatch("click");
+  await flush();
+  if (!undo.hidden || serverRules.rules.map((r) => r.id).join() !== originalIDs.join()) {
+    throw new Error("Undo did not restore the rule to its original position");
+  }
+
+  deleteRule(1).dispatch("click");
+  await flush();
+  serverRev++; // Another editor saved a revision; a normal refresh adopts it.
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  writes = putHistory.length;
+  undo.dispatch("click");
+  await flush();
+  if (!undo.hidden || putHistory.length !== writes) throw new Error("Undo survived another editor's revision");
+
+  deleteRule(0).dispatch("click");
+  await flush();
+  if (undo.hidden) throw new Error("Expected Undo before reset");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await flush();
+  if (!undo.hidden) throw new Error("Undo survived workspace reset at the same revision");
+
+  serverRules = finalRuleSet;
+  serverRev++;
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  deleteRule(0).dispatch("click");
+  await flush();
+  if (undo.hidden) throw new Error("Expected Undo before a reset by another editor");
+  serverResetAt = "2026-12-04T20:10:00Z";
+  getOrCreate("btn-refresh").dispatch("click");
+  await flush();
+  if (!undo.hidden) throw new Error("Undo survived a remote reset at the same revision");
+
+  clear.dispatch("click");
+  confirm.dispatch("click");
+  await flush();
+  if (!backdrop.hidden || !clear.disabled || serverRules.rules.length !== 0) throw new Error("Confirm did not clear rules and disable Clear all");
+
+  const formErrors = getOrCreate("rule-form-errors");
+  const importErrors = getOrCreate("rule-import-errors");
+  getOrCreate("rule-kind").value = "replace";
+  getOrCreate("rule-kind").dispatch("change");
+  failNextPutStatus = 422;
+  getOrCreate("add-rule-form").dispatch("submit");
+  await flush();
+  if (formErrors.hidden || document.activeElement !== formErrors || formErrors.children[0]?.textContent !== "rules: bad") {
+    throw new Error("Invalid add does not show and focus errors at the form");
+  }
+  if (putHistory.at(-1).rules[0]?.kind !== "replace") throw new Error("Add changed the submitted rule kind");
+
+  getOrCreate("import-rules-panel").hidden = true;
+  getOrCreate("btn-toggle-import-rules").dispatch("click");
+  getOrCreate("import-rules-text").value = '{"schema_version":1,"rules":[{"kind":"keep_series"}]}';
+  failNextPutStatus = 422;
+  getOrCreate("btn-apply-import").dispatch("click");
+  await flush();
+  if (importErrors.hidden || document.activeElement !== importErrors || importErrors.children[0]?.textContent !== "rules: bad") {
+    throw new Error("Invalid import does not show and focus errors in the import panel");
+  }
+  if (formErrors.hidden) throw new Error("Import replaced errors for the add form");
+
   process.stdout.write(JSON.stringify({
     maxConcurrentPuts,
     putsWhileFirstPending,
     firstTwoPuts: putHistory.slice(0, 2),
     rulesAfterRecovery,
-    finalRuleSet: serverRules
+    finalRuleSet
   }));
 })().catch((err) => {
   process.stderr.write(String(err && err.stack || err) + "\n");
@@ -712,7 +802,7 @@ function flush() {
 		t.Errorf("second PUT drop_metric targets = %v, want [metric_alpha metric_beta]", secondPutMetrics)
 	}
 
-	// After failed Clear (422), the queued Keep on metric_alpha must still have removed metric_alpha's drop rule while keeping metric_beta.
+	// After failed Delete (422), the queued Keep must still remove metric_alpha's drop rule while keeping metric_beta.
 	if len(res.RulesAfterRecovery) != 1 || res.RulesAfterRecovery[0].Metric != "metric_beta" {
 		t.Errorf("rules after failed-edit recovery = %+v, want only metric_beta drop rule", res.RulesAfterRecovery)
 	}
@@ -758,6 +848,94 @@ function flush() {
 	})
 	if !keepStaging.Keep {
 		t.Error("compiled ^$ rule unexpectedly dropped series with env=staging")
+	}
+}
+
+func TestAppJSLatestRuleDryRunPerPanel(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+FakeElement.prototype.focus = function () { document.activeElement = this; };
+const pending = [];
+async function fakeFetch(path, opts) {
+  if (path === "/api/v1/rules/validate" && opts.method === "POST") {
+    return new Promise((resolve) => pending.push(resolve));
+  }
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: {}, prediction: {} });
+  if (path === "/api/v1/auth/me" || path === "/api/v1/workspace/reset") return jsonResp(200, {});
+  throw new Error("Unexpected request " + path);
+}
+const windowObj = {
+  document, fetch: fakeFetch, location: { hash: "#rules" },
+  localStorage: { getItem: () => null, setItem() {} }, matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}, addEventListener() {}
+};
+vm.runInNewContext(appCode, { window: windowObj, document, URLSearchParams, navigator: {} });
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const valid = (before, after) => jsonResp(200, { valid: true, prediction: { before_series: before, after_series: after } });
+const invalid = (message) => jsonResp(200, { valid: false, field_errors: [{ field: "rules", message }] });
+
+(async () => {
+  await settle();
+  const form = getOrCreate("btn-validate-rule");
+  const summary = getOrCreate("rule-dryrun-summary");
+  const formErrors = getOrCreate("rule-form-errors");
+  const importErrors = getOrCreate("rule-import-errors");
+  getOrCreate("rule-kind").value = "drop_metric";
+  getOrCreate("import-rules-panel").hidden = true;
+  getOrCreate("btn-toggle-import-rules").dispatch("click");
+  getOrCreate("import-rules-text").value = '{"schema_version":1,"rules":[]}';
+
+  form.dispatch("click"); // Older successful response.
+  form.dispatch("click"); // Older field errors.
+  form.dispatch("click"); // Older HTTP failure.
+  getOrCreate("btn-validate-import").dispatch("click");
+  form.dispatch("click"); // Latest form response.
+  if (pending.length !== 5) throw new Error("Expected five concurrent dry runs");
+
+  pending[4](valid(9, 5));
+  pending[3](invalid("import rejected"));
+  await settle();
+  if (!summary.textContent.includes("9 -> 5 series") || importErrors.hidden ||
+      importErrors.children[0]?.textContent !== "rules: import rejected" || document.activeElement !== importErrors) {
+    throw new Error("Dry-run responses must be independent across panels");
+  }
+
+  pending[1](invalid("superseded form"));
+  await settle();
+  if (!formErrors.hidden || document.activeElement !== importErrors) {
+    throw new Error("Superseded form dry run showed errors or moved focus");
+  }
+  pending[2](jsonResp(503, { error: { message: "superseded failure" } }));
+  await settle();
+  if (!formErrors.hidden || document.activeElement !== importErrors) {
+    throw new Error("Superseded form dry-run failure showed errors or moved focus");
+  }
+  pending[0](valid(10, 1));
+  await settle();
+  if (!summary.textContent.includes("9 -> 5 series")) {
+    throw new Error("Superseded form dry run replaced the latest result");
+  }
+
+  form.dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  pending[5](valid(12, 10));
+  await settle();
+  if (summary.textContent !== "") throw new Error("Dry run repopulated the form after workspace reset");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node dry-run harness failed: %v\n%s", err, out)
 	}
 }
 
@@ -3568,6 +3746,17 @@ async function fakeFetch(path, opts) {
       }]
     });
   }
+  if (path === "/api/v1/rules/trace" && method === "POST") {
+    const { labels } = JSON.parse(opts.body);
+    if (labels?.__name__ !== "http_request_duration_seconds" || labels?.route !== "/v1/orders") {
+      throw new Error("Trace request must use the original label set");
+    }
+    const after = { ...labels, route: "/orders" };
+    return jsonResp(200, {
+      rules_revision: rulesRev, outcome: "mutated", labels: after,
+      steps: [{ rule_id: "rewrite-route", order: 1, kind: "replace", matched: true, dropped: false, before: labels, after }]
+    });
+  }
   if (path === "/api/v1/ingest/exposition" && method === "POST") {
     const dropped = opts.body === "test_metric 1 1000" ? 2 : 0;
     return jsonResp(200, { series_ingested: 5, metrics_updated: 1, history_samples_dropped_out_of_window: dropped });
@@ -3651,9 +3840,21 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const histExemplarText = getOrCreate("metric-exemplar-body").textContent;
   const seriesTableText = getOrCreate("metric-series-tbody").textContent;
 
+  const findTrace = () => getOrCreate("metric-series-tbody").querySelectorAll("button").find((b) => b.textContent === "Trace rules");
+  const trace = findTrace();
+  if (!trace) throw new Error("Original series row has no trace control");
+  trace.dispatch("click");
+  await flush();
+  const traceText = getOrCreate("metric-rule-trace-steps").textContent;
+  if (getOrCreate("metric-rule-trace").hidden || !traceText.includes('/v1/orders') || !traceText.includes('"/orders"') ||
+      !getOrCreate("metric-rule-trace-status").textContent.includes("mutated")) {
+    throw new Error("Trace did not show the original and rewritten labels with the result");
+  }
+
   // Toggle After rules on Metric Detail.
   getOrCreate("metric-mode-after").dispatch("click");
   for (let i = 0; i < 15; i++) await flush();
+  if (findTrace() || !getOrCreate("metric-rule-trace").hidden) throw new Error("Trace must not use After rows");
   const afterQueryCall = fetchLog.find((f) => f.path.includes("/prom/api/v1/query_range") && f.body.includes("rule_mode=after"));
 
   // 5. Explore view query execution + auto-refresh teardown on tab switch.

@@ -42,6 +42,7 @@ func predictSerialReference(
 		RulesRevision:     rulesRevision,
 		DroppedByRule:     make(map[string]int64),
 		CollapsedByRule:   make(map[string]int64),
+		MutatedByRule:     make(map[string]int64),
 		CollisionWarnings: []CollisionWarning{},
 	}
 
@@ -147,6 +148,11 @@ func predictSerialReference(
 			pred.RenamedSeries++
 		}
 		if outcome.mutated {
+			for idx, step := range steps {
+				if step.RuleID != "" && outcome.mutatedSteps[idx/64]&(uint64(1)<<(idx%64)) != 0 {
+					pred.MutatedByRule[step.RuleID]++
+				}
+			}
 			acc.mutatedSteps[0] |= outcome.mutatedSteps[0]
 			acc.mutatedSteps[1] |= outcome.mutatedSteps[1]
 			acc.mutatedSteps[2] |= outcome.mutatedSteps[2]
