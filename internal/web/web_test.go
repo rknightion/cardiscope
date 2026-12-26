@@ -1113,6 +1113,158 @@ function flush() {
 	}
 }
 
+func TestAppJSPollPreservesTableFocus(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+const replaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.focus = function () {
+  if (!this.disabled && !this.hidden) document.activeElement = this;
+};
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  if (this !== document.activeElement && this.contains(document.activeElement)) {
+    document.activeElement = document.body;
+  }
+  replaceChildren.call(this, ...nodes);
+};
+const querySelectorAll = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (selector) {
+  const attr = /^\[([\w-]+)\]$/.exec(selector);
+  if (!attr) return querySelectorAll.call(this, selector);
+  const matches = [];
+  const walk = (node) => {
+    for (const child of node.children) {
+      if (typeof child === "string") continue;
+      if (child.getAttribute(attr[1]) !== null) matches.push(child);
+      walk(child);
+    }
+  };
+  walk(this);
+  return matches;
+};
+
+let poll, changed = false;
+let ruleGets = 0, requests = 0, revision = 0;
+const ruleId = "00000000-0000-4000-8000-000000000001";
+const metric = (id, name, series) => ({ metric_id: id, name, type: "counter", active_series: series, after_series: series });
+const label = (id, name, values) => ({ label_id: id, name, distinct_values: values, metric_count: 2 });
+const zone = label(1, "zone", 2);
+const rules = [
+  { id: ruleId, kind: "drop_metric", metric: "metric_gamma", match_type: "exact", enabled: true },
+  { id: "00000000-0000-4000-8000-000000000002", kind: "drop_metric", metric: "metric_delta", match_type: "exact", enabled: true }
+];
+async function fetch(path, options) {
+  requests++;
+  if (path === "/api/v1/rules" && options?.method === "PUT") {
+    return jsonResp(422, { error: { code: "invalid_rules", message: "Rule rejected" } });
+  }
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1 },
+      ingest: { metric_count: 2, captured_series: 8 },
+      prediction: { dropped_by_rule: changed ? { [ruleId]: 7 } : {} }
+    });
+  }
+  if (path === "/api/v1/rules") {
+    ruleGets++;
+    return jsonResp(200, { revision, ruleset: { rules: changed ? [...rules].reverse() : rules } });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    const beta = metric(2, "metric_beta", 4);
+    const alpha = metric(1, "metric_alpha", changed ? 3 : 1);
+    return jsonResp(200, { total: 2, items: changed ? [beta, alpha] : [alpha, beta] });
+  }
+  if (path.startsWith("/api/v1/labels?")) {
+    const region = label(2, "region", 4);
+    return jsonResp(200, { total: 2, items: changed ? [region, label(1, "zone", 3)] : [zone, region] });
+  }
+  if (path.startsWith("/api/v1/labels/1?")) return jsonResp(200, { label: zone });
+  throw new Error("unexpected request: " + path);
+}
+const window = {
+  document, fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: (fn) => { poll = fn; return 1; },
+  clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#overview" }, addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const errors = [];
+const check = (ok, message) => { if (!ok) errors.push(message); };
+
+async function exercise(tab, id, control, selection) {
+  changed = false;
+  revision++;
+  getOrCreate("tab-" + tab).dispatch("click");
+  await flush();
+  poll(); // Settle the summary too before the unchanged-data check.
+  await flush();
+  const body = getOrCreate(id);
+  const before = control(body.children[0]);
+  before.focus();
+  if (tab === "overview") {
+    before.checked = true;
+    before.dispatch("change");
+  }
+  poll();
+  await flush();
+  check(document.activeElement === before && body.contains(before), tab + ": unchanged poll replaced the focused control");
+  const getsBefore = ruleGets;
+  changed = true;
+  revision++;
+  poll();
+  await flush();
+  const after = control(body.children[1]);
+  check(after !== before && document.activeElement === after, tab + ": changed poll lost focus on the same row control");
+  check(selection(body.children[1]), tab + ": changed poll lost the selection or did not render fresh data");
+  check(ruleGets - getsBefore === 1, tab + ": poll fetched rules more than once");
+}
+
+(async () => {
+  await flush();
+  if (!poll) throw new Error("polling did not start");
+  await exercise("overview", "metrics-tbody", (row) => row.querySelector("input"),
+    (row) => row.querySelector("input").checked && row.children[3].textContent === "3");
+  const pause = getOrCreate("btn-poll-toggle");
+  pause.dispatch("click");
+  const requestsBefore = requests;
+  poll();
+  await flush();
+  check(requests === requestsBefore, "paused interval made API requests");
+  pause.dispatch("click");
+  await flush();
+  check(requests > requestsBefore, "resume did not refresh the page");
+  await exercise("labels", "labels-tbody", (row) => row.querySelector("a"),
+    (row) => row.classList.contains("row-selected") && row.children[1].textContent === "3");
+  await exercise("rules", "rules-list", (row) => row.querySelector("input"),
+    (row) => row.children[4].textContent.includes("7 dropped"));
+  const ruleToggle = () => getOrCreate("rules-list").children[1].querySelector("input");
+  ruleToggle().checked = false;
+  ruleToggle().dispatch("change");
+  await flush();
+  poll();
+  await flush();
+  check(ruleToggle().checked, "rejected rule change left a stale toggle");
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("table focus: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSRejectsStaleRulePolls(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
