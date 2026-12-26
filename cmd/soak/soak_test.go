@@ -223,34 +223,206 @@ cardiscope_history_query_duration_seconds_count 100
 	}
 }
 
+// mainSoakWarmupMeasurements has valid warm-up gauges and enough evidence to
+// satisfy every non-coverage criterion, including query latency.
+func mainSoakWarmupMeasurements() soakMeasurements {
+	m := soakMeasurements{
+		BinaryChecked:            true,
+		BinaryBytes:              18 * mib,
+		MaxHeapLiveBytes:         1100 * mib,
+		Ingest2xxTotal:           500,
+		Proxy2xxTotal:            400,
+		Loader2xxTotal:           200,
+		PredictCountClient:       20,
+		PredictP95Client:         400 * time.Millisecond,
+		PredictCountMetrics:      20,
+		PredictP95Metrics:        450 * time.Millisecond,
+		QueryCountMetrics:        100,
+		QueryP95Metrics:          180 * time.Millisecond,
+		QueryStatusCounts:        map[int]uint64{200: 100},
+		MaxOpenFDs:               64,
+		FDSource:                 "procfs",
+		RequireEvictions:         true,
+		Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000},
+		FinalHistoryDrops:        map[string]uint64{"seal_backpressure": 0, "disk_degraded": 0},
+		RequireActiveSeriesFloor: 950_000,
+		WarmupPolls:              phasePolls{Scheduled: 1},
+		QueryPolls:               phasePolls{Scheduled: 10},
+	}
+	m.observePoll(&m.WarmupPolls,
+		memSample{AnonKernelBytes: 1700 * mib, HasAnonKernel: true, KernelSource: "kernel", CurrentBytes: 2100 * mib, Source: "cgroupv2"},
+		metricsSnapshot{ActiveSeries: 1_000_000, HasActiveSeries: true})
+	seconds := int64(3600)
+	m.Workspace.observe(summaryResp{History: summaryHistory{
+		DiskCapEvictionsTotal: 5, TruncatedByDiskCap: true, EffectiveRetentionSeconds: &seconds,
+	}})
+	return m
+}
+
+func TestMainSoakQueryCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("warm-up only", func(t *testing.T) {
+		m := mainSoakWarmupMeasurements()
+		if _, ok := evaluateMainSoak(m); ok {
+			t.Fatal("main soak passed with warm-up gauges but no query-phase samples")
+		}
+	})
+
+	cases := []struct {
+		name       string
+		attempts   int
+		memoryMiss int
+		seriesMiss int
+		lowWater   int
+		pass       bool
+		wantReport string
+	}{
+		{"misses in different slots", 10, 2, 4, 0, false, "memory_ok=9 memory_missed=1 active_ok=9 active_missed=1 paired_ok=8 coverage=80.0% active_low_water=0"},
+		{"misses in the same slot", 10, 2, 2, 975_000, true, "memory_ok=9 memory_missed=1 active_ok=9 active_missed=1 paired_ok=9 coverage=90.0% active_low_water=975000"},
+		{"two slots skipped", 8, -1, -1, 975_000, false, "memory_ok=8 memory_missed=2 active_ok=8 active_missed=2 paired_ok=8 coverage=80.0% active_low_water=975000"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mainSoakWarmupMeasurements()
+			for i := range tc.attempts {
+				ms := memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib}
+				if i == tc.memoryMiss {
+					ms = memSample{Source: "docker-stats", CurrentBytes: 2000 * mib}
+				}
+				raw := "cardiscope_active_series 1000000\n"
+				switch i {
+				case tc.seriesMiss:
+					raw = "go_gc_heap_live_bytes 1048576000\n" // Valid scrape, missing gauge.
+				case 1:
+					raw = fmt.Sprintf("cardiscope_active_series %d\n", tc.lowWater)
+				}
+				snap, err := parseMetricsText(raw)
+				if err != nil {
+					t.Fatalf("parse query poll: %v", err)
+				}
+				m.observePoll(&m.QueryPolls, ms, snap)
+			}
+			checks, pass := evaluateMainSoak(m)
+			if pass != tc.pass {
+				t.Errorf("main soak pass = %v, want %v", pass, tc.pass)
+			}
+			for _, c := range checks {
+				if strings.HasPrefix(c.Name, "Query-phase") {
+					if c.Passed != tc.pass || !strings.Contains(c.Detail, tc.wantReport) {
+						t.Errorf("query coverage criterion = %+v, want pass=%v and %s", c, tc.pass, tc.wantReport)
+					}
+					return
+				}
+			}
+			t.Fatal("missing query-phase coverage criterion")
+		})
+	}
+}
+
+func passingMainSoakMeasurements() soakMeasurements {
+	m := mainSoakWarmupMeasurements()
+	for range 10 {
+		m.observePoll(&m.QueryPolls, memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib},
+			metricsSnapshot{HasActiveSeries: true, ActiveSeries: 1_000_000})
+	}
+	return m
+}
+
+func TestMainSoakHistorySafeguards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retention recovers after falling below the floor", func(t *testing.T) {
+		m := passingMainSoakMeasurements()
+		for _, seconds := range []int{1799, 1800} {
+			var sum summaryResp
+			raw := fmt.Sprintf(`{"history":{"disk_cap_evictions_total":5,"truncated_by_disk_cap":true,"effective_retention_seconds":%d}}`, seconds)
+			if err := json.Unmarshal([]byte(raw), &sum); err != nil {
+				t.Fatal(err)
+			}
+			m.Workspace.observe(sum)
+		}
+		if _, ok := evaluateMainSoak(m); ok {
+			t.Fatal("main soak passed after post-eviction retention fell below 1800s")
+		}
+	})
+
+	check := func(t *testing.T, m soakMeasurements, name, detail string, wantPass bool) {
+		t.Helper()
+		checks, pass := evaluateMainSoak(m)
+		if pass != wantPass {
+			t.Errorf("main soak pass = %v, want %v: %+v", pass, wantPass, checks)
+		}
+		for _, c := range checks {
+			if strings.HasPrefix(c.Name, name) {
+				if c.Passed != wantPass || c.Detail != detail {
+					t.Errorf("criterion = %+v, want pass=%v with %q", c, wantPass, detail)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing %s criterion", name)
+	}
+
+	const seal = `cardiscope_history_samples_dropped_total{reason="seal_backpressure"} `
+	const disk = `cardiscope_history_samples_dropped_total{reason="disk_degraded"} `
+	for _, tc := range []struct {
+		name, metrics, detail string
+		pass                  bool
+	}{
+		{"measured zero counters", seal + "0\n" + disk + "0\n" + `cardiscope_history_samples_dropped_total{reason="out_of_window"} 2`, "seal_backpressure=0 disk_degraded=0", true},
+		{"seal backpressure drops", seal + "1\n" + disk + "0\n", "seal_backpressure=1 disk_degraded=0", false},
+		{"disk degradation drops", seal + "0\n" + disk + "1\n", "seal_backpressure=0 disk_degraded=1", false},
+		{"missing drop counter", seal + "0\n", "seal_backpressure=0 disk_degraded=unmeasured", false},
+		{"invalid drop counter", seal + "0\n" + disk + "-1\n", "seal_backpressure=0 disk_degraded=unmeasured", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := passingMainSoakMeasurements()
+			snap, err := parseMetricsText(tc.metrics)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.FinalHistoryDrops = snap.SamplesDropped
+			check(t, m, "Zero history drops", tc.detail, tc.pass)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, summary, detail string
+		pass                  bool
+	}{
+		{"retention at the floor", `,"effective_retention_seconds":1800`, "min_seconds=1800 missing=0", true},
+		{"measured zero retention", `,"effective_retention_seconds":0`, "min_seconds=0 missing=0", false},
+		{"missing retention", "", "min_seconds=unmeasured missing=1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := passingMainSoakMeasurements()
+			m.RequireEvictions = false
+			m.Workspace = &workspaceTracker{}
+			// Zero during warm-up is valid evidence, but precedes any eviction.
+			zero := int64(0)
+			m.observeSummary(summaryResp{History: summaryHistory{EffectiveRetentionSeconds: &zero}}, nil)
+			var sum summaryResp
+			raw := `{"history":{"disk_cap_evictions_total":1,"truncated_by_disk_cap":true` + tc.summary + `}}`
+			if err := json.Unmarshal([]byte(raw), &sum); err != nil {
+				t.Fatal(err)
+			}
+			m.observeSummary(sum, nil)
+			check(t, m, "Post-eviction effective retention", tc.detail, tc.pass)
+		})
+	}
+
+	t.Run("summary unavailable after evictions", func(t *testing.T) {
+		m := passingMainSoakMeasurements()
+		m.observeSummary(summaryResp{}, errors.New("unavailable"))
+		check(t, m, "Post-eviction effective retention", "min_seconds=3600 missing=1", false)
+	})
+}
+
 func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	t.Parallel()
 
-	good := func() soakMeasurements {
-		return soakMeasurements{
-			BinaryChecked:            true,
-			BinaryBytes:              18 * mib,
-			Mem:                      memTracker{MaxAnonKernelBytes: 1700 * mib, KernelSource: "kernel", MaxCurrentBytes: 2100 * mib, CurrentSource: "cgroupv2"},
-			MaxHeapLiveBytes:         1100 * mib,
-			Ingest2xxTotal:           500,
-			Proxy2xxTotal:            400,
-			Loader2xxTotal:           200,
-			PredictCountClient:       20,
-			PredictP95Client:         400 * time.Millisecond,
-			PredictCountMetrics:      20,
-			PredictP95Metrics:        450 * time.Millisecond,
-			QueryCountMetrics:        100,
-			QueryP95Metrics:          180 * time.Millisecond,
-			QueryStatusCounts:        map[int]uint64{200: 100},
-			MaxOpenFDs:               64,
-			FDSource:                 "procfs",
-			MaxGlobalSeries:          1_000_000,
-			RequireEvictions:         true,
-			Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
-			RequireActiveSeriesFloor: 950_000,
-		}
-	}
-
+	good := passingMainSoakMeasurements
 	if _, ok := evaluateMainSoak(good()); !ok {
 		t.Fatal("baseline good measurement must pass")
 	}
@@ -1024,7 +1196,7 @@ func TestWorkspaceTrackerObserveOOOFloor(t *testing.T) {
 				StorageMode:                "disk",
 				ConfiguredRetentionSeconds: retSec,
 				EffectiveRetentionStartMs:  &startMs,
-				EffectiveRetentionSeconds:  effSec,
+				EffectiveRetentionSeconds:  &effSec,
 				DiskCapEvictionsTotal:      1,
 				TruncatedByDiskCap:         true,
 				SegmentCount:               1,
