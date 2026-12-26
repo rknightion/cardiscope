@@ -165,6 +165,61 @@
     });
   }
 
+  let activeModal = null;
+
+  function openModal(name, event, initialFocusId) {
+    const backdrop = C.byId(`${name}-modal-backdrop`);
+    if (!backdrop || activeModal) {
+      return;
+    }
+    activeModal = { name, backdrop, opener: event?.currentTarget || document.activeElement };
+    backdrop.hidden = false;
+    const shell = C.byId("app-shell");
+    if (shell) {
+      shell.inert = true;
+    }
+    C.byId(initialFocusId)?.focus?.();
+  }
+
+  function availableForFocus(el) {
+    return (
+      !el.matches(":disabled") && !el.closest("[hidden], [inert]") && el.getClientRects().length > 0
+    );
+  }
+
+  function closeModal(name) {
+    if (activeModal?.name !== name) {
+      return;
+    }
+    const { backdrop, opener } = activeModal;
+    activeModal = null;
+    backdrop.hidden = true;
+    const shell = C.byId("app-shell");
+    if (shell) {
+      shell.inert = false;
+    }
+    if (opener?.isConnected && availableForFocus(opener)) {
+      opener.focus({ preventScroll: true });
+    } else {
+      const tab = C.state.activeTab === "metric" ? "overview" : C.state.activeTab;
+      C.byId(`tab-${tab}`)?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function trapModalTab(ev) {
+    const { backdrop } = activeModal;
+    const focusables = Array.from(
+      backdrop.querySelectorAll("button, input, select, textarea, a[href], [tabindex]")
+    ).filter((el) => el.tabIndex >= 0 && availableForFocus(el));
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const focused = document.activeElement;
+    if (!focusables.includes(focused) || focused === (ev.shiftKey ? first : last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first)?.focus();
+    }
+  }
+
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -728,35 +783,9 @@
         C.closeAllModals();
         return;
       }
-      if (ev.key === "Tab") {
-        let openModal = null;
-        [
-          "scrape-modal-backdrop",
-          "exposition-modal-backdrop",
-          "reset-modal-backdrop",
-          "snapshot-export-modal-backdrop",
-          "snapshot-import-modal-backdrop"
-        ].forEach((id) => {
-          const bd = C.byId(id);
-          if (bd && !bd.hidden) {
-            openModal = bd;
-          }
-        });
-        if (openModal && typeof openModal.querySelectorAll === "function") {
-          const focusables = Array.from(
-            openModal.querySelectorAll("button, input, select, textarea, a[href]")
-          ).filter((elNode) => !elNode.disabled && !elNode.hidden);
-          if (focusables.length > 0) {
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            if (ev.shiftKey && document.activeElement === first) {
-              ev.preventDefault();
-              last.focus();
-            } else if (!ev.shiftKey && document.activeElement === last) {
-              ev.preventDefault();
-              first.focus();
-            }
-          }
+      if (activeModal) {
+        if (ev.key === "Tab") {
+          trapModalTab(ev);
         }
         return;
       }
@@ -835,6 +864,8 @@
     refreshActiveTab: refreshActiveTab,
     refreshAll: refreshAll,
     beginTableUpdate: beginTableUpdate,
+    openModal: openModal,
+    closeModal: closeModal,
     startPolling: startPolling,
     bindEvents: bindEvents,
     updateEmptyAlloySnippetOrigin: updateEmptyAlloySnippetOrigin,

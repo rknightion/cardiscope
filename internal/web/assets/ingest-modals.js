@@ -22,20 +22,13 @@
     box.hidden = false;
   }
 
-  function openExpositionModal() {
+  function openExpositionModal(ev) {
     setExpositionFeedback("", false);
-    C.byId("exposition-modal-backdrop").hidden = false;
-    const ta = C.byId("exposition-text");
-    if (ta && typeof ta.focus === "function") {
-      ta.focus();
-    }
+    C.openModal("exposition", ev, "exposition-text");
   }
 
   function closeExpositionModal() {
-    const bd = C.byId("exposition-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("exposition");
   }
 
   async function submitExpositionPayload(ev) {
@@ -95,28 +88,18 @@
     return Boolean(bd && !bd.hidden);
   }
 
-  function openScrapeModal() {
+  function openScrapeModal(ev) {
     if (!C.state.scrapeEnabled) {
       return;
     }
     setScrapeFeedback("scrape-once-feedback", "", false);
     setScrapeFeedback("scrape-target-feedback", "", false);
-    const bd = C.byId("scrape-modal-backdrop");
-    if (bd) {
-      bd.hidden = false;
-    }
-    const inp = C.byId("scrape-once-url");
-    if (inp && typeof inp.focus === "function") {
-      inp.focus();
-    }
+    C.openModal("scrape", ev, "scrape-once-url");
     loadScrapeTargets();
   }
 
   function closeScrapeModal() {
-    const bd = C.byId("scrape-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("scrape");
   }
 
   function buildScrapeStatusCell(target) {

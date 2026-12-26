@@ -297,19 +297,12 @@
     }
   }
 
-  function openSnapshotExportModal() {
-    C.byId("snapshot-export-modal-backdrop").hidden = false;
-    const cancelBtn = C.byId("btn-cancel-snapshot-export");
-    if (cancelBtn && typeof cancelBtn.focus === "function") {
-      cancelBtn.focus();
-    }
+  function openSnapshotExportModal(ev) {
+    C.openModal("snapshot-export", ev, "btn-cancel-snapshot-export");
   }
 
   function closeSnapshotExportModal() {
-    const bd = C.byId("snapshot-export-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("snapshot-export");
   }
 
   // setSnapshotImportErrors shows message in the dialog's FAIL banner and
@@ -358,6 +351,9 @@
         node.disabled = busy;
       }
     });
+    if (busy) {
+      C.byId("snapshot-import-modal")?.focus?.();
+    }
   }
 
   function selectSnapshotImportRules() {
@@ -366,9 +362,8 @@
     C.byId("snapshot-import-rules-keep").checked = hasRules;
   }
 
-  async function openSnapshotImportModal() {
+  async function openSnapshotImportModal(ev) {
     if (snapshotImportBusy) {
-      C.byId("snapshot-import-modal-backdrop").hidden = false;
       return;
     }
     setSnapshotImportErrors([], "");
@@ -376,11 +371,7 @@
     C.byId("snapshot-import-file").value = "";
     C.byId("snapshot-import-dpm").value = "";
     selectSnapshotImportRules();
-    C.byId("snapshot-import-modal-backdrop").hidden = false;
-    const fileInput = C.byId("snapshot-import-file");
-    if (fileInput && typeof fileInput.focus === "function") {
-      fileInput.focus();
-    }
+    C.openModal("snapshot-import", ev, "snapshot-import-file");
     if (!C.state.rulesLoaded) {
       try {
         await C.loadRules();
@@ -395,10 +386,7 @@
     if (snapshotImportBusy) {
       return;
     }
-    const bd = C.byId("snapshot-import-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("snapshot-import");
   }
 
   // submitSnapshotImport uploads the chosen file. The server replaces the
@@ -471,19 +459,12 @@
     }
   }
 
-  function openResetModal() {
-    C.byId("reset-modal-backdrop").hidden = false;
-    const cancelBtn = C.byId("btn-cancel-reset");
-    if (cancelBtn && typeof cancelBtn.focus === "function") {
-      cancelBtn.focus();
-    }
+  function openResetModal(ev) {
+    C.openModal("reset", ev, "btn-cancel-reset");
   }
 
   function closeResetModal() {
-    const bd = C.byId("reset-modal-backdrop");
-    if (bd) {
-      bd.hidden = true;
-    }
+    C.closeModal("reset");
   }
 
   async function confirmResetWorkspace() {
