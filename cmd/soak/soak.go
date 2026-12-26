@@ -35,6 +35,9 @@ const (
 	maxOpenFDs                = 256
 	maxPredictP95             = 500 * time.Millisecond
 	maxQueryP95               = 500 * time.Millisecond
+
+	soakPollInterval     = 5 * time.Second
+	minQueryPollCoverage = 90 // percent of scheduled slots with both readings
 )
 
 type mainSoakConfig struct {
@@ -167,7 +170,38 @@ func (t memTracker) criterion() criterionResult {
 	}
 }
 
+type phasePolls struct {
+	Scheduled int
+	MemoryOK  int
+	SeriesOK  int
+	PairedOK  int
+	SeriesMin int64
+}
+
+func (p phasePolls) detail() string {
+	coverage := 0.0
+	if p.Scheduled > 0 {
+		coverage = 100 * float64(p.PairedOK) / float64(p.Scheduled)
+	}
+	lowWater := "unmeasured"
+	if p.SeriesOK > 0 {
+		lowWater = fmt.Sprint(p.SeriesMin)
+	}
+	return fmt.Sprintf("scheduled=%d memory_ok=%d memory_missed=%d active_ok=%d active_missed=%d paired_ok=%d coverage=%.1f%% active_low_water=%s",
+		p.Scheduled, p.MemoryOK, p.Scheduled-p.MemoryOK, p.SeriesOK, p.Scheduled-p.SeriesOK, p.PairedOK, coverage, lowWater)
+}
+
+// soakPollSlots counts interval starts in [0, end), including the immediate poll.
+func soakPollSlots(end time.Duration) int {
+	if end <= 0 {
+		return 0
+	}
+	return int(1 + (end-1)/soakPollInterval)
+}
+
 type soakMeasurements struct {
+	WarmupPolls              phasePolls
+	QueryPolls               phasePolls
 	BinaryBytes              int64
 	BinaryChecked            bool
 	OOMKilled                bool
@@ -232,6 +266,10 @@ func evaluateMainSoak(m soakMeasurements) ([]criterionResult, bool) {
 	add("go_gc_heap_live_bytes (live heap after GC) < 1,280 MiB",
 		m.MaxHeapLiveBytes > 0 && m.MaxHeapLiveBytes < maxHeapLiveBytes,
 		fmt.Sprintf("max=%.2f MiB", float64(m.MaxHeapLiveBytes)/mib))
+
+	polls := m.QueryPolls
+	add(fmt.Sprintf("Query-phase memory and active series coverage >= %d%%", minQueryPollCoverage),
+		polls.Scheduled > 0 && int64(polls.PairedOK)*100 >= int64(polls.Scheduled)*minQueryPollCoverage, polls.detail())
 
 	total5xx := m.Ingest5xxTotal + m.Proxy5xxTotal + m.Loader5xxTotal
 	add("Zero 5xx ingest responses", total5xx == 0 && m.Ingest2xxTotal > 0,
@@ -512,7 +550,10 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		meas.BinaryBytes = info.Size()
 	}
 
-	// Monitoring loop (every 5s).
+	// Count scheduled poll slots, not attempts: overruns leave missed slots.
+	totalSlots := soakPollSlots(cfg.Duration)
+	meas.WarmupPolls.Scheduled = min(soakPollSlots(queryStartAfter), totalSlots)
+	meas.QueryPolls.Scheduled = totalSlots - meas.WarmupPolls.Scheduled
 	soakStart := time.Now()
 	soakDeadline := soakStart.Add(cfg.Duration)
 	queryPhaseStarted := false
@@ -523,21 +564,19 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 		queryWG.Wait()
 	}()
 
-	pollTicker := time.NewTicker(5 * time.Second)
-	defer pollTicker.Stop()
-
-	for {
-		now := time.Now()
-		if !now.Before(soakDeadline) {
-			break
-		}
-
-		// Start the query mix + live summary/validate polling phase at queryStartAfter.
-		if !queryPhaseStarted && time.Since(soakStart) >= queryStartAfter {
-			queryPhaseStarted = true
-			fmt.Printf("[%s] Starting query-mix & live summary/validate phase (%s)...\n",
-				time.Since(soakStart).Round(time.Second), time.Until(soakDeadline).Round(time.Second))
-			runQueryMixAsync(qCtx, &queryWG, client, soakRules, &mu, &predictDurs, &queryErrors, queryStatusCounts, queryErrorKinds, perQueryDurs)
+	for now := soakStart; now.Before(soakDeadline); now = time.Now() {
+		roundStart := now.Sub(soakStart)
+		slot := int(roundStart / soakPollInterval)
+		phase := &meas.WarmupPolls
+		if slot >= meas.WarmupPolls.Scheduled {
+			phase = &meas.QueryPolls
+			// Start the query mix at the first monitoring round in the query phase.
+			if !queryPhaseStarted {
+				queryPhaseStarted = true
+				fmt.Printf("[%s] Starting query-mix & live summary/validate phase (%s)...\n",
+					time.Since(soakStart).Round(time.Second), time.Until(soakDeadline).Round(time.Second))
+				runQueryMixAsync(qCtx, &queryWG, client, soakRules, &mu, &predictDurs, &queryErrors, queryStatusCounts, queryErrorKinds, perQueryDurs)
+			}
 		}
 
 		// Sample container state, memory, FDs, /metrics, and the workspace summary.
@@ -555,28 +594,21 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			break
 		}
 
-		if ms, merr := rc.sampleMemory(ctx, st.PID); merr == nil {
-			mu.Lock()
-			meas.Mem.observe(ms)
-			mu.Unlock()
+		// Only readings completed before the soak deadline count towards coverage.
+		ms, memErr := rc.sampleMemory(qCtx, st.PID)
+		if memErr != nil || !time.Now().Before(soakDeadline) {
+			ms = memSample{}
 		}
-
-		if fds, src, ferr := sampleOpenFDs(ctx, st.PID); ferr == nil {
-			mu.Lock()
-			if fds > meas.MaxOpenFDs {
-				meas.MaxOpenFDs = fds
-				meas.FDSource = src
-			}
-			mu.Unlock()
+		snap, metricsErr := client.scrapeMetrics(qCtx)
+		metricsOK := metricsErr == nil && time.Now().Before(soakDeadline)
+		if !metricsOK {
+			snap = metricsSnapshot{}
 		}
+		meas.observePoll(phase, ms, snap)
 
-		if snap, merr := client.scrapeMetrics(ctx); merr == nil {
+		if metricsOK {
 			mu.Lock()
 			lastMetricsRaw = snap.Raw
-			meas.observeHeap(snap)
-			if snap.ActiveSeries > meas.MaxGlobalSeries {
-				meas.MaxGlobalSeries = snap.ActiveSeries
-			}
 			if snap.HistoryDiskUsedBytes > meas.MaxGlobalDiskUsedBytes {
 				meas.MaxGlobalDiskUsedBytes = snap.HistoryDiskUsedBytes
 			}
@@ -593,6 +625,11 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 				meas.QueryP95Metrics = time.Duration(p95 * float64(time.Second))
 			}
 			mu.Unlock()
+		}
+
+		if fds, src, ferr := sampleOpenFDs(ctx, st.PID); ferr == nil && fds > meas.MaxOpenFDs {
+			meas.MaxOpenFDs = fds
+			meas.FDSource = src
 		}
 
 		if sum, _, serr := client.getSummary(ctx); serr == nil {
@@ -621,12 +658,17 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 			mu.Unlock()
 		}
 
+		// Wait for the next slot boundary. After an overrun, sample the current
+		// slot once rather than trying to catch up on earlier slots.
+		nextSlot := now.Add(soakPollInterval - roundStart%soakPollInterval)
+		wait := time.NewTimer(min(time.Until(nextSlot), time.Until(soakDeadline)))
 		select {
 		case <-ctx.Done():
+			wait.Stop()
 			proxy.beginShutdown()
 			loadCancel()
 			return ctx.Err()
-		case <-pollTicker.C:
+		case <-wait.C:
 		}
 	}
 
@@ -686,6 +728,7 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	meas.RequireActiveSeriesFloor = int64(totalTarget * 95 / 100)
 
 	fmt.Printf("\n=== Workload Coverage Summary ===\n")
+	fmt.Printf("  warm-up polls:         %s\n", meas.WarmupPolls.detail())
 	proxyStatuses, non2xxSamples := proxy.snapshotStatus()
 	fmt.Printf("  synthkit proxy writes: 2xx=%d 4xx=%d 5xx=%d errs=%d shutdown_cancels=%d statuses=%s\n",
 		meas.Proxy2xxTotal, meas.Proxy4xxTotal, meas.Proxy5xxTotal, meas.ProxyErrorsTotal,
@@ -722,10 +765,26 @@ func runMainSoak(ctx context.Context, cfg mainSoakConfig) error {
 	return nil
 }
 
-// runQueryMixAsync launches 4 concurrent PromQL range-query clients (covering
-// rate, ratio a/b, histogram_quantile(0.95, ...), and non-__name__ label queries
-// across rule_mode=before and rule_mode=after) plus live GET /summary and
-// POST /rules/validate polling on the workspace.
+// observePoll records the round's available readings. A fallback memory.current
+// reading is informational and does not count as an anon + kernel sample.
+func (m *soakMeasurements) observePoll(p *phasePolls, ms memSample, snap metricsSnapshot) {
+	m.Mem.observe(ms)
+	m.observeHeap(snap)
+	if ms.HasAnonKernel {
+		p.MemoryOK++
+	}
+	if snap.HasActiveSeries {
+		m.MaxGlobalSeries = max(m.MaxGlobalSeries, snap.ActiveSeries)
+		if p.SeriesOK == 0 || snap.ActiveSeries < p.SeriesMin {
+			p.SeriesMin = snap.ActiveSeries
+		}
+		p.SeriesOK++
+		if ms.HasAnonKernel {
+			p.PairedOK++
+		}
+	}
+}
+
 // observeHeap folds one /metrics scrape into the live-heap peak. The gate is
 // the live heap after GC; raw heap_inuse samples include garbage the next GC
 // frees and are not used.
@@ -781,6 +840,10 @@ func formatQueryErrorKinds(kinds map[int]map[string]uint64) string {
 	return strings.Join(parts, " ")
 }
 
+// runQueryMixAsync launches 4 concurrent PromQL range-query clients (covering
+// rate, ratio a/b, histogram_quantile(0.95, ...), and non-__name__ label queries
+// across rule_mode=before and rule_mode=after) plus live GET /summary and
+// POST /rules/validate polling on the workspace.
 func runQueryMixAsync(
 	ctx context.Context,
 	wg *sync.WaitGroup,

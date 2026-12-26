@@ -426,6 +426,7 @@ type metricsSnapshot struct {
 	AllocBytes           int64
 	Goroutines           int64
 	ActiveSeries         int64
+	HasActiveSeries      bool
 	HistoryDiskUsedBytes int64
 	HistoryDiskCapBytes  int64
 	IngestRequests       map[string]uint64 // key: "protocol:status"
@@ -504,7 +505,10 @@ func parseMetricsText(raw string) (metricsSnapshot, error) {
 		case "go_goroutines":
 			snap.Goroutines = int64(fval)
 		case "cardiscope_active_series":
-			snap.ActiveSeries = int64(fval)
+			if fval >= 0 && fval < 1<<63 && fval == math.Trunc(fval) {
+				snap.ActiveSeries = int64(fval)
+				snap.HasActiveSeries = true
+			}
 		case "cardiscope_history_disk_used_bytes":
 			snap.HistoryDiskUsedBytes = int64(fval)
 		case "cardiscope_history_disk_cap_bytes":

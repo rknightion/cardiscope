@@ -242,12 +242,15 @@ func mainSoakWarmupMeasurements() soakMeasurements {
 		QueryStatusCounts:        map[int]uint64{200: 100},
 		MaxOpenFDs:               64,
 		FDSource:                 "procfs",
-		MaxGlobalSeries:          1_000_000,
 		RequireEvictions:         true,
 		Workspace:                &workspaceTracker{MaxCapturedSeries: 1_000_000, FinalTruncated: true, SawTruncated: true, MaxEvictions: 5},
 		RequireActiveSeriesFloor: 950_000,
+		WarmupPolls:              phasePolls{Scheduled: 1},
+		QueryPolls:               phasePolls{Scheduled: 10},
 	}
-	m.Mem.observe(memSample{AnonKernelBytes: 1700 * mib, HasAnonKernel: true, KernelSource: "kernel", CurrentBytes: 2100 * mib, Source: "cgroupv2"})
+	m.observePoll(&m.WarmupPolls,
+		memSample{AnonKernelBytes: 1700 * mib, HasAnonKernel: true, KernelSource: "kernel", CurrentBytes: 2100 * mib, Source: "cgroupv2"},
+		metricsSnapshot{ActiveSeries: 1_000_000, HasActiveSeries: true})
 	return m
 }
 
@@ -260,12 +263,69 @@ func TestMainSoakQueryCoverage(t *testing.T) {
 			t.Fatal("main soak passed with warm-up gauges but no query-phase samples")
 		}
 	})
+
+	cases := []struct {
+		name       string
+		attempts   int
+		memoryMiss int
+		seriesMiss int
+		lowWater   int
+		pass       bool
+		wantReport string
+	}{
+		{"misses in different slots", 10, 2, 4, 0, false, "memory_ok=9 memory_missed=1 active_ok=9 active_missed=1 paired_ok=8 coverage=80.0% active_low_water=0"},
+		{"misses in the same slot", 10, 2, 2, 975_000, true, "memory_ok=9 memory_missed=1 active_ok=9 active_missed=1 paired_ok=9 coverage=90.0% active_low_water=975000"},
+		{"two slots skipped", 8, -1, -1, 975_000, false, "memory_ok=8 memory_missed=2 active_ok=8 active_missed=2 paired_ok=8 coverage=80.0% active_low_water=975000"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mainSoakWarmupMeasurements()
+			for i := range tc.attempts {
+				ms := memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib}
+				if i == tc.memoryMiss {
+					ms = memSample{Source: "docker-stats", CurrentBytes: 2000 * mib}
+				}
+				raw := "cardiscope_active_series 1000000\n"
+				switch i {
+				case tc.seriesMiss:
+					raw = "go_gc_heap_live_bytes 1048576000\n" // Valid scrape, missing gauge.
+				case 1:
+					raw = fmt.Sprintf("cardiscope_active_series %d\n", tc.lowWater)
+				}
+				snap, err := parseMetricsText(raw)
+				if err != nil {
+					t.Fatalf("parse query poll: %v", err)
+				}
+				m.observePoll(&m.QueryPolls, ms, snap)
+			}
+			checks, pass := evaluateMainSoak(m)
+			if pass != tc.pass {
+				t.Errorf("main soak pass = %v, want %v", pass, tc.pass)
+			}
+			for _, c := range checks {
+				if strings.HasPrefix(c.Name, "Query-phase") {
+					if c.Passed != tc.pass || !strings.Contains(c.Detail, tc.wantReport) {
+						t.Errorf("query coverage criterion = %+v, want pass=%v and %s", c, tc.pass, tc.wantReport)
+					}
+					return
+				}
+			}
+			t.Fatal("missing query-phase coverage criterion")
+		})
+	}
 }
 
 func TestEvaluateMainSoakRejectsEveryFailureMode(t *testing.T) {
 	t.Parallel()
 
-	good := mainSoakWarmupMeasurements
+	good := func() soakMeasurements {
+		m := mainSoakWarmupMeasurements()
+		for range 10 {
+			m.observePoll(&m.QueryPolls, memSample{HasAnonKernel: true, AnonKernelBytes: 1600 * mib},
+				metricsSnapshot{HasActiveSeries: true, ActiveSeries: 1_000_000})
+		}
+		return m
+	}
 	if _, ok := evaluateMainSoak(good()); !ok {
 		t.Fatal("baseline good measurement must pass")
 	}
