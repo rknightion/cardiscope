@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
 
 type faninConfig struct {
@@ -316,7 +318,7 @@ func runSupplementalFanin(ctx context.Context, cfg faninConfig) error {
 	return nil
 }
 
-func buildFaninSeriesTemplates(count int) []prw2Series {
+func buildFaninSeriesTemplates(count int) []prw2.Series {
 	// Size the shared descriptor label so 1 scrape writes ~70 MiB uncompressed
 	// (> 64 MiB rotation threshold for one workspace), staying <= 3 KiB per label value.
 	// At the full 100k series target, padLen is 512 B (realistic ~700 B/series total).
@@ -331,7 +333,7 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 	// postings prune non-matching metrics during 96-block fan-in queries.
 	numMetricPairs := max(1, (count+399)/400)
 
-	out := make([]prw2Series, count)
+	out := make([]prw2.Series, count)
 	for i := range count {
 		pairIdx := i / 2
 		metricPair := pairIdx % numMetricPairs
@@ -350,9 +352,9 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 			groupVal = "g0-rest"
 		}
 
-		out[i] = prw2Series{
-			Type: metricTypeCounter,
-			Labels: []labelPair{
+		out[i] = prw2.Series{
+			Type: prw2.MetricTypeCounter,
+			Labels: []prw2.LabelPair{
 				{Name: "__name__", Value: metricName},
 				{Name: "job", Value: "soak-fanin"},
 				{Name: "env", Value: "staging"},
@@ -372,18 +374,18 @@ func buildFaninSeriesTemplates(count int) []prw2Series {
 func pushFaninScrape(
 	ctx context.Context,
 	client *apiClient,
-	templates []prw2Series,
+	templates []prw2.Series,
 	block int,
 	tsMs int64,
 	write5xx *atomic.Uint64,
 ) {
 	const batchSize = 2000
-	batch := make([]prw2Series, 0, batchSize)
+	batch := make([]prw2.Series, 0, batchSize)
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		body := encodePRW2Snappy(batch)
+		body := prw2.EncodeSnappy(batch)
 		for attempt := range 3 {
 			status, err := client.writePRW2(ctx, body)
 			if err == nil && status == 429 && attempt < 2 {
@@ -405,7 +407,7 @@ func pushFaninScrape(
 		if i%2 == 1 {
 			val = float64(block+1) * 1.0
 		}
-		s.Samples = []floatSample{{Value: val, TimestampMs: tsMs}}
+		s.Samples = []prw2.FloatSample{{Value: val, TimestampMs: tsMs}}
 		batch = append(batch, s)
 		if len(batch) >= batchSize {
 			flush()

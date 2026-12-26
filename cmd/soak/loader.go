@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
 
 const (
@@ -118,10 +120,10 @@ func (l *edgeLoader) emitTick(ctx context.Context, tick int, now time.Time) {
 	l.sendBatched(ctx, series)
 }
 
-func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
+func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2.Series {
 	p := l.plan
 	estCap := p.ExpHistSeries + p.CustomHistSeries + p.ChurnSeriesPerMin*2 + p.OOOSeriesPerTick + p.QueryAnchorSeries
-	out := make([]prw2Series, 0, estCap)
+	out := make([]prw2.Series, 0, estCap)
 
 	// 1. Native exponential histograms (15% of shape): 20 buckets, schema 3,
 	// with periodic schema/bucket changes (schema 3 -> 2 -> 3 every 8 ticks / 2m).
@@ -141,7 +143,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		}
 		svc := "svc-" + strconv.Itoa((i/32)%16)
 		inst := fmt.Sprintf("198.51.100.%d:8080", (i%250)+1)
-		lbls := []labelPair{
+		lbls := []prw2.LabelPair{
 			{Name: "__name__", Value: metricName},
 			{Name: "job", Value: "soak-edge"},
 			{Name: "env", Value: "staging"},
@@ -154,15 +156,15 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "soak_cohort", Value: "exp_hist"},
 		}
 		h := buildExponentialHistogram(nowMs, l.startMs, schema, offset, tick, i)
-		s := prw2Series{
+		s := prw2.Series{
 			Labels:     lbls,
-			Type:       metricTypeHistogram,
-			Histograms: []nativeHistSample{h},
+			Type:       prw2.MetricTypeHistogram,
+			Histograms: []prw2.NativeHistSample{h},
 		}
 		// Attach trace_id exemplars on 50% of edge histograms (= 10% of all series).
 		if i%2 == 0 {
-			s.Exemplars = []exemplarSample{{
-				Labels: []labelPair{
+			s.Exemplars = []prw2.ExemplarSample{{
+				Labels: []prw2.LabelPair{
 					{Name: "trace_id", Value: fmt.Sprintf("%016x%016x", uint64(tick+1), uint64(i+1))}, // #nosec G115 -- non-negative loop indices
 				},
 				Value:       0.05 + float64((tick+i)%40)*0.01,
@@ -186,7 +188,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		}
 		svc := "svc-" + strconv.Itoa((i/16)%16)
 		inst := fmt.Sprintf("203.0.113.%d:8080", (i%250)+1)
-		lbls := []labelPair{
+		lbls := []prw2.LabelPair{
 			{Name: "__name__", Value: metricName},
 			{Name: "job", Value: "soak-edge"},
 			{Name: "env", Value: "staging"},
@@ -199,14 +201,14 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: "soak_cohort", Value: "custom_hist"},
 		}
 		h := buildCustomBucketHistogram(nowMs, l.startMs, tick, i)
-		s := prw2Series{
+		s := prw2.Series{
 			Labels:     lbls,
-			Type:       metricTypeHistogram,
-			Histograms: []nativeHistSample{h},
+			Type:       prw2.MetricTypeHistogram,
+			Histograms: []prw2.NativeHistSample{h},
 		}
 		if i%2 == 0 {
-			s.Exemplars = []exemplarSample{{
-				Labels: []labelPair{
+			s.Exemplars = []prw2.ExemplarSample{{
+				Labels: []prw2.LabelPair{
 					{Name: "trace_id", Value: fmt.Sprintf("%016x%016x", uint64(tick+1000), uint64(i+1))}, // #nosec G115 -- non-negative loop indices
 				},
 				Value:       0.12 + float64((tick+i)%25)*0.02,
@@ -226,8 +228,8 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 	gen := tick / 4
 	retirePrev := tick > 0 && tick%4 == 0
 	for i := range p.ChurnSeriesPerMin {
-		baseLabels := func(g int) []labelPair {
-			return []labelPair{
+		baseLabels := func(g int) []prw2.LabelPair {
+			return []prw2.LabelPair{
 				{Name: "__name__", Value: "soak_ephemeral_pod_cpu_seconds_total"},
 				{Name: "job", Value: "soak-churn"},
 				{Name: "env", Value: "staging"},
@@ -241,19 +243,19 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			}
 		}
 		if retirePrev {
-			out = append(out, prw2Series{
+			out = append(out, prw2.Series{
 				Labels:  baseLabels(gen - 1),
-				Type:    metricTypeCounter,
-				Samples: []floatSample{{Value: staleNaN(), TimestampMs: nowMs}},
+				Type:    prw2.MetricTypeCounter,
+				Samples: []prw2.FloatSample{{Value: prw2.StaleNaN(), TimestampMs: nowMs}},
 			})
 			if l.stats != nil {
 				l.stats.staleNaNSent.Add(1)
 			}
 		}
-		out = append(out, prw2Series{
+		out = append(out, prw2.Series{
 			Labels: baseLabels(gen),
-			Type:   metricTypeCounter,
-			Samples: []floatSample{{
+			Type:   prw2.MetricTypeCounter,
+			Samples: []prw2.FloatSample{{
 				Value:       float64((tick%4)+1) * 1.5,
 				TimestampMs: nowMs,
 			}},
@@ -265,7 +267,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		// Spread backdate evenly across [5m, 25m] = [300s, 1500s].
 		lateSec := 300 + ((tick*37 + i*13) % 1201)
 		lateTs := nowMs - int64(lateSec)*1000
-		lbls := []labelPair{
+		lbls := []prw2.LabelPair{
 			{Name: "__name__", Value: "soak_ooo_events_total"},
 			{Name: "job", Value: "soak-ooo"},
 			{Name: "env", Value: "staging"},
@@ -279,10 +281,10 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 		}
 		// Emit both an in-order current sample and a late OOO sample so the series
 		// actively exercises out-of-order merge on sealed/active spools.
-		out = append(out, prw2Series{
+		out = append(out, prw2.Series{
 			Labels: lbls,
-			Type:   metricTypeCounter,
-			Samples: []floatSample{
+			Type:   prw2.MetricTypeCounter,
+			Samples: []prw2.FloatSample{
 				{Value: float64(tick+1) * 5.0, TimestampMs: lateTs},
 				{Value: float64(tick+1)*5.0 + 1.0, TimestampMs: nowMs},
 			},
@@ -297,7 +299,7 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 	for i := range anchorPairs {
 		svc := "api-" + strconv.Itoa(i%4)
 		collapseBucket := "b" + strconv.Itoa(i%5)
-		common := []labelPair{
+		common := []prw2.LabelPair{
 			{Name: "job", Value: "soak-anchor"},
 			{Name: "env", Value: "staging"},
 			{Name: "service", Value: svc},
@@ -309,48 +311,48 @@ func (l *edgeLoader) buildTickSeries(tick int, nowMs int64) []prw2Series {
 			{Name: leakCanaryLabelName, Value: leakCanaryLabelValue},
 		}
 
-		reqLabels := append([]labelPair{{Name: "__name__", Value: "soak_requests_total"}}, common...)
-		out = append(out, prw2Series{
+		reqLabels := append([]prw2.LabelPair{{Name: "__name__", Value: "soak_requests_total"}}, common...)
+		out = append(out, prw2.Series{
 			Labels: reqLabels,
-			Type:   metricTypeCounter,
-			Samples: []floatSample{{
+			Type:   prw2.MetricTypeCounter,
+			Samples: []prw2.FloatSample{{
 				Value:          float64(tick+1) * float64(100+i),
 				TimestampMs:    nowMs,
 				StartTimestamp: l.startMs,
 			}},
 		})
 
-		errLabels := append([]labelPair{{Name: "__name__", Value: "soak_errors_total"}}, common...)
-		out = append(out, prw2Series{
+		errLabels := append([]prw2.LabelPair{{Name: "__name__", Value: "soak_errors_total"}}, common...)
+		out = append(out, prw2.Series{
 			Labels: errLabels,
-			Type:   metricTypeCounter,
-			Samples: []floatSample{{
+			Type:   prw2.MetricTypeCounter,
+			Samples: []prw2.FloatSample{{
 				Value:          float64(tick+1) * float64(2+(i%3)),
 				TimestampMs:    nowMs,
 				StartTimestamp: l.startMs,
 			}},
 		})
 
-		gaugeLabels := append([]labelPair{{Name: "__name__", Value: "soak_noisy_gauge"}}, common...)
+		gaugeLabels := append([]prw2.LabelPair{{Name: "__name__", Value: "soak_noisy_gauge"}}, common...)
 		noisyVal := 50.0 + 25.0*math.Sin(float64(tick)*0.7+float64(i)*0.3) + float64((tick*17+i*31)%19)*0.13
-		out = append(out, prw2Series{
+		out = append(out, prw2.Series{
 			Labels:  gaugeLabels,
-			Type:    metricTypeGauge,
-			Samples: []floatSample{{Value: noisyVal, TimestampMs: nowMs}},
+			Type:    prw2.MetricTypeGauge,
+			Samples: []prw2.FloatSample{{Value: noisyVal, TimestampMs: nowMs}},
 		})
 
-		dropLabels := append([]labelPair{{Name: "__name__", Value: "soak_drop_candidate_total"}}, common...)
-		out = append(out, prw2Series{
+		dropLabels := append([]prw2.LabelPair{{Name: "__name__", Value: "soak_drop_candidate_total"}}, common...)
+		out = append(out, prw2.Series{
 			Labels:  dropLabels,
-			Type:    metricTypeCounter,
-			Samples: []floatSample{{Value: float64(tick+1) * 10.0, TimestampMs: nowMs}},
+			Type:    prw2.MetricTypeCounter,
+			Samples: []prw2.FloatSample{{Value: float64(tick+1) * 10.0, TimestampMs: nowMs}},
 		})
 	}
 
 	return out
 }
 
-func buildExponentialHistogram(nowMs, startMs int64, schema, offset int32, tick, idx int) nativeHistSample {
+func buildExponentialHistogram(nowMs, startMs int64, schema, offset int32, tick, idx int) prw2.NativeHistSample {
 	// 20 populated positive buckets; delta-encoded cumulative counts.
 	const numBuckets = 20
 	deltas := make([]int64, numBuckets)
@@ -372,7 +374,7 @@ func buildExponentialHistogram(nowMs, startMs int64, schema, offset int32, tick,
 	}
 	zeroCount := uint64(tick + 1) // #nosec G115 -- tick >= 0
 	total += zeroCount
-	return nativeHistSample{
+	return prw2.NativeHistSample{
 		TimestampMs:    nowMs,
 		StartTimestamp: startMs,
 		Schema:         schema,
@@ -380,12 +382,12 @@ func buildExponentialHistogram(nowMs, startMs int64, schema, offset int32, tick,
 		CountInt:       total,
 		ZeroCountInt:   zeroCount,
 		Sum:            float64(total) * (0.15 + float64(idx%7)*0.02),
-		PositiveSpans:  []bucketSpan{{Offset: offset, Length: numBuckets}},
+		PositiveSpans:  []prw2.BucketSpan{{Offset: offset, Length: numBuckets}},
 		PositiveDeltas: deltas,
 	}
 }
 
-func buildCustomBucketHistogram(nowMs, startMs int64, tick, idx int) nativeHistSample {
+func buildCustomBucketHistogram(nowMs, startMs int64, tick, idx int) prw2.NativeHistSample {
 	// Schema -53 with 10 custom bounds => 11 buckets (0..9 + overflow bucket 10).
 	numBuckets := len(customHistogramBounds) + 1
 	deltas := make([]int64, numBuckets)
@@ -405,26 +407,26 @@ func buildCustomBucketHistogram(nowMs, startMs int64, tick, idx int) nativeHistS
 		running += deltas[b]
 		total += uint64(running) // #nosec G115 -- running >= 1 by construction
 	}
-	return nativeHistSample{
+	return prw2.NativeHistSample{
 		TimestampMs:    nowMs,
 		StartTimestamp: startMs,
 		Schema:         -53,
 		CountInt:       total,
 		Sum:            float64(total) * (0.25 + float64(idx%5)*0.05),
-		PositiveSpans:  []bucketSpan{{Offset: 0, Length: uint32(numBuckets)}}, // #nosec G115 -- small constant 11
+		PositiveSpans:  []prw2.BucketSpan{{Offset: 0, Length: uint32(numBuckets)}}, // #nosec G115 -- small constant 11
 		PositiveDeltas: deltas,
 		CustomValues:   customHistogramBounds,
 	}
 }
 
-func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2Series) {
+func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2.Series) {
 	if len(series) == 0 {
 		return
 	}
 	// Send batches with bounded concurrency (2 workers) so a 20k+ edge cohort
 	// completes well inside the 15s scrape cadence.
 	type chunk struct {
-		items []prw2Series
+		items []prw2.Series
 	}
 	ch := make(chan chunk, 4)
 	var wg sync.WaitGroup
@@ -436,7 +438,7 @@ func (l *edgeLoader) sendBatched(ctx context.Context, series []prw2Series) {
 				if ctx.Err() != nil {
 					return
 				}
-				body := encodePRW2Snappy(c.items)
+				body := prw2.EncodeSnappy(c.items)
 				var (
 					status int
 					err    error

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
 
 // faultMaxSeries sizes each fault run's workspace for its 512 MiB container
@@ -75,13 +77,13 @@ func runFaultReadOnly(ctx context.Context, image string) error {
 	var writeErr error
 	{
 		sum, _, sumErr = client.getSummary(ctx)
-		body := encodePRW2Snappy([]prw2Series{{
-			Type: metricTypeCounter,
-			Labels: []labelPair{
+		body := prw2.EncodeSnappy([]prw2.Series{{
+			Type: prw2.MetricTypeCounter,
+			Labels: []prw2.LabelPair{
 				{Name: "__name__", Value: "soak_ro_requests_total"},
 				{Name: "job", Value: "fault-readonly"},
 			},
-			Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+			Samples: []prw2.FloatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 		}})
 		writeStatus, writeErr = client.writePRW2(ctx, body)
 	}
@@ -155,19 +157,19 @@ func runFaultTmpfs(ctx context.Context, image string) error {
 
 	// Ingest a few thousand samples so history writes actively exercise the tmpfs cap.
 	tsMs := time.Now().UnixMilli()
-	batch := make([]prw2Series, 1000)
+	batch := make([]prw2.Series, 1000)
 	for i := range batch {
-		batch[i] = prw2Series{
-			Type: metricTypeCounter,
-			Labels: []labelPair{
+		batch[i] = prw2.Series{
+			Type: prw2.MetricTypeCounter,
+			Labels: []prw2.LabelPair{
 				{Name: "__name__", Value: "soak_tmpfs_metric_total"},
 				{Name: "job", Value: "fault-tmpfs"},
 				{Name: "pod", Value: fmt.Sprintf("tmpfs-pod-%04d", i)},
 			},
-			Samples: []floatSample{{Value: float64(i + 1), TimestampMs: tsMs}},
+			Samples: []prw2.FloatSample{{Value: float64(i + 1), TimestampMs: tsMs}},
 		}
 	}
-	status, writeErr := client.writePRW2(ctx, encodePRW2Snappy(batch))
+	status, writeErr := client.writePRW2(ctx, prw2.EncodeSnappy(batch))
 
 	sum, _, sumErr := client.getSummary(ctx)
 	snap, metricsErr := client.scrapeMetrics(ctx)
@@ -297,11 +299,11 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 	// writes > 64 MiB uncompressed into ActiveSpool, forcing immediate spool_size
 	// rotation and sealing on the 64 MiB disk budget (effSpoolMax = 16 MiB for one workspace).
 	pad := strings.Repeat("x", 512)
-	templates := make([]prw2Series, 60_000)
+	templates := make([]prw2.Series, 60_000)
 	for i := range templates {
-		templates[i] = prw2Series{
-			Type: metricTypeGauge,
-			Labels: []labelPair{
+		templates[i] = prw2.Series{
+			Type: prw2.MetricTypeGauge,
+			Labels: []prw2.LabelPair{
 				{Name: "__name__", Value: "soak_enospc_series_value"},
 				{Name: "job", Value: "fault-enospc"},
 				{Name: "service", Value: fmt.Sprintf("enospc-svc-%02d", i%32)},
@@ -320,17 +322,17 @@ func runFaultENOSPC(ctx context.Context, image string) error {
 		tsMs := time.Now().UnixMilli()
 		for start := 0; start < len(templates); start += 2000 {
 			end := min(len(templates), start+2000)
-			batch := make([]prw2Series, end-start)
+			batch := make([]prw2.Series, end-start)
 			for j := start; j < end; j++ {
 				s := templates[j]
 				// High-entropy float values resist XOR compression to exercise disk allocation quickly.
-				s.Samples = []floatSample{{
+				s.Samples = []prw2.FloatSample{{
 					Value:       float64((j*1103515245+round*12345)&0x7fffffff) / 1000.0,
 					TimestampMs: tsMs,
 				}}
 				batch[j-start] = s
 			}
-			status, werr := client.writePRW2(ctx, encodePRW2Snappy(batch))
+			status, werr := client.writePRW2(ctx, prw2.EncodeSnappy(batch))
 			if werr != nil || status >= 500 {
 				write5xx.Add(1)
 			} else if status != http.StatusNoContent {
@@ -481,10 +483,10 @@ func runFaultCrash(ctx context.Context, image string) error {
 	if err != nil {
 		return err
 	}
-	_, _ = cA1.writePRW2(ctx, encodePRW2Snappy([]prw2Series{{
-		Type:    metricTypeCounter,
-		Labels:  []labelPair{{Name: "__name__", Value: "soak_crash_a_total"}, {Name: "job", Value: "fault-crash"}},
-		Samples: []floatSample{{Value: 42, TimestampMs: time.Now().UnixMilli()}},
+	_, _ = cA1.writePRW2(ctx, prw2.EncodeSnappy([]prw2.Series{{
+		Type:    prw2.MetricTypeCounter,
+		Labels:  []prw2.LabelPair{{Name: "__name__", Value: "soak_crash_a_total"}, {Name: "job", Value: "fault-crash"}},
+		Samples: []prw2.FloatSample{{Value: 42, TimestampMs: time.Now().UnixMilli()}},
 	}}))
 	_ = rcA1.kill(ctx, "KILL")
 	_, _ = rcA1.waitExit(ctx)
@@ -678,15 +680,15 @@ func runFaultShutdown(ctx context.Context, image string) error {
 		targetSeriesCount = 2_000
 		totalSeriesCount  = 30_000
 	)
-	templates := make([]prw2Series, totalSeriesCount)
+	templates := make([]prw2.Series, totalSeriesCount)
 	for i := range templates {
 		metricName := "soak_shutdown_noise_total"
 		if i < targetSeriesCount {
 			metricName = "soak_shutdown_requests_total"
 		}
-		templates[i] = prw2Series{
-			Type: metricTypeCounter,
-			Labels: []labelPair{
+		templates[i] = prw2.Series{
+			Type: prw2.MetricTypeCounter,
+			Labels: []prw2.LabelPair{
 				{Name: "__name__", Value: metricName},
 				{Name: "job", Value: "fault-shutdown"},
 				{Name: "service", Value: "svc-" + strconv.Itoa(i%10)},
@@ -700,13 +702,13 @@ func runFaultShutdown(ctx context.Context, image string) error {
 			tsMs := baseTS + int64(round)*60_000
 			for start := 0; start < len(templates); start += 1000 {
 				end := min(len(templates), start+1000)
-				batch := make([]prw2Series, end-start)
+				batch := make([]prw2.Series, end-start)
 				for j := start; j < end; j++ {
 					s := templates[j]
-					s.Samples = []floatSample{{Value: float64(round+1) * 10, TimestampMs: tsMs}}
+					s.Samples = []prw2.FloatSample{{Value: float64(round+1) * 10, TimestampMs: tsMs}}
 					batch[j-start] = s
 				}
-				status, werr := client.writePRW2(ctx, encodePRW2Snappy(batch))
+				status, werr := client.writePRW2(ctx, prw2.EncodeSnappy(batch))
 				if werr != nil || status < 200 || status >= 300 {
 					non2xx++
 				}

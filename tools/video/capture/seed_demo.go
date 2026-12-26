@@ -5,7 +5,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -15,241 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"time"
 
-	"github.com/klauspost/compress/snappy"
-	"google.golang.org/protobuf/encoding/protowire"
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
-
-const prw2ContentType = "application/x-protobuf;proto=io.prometheus.write.v2.Request"
-
-type metricType int32
-
-const (
-	metricTypeCounter   metricType = 1
-	metricTypeGauge     metricType = 2
-	metricTypeHistogram metricType = 3
-)
-
-type labelPair struct {
-	Name  string
-	Value string
-}
-
-type bucketSpan struct {
-	Offset int32
-	Length uint32
-}
-
-type nativeHistSample struct {
-	TimestampMs    int64
-	StartTimestamp int64
-	Schema         int32
-	ZeroThreshold  float64
-	CountInt       uint64
-	ZeroCountInt   uint64
-	Sum            float64
-	PositiveSpans  []bucketSpan
-	PositiveDeltas []int64
-	ResetHint      int32
-}
-
-type exemplarSample struct {
-	Labels      []labelPair
-	Value       float64
-	TimestampMs int64
-}
-
-type floatSample struct {
-	Value          float64
-	TimestampMs    int64
-	StartTimestamp int64
-}
-
-type prw2Series struct {
-	Labels     []labelPair
-	Type       metricType
-	Help       string
-	Unit       string
-	Samples    []floatSample
-	Histograms []nativeHistSample
-	Exemplars  []exemplarSample
-}
-
-type symbolTable struct {
-	idx  map[string]uint32
-	syms []string
-}
-
-func newSymbolTable() *symbolTable {
-	return &symbolTable{
-		idx:  map[string]uint32{"": 0},
-		syms: []string{""},
-	}
-}
-
-func (st *symbolTable) intern(s string) uint32 {
-	if i, ok := st.idx[s]; ok {
-		return i
-	}
-	i := uint32(len(st.syms)) //nolint:gosec // symbol table stays well within uint32
-	st.idx[s] = i
-	st.syms = append(st.syms, s)
-	return i
-}
-
-func encodePRW2Snappy(series []prw2Series) []byte {
-	st := newSymbolTable()
-	tsPayloads := make([][]byte, 0, len(series))
-	for i := range series {
-		tsPayloads = append(tsPayloads, encodePRW2TimeSeries(st, &series[i]))
-	}
-	var out []byte
-	for _, sym := range st.syms {
-		out = protowire.AppendTag(out, 4, protowire.BytesType)
-		out = protowire.AppendString(out, sym)
-	}
-	for _, ts := range tsPayloads {
-		out = protowire.AppendTag(out, 5, protowire.BytesType)
-		out = protowire.AppendBytes(out, ts)
-	}
-	return snappy.Encode(nil, out)
-}
-
-func encodePRW2TimeSeries(st *symbolTable, s *prw2Series) []byte {
-	var out []byte
-	sorted := slices.Clone(s.Labels)
-	slices.SortFunc(sorted, func(a, b labelPair) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
-	var refs []byte
-	for _, lp := range sorted {
-		refs = protowire.AppendVarint(refs, uint64(st.intern(lp.Name)))
-		refs = protowire.AppendVarint(refs, uint64(st.intern(lp.Value)))
-	}
-	if len(refs) > 0 {
-		out = protowire.AppendTag(out, 1, protowire.BytesType)
-		out = protowire.AppendBytes(out, refs)
-	}
-	for _, smp := range s.Samples {
-		var sb []byte
-		if smp.Value != 0 || math.IsNaN(smp.Value) || math.Signbit(smp.Value) {
-			sb = protowire.AppendTag(sb, 1, protowire.Fixed64Type)
-			sb = protowire.AppendFixed64(sb, math.Float64bits(smp.Value))
-		}
-		if smp.TimestampMs != 0 {
-			sb = protowire.AppendTag(sb, 2, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, uint64(smp.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
-		}
-		if smp.StartTimestamp != 0 {
-			sb = protowire.AppendTag(sb, 4, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, uint64(smp.StartTimestamp)) //nolint:gosec // protobuf int64 wire encoding
-		}
-		out = protowire.AppendTag(out, 2, protowire.BytesType)
-		out = protowire.AppendBytes(out, sb)
-	}
-	for i := range s.Histograms {
-		hb := encodePRW2Histogram(&s.Histograms[i])
-		out = protowire.AppendTag(out, 3, protowire.BytesType)
-		out = protowire.AppendBytes(out, hb)
-	}
-	for i := range s.Exemplars {
-		eb := encodePRW2Exemplar(st, &s.Exemplars[i])
-		out = protowire.AppendTag(out, 4, protowire.BytesType)
-		out = protowire.AppendBytes(out, eb)
-	}
-	if s.Type != 0 {
-		var mb []byte
-		mb = protowire.AppendTag(mb, 1, protowire.VarintType)
-		mb = protowire.AppendVarint(mb, uint64(s.Type)) //nolint:gosec // enum value is positive
-		if s.Help != "" {
-			mb = protowire.AppendTag(mb, 2, protowire.VarintType)
-			mb = protowire.AppendVarint(mb, uint64(st.intern(s.Help)))
-		}
-		if s.Unit != "" {
-			mb = protowire.AppendTag(mb, 4, protowire.VarintType)
-			mb = protowire.AppendVarint(mb, uint64(st.intern(s.Unit)))
-		}
-		out = protowire.AppendTag(out, 5, protowire.BytesType)
-		out = protowire.AppendBytes(out, mb)
-	}
-	return out
-}
-
-func encodePRW2Histogram(h *nativeHistSample) []byte {
-	var out []byte
-	out = protowire.AppendTag(out, 1, protowire.VarintType)
-	out = protowire.AppendVarint(out, h.CountInt)
-	out = protowire.AppendTag(out, 3, protowire.Fixed64Type)
-	out = protowire.AppendFixed64(out, math.Float64bits(h.Sum))
-	if h.Schema != 0 {
-		out = protowire.AppendTag(out, 4, protowire.VarintType)
-		out = protowire.AppendVarint(out, protowire.EncodeZigZag(int64(h.Schema)))
-	}
-	if h.ZeroThreshold != 0 {
-		out = protowire.AppendTag(out, 5, protowire.Fixed64Type)
-		out = protowire.AppendFixed64(out, math.Float64bits(h.ZeroThreshold))
-	}
-	if h.ZeroCountInt != 0 {
-		out = protowire.AppendTag(out, 6, protowire.VarintType)
-		out = protowire.AppendVarint(out, h.ZeroCountInt)
-	}
-	for _, sp := range h.PositiveSpans {
-		var sb []byte
-		if sp.Offset != 0 {
-			sb = protowire.AppendTag(sb, 1, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, protowire.EncodeZigZag(int64(sp.Offset)))
-		}
-		if sp.Length != 0 {
-			sb = protowire.AppendTag(sb, 2, protowire.VarintType)
-			sb = protowire.AppendVarint(sb, uint64(sp.Length))
-		}
-		out = protowire.AppendTag(out, 11, protowire.BytesType)
-		out = protowire.AppendBytes(out, sb)
-	}
-	if len(h.PositiveDeltas) > 0 {
-		var db []byte
-		for _, d := range h.PositiveDeltas {
-			db = protowire.AppendVarint(db, protowire.EncodeZigZag(d))
-		}
-		out = protowire.AppendTag(out, 12, protowire.BytesType)
-		out = protowire.AppendBytes(out, db)
-	}
-	if h.ResetHint != 0 {
-		out = protowire.AppendTag(out, 14, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(h.ResetHint)) //nolint:gosec // enum value is non-negative
-	}
-	if h.TimestampMs != 0 {
-		out = protowire.AppendTag(out, 15, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(h.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
-	}
-	return out
-}
-
-func encodePRW2Exemplar(st *symbolTable, e *exemplarSample) []byte {
-	var out []byte
-	sorted := slices.Clone(e.Labels)
-	slices.SortFunc(sorted, func(a, b labelPair) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
-	var refs []byte
-	for _, lp := range sorted {
-		refs = protowire.AppendVarint(refs, uint64(st.intern(lp.Name)))
-		refs = protowire.AppendVarint(refs, uint64(st.intern(lp.Value)))
-	}
-	if len(refs) > 0 {
-		out = protowire.AppendTag(out, 1, protowire.BytesType)
-		out = protowire.AppendBytes(out, refs)
-	}
-	out = protowire.AppendTag(out, 2, protowire.Fixed64Type)
-	out = protowire.AppendFixed64(out, math.Float64bits(e.Value))
-	if e.TimestampMs != 0 {
-		out = protowire.AppendTag(out, 3, protowire.VarintType)
-		out = protowire.AppendVarint(out, uint64(e.TimestampMs)) //nolint:gosec // protobuf int64 wire encoding
-	}
-	return out
-}
 
 func validateLocalBaseURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
@@ -266,13 +34,13 @@ func validateLocalBaseURL(raw string) (string, error) {
 	return u.Scheme + "://" + u.Host, nil
 }
 
-func postPRW2(ctx context.Context, client *http.Client, writeURL string, batch []prw2Series) error {
-	body := encodePRW2Snappy(batch)
+func postPRW2(ctx context.Context, client *http.Client, writeURL string, batch []prw2.Series) error {
+	body := prw2.EncodeSnappy(batch)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, writeURL, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", prw2ContentType)
+	req.Header.Set("Content-Type", prw2.ContentType)
 	req.Header.Set("Content-Encoding", "snappy")
 	req.Header.Set("X-Prometheus-Remote-Write-Version", "2.0.0")
 	resp, err := client.Do(req) //nolint:gosec // target validated as loopback by validateLocalBaseURL
@@ -387,21 +155,25 @@ func main() {
 
 	writeURL := baseURL + "/api/v1/write"
 	now := time.Now().Truncate(15 * time.Second)
-	const ticks = 40 // 40 * 30s = 20 minutes of history
-	const step = 30 * time.Second
-	startTs := now.Add(-time.Duration(ticks) * step).UnixMilli()
-
-	type seriesSpec struct {
-		labels []labelPair
-		mtype  metricType
-		help   string
-		unit   string
-		kind   string // "counter", "gauge", "native_hist"
-		base   float64
-		amp    float64
-		phase  float64
+	if err := runDemoSeed(ctx, client, writeURL, now); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
+	fmt.Println("Seeding complete.")
+}
 
+type seriesSpec struct {
+	labels []prw2.LabelPair
+	mtype  prw2.MetricType
+	help   string
+	unit   string
+	kind   string // "counter", "gauge", "native_hist"
+	base   float64
+	amp    float64
+	phase  float64
+}
+
+func buildDemoSpecs() []seriesSpec {
 	var specs []seriesSpec
 
 	// 1. api_gateway_requests_total (Counter) - 1,280 series with high-cardinality pod_uid.
@@ -426,7 +198,7 @@ func main() {
 							rateBase *= 0.25
 						}
 						specs = append(specs, seriesSpec{
-							labels: []labelPair{
+							labels: []prw2.LabelPair{
 								{Name: "__name__", Value: "api_gateway_requests_total"},
 								{Name: "service", Value: svc},
 								{Name: "status", Value: status},
@@ -434,7 +206,7 @@ func main() {
 								{Name: "region", Value: reg},
 								{Name: "pod_uid", Value: uid},
 							},
-							mtype: metricTypeCounter,
+							mtype: prw2.MetricTypeCounter,
 							help:  "Total HTTP requests handled by API gateway services",
 							kind:  "counter",
 							base:  rateBase,
@@ -453,14 +225,14 @@ func main() {
 	for stIdx, st := range stages {
 		for sh := range 120 {
 			specs = append(specs, seriesSpec{
-				labels: []labelPair{
+				labels: []prw2.LabelPair{
 					{Name: "__name__", Value: "worker_debug_events_total"},
 					{Name: "job", Value: "worker-debug"},
 					{Name: "stage", Value: st},
 					{Name: "debug_shard", Value: fmt.Sprintf("shard-%03d", sh)},
 					{Name: "env", Value: "prod"},
 				},
-				mtype: metricTypeCounter,
+				mtype: prw2.MetricTypeCounter,
 				help:  "Verbose per-shard worker debug events",
 				kind:  "counter",
 				base:  12.0 + float64(stIdx)*4.0,
@@ -481,7 +253,7 @@ func main() {
 							continue
 						}
 						specs = append(specs, seriesSpec{
-							labels: []labelPair{
+							labels: []prw2.LabelPair{
 								{Name: "__name__", Value: "http_request_duration_seconds"},
 								{Name: "service", Value: svc},
 								{Name: "route", Value: route},
@@ -489,7 +261,7 @@ func main() {
 								{Name: "env", Value: env},
 								{Name: "replica_hash", Value: rep},
 							},
-							mtype: metricTypeHistogram,
+							mtype: prw2.MetricTypeHistogram,
 							help:  "Native exponential histogram of HTTP request latency",
 							unit:  "seconds",
 							kind:  "native_hist",
@@ -512,7 +284,7 @@ func main() {
 				for _, rep := range replicas {
 					for bIdx, le := range leBuckets {
 						specs = append(specs, seriesSpec{
-							labels: []labelPair{
+							labels: []prw2.LabelPair{
 								{Name: "__name__", Value: "checkout_latency_seconds_bucket"},
 								{Name: "service", Value: "checkout"},
 								{Name: "payment_rail", Value: rail},
@@ -521,7 +293,7 @@ func main() {
 								{Name: "replica_hash", Value: rep},
 								{Name: "le", Value: le},
 							},
-							mtype: metricTypeHistogram,
+							mtype: prw2.MetricTypeHistogram,
 							help:  "Classic histogram buckets for checkout processing latency",
 							unit:  "seconds",
 							kind:  "counter",
@@ -543,14 +315,14 @@ func main() {
 			for _, env := range envs {
 				for r := range 6 {
 					specs = append(specs, seriesSpec{
-						labels: []labelPair{
+						labels: []prw2.LabelPair{
 							{Name: "__name__", Value: "queue_depth_messages"},
 							{Name: "queue", Value: q},
 							{Name: "cluster", Value: cl},
 							{Name: "env", Value: env},
 							{Name: "replica_hash", Value: fmt.Sprintf("r-%02d", r+1)},
 						},
-						mtype: metricTypeGauge,
+						mtype: prw2.MetricTypeGauge,
 						help:  "Current pending messages in each background worker queue",
 						kind:  "gauge",
 						base:  140.0 + float64(qIdx)*95.0 + float64(r)*18.0,
@@ -571,7 +343,7 @@ func main() {
 				for _, env := range envs {
 					for _, rep := range replicas {
 						specs = append(specs, seriesSpec{
-							labels: []labelPair{
+							labels: []prw2.LabelPair{
 								{Name: "__name__", Value: "db_pool_connections_active"},
 								{Name: "db", Value: db},
 								{Name: "state", Value: st},
@@ -579,7 +351,7 @@ func main() {
 								{Name: "env", Value: env},
 								{Name: "replica_hash", Value: rep},
 							},
-							mtype: metricTypeGauge,
+							mtype: prw2.MetricTypeGauge,
 							help:  "Active database connection pool usage",
 							kind:  "gauge",
 							base:  24.0 + float64(dIdx)*12.0 + float64(sIdx)*8.0,
@@ -601,7 +373,7 @@ func main() {
 				for _, env := range envs {
 					for _, rep := range replicas {
 						specs = append(specs, seriesSpec{
-							labels: []labelPair{
+							labels: []prw2.LabelPair{
 								{Name: "__name__", Value: "cache_hit_ratio"},
 								{Name: "cache", Value: c},
 								{Name: "tier", Value: tier},
@@ -609,7 +381,7 @@ func main() {
 								{Name: "env", Value: env},
 								{Name: "replica_hash", Value: rep},
 							},
-							mtype: metricTypeGauge,
+							mtype: prw2.MetricTypeGauge,
 							help:  "Cache hit ratio across edge and service caches",
 							kind:  "gauge",
 							base:  0.88 + float64(cIdx)*0.03,
@@ -627,14 +399,14 @@ func main() {
 		for h := range 3 {
 			for _, reg := range regions {
 				specs = append(specs, seriesSpec{
-					labels: []labelPair{
+					labels: []prw2.LabelPair{
 						{Name: "__name__", Value: "process_cpu_seconds_total"},
 						{Name: "service", Value: svc},
 						{Name: "instance", Value: fmt.Sprintf("198.51.100.%d:9100", 10+si*10+h)},
 						{Name: "region", Value: reg},
 						{Name: "env", Value: "prod"},
 					},
-					mtype: metricTypeCounter,
+					mtype: prw2.MetricTypeCounter,
 					help:  "Total user and system CPU time spent in seconds",
 					unit:  "seconds",
 					kind:  "counter",
@@ -653,14 +425,14 @@ func main() {
 			for _, env := range envs {
 				for _, rep := range replicas {
 					specs = append(specs, seriesSpec{
-						labels: []labelPair{
+						labels: []prw2.LabelPair{
 							{Name: "__name__", Value: "billing_jobs_failed_total"},
 							{Name: "reason", Value: reason},
 							{Name: "region", Value: reg},
 							{Name: "env", Value: env},
 							{Name: "replica_hash", Value: rep},
 						},
-						mtype: metricTypeCounter,
+						mtype: prw2.MetricTypeCounter,
 						help:  "Failed billing jobs by failure reason",
 						kind:  "counter",
 						base:  0.8 + float64(rIdx)*0.4,
@@ -672,95 +444,108 @@ func main() {
 		}
 	}
 
+	return specs
+}
+
+func buildDemoTickBatch(specs []seriesSpec, acc []float64, t, ticks int, ts, startTs int64) []prw2.Series {
+	theta := float64(t) / float64(ticks) * 2.0 * math.Pi
+	batch := make([]prw2.Series, 0, len(specs))
+
+	for i, sp := range specs {
+		s := prw2.Series{
+			Labels: sp.labels,
+			Type:   sp.mtype,
+			Help:   sp.help,
+			Unit:   sp.unit,
+		}
+		wave := math.Sin(theta*1.5+sp.phase) + 0.35*math.Cos(theta*3.0+sp.phase*0.5)
+		switch sp.kind {
+		case "counter":
+			delta := math.Max(0.1, sp.base+sp.amp*wave)
+			acc[i] += delta
+			s.Samples = []prw2.FloatSample{{
+				Value:          math.Round(acc[i]*100) / 100,
+				TimestampMs:    ts,
+				StartTimestamp: startTs,
+			}}
+		case "gauge":
+			val := math.Max(0, sp.base+sp.amp*wave)
+			s.Samples = []prw2.FloatSample{{
+				Value:       math.Round(val*1000) / 1000,
+				TimestampMs: ts,
+			}}
+		case "native_hist":
+			cDelta := uint64(math.Max(16, 90+35*wave))
+			acc[i] += float64(cDelta)
+			scale := int64(math.Max(2, acc[i]/40.0))
+			tailBoost := int64(math.Max(1, (sp.base*35.0)+(wave+1.5)*4.0))
+			counts := []int64{
+				scale * 3,
+				scale * 6,
+				scale * 10,
+				scale * 9,
+				scale*5 + tailBoost*int64(t+1)/4,
+				scale*2 + tailBoost*int64(t+1)/5,
+				scale + tailBoost*int64(t+1)/8,
+				1 + tailBoost*int64(t+1)/12,
+			}
+			deltas := make([]int64, len(counts))
+			var sumBuckets uint64
+			var prev int64
+			for bi, c := range counts {
+				deltas[bi] = c - prev
+				prev = c
+				sumBuckets += uint64(c) //nolint:gosec // counts are strictly positive
+			}
+			zeroCount := uint64(scale) //nolint:gosec // scale >= 2
+			totalCount := sumBuckets + zeroCount
+			avgLat := math.Max(0.01, sp.base+sp.amp*0.5*wave)
+			offset := int32(-14 + int(sp.base*25)) //nolint:gosec // bounded small offset
+			s.Histograms = []prw2.NativeHistSample{{
+				TimestampMs:    ts,
+				StartTimestamp: startTs,
+				Schema:         2,
+				ZeroThreshold:  0.001,
+				CountInt:       totalCount,
+				ZeroCountInt:   zeroCount,
+				Sum:            float64(totalCount) * avgLat,
+				PositiveSpans:  []prw2.BucketSpan{{Offset: offset, Length: uint32(len(counts))}}, //nolint:gosec // len(counts) == 8
+				PositiveDeltas: deltas,
+			}}
+			if t >= ticks-4 && i%3 == 0 {
+				s.Exemplars = []prw2.ExemplarSample{{
+					Labels: []prw2.LabelPair{
+						{Name: "trace_id", Value: fmt.Sprintf("4bf92f3577b34da6a3ce929d%08x", i*100+t)},
+					},
+					Value:       math.Round((avgLat*2.1)*1000) / 1000,
+					TimestampMs: ts,
+				}}
+			}
+		}
+		batch = append(batch, s)
+	}
+
+	return batch
+}
+
+func runDemoSeed(ctx context.Context, client *http.Client, writeURL string, now time.Time) error {
+	const ticks = 40 // 40 * 30s = 20 minutes of history
+	const step = 30 * time.Second
+	startTs := now.Add(-time.Duration(ticks) * step).UnixMilli()
+	specs := buildDemoSpecs()
+
 	fmt.Printf("Seeding %d series over %d ticks into %s...\n", len(specs), ticks, writeURL)
 	acc := make([]float64, len(specs))
 
 	for t := range ticks {
 		ts := now.Add(-time.Duration(ticks-1-t) * step).UnixMilli()
-		theta := float64(t) / float64(ticks) * 2.0 * math.Pi
-		batch := make([]prw2Series, 0, len(specs))
-
-		for i, sp := range specs {
-			s := prw2Series{
-				Labels: sp.labels,
-				Type:   sp.mtype,
-				Help:   sp.help,
-				Unit:   sp.unit,
-			}
-			wave := math.Sin(theta*1.5+sp.phase) + 0.35*math.Cos(theta*3.0+sp.phase*0.5)
-			switch sp.kind {
-			case "counter":
-				delta := math.Max(0.1, sp.base+sp.amp*wave)
-				acc[i] += delta
-				s.Samples = []floatSample{{
-					Value:          math.Round(acc[i]*100) / 100,
-					TimestampMs:    ts,
-					StartTimestamp: startTs,
-				}}
-			case "gauge":
-				val := math.Max(0, sp.base+sp.amp*wave)
-				s.Samples = []floatSample{{
-					Value:       math.Round(val*1000) / 1000,
-					TimestampMs: ts,
-				}}
-			case "native_hist":
-				cDelta := uint64(math.Max(16, 90+35*wave))
-				acc[i] += float64(cDelta)
-				scale := int64(math.Max(2, acc[i]/40.0))
-				tailBoost := int64(math.Max(1, (sp.base*35.0)+(wave+1.5)*4.0))
-				counts := []int64{
-					scale * 3,
-					scale * 6,
-					scale * 10,
-					scale * 9,
-					scale*5 + tailBoost*int64(t+1)/4,
-					scale*2 + tailBoost*int64(t+1)/5,
-					scale + tailBoost*int64(t+1)/8,
-					1 + tailBoost*int64(t+1)/12,
-				}
-				deltas := make([]int64, len(counts))
-				var sumBuckets uint64
-				var prev int64
-				for bi, c := range counts {
-					deltas[bi] = c - prev
-					prev = c
-					sumBuckets += uint64(c) //nolint:gosec // counts are strictly positive
-				}
-				zeroCount := uint64(scale) //nolint:gosec // scale >= 2
-				totalCount := sumBuckets + zeroCount
-				avgLat := math.Max(0.01, sp.base+sp.amp*0.5*wave)
-				offset := int32(-14 + int(sp.base*25)) //nolint:gosec // bounded small offset
-				s.Histograms = []nativeHistSample{{
-					TimestampMs:    ts,
-					StartTimestamp: startTs,
-					Schema:         2,
-					ZeroThreshold:  0.001,
-					CountInt:       totalCount,
-					ZeroCountInt:   zeroCount,
-					Sum:            float64(totalCount) * avgLat,
-					PositiveSpans:  []bucketSpan{{Offset: offset, Length: uint32(len(counts))}}, //nolint:gosec // len(counts) == 8
-					PositiveDeltas: deltas,
-				}}
-				if t >= ticks-4 && i%3 == 0 {
-					s.Exemplars = []exemplarSample{{
-						Labels: []labelPair{
-							{Name: "trace_id", Value: fmt.Sprintf("4bf92f3577b34da6a3ce929d%08x", i*100+t)},
-						},
-						Value:       math.Round((avgLat*2.1)*1000) / 1000,
-						TimestampMs: ts,
-					}}
-				}
-			}
-			batch = append(batch, s)
-		}
-
+		batch := buildDemoTickBatch(specs, acc, t, ticks, ts, startTs)
 		for start := 0; start < len(batch); start += 600 {
 			end := min(start+600, len(batch))
 			if err := postPRW2(ctx, client, writeURL, batch[start:end]); err != nil {
-				fmt.Fprintf(os.Stderr, "tick %d chunk %d error: %v\n", t, start, err)
-				os.Exit(1)
+				return fmt.Errorf("tick %d chunk %d error: %w", t, start, err)
 			}
 		}
 	}
-	fmt.Println("Seeding complete.")
+	return nil
 }

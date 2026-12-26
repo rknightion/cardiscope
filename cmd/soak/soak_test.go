@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 
 	"github.com/rknightion/cardiscope/internal/ingest"
+	"github.com/rknightion/cardiscope/internal/prw2"
 	"github.com/rknightion/cardiscope/internal/rules"
 )
 
@@ -54,7 +55,7 @@ func TestEdgeLoaderPRW2RoundTripThroughIngestDecoder(t *testing.T) {
 		// Encode in batches matching production loaderBatchSize and decode via real cardiscope ingest.
 		for start := 0; start < len(series); start += loaderBatchSize {
 			end := min(len(series), start+loaderBatchSize)
-			compressed := encodePRW2Snappy(series[start:end])
+			compressed := prw2.EncodeSnappy(series[start:end])
 			raw, err := snappy.Decode(nil, compressed)
 			if err != nil {
 				t.Fatalf("tick %d: snappy decode failed: %v", tick, err)
@@ -531,7 +532,7 @@ func TestSynthkitProxyForwardsPromAndDiscardsLokiOTLP(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.SetBasicAuth("110", "secret-ingest-tok")
-	req.Header.Set("Content-Type", prw2ContentType)
+	req.Header.Set("Content-Type", prw2.ContentType)
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("POST /api/prom/push: %v", err)
@@ -540,7 +541,7 @@ func TestSynthkitProxyForwardsPromAndDiscardsLokiOTLP(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
-	if gotPath != "/api/v1/write" || gotUser != "110" || gotPass != "secret-ingest-tok" || gotCT != prw2ContentType || string(gotBody) != "snappy-payload" {
+	if gotPath != "/api/v1/write" || gotUser != "110" || gotPass != "secret-ingest-tok" || gotCT != prw2.ContentType || string(gotBody) != "snappy-payload" {
 		t.Fatalf("forwarded request mismatch: path=%q user=%q pass=%q ct=%q body=%q", gotPath, gotUser, gotPass, gotCT, string(gotBody))
 	}
 	if proxy.prom2xx.Load() != 1 || proxy.prom5xx.Load() != 0 {
@@ -791,10 +792,10 @@ func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		loader.sendBatched(ctx, []prw2Series{{
-			Type:    metricTypeCounter,
-			Labels:  []labelPair{{Name: "__name__", Value: "soak_cancel_test_total"}},
-			Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		loader.sendBatched(ctx, []prw2.Series{{
+			Type:    prw2.MetricTypeCounter,
+			Labels:  []prw2.LabelPair{{Name: "__name__", Value: "soak_cancel_test_total"}},
+			Samples: []prw2.FloatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 		}})
 	}()
 	<-started
@@ -813,10 +814,10 @@ func TestEdgeLoaderIgnoresContextCanceledShutdownErrors(t *testing.T) {
 
 	errStats := &loaderStats{}
 	errLoader := newEdgeLoader(newAPIClient(closedURL, ""), plan, 15*time.Second, errStats)
-	errLoader.sendBatched(context.Background(), []prw2Series{{
-		Type:    metricTypeCounter,
-		Labels:  []labelPair{{Name: "__name__", Value: "soak_err_test_total"}},
-		Samples: []floatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+	errLoader.sendBatched(context.Background(), []prw2.Series{{
+		Type:    prw2.MetricTypeCounter,
+		Labels:  []prw2.LabelPair{{Name: "__name__", Value: "soak_err_test_total"}},
+		Samples: []prw2.FloatSample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
 	}})
 	if got := errStats.writeErrors.Load(); got == 0 {
 		t.Fatal("real transport error with live context must increment writeErrors")

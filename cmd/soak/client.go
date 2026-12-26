@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
 
 // apiClient talks to a running cardiscope container over HTTP.
@@ -361,7 +363,7 @@ func (c *apiClient) writePRW2(ctx context.Context, snappyBody []byte) (int, erro
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Content-Type", prw2ContentType)
+	req.Header.Set("Content-Type", prw2.ContentType)
 	req.Header.Set("Content-Encoding", "snappy")
 	req.Header.Set("X-Prometheus-Remote-Write-Version", "2.0.0")
 	if c.token != "" {

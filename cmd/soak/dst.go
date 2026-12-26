@@ -24,6 +24,7 @@ import (
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/limit"
 	"github.com/rknightion/cardiscope/internal/pipeline"
+	"github.com/rknightion/cardiscope/internal/prw2"
 )
 
 const (
@@ -343,7 +344,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 			now := clock.Now()
 			series := loader.buildTickSeries(tick, now.UnixMilli())
 			tick++
-			encoded := encodePRW2Snappy(series)
+			encoded := prw2.EncodeSnappy(series)
 			raw, decErr := snappy.Decode(nil, encoded)
 			if decErr != nil {
 				invariant = failAt(step, action, fmt.Sprintf("snappy decode: %v", decErr))
@@ -435,7 +436,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 			now := clock.Now()
 			series := loader.buildTickSeries(tick, now.UnixMilli())
 			tick++
-			raw, _ := snappy.Decode(nil, encodePRW2Snappy(series[:min(len(series), 8)]))
+			raw, _ := snappy.Decode(nil, prw2.EncodeSnappy(series[:min(len(series), 8)]))
 			decoded, _ := ingest.DecodePRW2WithOptions(raw, ingest.PRW2ModeNone, ingest.DecodeOptions{RetainSamples: true})
 			decoded.Batch.ReceivedAt = now
 			store.Record(ctx, pipeline.EvaluatedBatch{Input: decoded.Batch}, pipeline.ForwardResult{Accepted: true}, nil)
@@ -457,7 +458,7 @@ func runSoakDST(ctx context.Context, cfg soakDSTConfig) (soakDSTResult, error) {
 				now = clock.Now()
 				series = loader.buildTickSeries(tick, now.UnixMilli())
 				tick++
-				raw, _ = snappy.Decode(nil, encodePRW2Snappy(series[:min(len(series), 8)]))
+				raw, _ = snappy.Decode(nil, prw2.EncodeSnappy(series[:min(len(series), 8)]))
 				decoded, _ = ingest.DecodePRW2WithOptions(raw, ingest.PRW2ModeNone, ingest.DecodeOptions{RetainSamples: true})
 				decoded.Batch.ReceivedAt = now
 				store.Record(ctx, pipeline.EvaluatedBatch{Input: decoded.Batch}, pipeline.ForwardResult{Accepted: true}, nil)
