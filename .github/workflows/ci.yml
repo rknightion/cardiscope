@@ -118,6 +118,64 @@ jobs:
           CARDISCOPE_REQUIRE_ALLOY: "1"
         run: CGO_ENABLED=1 go test -tags=e2e -race -count=1 ./test/e2e/...
 
+  video-changes:
+    name: video path filter
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      video: ${{ steps.filter.outputs.video }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - id: filter
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Compare the checked-out PR merge to its base parent.
+            base=$(git rev-parse HEAD^1)
+          elif [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git hash-object -t tree /dev/null)
+          else
+            base="$BEFORE"
+            # A push can cover more than the shallow checkout includes.
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$base"
+            fi
+          fi
+          status=0
+          git diff --quiet --no-renames "$base" HEAD -- tools/video/ || status=$?
+          case "$status" in
+            0) echo 'video=false' >> "$GITHUB_OUTPUT" ;;
+            1) echo 'video=true' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+  video-check:
+    name: video lint and bundle
+    needs: video-changes
+    if: needs.video-changes.outputs.video == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: '1.60.0'
+
+      - run: just video-check </dev/null
+
   # Runs on every pull request and push, whatever `changes` decides: the private term list
   # must be checked against documentation-only and vendored changes too.
   hygiene:
@@ -197,7 +255,7 @@ jobs:
     timeout-minutes: 5
     if: always()
     permissions: {}
-    needs: [changes, hygiene, docs-check, check, docker-build, zizmor]
+    needs: [changes, hygiene, docs-check, check, docker-build, video-changes, video-check, zizmor]
     steps:
       - name: Fail if any required job did not pass
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
@@ -223,6 +281,19 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Check the video job matches the path verdict
+        env:
+          VIDEO: ${{ needs.video-changes.outputs.video }}
+          RESULT: ${{ needs.video-check.result }}
+        run: |
+          case "$VIDEO:$RESULT" in
+            true:success|false:skipped) ;;
+            *)
+              echo "::error::video check ended $RESULT for path verdict '$VIDEO'"
+              exit 1
+              ;;
+          esac
 
       - name: All required jobs passed
         env:
