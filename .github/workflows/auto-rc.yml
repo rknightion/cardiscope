@@ -1,7 +1,6 @@
 # Release candidates. When CI passes on a push to main, cut vX.Y.Z-rc.N against the version
 # release-please is staging in its open release pull request, then publish the image and
 # binaries. A stable release still needs that release pull request to be merged.
-# Publish the :main image independently of whether an RC was cut.
 name: auto-rc
 
 # `workflows:` matches the CI workflow's `name:`, not its file name.
@@ -19,26 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  edge:
-    name: edge (:main image)
-    # The publisher uses github.sha for the SHA-suffixed tag. If main moved before this
-    # workflow started, skip the old run rather than tag the tested image with a newer SHA.
-    if: >-
-      github.event.repository.private == false &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_sha == github.sha
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-      attestations: write
-      security-events: write
-    uses: ./.github/workflows/publish.yml
-    with:
-      checkout_ref: ${{ github.event.workflow_run.head_sha }}
-
   rc:
     # workflow_run also fires for failed runs, and a fork branch called main would match the
     # branch filter, so check the conclusion, event and repository.

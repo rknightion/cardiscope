@@ -1,0 +1,36 @@
+name: edge-publish
+
+# Keep edge and release candidate digest artefacts in separate workflow runs.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only push events from this repository pass the job gate below
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edge-publish
+  cancel-in-progress: false
+
+jobs:
+  edge:
+    name: edge (:main image)
+    # The publisher uses github.sha for the SHA-suffixed tag. If main moved before this
+    # workflow started, skip the old run rather than tag the tested image with a newer SHA.
+    if: >-
+      github.event.repository.private == false &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_sha == github.sha
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      checkout_ref: ${{ github.event.workflow_run.head_sha }}
