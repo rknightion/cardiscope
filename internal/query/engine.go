@@ -1339,8 +1339,40 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		}
 	}
 
-	// Lazily hydrate latest payload ONLY for the <= 200 items on this page,
-	// enforcing the 2,048 cumulative histogram bucket tuple budget across the page.
+	// Hydrate only this page. For a collapsed row, the header timestamp is
+	// an upper bound (or an exemplar timestamp), so the chosen contributor
+	// can miss the true latest sample. Reconcile all such rows in one scan.
+	var collapsedPayloads []historySeriesPagePayload
+	var pending map[string]*historySeriesPagePayload
+	for i := range pageSlice {
+		cand := &pageSlice[i]
+		if !cand.collapsed {
+			continue
+		}
+		payload, err := snap.ReadLatestPayload(qctx, cand.ref, effMint, endMs)
+		if err != nil {
+			return nil, mapError(qctx, err)
+		}
+		if collapsedPayloads == nil {
+			collapsedPayloads = make([]historySeriesPagePayload, len(pageSlice))
+		}
+		best := &collapsedPayloads[i]
+		best.payload = payload
+		if !payload.HasValue || payload.TimestampMs < cand.lastTS {
+			if pending == nil {
+				pending = make(map[string]*historySeriesPagePayload)
+			}
+			best.preKey = cand.preKey
+			pending[cand.postKey] = best
+		}
+	}
+	if len(pending) > 0 {
+		if err := resolveCollapsedLatestSamples(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, effMint, endMs, pending); err != nil {
+			return nil, mapError(qctx, err)
+		}
+	}
+
+	// Render in page order to preserve the cumulative histogram bucket budget.
 	items := make([]HistorySeriesItem, 0, len(pageSlice))
 	pageBucketsUsed := 0
 	bucketsExhausted := false
@@ -1350,20 +1382,15 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 			return nil, mapError(qctx, err)
 		}
 		cand := &pageSlice[i]
-		payload, pErr := snap.ReadLatestPayload(qctx, cand.ref, effMint, endMs)
-		if pErr != nil {
-			return nil, mapError(qctx, pErr)
-		}
-		if cand.collapsed && (!payload.HasValue || payload.TimestampMs < cand.lastTS) {
-			// ScanSeries LastTimestampMs is an upper bound min(chunk.maxTS, endMs)
-			// (or an exemplar-only timestamp), so another collapsed contributor may
-			// hold a strictly newer actual sample inside [effMint, endMs]. Reconcile
-			// lazily across contributors for this rendered page item.
-			alt, altErr := resolveCollapsedLatestSample(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, cand.postKey, effMint, endMs, payload, cand.preKey)
-			if altErr != nil {
-				return nil, mapError(qctx, altErr)
+		var payload history.LatestPayload
+		if cand.collapsed {
+			payload = collapsedPayloads[i].payload
+		} else {
+			var err error
+			payload, err = snap.ReadLatestPayload(qctx, cand.ref, effMint, endMs)
+			if err != nil {
+				return nil, mapError(qctx, err)
 			}
-			payload = alt
 		}
 
 		item := HistorySeriesItem{
@@ -1435,27 +1462,24 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	}, nil
 }
 
-func resolveCollapsedLatestSample(
+type historySeriesPagePayload struct {
+	payload history.LatestPayload
+	preKey  string
+}
+
+func resolveCollapsedLatestSamples(
 	ctx context.Context,
 	snap *history.ReadSnapshot,
 	scanReq history.ScanRequest,
 	compiled *rules.CompiledRuleSet,
 	parsedMatchers []*labels.Matcher,
-	targetPostKey string,
 	effMint, endMs int64,
-	best history.LatestPayload,
-	bestPreKey string,
-) (history.LatestPayload, error) {
+	pending map[string]*historySeriesPagePayload,
+) error {
 	ws := compiled.NewEvalWorkspace()
-	if !best.HasValue {
-		bestPreKey = ""
-	}
-	err := snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
+	return snap.ScanSeries(ctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if best.HasValue && hdr.LastTimestampMs < best.TimestampMs {
-			return nil
 		}
 		if compiled.DropsMetricByNameOnly(hdr.Metric) {
 			return nil
@@ -1464,7 +1488,8 @@ func resolveCollapsedLatestSample(
 		if !keep || !matchesAllPromMatchers(postPairs, parsedMatchers) {
 			return nil
 		}
-		if canonicalLabelPairsKey(postPairs) != targetPostKey {
+		best := pending[canonicalLabelPairsKey(postPairs)]
+		if best == nil || (best.payload.HasValue && hdr.LastTimestampMs < best.payload.TimestampMs) {
 			return nil
 		}
 		p, pErr := snap.ReadLatestPayload(ctx, ref, effMint, endMs)
@@ -1475,13 +1500,12 @@ func resolveCollapsedLatestSample(
 			return nil
 		}
 		preKey := pairsToPromLabels(hdr.Labels).String()
-		if !best.HasValue || p.TimestampMs > best.TimestampMs || (p.TimestampMs == best.TimestampMs && (bestPreKey == "" || preKey < bestPreKey)) {
-			best = p
-			bestPreKey = preKey
+		if !best.payload.HasValue || p.TimestampMs > best.payload.TimestampMs || (p.TimestampMs == best.payload.TimestampMs && (best.preKey == "" || preKey < best.preKey)) {
+			best.payload = p
+			best.preKey = preKey
 		}
 		return nil
 	})
-	return best, err
 }
 
 func computeRangeSteps(start, end time.Time, step time.Duration, maxSteps int) (int64, error) {
