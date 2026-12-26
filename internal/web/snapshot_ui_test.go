@@ -18,6 +18,7 @@ import (
 // through the #18 snapshot dialogues and read-only state (docs/design.md
 // Section 15, Embedded Web UI).
 const snapshotUIHarness = uiHarnessPrelude + `
+const assert = require("node:assert/strict");
 const EVIL_VERSION = "<img src=x onerror=alert(1)>";
 
 let wsState = "live";
@@ -81,9 +82,19 @@ async function fakeFetch(path, opts) {
       forwarding: { configured: true, active: false, mode: "preview", protocol: "" }
     });
   }
-  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 1, page: 1, limit: 50, items: [metricRow] });
+  if (path.startsWith("/api/v1/metrics?") || path.startsWith("/api/v1/labels?")) {
+    const url = new URL(path, "http://example.com");
+    const q = (url.searchParams.get("q") || "").toLowerCase();
+    const rows = url.pathname.endsWith("/metrics") ? [metricRow] : [{ name: "instance_zone" }];
+    const items = rows.filter((row) => row.name.toLowerCase().includes(q));
+    return jsonResp(200, { total: items.length, page: 1, limit: 50, items });
+  }
   if (path.startsWith("/api/v1/metrics/7?")) {
     return jsonResp(200, { metric: metricRow, labels: [{ label_id: 1, name: "job", distinct_values: 1, top_values: [] }] });
+  }
+  if (path === "/api/v1/rules" && method === "PUT") {
+    rulesList = JSON.parse(opts.body).rules;
+    return jsonResp(200, { ruleset: { schema_version: 1, rules: rulesList }, revision: rulesList.length, prediction: {} });
   }
   if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: rulesList }, revision: rulesList.length });
   if (path === "/api/v1/history/series" && method === "POST") {
@@ -110,6 +121,8 @@ async function fakeFetch(path, opts) {
 
 let pollCallback = null;
 let nextIntervalId = 1;
+let nextTimeoutId = 1;
+const timeouts = new Map();
 const windowObj = {
   document,
   localStorage: { getItem: () => null, setItem: () => {} },
@@ -117,8 +130,8 @@ const windowObj = {
   fetch: fakeFetch,
   setInterval: (fn, ms) => { if (ms === 5000) pollCallback = fn; return nextIntervalId++; },
   clearInterval: () => {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
+  setTimeout: (fn) => { const id = nextTimeoutId++; timeouts.set(id, fn); return id; },
+  clearTimeout: (id) => { timeouts.delete(id); },
   location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
   addEventListener: () => {},
   CardiscopeCharts: {
@@ -134,6 +147,21 @@ async function settle(n) { for (let i = 0; i < (n || 20); i++) await flush(); }
 async function poll() { pollCallback(); await settle(); }
 
 const E = (id) => getOrCreate(id);
+for (const id of ["rule-metric", "rule-label", "rule-target-label"]) {
+  E(id).setAttribute("list", id + "-suggestions");
+}
+function typeName(id, value) {
+  E(id).value = value;
+  E(id).dispatch("input");
+}
+function suggestions(id) {
+  return E(E(id).getAttribute("list")).querySelectorAll("option").map((option) => option.value);
+}
+async function finishTyping() {
+  const callbacks = Array.from(timeouts.values());
+  timeouts.clear();
+  for (const fn of callbacks) await fn();
+}
 function readOnlyView() {
   const banner = E("banner-snapshot");
   const line = E("sidebar-snapshot-line");
@@ -282,6 +310,36 @@ vm.runInContext(appCode, vm.createContext({
   out.exploreWarnHidden = E("explore-warnings").hidden;
   out.exploreWarn = E("explore-warnings-text").textContent;
   out.promCallsInSnapshot = promCalls() - promBefore;
+  // Rule suggestions use the imported catalogue, not sample history.
+  E("tab-rules").dispatch("click");
+  E("rule-kind").value = "drop_metric_label";
+  E("rule-kind").dispatch("change");
+  E("rule-match-type").value = "exact";
+  const beforeTyping = fetchLog.length;
+  typeName("rule-metric", "req");
+  typeName("rule-metric", "quests");
+  await finishTyping();
+  assert.deepEqual(suggestions("rule-metric"), ["example_requests_total"]);
+  typeName("rule-label", "zone");
+  await finishTyping();
+  assert.deepEqual(suggestions("rule-label"), ["instance_zone"]);
+  typeName("rule-label", "unseen_label");
+  await finishTyping();
+  assert.deepEqual(suggestions("rule-label"), []);
+  const typingCalls = fetchLog.slice(beforeTyping);
+  assert.deepEqual(typingCalls.map(({ method, path }) => {
+    const url = new URL(path, "http://example.com");
+    assert.ok(Number(url.searchParams.get("limit")) > 0 && Number(url.searchParams.get("limit")) < 50);
+    return [method, url.pathname, url.searchParams.get("q")];
+  }), [
+    ["GET", "/api/v1/metrics", "quests"],
+    ["GET", "/api/v1/labels", "zone"],
+    ["GET", "/api/v1/labels", "unseen_label"]
+  ]);
+  E("rule-metric").value = "example_requests_total";
+  E("add-rule-form").dispatch("submit");
+  await settle();
+  assert.equal(rulesList.at(-1).label, "unseen_label");
   E("tab-overview").dispatch("click");
   await settle();
 

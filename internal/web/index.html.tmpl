@@ -701,7 +701,7 @@
             </label>
             <label class="field" id="field-metric">
               <span class="micro-label">Metric</span>
-              <input class="mono" id="rule-metric" type="text" placeholder="app_debug_total">
+              <input class="mono" id="rule-metric" type="text" placeholder="app_debug_total" list="rule-metric-suggestions" autocomplete="off">
             </label>
             <label class="field field-narrow" id="field-match-type">
               <span class="micro-label">Match type</span>
@@ -718,7 +718,7 @@
             </label>
             <label class="field" id="field-label" hidden>
               <span class="micro-label">Label</span>
-              <input class="mono" id="rule-label" type="text" placeholder="pod">
+              <input class="mono" id="rule-label" type="text" placeholder="pod" list="rule-label-suggestions" autocomplete="off">
             </label>
             <label class="field" id="field-source-labels" hidden>
               <span class="micro-label">Source labels (comma-separated)</span>
@@ -734,7 +734,7 @@
             </label>
             <label class="field" id="field-target-label" hidden>
               <span class="micro-label">Target label</span>
-              <input class="mono" id="rule-target-label" type="text" placeholder="deployment">
+              <input class="mono" id="rule-target-label" type="text" placeholder="deployment" list="rule-target-label-suggestions" autocomplete="off">
             </label>
             <label class="field field-narrow" id="field-replacement" hidden>
               <span class="micro-label">Replacement ($1)</span>
@@ -745,6 +745,9 @@
               <input id="rule-comment" type="text" placeholder="Why this rule exists">
             </label>
           </div>
+          <datalist id="rule-metric-suggestions"></datalist>
+          <datalist id="rule-label-suggestions"></datalist>
+          <datalist id="rule-target-label-suggestions"></datalist>
           <p class="helper-note" id="rule-kind-hint">Drop all series whose metric name matches.</p>
           <div class="toolbar">
             <div class="toolbar-group">
