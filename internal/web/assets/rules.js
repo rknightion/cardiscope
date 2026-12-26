@@ -7,6 +7,7 @@
 
   let ruleEditQueue = Promise.resolve();
   let deletedRule = null;
+  const latestDryRun = new WeakMap();
 
   function isCurrentRuleRevision({ epoch, revision, resetAt }) {
     return (
@@ -933,6 +934,9 @@
   async function dryRunValidate(ruleset, targetSummaryId, errorsId) {
     const epoch = C.state.workspaceEpoch;
     const target = C.byId(targetSummaryId);
+    const request = {};
+    latestDryRun.set(target, request);
+    const isCurrent = () => C.isCurrentWorkspace(epoch) && latestDryRun.get(target) === request;
     if (errorsId) {
       renderValidationErrors([], errorsId);
     }
@@ -942,7 +946,7 @@
         method: "POST",
         json: ruleset
       });
-      if (!C.isCurrentWorkspace(epoch)) {
+      if (!isCurrent()) {
         return false;
       }
       if (!res.valid) {
@@ -956,7 +960,7 @@
       target.textContent = `Dry run: ${C.formatInt(res.prediction.before_series)} -> ${C.formatInt(res.prediction.after_series)} series (${Number(res.prediction.reduction_percent || 0).toFixed(1)}% reduction)`;
       return true;
     } catch (err) {
-      if (C.isCurrentWorkspace(epoch)) {
+      if (isCurrent()) {
         if (errorsId) {
           renderValidationErrors([{ message: err.message }], errorsId);
         } else {
