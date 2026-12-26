@@ -74,6 +74,9 @@ func (run draftRun) adaptive(pred rules.Prediction) ([]emit.AggregationRule, emi
 		if (m.Type == pipeline.MetricTypeHistogram || m.Type == pipeline.MetricTypeGaugeHistogram) && run.compiled.MutatesLabel("le") && !slices.Contains(stage.WithheldReasons, "collector_may_mutate_bucket_label") {
 			stage.WithheldReasons = append(stage.WithheldReasons, "collector_may_mutate_bucket_label")
 		}
+		if m.Type == pipeline.MetricTypeSummary && run.compiled.MutatesLabel("quantile") && !slices.Contains(stage.WithheldReasons, "collector_may_mutate_quantile_label") {
+			stage.WithheldReasons = append(stage.WithheldReasons, "collector_may_mutate_quantile_label")
+		}
 	}
 	if len(stage.WithheldReasons) == 0 {
 		// If known DPM was all removed at the edge, the empty AM input really
