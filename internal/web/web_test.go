@@ -851,6 +851,94 @@ function flush() {
 	}
 }
 
+func TestAppJSLatestRuleDryRunPerPanel(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+FakeElement.prototype.focus = function () { document.activeElement = this; };
+const pending = [];
+async function fakeFetch(path, opts) {
+  if (path === "/api/v1/rules/validate" && opts.method === "POST") {
+    return new Promise((resolve) => pending.push(resolve));
+  }
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: {}, prediction: {} });
+  if (path === "/api/v1/auth/me" || path === "/api/v1/workspace/reset") return jsonResp(200, {});
+  throw new Error("Unexpected request " + path);
+}
+const windowObj = {
+  document, fetch: fakeFetch, location: { hash: "#rules" },
+  localStorage: { getItem: () => null, setItem() {} }, matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}, addEventListener() {}
+};
+vm.runInNewContext(appCode, { window: windowObj, document, URLSearchParams, navigator: {} });
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const valid = (before, after) => jsonResp(200, { valid: true, prediction: { before_series: before, after_series: after } });
+const invalid = (message) => jsonResp(200, { valid: false, field_errors: [{ field: "rules", message }] });
+
+(async () => {
+  await settle();
+  const form = getOrCreate("btn-validate-rule");
+  const summary = getOrCreate("rule-dryrun-summary");
+  const formErrors = getOrCreate("rule-form-errors");
+  const importErrors = getOrCreate("rule-import-errors");
+  getOrCreate("rule-kind").value = "drop_metric";
+  getOrCreate("import-rules-panel").hidden = true;
+  getOrCreate("btn-toggle-import-rules").dispatch("click");
+  getOrCreate("import-rules-text").value = '{"schema_version":1,"rules":[]}';
+
+  form.dispatch("click"); // Older successful response.
+  form.dispatch("click"); // Older field errors.
+  form.dispatch("click"); // Older HTTP failure.
+  getOrCreate("btn-validate-import").dispatch("click");
+  form.dispatch("click"); // Latest form response.
+  if (pending.length !== 5) throw new Error("Expected five concurrent dry runs");
+
+  pending[4](valid(9, 5));
+  pending[3](invalid("import rejected"));
+  await settle();
+  if (!summary.textContent.includes("9 -> 5 series") || importErrors.hidden ||
+      importErrors.children[0]?.textContent !== "rules: import rejected" || document.activeElement !== importErrors) {
+    throw new Error("Dry-run responses must be independent across panels");
+  }
+
+  pending[1](invalid("superseded form"));
+  await settle();
+  if (!formErrors.hidden || document.activeElement !== importErrors) {
+    throw new Error("Superseded form dry run showed errors or moved focus");
+  }
+  pending[2](jsonResp(503, { error: { message: "superseded failure" } }));
+  await settle();
+  if (!formErrors.hidden || document.activeElement !== importErrors) {
+    throw new Error("Superseded form dry-run failure showed errors or moved focus");
+  }
+  pending[0](valid(10, 1));
+  await settle();
+  if (!summary.textContent.includes("9 -> 5 series")) {
+    throw new Error("Superseded form dry run replaced the latest result");
+  }
+
+  form.dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  pending[5](valid(12, 10));
+  await settle();
+  if (summary.textContent !== "") throw new Error("Dry run repopulated the form after workspace reset");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node dry-run harness failed: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSAMAggregationDraftPreservedAcrossPolling(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
