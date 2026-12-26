@@ -1640,6 +1640,90 @@ func TestExpositionIngestBatchTooLarge413AndPoolBExhaustion429(t *testing.T) {
 	})
 }
 
+func TestRulesMutationCountAndSeriesTrace(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "route_total"}, {Name: "route", Value: "blue"}}, SampleCount: 1, HasNonStale: true},
+		{Labels: []pipeline.LabelPair{{Name: "__name__", Value: "route_total"}, {Name: "route", Value: "green"}}, SampleCount: 1, HasNonStale: true},
+	})
+	const ruleJSON = `{"schema_version":1,"rules":[
+		{"id":"set-route","kind":"replace","enabled":true,"regex":"(blue|green)","source_labels":["route"],"target_label":"group","replacement":"$1"},
+		{"id":"no-match","kind":"drop_series","enabled":true,"label":"route","regex":"other"},
+		{"id":"drop-green","kind":"drop_series","enabled":true,"label":"group","regex":"green"}
+	]}`
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspace.HeaderCSRF, "1")
+		req.Header.Set("If-Match", `"0"`)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := request(http.MethodPut, "/api/v1/rules", ruleJSON); rec.Code != http.StatusOK {
+		t.Fatalf("PUT rules status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	t.Run("mutation count", func(t *testing.T) {
+		var summary struct {
+			Prediction struct {
+				Mutated   map[string]int64 `json:"mutated_by_rule"`
+				Collapsed int64            `json:"collapsed_series"`
+			} `json:"prediction"`
+		}
+		rec := request(http.MethodGet, "/api/v1/summary", "")
+		if err := json.Unmarshal(rec.Body.Bytes(), &summary); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("GET summary status = %d, decode error = %v", rec.Code, err)
+		}
+		if summary.Prediction.Mutated["set-route"] != 1 || summary.Prediction.Collapsed != 0 {
+			t.Errorf("one-to-one replace counts: mutated_by_rule = %v; collapsed = %d", summary.Prediction.Mutated, summary.Prediction.Collapsed)
+		}
+	})
+
+	t.Run("original series trace", func(t *testing.T) {
+		for _, tc := range []struct {
+			route, outcome string
+			steps          int
+		}{{"blue", "mutated", 1}, {"green", "dropped", 2}} {
+			var trace struct {
+				RulesRevision uint64 `json:"rules_revision"`
+				Outcome       string `json:"outcome"`
+				Steps         []struct {
+					RuleID string            `json:"rule_id"`
+					Before map[string]string `json:"before"`
+					After  map[string]string `json:"after"`
+				} `json:"steps"`
+			}
+			rec := request(http.MethodPost, "/api/v1/rules/trace", `{"labels":{"__name__":"route_total","route":"`+tc.route+`"}}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST trace for captured series: status = %d, want 200", rec.Code)
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &trace); err != nil {
+				t.Fatal(err)
+			}
+			if trace.RulesRevision != 1 || trace.Outcome != tc.outcome || len(trace.Steps) != tc.steps {
+				t.Fatalf("trace for %s = %+v, want %d steps and %s", tc.route, trace, tc.steps, tc.outcome)
+			}
+			step := trace.Steps[0]
+			if step.RuleID != "set-route" || step.Before["route"] != tc.route || step.Before["group"] != "" || step.After["group"] != tc.route {
+				t.Errorf("replace step for %s = %+v", tc.route, step)
+			}
+			if tc.steps == 2 {
+				drop := trace.Steps[1]
+				if drop.RuleID != "drop-green" || drop.Before["group"] != "green" || len(drop.After) != 0 {
+					t.Errorf("drop step = %+v", drop)
+				}
+			}
+		}
+		rec := request(http.MethodPost, "/api/v1/rules/trace", `{"labels":{"__name__":"route_total","route":"not_captured"}}`)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "not_captured") {
+			t.Errorf("unknown series: status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 func TestMetricsOutcomeFilterAndAffectingRules(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
 	store, h := newTestAPI(t, now)
