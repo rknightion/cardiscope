@@ -991,6 +991,10 @@ select.mono {
   padding: 0 var(--gutter) 16px;
 }
 
+.rules-table-pad {
+  padding-block-start: var(--space-3);
+}
+
 .table-wrap {
   overflow-x: auto;
   background: var(--color-bg-canvas);

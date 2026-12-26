@@ -697,23 +697,25 @@
       } else {
         candidate.rules.push(draft);
       }
-      C.dryRunValidate(candidate, "rule-dryrun-summary");
+      C.dryRunValidate(candidate, "rule-dryrun-summary", "rule-form-errors");
     });
 
     C.byId("add-rule-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      C.byId("rule-dryrun-summary").textContent = "";
       const newRule = C.buildRuleFromForm();
+      const errorsId = "rule-form-errors";
       const editId = C.state.editingRuleId;
       const ok = await C.enqueueRuleEdit((next) => {
         if (editId) {
           const idx = C.findRuleIndex(next.rules, editId, -1);
           if (idx >= 0) {
             next.rules[idx] = C.mergeEditedRule(next.rules[idx], newRule);
-            return { ruleset: next, toast: "Rule updated" };
+            return { ruleset: next, toast: "Rule updated", errorsId };
           }
         }
         next.rules.push(newRule);
-        return { ruleset: next, toast: "Rule added" };
+        return { ruleset: next, toast: "Rule added", errorsId };
       });
       if (ok) {
         C.cancelEditRule();
@@ -726,7 +728,8 @@
     });
     C.byId("btn-cancel-import").addEventListener("click", () => {
       C.byId("import-rules-panel").hidden = true;
-      C.renderValidationErrors([]);
+      C.byId("import-dryrun-summary").textContent = "";
+      C.renderValidationErrors([], "rule-import-errors");
     });
 
     C.byId("import-rules-file").addEventListener("change", (ev) => {
@@ -741,28 +744,40 @@
       reader.readAsText(file);
     });
 
-    C.byId("btn-validate-import").addEventListener("click", () => {
+    const importErrorsId = "rule-import-errors";
+    function parseRuleImport() {
+      C.byId("import-dryrun-summary").textContent = "";
       try {
         const parsed = JSON.parse(C.byId("import-rules-text").value);
-        C.dryRunValidate(parsed, "import-dryrun-summary");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+        C.renderValidationErrors([{ message: "Expected a ruleset JSON object" }], importErrorsId);
       } catch (_err) {
-        C.byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+        C.renderValidationErrors([{ message: "Invalid JSON syntax" }], importErrorsId);
+      }
+      return null;
+    }
+
+    C.byId("btn-validate-import").addEventListener("click", () => {
+      const parsed = parseRuleImport();
+      if (parsed) {
+        C.dryRunValidate(parsed, "import-dryrun-summary", importErrorsId);
       }
     });
 
     C.byId("btn-apply-import").addEventListener("click", async () => {
-      try {
-        const parsed = JSON.parse(C.byId("import-rules-text").value);
-        const ok = await C.enqueueRuleEdit(() => ({
-          ruleset: parsed,
-          toast: "Imported rules applied"
-        }));
-        if (ok) {
-          C.byId("import-rules-panel").hidden = true;
-          C.byId("import-dryrun-summary").textContent = "";
-        }
-      } catch (_err) {
-        C.byId("import-dryrun-summary").textContent = "Invalid JSON syntax";
+      const parsed = parseRuleImport();
+      if (!parsed) {
+        return;
+      }
+      const ok = await C.enqueueRuleEdit(() => ({
+        ruleset: parsed,
+        toast: "Imported rules applied",
+        errorsId: importErrorsId
+      }));
+      if (ok) {
+        C.byId("import-rules-panel").hidden = true;
       }
     });
 

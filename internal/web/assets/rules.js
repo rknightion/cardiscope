@@ -76,8 +76,8 @@
     }
   }
 
-  function renderValidationErrors(fieldErrors) {
-    const list = C.byId("rules-errors");
+  function renderValidationErrors(fieldErrors, listId) {
+    const list = C.byId(listId);
     if (!list) {
       return;
     }
@@ -88,12 +88,15 @@
     }
     fieldErrors.forEach((fe) => {
       const prefix = fe.rule_id ? `[${fe.rule_id}] ` : "";
-      list.append(C.el("li", "", `${prefix}${fe.field}: ${fe.message}`));
+      const detail = fe.field ? `${fe.field}: ${fe.message}` : fe.message;
+      list.append(C.el("li", "", `${prefix}${detail}`));
     });
     list.hidden = false;
+    list.focus();
   }
 
   function startEditRule(rule) {
+    renderValidationErrors([], "rule-form-errors");
     C.state.editingRuleId = rule.id;
     C.byId("add-rule-heading").textContent = "Edit rule";
     C.byId("btn-submit-rule").textContent = "Save changes";
@@ -122,7 +125,7 @@
     C.byId("btn-submit-rule").textContent = "Add rule";
     C.byId("btn-cancel-add-rule").hidden = true;
     C.byId("rule-dryrun-summary").textContent = "";
-    renderValidationErrors([]);
+    renderValidationErrors([], "rule-form-errors");
   }
 
   function renderRulesList() {
@@ -333,7 +336,7 @@
         if (!C.state.rulesLoaded || !C.isCurrentWorkspace(editEpoch)) {
           return false;
         }
-        const ok = await saveRules(plan.ruleset, plan.toast, editEpoch, plan.deletion);
+        const ok = await saveRules(plan, editEpoch);
         if (ok && C.isCurrentWorkspace(editEpoch)) {
           if (typeof plan.onSuccess === "function") {
             plan.onSuccess();
@@ -373,12 +376,13 @@
     return run;
   }
 
-  async function saveRules(ruleset, toastMsg, editEpoch, deletion) {
-    const targetEpoch = editEpoch === undefined ? C.state.workspaceEpoch : editEpoch;
+  async function saveRules({ ruleset, toast, deletion, errorsId }, targetEpoch) {
     if (!C.isCurrentWorkspace(targetEpoch)) {
       return false;
     }
-    renderValidationErrors([]);
+    if (errorsId) {
+      renderValidationErrors([], errorsId);
+    }
     let respETag = "";
     const ifMatch = C.state.rulesETag || `"${String(C.state.rulesRevision)}"`;
     try {
@@ -407,8 +411,8 @@
         C.renderSummary(C.state.summary);
       }
       renderRulesList();
-      if (toastMsg) {
-        C.showToast(toastMsg);
+      if (toast) {
+        C.showToast(toast);
       }
       return true;
     } catch (err) {
@@ -427,8 +431,9 @@
         }
         return false;
       }
-      if (err.status === 422 && err.payload?.field_errors) {
-        renderValidationErrors(err.payload.field_errors);
+      if (errorsId) {
+        renderValidationErrors(err.payload?.field_errors || [{ message: err.message }], errorsId);
+      } else if (err.status === 422) {
         C.showToast("Rule validation failed");
       } else {
         C.showToast(`Failed to save rules: ${err.message}`);
@@ -779,8 +784,20 @@
   }
 
   /* Add / Edit rule form */
+  const ruleKindHints = new Map([
+    ["drop_metric", "Drop all series whose metric name matches."],
+    ["keep_metrics", "Keep only series from the metric names you list."],
+    ["drop_metric_label", "Remove one named label from matching metrics."],
+    ["drop_label", "Remove labels whose names match the regex."],
+    ["keep_labels", "Keep only labels whose names match the regex. The metric name is retained."],
+    ["drop_series", "Drop series when the selected label's value matches the regex."],
+    ["keep_series", "Keep only series whose selected label value matches the regex."],
+    ["replace", "Match the joined source label values, then set or remove the target label."]
+  ]);
+
   function updateRuleFormFields() {
     const kind = C.byId("rule-kind").value;
+    C.byId("rule-kind-hint").textContent = ruleKindHints.get(kind) || "";
     C.byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-match-type").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-metrics").hidden = kind !== "keep_metrics";
@@ -894,23 +911,39 @@
     return r;
   }
 
-  async function dryRunValidate(ruleset, targetSummaryId) {
-    renderValidationErrors([]);
+  async function dryRunValidate(ruleset, targetSummaryId, errorsId) {
+    const epoch = C.state.workspaceEpoch;
     const target = C.byId(targetSummaryId);
+    if (errorsId) {
+      renderValidationErrors([], errorsId);
+    }
+    target.textContent = "";
     try {
       const res = await C.apiFetch("/api/v1/rules/validate", {
         method: "POST",
         json: ruleset
       });
+      if (!C.isCurrentWorkspace(epoch)) {
+        return false;
+      }
       if (!res.valid) {
-        renderValidationErrors(res.field_errors);
-        target.textContent = `Invalid (${res.field_errors.length} error(s))`;
+        if (errorsId) {
+          renderValidationErrors(res.field_errors, errorsId);
+        } else {
+          target.textContent = `Invalid (${res.field_errors.length} error(s))`;
+        }
         return false;
       }
       target.textContent = `Dry run: ${C.formatInt(res.prediction.before_series)} -> ${C.formatInt(res.prediction.after_series)} series (${Number(res.prediction.reduction_percent || 0).toFixed(1)}% reduction)`;
       return true;
     } catch (err) {
-      target.textContent = `Error: ${err.message}`;
+      if (C.isCurrentWorkspace(epoch)) {
+        if (errorsId) {
+          renderValidationErrors([{ message: err.message }], errorsId);
+        } else {
+          target.textContent = `Error: ${err.message}`;
+        }
+      }
       return false;
     }
   }
@@ -927,7 +960,6 @@
     epochPendingEdits: epochPendingEdits,
     enqueueRuleEdit: enqueueRuleEdit,
     undoDeleteRule: undoDeleteRule,
-    saveRules: saveRules,
     loadRules: loadRules,
     actionDropMetric: actionDropMetric,
     actionBulkDropMetrics: actionBulkDropMetrics,

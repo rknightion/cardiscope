@@ -559,7 +559,8 @@
       labelsCount.textContent = "0 labels";
     }
     C.renderCollisions([]);
-    C.renderValidationErrors([]);
+    C.renderValidationErrors([], "rule-form-errors");
+    C.renderValidationErrors([], "rule-import-errors");
     renderHistoryStatus(null);
     C.updateSelectionBar();
   }

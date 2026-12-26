@@ -655,9 +655,7 @@
         <div class="banner-text" id="rules-collisions-list"></div>
       </div>
 
-      <ul class="error-list" id="rules-errors" hidden></ul>
-
-      <div class="table-pad">
+      <div class="table-pad rules-table-pad">
         <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>
@@ -684,15 +682,15 @@
           <div class="form-row">
             <label class="field field-narrow">
               <span class="micro-label">Rule kind</span>
-              <select class="mono" id="rule-kind">
-                <option value="drop_metric">drop_metric</option>
-                <option value="keep_metrics">keep_metrics</option>
-                <option value="drop_metric_label">drop_metric_label</option>
-                <option value="drop_label">drop_label</option>
-                <option value="keep_labels">keep_labels</option>
-                <option value="drop_series">drop_series</option>
-                <option value="keep_series">keep_series</option>
-                <option value="replace">replace</option>
+              <select id="rule-kind" aria-describedby="rule-kind-hint">
+                <option value="drop_metric">Drop matching metrics</option>
+                <option value="keep_metrics">Keep listed metrics</option>
+                <option value="drop_metric_label">Drop one label from matching metrics</option>
+                <option value="drop_label">Drop matching labels</option>
+                <option value="keep_labels">Keep matching labels</option>
+                <option value="drop_series">Drop matching series</option>
+                <option value="keep_series">Keep matching series</option>
+                <option value="replace">Set a label from other labels</option>
               </select>
             </label>
             <label class="field" id="field-metric">
@@ -741,14 +739,16 @@
               <input id="rule-comment" type="text" placeholder="Why this rule exists">
             </label>
           </div>
+          <p class="helper-note" id="rule-kind-hint">Drop all series whose metric name matches.</p>
           <div class="toolbar">
             <div class="toolbar-group">
               <button class="btn btn-primary" id="btn-submit-rule" type="submit">Add rule</button>
               <button class="btn" id="btn-validate-rule" type="button">Dry run</button>
               <button class="btn" id="btn-cancel-add-rule" type="button" hidden>Cancel edit</button>
             </div>
-            <span class="meta" id="rule-dryrun-summary"></span>
+            <span class="meta" id="rule-dryrun-summary" role="status"></span>
           </div>
+          <ul class="error-list" id="rule-form-errors" aria-label="Rule form errors" tabindex="-1" hidden></ul>
         </form>
       </section>
 
@@ -770,8 +770,9 @@
             <button class="btn btn-primary" id="btn-apply-import" type="button">Replace rules with import</button>
             <button class="btn" id="btn-cancel-import" type="button">Cancel</button>
           </div>
-          <span class="meta" id="import-dryrun-summary"></span>
+          <span class="meta" id="import-dryrun-summary" role="status"></span>
         </div>
+        <ul class="error-list" id="rule-import-errors" aria-label="Rule import errors" tabindex="-1" hidden></ul>
       </section>
     </section>
 
