@@ -127,6 +127,58 @@ func TestDraftPipelineCoverageAndSafety(t *testing.T) {
 	}
 }
 
+func TestDraftPipelineWithholdsCollectorQuantileMutation(t *testing.T) {
+	e := newSnapEnv(t, snapEnvOpts{})
+	const metric = "latency_seconds"
+	// Replica keeps the two identities distinct at the collector even when
+	// quantile is removed. Dropping replica at the backend would then group
+	// two different quantiles together.
+	seedBatch(t, e.ws, pipeline.ProtocolPRW2, snapT0, []pipeline.SeriesRecord{
+		capturedSeries(metric, pipeline.MetricTypeSummary, "quantile", "0.5", "replica", "a"),
+		capturedSeries(metric, pipeline.MetricTypeSummary, "quantile", "0.9", "replica", "b"),
+	})
+
+	for _, tc := range []struct {
+		name string
+		drop bool
+	}{
+		{name: "quantiles_kept"},
+		{name: "quantiles_removed", drop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := pipelineDraft(metric, "replica", []string{"max"})
+			if tc.drop {
+				req.RuleSet.Rules = []rules.Rule{{ID: "remove-quantile", Kind: rules.KindDropLabel, Enabled: true, Regex: "quantile"}}
+			}
+			body := pipelineDraftJSON(t, req)
+			p := draftJSON[draftPreviewResponse](t, draftPost(e.h, t.Context(), previewPath, body))
+			if p.Pipeline == nil || p.Pipeline.Sent.Series != 2 || p.Prediction.CollapsedSeries != 0 {
+				t.Fatalf("collector should send two distinct inputs: %+v", p)
+			}
+			if !tc.drop {
+				if p.Partial || p.Pipeline.PostAggregation == nil || p.Pipeline.PostAggregation.ProjectedSeries != 2 {
+					t.Fatalf("summary with quantiles intact should retain both groups: %+v", p.Pipeline)
+				}
+				return
+			}
+
+			const warning = "collector_may_mutate_quantile_label"
+			if p.Pipeline.PostAggregation != nil || !p.Partial {
+				t.Fatalf("collector quantile removal returned a combined projection: %+v", p.Pipeline)
+			}
+			if !slices.Contains(p.Pipeline.WithheldReasons, warning) {
+				t.Fatalf("missing quantile warning: %v", p.Pipeline.WithheldReasons)
+			}
+			for _, target := range []string{"adaptive-metrics", "terraform"} {
+				out := draftJSON[draftEmitResponse](t, draftPost(e.h, t.Context(), previewPath+"/emit/"+target+"?preview_id="+p.PreviewID, body))
+				if !out.Partial || !slices.Contains(out.WithheldReasons, warning) {
+					t.Errorf("%s export is missing the partial quantile warning: %+v", target, out)
+				}
+			}
+		})
+	}
+}
+
 func pipelineDraft(metric, drop string, aggs []string) draftRequest {
 	return draftRequest{
 		RuleSet: rules.RuleSet{SchemaVersion: 1, Rules: []rules.Rule{}},
