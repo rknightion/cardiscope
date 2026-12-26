@@ -253,6 +253,9 @@
     }
     if (C.state.activeTab === "overview") {
       C.loadMetrics().catch((err) => {
+        if (C.isAbortError?.(err)) {
+          return;
+        }
         C.setErrorBanner(`Failed to load metrics: ${err.message}`);
       });
     } else {

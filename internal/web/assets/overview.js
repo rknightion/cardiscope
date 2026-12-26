@@ -4,6 +4,11 @@
   "use strict";
 
   const C = window.Cardiscope;
+  const metricsRequest = C.createLatestRequest();
+
+  function abortMetricsRequest() {
+    metricsRequest.abort();
+  }
 
   function renderSummary(data) {
     C.state.summary = data;
@@ -465,7 +470,11 @@
     if (startedAt && C.state.workspaceStartedAt && startedAt !== C.state.workspaceStartedAt) {
       C.state.workspaceStartedAt = startedAt;
       C.resetWorkspaceContext();
-      await C.refreshAll();
+      if (C.isRefreshInFlight?.()) {
+        C.refreshAll();
+      } else {
+        await C.refreshAll();
+      }
       return;
     }
     if (startedAt) {
@@ -475,7 +484,8 @@
   }
 
   async function loadMetrics() {
-    const reqEpoch = C.state.workspaceEpoch;
+    C.cancelMetricsSearchDebounce?.();
+    const req = metricsRequest.next(C.state.workspaceEpoch);
     const p = new URLSearchParams();
     if (C.state.metrics.q) {
       p.set("q", C.state.metrics.q);
@@ -492,11 +502,21 @@
     p.set("sort", C.state.metrics.sort);
     p.set("page", String(C.state.metrics.page));
     p.set("limit", String(C.state.metrics.limit));
-    const resp = await C.apiFetch(`/api/v1/metrics?${p.toString()}`);
-    if (!C.isCurrentWorkspace(reqEpoch)) {
-      return;
+    try {
+      const fetchOpts = req.signal ? { signal: req.signal } : undefined;
+      const resp = await C.apiFetch(`/api/v1/metrics?${p.toString()}`, fetchOpts);
+      if (!req.isCurrent()) {
+        return;
+      }
+      renderMetricsTable(resp);
+    } catch (err) {
+      if (req.wasAborted(err)) {
+        return;
+      }
+      throw err;
+    } finally {
+      req.finish();
     }
-    renderMetricsTable(resp);
   }
 
   Object.assign(C, {
@@ -508,6 +528,7 @@
     updateSelectionBar: updateSelectionBar,
     renderMetricsTable: renderMetricsTable,
     loadSummary: loadSummary,
-    loadMetrics: loadMetrics
+    loadMetrics: loadMetrics,
+    abortMetricsRequest: abortMetricsRequest
   });
 })();

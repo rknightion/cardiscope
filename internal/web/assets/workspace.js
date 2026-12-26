@@ -579,6 +579,10 @@
     C.state.outputSeqs.am++;
     C.state.outputSeqs.tf++;
     C.state.outputSeqs.summary++;
+    C.cancelMetricsSearchDebounce?.();
+    C.cancelLabelsSearchDebounce?.();
+    C.abortMetricsRequest?.();
+    C.abortLabelsRequest?.();
     C.destroyMetricChart();
     C.destroyExploreChart();
     C.stopExploreAutoRefresh();

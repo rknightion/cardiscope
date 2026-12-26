@@ -1862,7 +1862,7 @@ function flush() {
     }])
   };
 
-  pollCallback(); // fast poll returns rev 5 immediately
+  windowObj.Cardiscope.loadRules(); // fast rule fetch returns rev 5 while pollCallback's rev 2 is in flight
   for (let i = 0; i < 15; i++) await flush();
   const revLabelAfterRev5 = byIdMap.get("rules-rev-label").textContent;
 
