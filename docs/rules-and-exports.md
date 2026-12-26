@@ -66,7 +66,8 @@ Series counts are the series `cardiscope` holds.
 ## Exports
 
 The **Output** view and the `/api/v1/emit/*` endpoints (add `?download=true` for a file) emit five
-formats from the same rule set.
+formats from the same rule set. An API client comparing alternatives can also
+[preview and export unsaved candidates](api.md#unsaved-candidates) without replacing the saved rules.
 
 ![The Output view showing the generated Alloy prometheus.relabel blocks.](assets/screenshots/export-alloy.png)
 

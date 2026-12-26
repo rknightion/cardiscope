@@ -43,11 +43,34 @@ authentication is on or a login cookie is sent.
 | --- | --- |
 | `GET /api/v1/rules`, `PUT /api/v1/rules` | Reads or replaces the rules |
 | `POST /api/v1/rules/validate` | Checks rules without saving them |
+| `POST /api/v1/rules/preview` | Previews an unsaved candidate against the capture |
+| `POST /api/v1/rules/preview/emit/{target}` | Exports an unsaved candidate from its preview |
 | `GET /api/v1/emit/alloy` | Grafana Alloy config |
 | `GET /api/v1/emit/otel` | OpenTelemetry Collector config |
 | `GET /api/v1/emit/adaptive-metrics` | Adaptive Metrics JSON |
 | `GET /api/v1/emit/terraform` | Terraform HCL |
 | `GET /api/v1/emit/summary` | Markdown change summary |
+
+### Unsaved candidates
+
+Send `{"ruleset":{"schema_version":1,"rules":[...]}}` as JSON to preview a draft. The result
+contains a `preview_id`, coverage, summary counts, Adaptive Metrics expressibility, and a page of
+per-metric counts, affecting rules and estimated data points per minute (DPM). A null DPM means
+there was not enough information to estimate it. A collision reduces the distinct output identities
+(`after_series`), not the count of surviving inputs (`surviving_pre_collapse`) crossing the wire.
+The summary lists up to 20 metrics with collisions and says if that list was truncated.
+
+Pages are ordered by metric name, with `page` starting at 1 and `limit` at most 200. Send the same
+JSON and `preview_id` query parameter for later pages. Use the same body and ID for a POST export,
+with `alloy`, `adaptive-metrics` or `terraform` as the target. Alloy and Terraform return `content`;
+Adaptive Metrics returns structured `rules`. The render options are the same as the saved exports,
+except that draft exports always return JSON. For Adaptive Metrics and Terraform, `partial` flags
+capture limits or translation warnings, and `expressibility` explains the affected rules. An Alloy
+export renders the whole rule chain; incomplete capture coverage is still shown separately.
+
+A frozen imported capture works without sample history. The server does not store drafts, and
+previewing or exporting does not change the workspace. A changed capture, candidate or server
+returns `409 stale_preview`; start again at page 1. Invalid rules return `422 validation_failed`.
 
 ## Workspace and sign-in
 

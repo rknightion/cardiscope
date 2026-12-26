@@ -94,21 +94,22 @@ type MetricPrediction struct {
 // Prediction holds the deterministic rule-prediction result for a catalogue
 // snapshot.
 type Prediction struct {
-	RulesRevision       uint64                      `json:"rules_revision"`
-	BeforeSeries        int64                       `json:"before_series"`
-	DroppedSeries       int64                       `json:"dropped_series"`
-	CollapsedSeries     int64                       `json:"collapsed_series"`
-	AfterSeries         int64                       `json:"after_series"`
-	ReductionPercent    float64                     `json:"reduction_percent"`
-	BeforeBillableEquiv float64                     `json:"before_billable_series_equiv"`
-	AlloyProjectedDPM   *float64                    `json:"alloy_projected_dpm"`
-	AlloyBillableEquiv  float64                     `json:"alloy_billable_series_equiv"`
-	DroppedByRule       map[string]int64            `json:"dropped_by_rule"`
-	CollapsedByRule     map[string]int64            `json:"collapsed_by_rule"`
-	CollisionWarnings   []CollisionWarning          `json:"collision_warnings"`
-	ClearedNameWarnings int64                       `json:"cleared_name_warnings,omitempty"`
-	ClearedNameByRule   map[string]int64            `json:"cleared_name_by_rule,omitempty"`
-	Metrics             map[uint32]MetricPrediction `json:"-"`
+	RulesRevision        uint64                      `json:"rules_revision"`
+	BeforeSeries         int64                       `json:"before_series"`
+	DroppedSeries        int64                       `json:"dropped_series"`
+	CollapsedSeries      int64                       `json:"collapsed_series"`
+	AfterSeries          int64                       `json:"after_series"`
+	ReductionPercent     float64                     `json:"reduction_percent"`
+	BeforeBillableEquiv  float64                     `json:"before_billable_series_equiv"`
+	AlloyProjectedDPM    *float64                    `json:"alloy_projected_dpm"`
+	AlloyBillableEquiv   float64                     `json:"alloy_billable_series_equiv"`
+	DroppedByRule        map[string]int64            `json:"dropped_by_rule"`
+	CollapsedByRule      map[string]int64            `json:"collapsed_by_rule"`
+	CollisionWarnings    []CollisionWarning          `json:"collision_warnings"`
+	CollisionMetricCount int                         `json:"-"`
+	ClearedNameWarnings  int64                       `json:"cleared_name_warnings,omitempty"`
+	ClearedNameByRule    map[string]int64            `json:"cleared_name_by_rule,omitempty"`
+	Metrics              map[uint32]MetricPrediction `json:"-"`
 }
 
 // Predict validates and compiles rs, then executes a single deterministic pass
@@ -626,6 +627,7 @@ func PredictCompiled(
 	}
 
 	pred.CollisionWarnings = buildCollisionWarnings(collisions)
+	pred.CollisionMetricCount = len(collisions)
 	recomputeDPM(&pred, cat, includedDPM, now)
 
 	if obs != nil {
