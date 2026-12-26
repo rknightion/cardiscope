@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ""
+      checkout_ref:
+        description: "Tested commit SHA for edge publication; empty uses the release tag or event ref"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       release_tag:
@@ -34,6 +39,7 @@ jobs:
     uses: rknightion/.github/.github/workflows/container-publish.yml@257cc4ef4873e83d71b3f6b764a94ced14d95bc9 # v1.65.1
     with:
       release-tag: ${{ inputs.release_tag }}
+      checkout-ref: ${{ inputs.checkout_ref }}
       trivy-ignore-unfixed: true
       dockerfile: Dockerfile
       image-licenses: dockerfile
