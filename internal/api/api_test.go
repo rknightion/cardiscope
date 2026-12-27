@@ -415,6 +415,138 @@ func TestRulesValidateWaitsForDryRunSlot(t *testing.T) {
 	releases[1]()
 }
 
+// TestMetricDetailWaitsForDryRunSlot checks that GET /api/v1/metrics/{metric_id}
+// validates parameters before acquiring a slot, waits while
+// config.MaxConcurrentDryRuns slots are held, answers once a slot frees, and
+// returns 503 unavailable when the request context ends while waiting.
+func TestMetricDetailWaitsForDryRunSlot(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: "app_http_requests_total"},
+				{Name: "pod", Value: "web-1"},
+			},
+			SampleCount: 2,
+			HasNonStale: true,
+		},
+	})
+
+	metrics := store.Catalogue.Metrics(now)
+	if len(metrics) != 1 {
+		t.Fatalf("metrics len = %d, want 1", len(metrics))
+	}
+	metricID := metrics[0].MetricID
+	detailPath := fmt.Sprintf("/api/v1/metrics/%d", metricID)
+
+	releases := make([]func(), 0, config.MaxConcurrentDryRuns)
+	for range config.MaxConcurrentDryRuns {
+		release, err := store.AcquireDryRun(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireDryRun: %v", err)
+		}
+		var once sync.Once
+		releases = append(releases, func() { once.Do(release) })
+	}
+	t.Cleanup(func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+
+	// Invalid path or query parameters are rejected before waiting for a slot.
+	for _, badPath := range []string{"/api/v1/metrics/notanid", detailPath + "?top_k=0"} {
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s while slots held = %d, want 400", badPath, recBad.Code)
+		}
+	}
+
+	assertUnavailable := func(t *testing.T, rec *httptest.ResponseRecorder, label string) {
+		t.Helper()
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s = %d, want 503 (%s)", label, rec.Code, rec.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("%s decode ErrorResponse: %v (%s)", label, err, rec.Body.String())
+		}
+		if errResp.Error.Code != "unavailable" {
+			t.Fatalf("%s error.code = %q, want %q", label, errResp.Error.Code, "unavailable")
+		}
+	}
+
+	// Pre-cancelled context while every slot is held fails immediately with 503 unavailable.
+	cancelledCtx, cancelImmediate := context.WithCancel(context.Background())
+	cancelImmediate()
+	recImmediate := httptest.NewRecorder()
+	h.ServeHTTP(recImmediate, httptest.NewRequestWithContext(cancelledCtx, http.MethodGet, detailPath, nil))
+	assertUnavailable(t, recImmediate, "metric detail with cancelled context")
+
+	// Request cancelled while waiting for a slot stops waiting and returns 503 unavailable.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(waitCtx, http.MethodGet, detailPath, nil))
+		waitDone <- rec
+	}()
+	select {
+	case rec := <-waitDone:
+		t.Fatalf("metric detail answered %d while every slot was held", rec.Code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancelWait()
+	select {
+	case rec := <-waitDone:
+		assertUnavailable(t, rec, "metric detail cancelled while waiting")
+	case <-time.After(5 * time.Second):
+		t.Fatal("metric detail did not return after request context cancelled while waiting")
+	}
+
+	// Live request waits while every slot is held, then succeeds once a slot frees.
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, detailPath, nil))
+		done <- rec
+	}()
+	select {
+	case rec := <-done:
+		t.Fatalf("metric detail answered %d while every slot was held", rec.Code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releases[0]()
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK {
+			t.Fatalf("metric detail after a slot freed = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		var detail MetricDetailResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode MetricDetailResponse: %v", err)
+		}
+		if detail.Metric.Name != "app_http_requests_total" {
+			t.Fatalf("MetricDetailResponse.Metric.Name = %q, want %q", detail.Metric.Name, "app_http_requests_total")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("metric detail did not answer after a dry-run slot freed")
+	}
+
+	// Slot acquired by metric detail was released on return.
+	for i := 1; i < len(releases); i++ {
+		releases[i]()
+	}
+	recAfter := httptest.NewRecorder()
+	h.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, detailPath, nil))
+	if recAfter.Code != http.StatusOK {
+		t.Fatalf("metric detail after all slots freed = %d, want 200", recAfter.Code)
+	}
+}
+
 func TestRulesValidatePutDownloadEmitAndPurge(t *testing.T) {
 	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
 	store, h := newTestAPI(t, now)
