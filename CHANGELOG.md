@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.1](https://github.com/rknightion/cardiscope/compare/v1.2.0...v1.2.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** update module go.yaml.in/yaml/v3 to v4 ([#410](https://github.com/rknightion/cardiscope/issues/410)) ([3ed462f](https://github.com/rknightion/cardiscope/commit/3ed462f7db21d96fdec79c7c20319e0492eb82df))
+* **emit:** include joined source_labels for drop_series rules in Markdown summary ([#413](https://github.com/rknightion/cardiscope/issues/413)) ([dd48216](https://github.com/rknightion/cardiscope/commit/dd4821694b9a1d73ec084cdd5e3da857d2935670))
+
+
+### Performance
+
+* **api:** deduplicate label-drop preview inline and report only admitted ingest counts ([#415](https://github.com/rknightion/cardiscope/issues/415)) ([b786779](https://github.com/rknightion/cardiscope/commit/b786779ec309d866aca658313cedaafe081d7ec7))
+
 ## [1.2.0](https://github.com/rknightion/cardiscope/compare/v1.1.1...v1.2.0) (2026-12-27)
 
 
