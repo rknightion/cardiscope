@@ -6,15 +6,15 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rknightion/cardiscope/badge)](https://scorecard.dev/viewer/?uri=github.com/rknightion/cardiscope)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-003f40)](./LICENSE)
 
-`cardiscope` is a single static Go binary with an embedded web UI and zero runtime dependencies.
-Point Grafana Alloy or any Prometheus remote-write sender at it - or paste a `/metrics`
-exposition snapshot - to inspect incoming metrics, native histograms, and label cardinality in
-memory before data reaches a paid backend. Test keep, drop, and relabel rules interactively,
-preview active-series and billable cost impact, and export validated configs for Grafana Alloy,
-OpenTelemetry Collector, Grafana Cloud Adaptive Metrics, and Terraform.
+Find which Prometheus metrics and labels drive cardinality before sending them to a backend.
+Inspect live metrics and native histograms from Grafana Alloy or another Prometheus remote-write
+sender, or paste a `/metrics` snapshot for a one-off inspection. Test keep, drop and relabel rules
+in the web UI, compare active series and projected costs, then export rules for Grafana Alloy,
+OpenTelemetry Collector, Grafana Cloud Adaptive Metrics or Terraform.
 
-`cardiscope` is an ephemeral preview workbench, not a long-term time-series database. It runs
-read-only and non-forwarding by default, and wipes scratch sample history on restart.
+`cardiscope` runs as a single static Go binary with an embedded web UI. The default preview mode
+keeps samples local. Scratch sample history is wiped on restart, and you can save catalogue
+snapshots for [offline review](docs/snapshots.md).
 
 ![Animated walkthrough of cardiscope: inspect live series, diagnose high-cardinality labels, preview drop and relabel rules, and export Alloy, OpenTelemetry, Adaptive Metrics, and Terraform configs.](docs/assets/readme-hero.gif)
 
