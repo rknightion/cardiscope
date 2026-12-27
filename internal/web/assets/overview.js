@@ -328,7 +328,8 @@
         C.state.metrics.outcome !== "all" ||
         C.state.metrics.overflow === "only"
     );
-    const totalCaptured = C.state.summary ? C.state.summary.ingest.metric_count : resp.total;
+    const summaryCount = C.state.summary ? Number(C.state.summary.ingest?.metric_count || 0) : 0;
+    const totalCaptured = C.state.summary ? Math.max(summaryCount, resp.total) : resp.total;
     const showEmpty = totalCaptured === 0 && !hasFilters;
     C.byId("metrics-empty").hidden = !showEmpty;
     for (const id of ["metrics-filter-bar", "metrics-table-wrap", "metrics-pager"]) {

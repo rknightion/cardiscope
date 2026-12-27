@@ -139,6 +139,12 @@
         <button class="btn btn-primary" id="btn-overview-copy-alloy" type="button"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M216,28H88A12,12,0,0,0,76,40V76H40A12,12,0,0,0,28,88V216a12,12,0,0,0,12,12H168a12,12,0,0,0,12-12V180h36a12,12,0,0,0,12-12V40A12,12,0,0,0,216,28ZM156,204H52V100H156Zm48-48H180V88a12,12,0,0,0-12-12H100V52H204Z"></path></svg>Copy Alloy rules</button>
       </header>
 
+      <div class="banner banner-warn banner-compact" id="banner-paste-warning" role="status" hidden>
+        <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+        <span class="banner-text" id="banner-paste-warning-text"></span>
+        <button class="btn btn-sm" id="btn-dismiss-paste-warning" type="button">Dismiss</button>
+      </div>
+
       <div class="stat-strip-4" role="group" aria-label="Workspace summary">
         <div class="stat-cell">
           <div class="stat-label">Active series now</div>
@@ -214,7 +220,7 @@
         </div>
       </div>
 
-      <div class="table-pad" id="metrics-table-wrap">
+      <div class="table-pad" id="metrics-table-wrap" hidden>
         <div class="table-wrap" tabindex="0">
           <table class="data-table">
             <thead>

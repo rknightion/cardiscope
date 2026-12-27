@@ -24,10 +24,24 @@
     box.hidden = false;
   }
 
+  function setExpositionWarning(msg) {
+    const banner = C.byId("banner-paste-warning");
+    const text = C.byId("banner-paste-warning-text");
+    if (!banner || !text) {
+      return;
+    }
+    if (!msg) {
+      banner.hidden = true;
+      text.textContent = "";
+      return;
+    }
+    text.textContent = msg;
+    banner.hidden = false;
+  }
+
   function openExpositionModal(ev) {
     expositionOpenID++;
     setExpositionFeedback("", false);
-    C.byId("btn-cancel-exposition").textContent = "Cancel";
     C.openModal("exposition", ev, "exposition-text");
   }
 
@@ -43,8 +57,6 @@
     const ct = C.byId("exposition-content-type").value || "text/plain";
     const text = C.byId("exposition-text");
     const body = text.value;
-    const dismissBtn = C.byId("btn-cancel-exposition");
-    dismissBtn.textContent = "Cancel";
     if (!body?.trim()) {
       setExpositionFeedback("Paste Prometheus or OpenMetrics exposition lines first.", true);
       return;
@@ -61,20 +73,18 @@
       if (!C.isCurrentWorkspace(reqEpoch)) {
         return;
       }
-      const dropped = resp.history_samples_dropped_out_of_window > 0;
-      if (isCurrentDialog()) {
-        if (text.value === body) {
-          text.value = "";
-        }
-        if (dropped) {
-          const msg = `Ingested ${C.formatInt(resp.series_ingested)} series across ${C.formatInt(resp.metrics_updated)} metric(s). ${C.formatInt(resp.history_samples_dropped_out_of_window)} out-of-window sample(s) dropped from history.`;
-          setExpositionFeedback(msg, false);
-          dismissBtn.textContent = "Close";
-        }
+      const droppedCount = Number(resp.history_samples_dropped_out_of_window || 0);
+      const dropped = droppedCount > 0;
+      const warningMsg = dropped
+        ? `Ingested ${C.formatInt(resp.series_ingested)} series across ${C.formatInt(resp.metrics_updated)} metric(s). ${C.formatInt(droppedCount)} out-of-window sample(s) dropped from history.`
+        : "";
+      setExpositionWarning(warningMsg);
+      if (isCurrentDialog() && text.value === body) {
+        text.value = "";
       }
       C.showToast(`Metrics ingested (${C.formatInt(resp.series_ingested)} series)`);
       await C.refreshAll();
-      if (!dropped && isCurrentDialog() && !text.value) {
+      if (isCurrentDialog() && !text.value) {
         // Refresh first so modal focus return can avoid a now-hidden empty-state opener.
         closeExpositionModal();
       }
@@ -327,6 +337,7 @@
 
   Object.assign(C, {
     setExpositionFeedback: setExpositionFeedback,
+    setExpositionWarning: setExpositionWarning,
     openExpositionModal: openExpositionModal,
     closeExpositionModal: closeExpositionModal,
     submitExpositionPayload: submitExpositionPayload,

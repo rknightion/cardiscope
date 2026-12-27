@@ -3938,26 +3938,30 @@ function flush() { return new Promise((r) => setImmediate(r)); }
   const labelsSortFetch = fetchLog.find((f) => f.path.includes("/labels?") && f.path.includes("sort=metrics_desc"));
   const labelDetailText = getOrCreate("label-detail-body").textContent;
 
-  // 7. Paste exposition closes on normal success but keeps history warnings visible.
+  // 7. Paste exposition closes and clears on success, and keeps history warnings visible in Overview.
   getOrCreate("tab-overview").dispatch("click");
   const pasteBtn = getOrCreate("btn-open-exposition-modal");
   const backdrop = getOrCreate("exposition-modal-backdrop");
   const draft = getOrCreate("exposition-text");
-  const feedback = getOrCreate("exposition-feedback");
   const form = getOrCreate("exposition-form");
+  const pasteWarnBanner = getOrCreate("banner-paste-warning");
+  pasteWarnBanner.hidden = true;
+  const pasteWarnText = getOrCreate("banner-paste-warning-text");
   pasteBtn.dispatch("click");
   draft.value = "test_metric 1";
   form.dispatch("submit");
   for (let i = 0; i < 15; i++) await flush();
-  const expositionClosedAndCleared = backdrop.hidden && draft.value === "";
+  const expositionClosedAndCleared = backdrop.hidden && draft.value === "" && pasteWarnBanner.hidden;
 
   pasteBtn.dispatch("click");
   draft.value = "test_metric 1 1000";
   form.dispatch("submit");
   for (let i = 0; i < 15; i++) await flush();
-  const expositionFeedback = feedback.textContent;
-  const expositionWarningVisible = !backdrop.hidden && !feedback.hidden;
-  const expositionWarningDismiss = getOrCreate("btn-cancel-exposition").textContent;
+  const expositionWarningClosedAndCleared = backdrop.hidden && draft.value === "";
+  const expositionWarningBannerVisible = !pasteWarnBanner.hidden;
+  const expositionWarningBannerText = pasteWarnText.textContent;
+  getOrCreate("btn-dismiss-paste-warning").dispatch("click");
+  const expositionWarningDismissed = pasteWarnBanner.hidden && pasteWarnText.textContent === "";
 
   process.stdout.write(JSON.stringify({
     dpmPatched: fetchLog.some((f) => f.method === "PATCH" && f.path === "/api/v1/workspace" && f.csrf === "1"),
@@ -3983,9 +3987,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
     hasLabelsSortFetch: Boolean(labelsSortFetch),
     labelDetailText,
     expositionClosedAndCleared,
-    expositionFeedback,
-    expositionWarningVisible,
-    expositionWarningDismiss,
+    expositionWarningClosedAndCleared,
+    expositionWarningBannerVisible,
+    expositionWarningBannerText,
+    expositionWarningDismissed,
     styleAttrWrites
   }));
 })().catch((err) => {
@@ -4027,9 +4032,10 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 		HasLabelsSortFetch                bool   `json:"hasLabelsSortFetch"`
 		LabelDetailText                   string `json:"labelDetailText"`
 		ExpositionClosedAndCleared        bool   `json:"expositionClosedAndCleared"`
-		ExpositionFeedback                string `json:"expositionFeedback"`
-		ExpositionWarningVisible          bool   `json:"expositionWarningVisible"`
-		ExpositionWarningDismiss          string `json:"expositionWarningDismiss"`
+		ExpositionWarningClosedAndCleared bool   `json:"expositionWarningClosedAndCleared"`
+		ExpositionWarningBannerVisible    bool   `json:"expositionWarningBannerVisible"`
+		ExpositionWarningBannerText       string `json:"expositionWarningBannerText"`
+		ExpositionWarningDismissed        bool   `json:"expositionWarningDismissed"`
 		StyleAttrWrites                   int    `json:"styleAttrWrites"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
@@ -4104,11 +4110,17 @@ function flush() { return new Promise((r) => setImmediate(r)); }
 	if !res.ExpositionClosedAndCleared {
 		t.Error("Successful paste did not close and clear the dialog")
 	}
-	if !strings.Contains(res.ExpositionFeedback, "2 out-of-window sample(s) dropped from history") {
-		t.Errorf("Exposition ingest feedback missing dropped OOW sample count: %q", res.ExpositionFeedback)
+	if !res.ExpositionWarningClosedAndCleared {
+		t.Error("Paste with dropped OOW samples did not close and clear the dialog")
 	}
-	if !res.ExpositionWarningVisible || res.ExpositionWarningDismiss != "Close" {
-		t.Error("History warning should keep the dialog open with a Close button")
+	if !res.ExpositionWarningBannerVisible {
+		t.Error("Dropped OOW sample warning banner was not visible after closing the modal")
+	}
+	if !strings.Contains(res.ExpositionWarningBannerText, "2 out-of-window sample(s) dropped from history") {
+		t.Errorf("Exposition warning banner missing dropped OOW sample count: %q", res.ExpositionWarningBannerText)
+	}
+	if !res.ExpositionWarningDismissed {
+		t.Error("Dismissing the paste warning banner did not hide and clear it")
 	}
 }
 
@@ -9410,5 +9422,437 @@ function findControl(key) {
 	}
 	if len(res.ScrollOnTableWrap) != 0 {
 		t.Errorf("expected no scroll when .table-wrap container is focused, got %+v", res.ScrollOnTableWrap)
+	}
+}
+
+func TestOverviewPasteAndEmptyCatalogueBehavior(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for overview paste/empty test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	h := NewHandler(Options{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200", rec.Code)
+	}
+	indexHTML := rec.Body.String()
+	for _, tok := range []string{
+		`id="banner-paste-warning"`,
+		`id="banner-paste-warning-text"`,
+		`id="btn-dismiss-paste-warning"`,
+	} {
+		if !strings.Contains(indexHTML, tok) {
+			t.Errorf("index HTML missing %q", tok)
+		}
+	}
+
+	harness := uiHarnessPrelude + `
+const timeouts = new Map();
+let nextTimeoutId = 1;
+const flush = () => new Promise((r) => setImmediate(r));
+async function settle(rounds = 20) {
+  for (let i = 0; i < rounds; i++) await flush();
+}
+async function flushTimeouts() {
+  const fns = Array.from(timeouts.values());
+  timeouts.clear();
+  for (const fn of fns) fn();
+  await settle();
+}
+
+let catalog = [];
+const predictionEmpty = {
+  rules_revision: 0, before_series: 0, dropped_series: 0, collapsed_series: 0, after_series: 0,
+  reduction_percent: 0, before_billable_series_equiv: 0, alloy_projected_dpm: null,
+  alloy_billable_series_equiv: 0, am_projected_series: null, am_projected_dpm: null,
+  am_billable_series_equiv: null, dropped_by_rule: {}, collapsed_by_rule: {}, collision_warnings: []
+};
+
+async function fakeFetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") {
+    return jsonResp(200, { auth_enabled: false, scrape_enabled: true });
+  }
+  if (path === "/api/v1/summary") {
+    const count = catalog.length;
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, enforce_forwarding: false, started_at: "2026-12-26T00:00:00Z", last_reset_at: null },
+      ingest: {
+        active_window_seconds: 1200, cap_reached: false, cap_reason: "",
+        captured_series: count * 2, overflow_estimated_series: 0, metric_count: count,
+        estimated_dpm: null, out_of_order_samples: 0, duplicate_timestamp_samples: 0
+      },
+      prediction: Object.assign({}, predictionEmpty, {
+        before_series: count * 2, after_series: count * 2,
+        before_billable_series_equiv: count * 2, alloy_billable_series_equiv: count * 2
+      })
+    });
+  }
+  if (path === "/api/v1/rules") {
+    return jsonResp(200, { ruleset: { schema_version: 1, rules: [] }, revision: 0 });
+  }
+  if (path.startsWith("/api/v1/metrics?")) {
+    const url = new URL(path, "http://example.com");
+    const q = (url.searchParams.get("q") || "").toLowerCase();
+    const items = catalog.filter((m) => !q || m.name.toLowerCase().includes(q));
+    return jsonResp(200, { total: items.length, page: 1, limit: 50, items });
+  }
+  if (path === "/api/v1/ingest/exposition" && method === "POST") {
+    const body = String(opts.body || "");
+    if (body.includes("invalid_metric")) {
+      return jsonResp(400, { error: { code: "invalid_exposition", message: "unexpected token at line 1" } });
+    }
+    const dropped = body.includes("1000") ? 3 : 0;
+    catalog = [{
+      metric_id: 1, name: "pasted_requests_total", type: "counter", help: "Requests",
+      active_series: 2, percent_of_total: 100, estimated_dpm: null, after_series: 2,
+      rule_outcome: "kept", affecting_rules: [], out_of_order_samples: 0,
+      duplicate_timestamp_samples: 0, overflow_samples: 0, overflowing: false
+    }];
+    return jsonResp(200, { series_ingested: 2, metrics_updated: 1, history_samples_dropped_out_of_window: dropped });
+  }
+  if (path === "/api/v1/workspace/reset" && method === "POST") {
+    catalog = [];
+    return jsonResp(200, { reset: true });
+  }
+  return jsonResp(404, { error: { code: "not_found", message: "not found" } });
+}
+
+const windowObj = {
+  document,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  fetch: fakeFetch,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: (fn) => {
+    const id = nextTimeoutId++;
+    timeouts.set(id, fn);
+    return id;
+  },
+  clearTimeout: (id) => { timeouts.delete(id); },
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080", reload: () => {}, assign: () => {} },
+  addEventListener: () => {}
+};
+
+vm.runInContext(appCode, vm.createContext({
+  window: windowObj, document, URLSearchParams, URL, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Set, isFinite, parseFloat
+}));
+
+function snapshotEmptyView() {
+  return {
+    emptyHidden: getOrCreate("metrics-empty").hidden,
+    filterHidden: getOrCreate("metrics-filter-bar").hidden,
+    tableHidden: getOrCreate("metrics-table-wrap").hidden,
+    pagerHidden: getOrCreate("metrics-pager").hidden,
+    pasteBtnHidden: getOrCreate("btn-open-exposition-modal").hidden,
+    emptyPasteHidden: getOrCreate("btn-empty-paste").hidden,
+    scrapeBtnHidden: getOrCreate("btn-open-scrape-modal").hidden,
+    exportBtnHidden: getOrCreate("btn-open-snapshot-export").hidden,
+    importBtnHidden: getOrCreate("btn-open-snapshot-import").hidden,
+    resetBtnHidden: getOrCreate("btn-reset-workspace").hidden,
+    copyAlloyHidden: getOrCreate("btn-overview-copy-alloy").hidden
+  };
+}
+
+getOrCreate("banner-paste-warning").hidden = true;
+getOrCreate("metrics-filter-bar").hidden = true;
+getOrCreate("metrics-empty").hidden = true;
+getOrCreate("metrics-table-wrap").hidden = true;
+getOrCreate("metrics-pager").hidden = true;
+
+(async () => {
+  await settle();
+
+  // 1. Genuinely unfiltered empty catalogue hides filter & pager while keeping ingest/recovery/snapshot actions.
+  const initialEmpty = snapshotEmptyView();
+
+  // 2. Paste error keeps modal open and preserves pasted text for editing and retry.
+  getOrCreate("btn-empty-paste").dispatch("click");
+  const backdrop = getOrCreate("exposition-modal-backdrop");
+  const text = getOrCreate("exposition-text");
+  const feedback = getOrCreate("exposition-feedback");
+  const submitBtn = getOrCreate("btn-submit-exposition");
+  const form = getOrCreate("exposition-form");
+  text.value = "invalid_metric{{{";
+  form.dispatch("submit");
+  await settle();
+  const afterError = {
+    modalOpen: !backdrop.hidden,
+    textPreserved: text.value,
+    feedbackVisible: !feedback.hidden,
+    feedbackClass: feedback.className,
+    feedbackText: feedback.textContent,
+    submitDisabled: submitBtn.disabled
+  };
+
+  // 3. Edit and resubmit successfully without dropped samples: clears text, closes modal, shows catalogue.
+  text.value = "pasted_requests_total 1";
+  form.dispatch("submit");
+  await settle();
+  const afterCleanPaste = {
+    modalClosed: backdrop.hidden,
+    textCleared: text.value === "",
+    warningBannerHidden: getOrCreate("banner-paste-warning").hidden,
+    tbodyText: getOrCreate("metrics-tbody").textContent,
+    view: snapshotEmptyView()
+  };
+
+  // 4. Filter yielding 0 matches on non-empty catalogue keeps filter controls visible.
+  const search = getOrCreate("metrics-search");
+  search.value = "no_such_metric";
+  search.dispatch("input");
+  await flushTimeouts();
+  const afterZeroMatchFilter = {
+    emptyHidden: getOrCreate("metrics-empty").hidden,
+    filterHidden: getOrCreate("metrics-filter-bar").hidden,
+    tableHidden: getOrCreate("metrics-table-wrap").hidden,
+    pagerHidden: getOrCreate("metrics-pager").hidden,
+    tbodyText: getOrCreate("metrics-tbody").textContent
+  };
+
+  // Clear filter restores rows.
+  search.value = "";
+  search.dispatch("input");
+  await flushTimeouts();
+  const afterClearFilter = {
+    tbodyText: getOrCreate("metrics-tbody").textContent
+  };
+
+  // 5. Successful paste with dropped out-of-window samples closes modal, clears text, and keeps warning in Overview.
+  getOrCreate("btn-open-exposition-modal").dispatch("click");
+  text.value = "pasted_requests_total 1 1000";
+  form.dispatch("submit");
+  await settle();
+  const warnBanner = getOrCreate("banner-paste-warning");
+  const warnBannerText = getOrCreate("banner-paste-warning-text");
+  const afterDroppedPaste = {
+    modalClosed: backdrop.hidden,
+    textCleared: text.value === "",
+    warningBannerVisible: !warnBanner.hidden,
+    warningBannerText: warnBannerText.textContent
+  };
+
+  // Re-opening modal starts clean without stale draft or feedback.
+  getOrCreate("btn-open-exposition-modal").dispatch("click");
+  const reopenedModal = {
+    textEmpty: text.value === "",
+    feedbackHidden: feedback.hidden
+  };
+  getOrCreate("btn-cancel-exposition").dispatch("click");
+
+  // Dismiss button hides warning banner.
+  getOrCreate("btn-dismiss-paste-warning").dispatch("click");
+  const afterDismiss = {
+    warningBannerHidden: warnBanner.hidden,
+    warningBannerText: warnBannerText.textContent
+  };
+
+  // 6. Dropped warning followed by clean paste clears warning; another dropped warning followed by reset clears filter & warning.
+  getOrCreate("btn-open-exposition-modal").dispatch("click");
+  text.value = "pasted_requests_total 2 1000";
+  form.dispatch("submit");
+  await settle();
+  const rewarnVisible = !warnBanner.hidden;
+  getOrCreate("btn-open-exposition-modal").dispatch("click");
+  text.value = "pasted_requests_total 3";
+  form.dispatch("submit");
+  await settle();
+  const clearedByCleanPaste = warnBanner.hidden;
+
+  // Trigger warning again, apply filter, then reset workspace: filter and warning clear, empty state returns.
+  getOrCreate("btn-open-exposition-modal").dispatch("click");
+  text.value = "pasted_requests_total 4 1000";
+  form.dispatch("submit");
+  await settle();
+  search.value = "pasted";
+  search.dispatch("input");
+  await flushTimeouts();
+  getOrCreate("btn-reset-workspace").dispatch("click");
+  getOrCreate("btn-confirm-reset").dispatch("click");
+  await settle();
+  const afterResetWithFilter = {
+    searchValue: search.value,
+    warningBannerHidden: warnBanner.hidden,
+    view: snapshotEmptyView()
+  };
+
+  // 7. Stale summary (metric_count: 0) with non-empty /api/v1/metrics response still shows catalogue.
+  windowObj.Cardiscope.state.metrics.q = "";
+  windowObj.Cardiscope.state.summary = { ingest: { metric_count: 0 } };
+  windowObj.Cardiscope.renderMetricsTable({
+    total: 1,
+    items: [{ metric_id: 2, name: "fresh_metric", type: "gauge", active_series: 1, after_series: 1 }]
+  });
+  const afterStaleSummary = {
+    emptyHidden: getOrCreate("metrics-empty").hidden,
+    filterHidden: getOrCreate("metrics-filter-bar").hidden,
+    tableHidden: getOrCreate("metrics-table-wrap").hidden
+  };
+
+  process.stdout.write(JSON.stringify({
+    initialEmpty,
+    afterError,
+    afterCleanPaste,
+    afterZeroMatchFilter,
+    afterClearFilter,
+    afterDroppedPaste,
+    reopenedModal,
+    afterDismiss,
+    rewarnVisible,
+    clearedByCleanPaste,
+    afterResetWithFilter,
+    afterStaleSummary
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("overview paste/empty harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	type emptyView struct {
+		EmptyHidden      bool `json:"emptyHidden"`
+		FilterHidden     bool `json:"filterHidden"`
+		TableHidden      bool `json:"tableHidden"`
+		PagerHidden      bool `json:"pagerHidden"`
+		PasteBtnHidden   bool `json:"pasteBtnHidden"`
+		EmptyPasteHidden bool `json:"emptyPasteHidden"`
+		ScrapeBtnHidden  bool `json:"scrapeBtnHidden"`
+		ExportBtnHidden  bool `json:"exportBtnHidden"`
+		ImportBtnHidden  bool `json:"importBtnHidden"`
+		ResetBtnHidden   bool `json:"resetBtnHidden"`
+		CopyAlloyHidden  bool `json:"copyAlloyHidden"`
+	}
+	var res struct {
+		InitialEmpty emptyView `json:"initialEmpty"`
+		AfterError   struct {
+			ModalOpen       bool   `json:"modalOpen"`
+			TextPreserved   string `json:"textPreserved"`
+			FeedbackVisible bool   `json:"feedbackVisible"`
+			FeedbackClass   string `json:"feedbackClass"`
+			FeedbackText    string `json:"feedbackText"`
+			SubmitDisabled  bool   `json:"submitDisabled"`
+		} `json:"afterError"`
+		AfterCleanPaste struct {
+			ModalClosed         bool      `json:"modalClosed"`
+			TextCleared         bool      `json:"textCleared"`
+			WarningBannerHidden bool      `json:"warningBannerHidden"`
+			TbodyText           string    `json:"tbodyText"`
+			View                emptyView `json:"view"`
+		} `json:"afterCleanPaste"`
+		AfterZeroMatchFilter struct {
+			EmptyHidden  bool   `json:"emptyHidden"`
+			FilterHidden bool   `json:"filterHidden"`
+			TableHidden  bool   `json:"tableHidden"`
+			PagerHidden  bool   `json:"pagerHidden"`
+			TbodyText    string `json:"tbodyText"`
+		} `json:"afterZeroMatchFilter"`
+		AfterClearFilter struct {
+			TbodyText string `json:"tbodyText"`
+		} `json:"afterClearFilter"`
+		AfterDroppedPaste struct {
+			ModalClosed          bool   `json:"modalClosed"`
+			TextCleared          bool   `json:"textCleared"`
+			WarningBannerVisible bool   `json:"warningBannerVisible"`
+			WarningBannerText    string `json:"warningBannerText"`
+		} `json:"afterDroppedPaste"`
+		ReopenedModal struct {
+			TextEmpty      bool `json:"textEmpty"`
+			FeedbackHidden bool `json:"feedbackHidden"`
+		} `json:"reopenedModal"`
+		AfterDismiss struct {
+			WarningBannerHidden bool   `json:"warningBannerHidden"`
+			WarningBannerText   string `json:"warningBannerText"`
+		} `json:"afterDismiss"`
+		RewarnVisible        bool `json:"rewarnVisible"`
+		ClearedByCleanPaste  bool `json:"clearedByCleanPaste"`
+		AfterResetWithFilter struct {
+			SearchValue         string    `json:"searchValue"`
+			WarningBannerHidden bool      `json:"warningBannerHidden"`
+			View                emptyView `json:"view"`
+		} `json:"afterResetWithFilter"`
+		AfterStaleSummary struct {
+			EmptyHidden  bool `json:"emptyHidden"`
+			FilterHidden bool `json:"filterHidden"`
+			TableHidden  bool `json:"tableHidden"`
+		} `json:"afterStaleSummary"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode overview paste/empty output %q: %v", outBuf.String(), err)
+	}
+
+	checkEmpty := func(label string, v emptyView) {
+		t.Helper()
+		if v.EmptyHidden || !v.FilterHidden || !v.TableHidden || !v.PagerHidden {
+			t.Errorf("%s: empty=%v filter=%v table=%v pager=%v, want empty=false and filter/table/pager=true",
+				label, v.EmptyHidden, v.FilterHidden, v.TableHidden, v.PagerHidden)
+		}
+		if v.PasteBtnHidden || v.EmptyPasteHidden || v.ScrapeBtnHidden || v.ExportBtnHidden || v.ImportBtnHidden || v.ResetBtnHidden || v.CopyAlloyHidden {
+			t.Errorf("%s: ingest/recovery/snapshot actions unexpectedly hidden: %+v", label, v)
+		}
+	}
+
+	checkEmpty("initialEmpty", res.InitialEmpty)
+
+	if !res.AfterError.ModalOpen || res.AfterError.TextPreserved != "invalid_metric{{{" ||
+		!res.AfterError.FeedbackVisible || !strings.Contains(res.AfterError.FeedbackClass, "banner-fail") ||
+		!strings.Contains(res.AfterError.FeedbackText, "unexpected token at line 1") || res.AfterError.SubmitDisabled {
+		t.Errorf("afterError = %+v, want open modal with preserved text, error banner, and enabled submit", res.AfterError)
+	}
+
+	if !res.AfterCleanPaste.ModalClosed || !res.AfterCleanPaste.TextCleared || !res.AfterCleanPaste.WarningBannerHidden ||
+		!strings.Contains(res.AfterCleanPaste.TbodyText, "pasted_requests_total") {
+		t.Errorf("afterCleanPaste = %+v, want closed modal, cleared text, hidden warning, and metric row", res.AfterCleanPaste)
+	}
+	if !res.AfterCleanPaste.View.EmptyHidden || res.AfterCleanPaste.View.FilterHidden ||
+		res.AfterCleanPaste.View.TableHidden || res.AfterCleanPaste.View.PagerHidden {
+		t.Errorf("afterCleanPaste view = %+v, want empty=true and filter/table/pager=false", res.AfterCleanPaste.View)
+	}
+
+	if !res.AfterZeroMatchFilter.EmptyHidden || res.AfterZeroMatchFilter.FilterHidden ||
+		res.AfterZeroMatchFilter.TableHidden || res.AfterZeroMatchFilter.PagerHidden ||
+		!strings.Contains(res.AfterZeroMatchFilter.TbodyText, "No metrics match the current filter.") {
+		t.Errorf("afterZeroMatchFilter = %+v, want filter/table/pager visible with no-match row", res.AfterZeroMatchFilter)
+	}
+	if !strings.Contains(res.AfterClearFilter.TbodyText, "pasted_requests_total") {
+		t.Errorf("afterClearFilter = %q, want pasted_requests_total restored", res.AfterClearFilter.TbodyText)
+	}
+
+	if !res.AfterDroppedPaste.ModalClosed || !res.AfterDroppedPaste.TextCleared ||
+		!res.AfterDroppedPaste.WarningBannerVisible ||
+		!strings.Contains(res.AfterDroppedPaste.WarningBannerText, "3 out-of-window sample(s) dropped from history") {
+		t.Errorf("afterDroppedPaste = %+v, want closed modal, cleared text, and visible Overview warning banner", res.AfterDroppedPaste)
+	}
+	if !res.ReopenedModal.TextEmpty || !res.ReopenedModal.FeedbackHidden {
+		t.Errorf("reopenedModal = %+v, want empty textarea and hidden modal feedback", res.ReopenedModal)
+	}
+	if !res.AfterDismiss.WarningBannerHidden || res.AfterDismiss.WarningBannerText != "" {
+		t.Errorf("afterDismiss = %+v, want warning banner hidden and cleared", res.AfterDismiss)
+	}
+	if !res.RewarnVisible || !res.ClearedByCleanPaste {
+		t.Errorf("rewarnVisible=%v clearedByCleanPaste=%v, want both true", res.RewarnVisible, res.ClearedByCleanPaste)
+	}
+	if res.AfterResetWithFilter.SearchValue != "" || !res.AfterResetWithFilter.WarningBannerHidden {
+		t.Errorf("afterResetWithFilter = %+v, want search cleared and warning banner hidden", res.AfterResetWithFilter)
+	}
+	checkEmpty("afterResetWithFilter", res.AfterResetWithFilter.View)
+
+	if !res.AfterStaleSummary.EmptyHidden || res.AfterStaleSummary.FilterHidden || res.AfterStaleSummary.TableHidden {
+		t.Errorf("afterStaleSummary = %+v, want empty=true and filter/table=false", res.AfterStaleSummary)
 	}
 }

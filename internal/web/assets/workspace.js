@@ -564,8 +564,31 @@
     C.renderCollisions([]);
     C.renderValidationErrors([], "rule-form-errors");
     C.renderValidationErrors([], "rule-import-errors");
+    C.setExpositionWarning?.("");
     renderHistoryStatus(null);
     C.updateSelectionBar();
+  }
+
+  function resetOverviewFilters() {
+    C.state.metrics.q = "";
+    C.state.metrics.type = "";
+    C.state.metrics.outcome = "all";
+    C.state.metrics.overflow = "all";
+    const search = C.byId("metrics-search");
+    if (search) {
+      search.value = "";
+    }
+    const typeSel = C.byId("metrics-type");
+    if (typeSel) {
+      typeSel.value = "";
+    }
+    document.querySelectorAll(".seg-btn[data-outcome]").forEach((btn) => {
+      btn.setAttribute(
+        "aria-pressed",
+        btn.getAttribute("data-outcome") === "all" ? "true" : "false"
+      );
+    });
+    C.renderOverflowToggle?.(0);
   }
 
   function resetWorkspaceContext() {
@@ -608,6 +631,7 @@
     C.state.explore.lastFormatted = null;
     C.state.amDraftAggs = Object.create(null);
     C.state.lastExpressibilityKeys = Object.create(null);
+    resetOverviewFilters();
     C.state.metrics.page = 1;
     C.state.metrics.total = 0;
     C.state.metrics.items = [];
