@@ -741,6 +741,9 @@
     C.byId("btn-open-exposition-modal").addEventListener("click", C.openExpositionModal);
     C.byId("btn-close-exposition-modal").addEventListener("click", C.closeExpositionModal);
     C.byId("btn-cancel-exposition").addEventListener("click", C.closeExpositionModal);
+    C.byId("btn-dismiss-paste-warning")?.addEventListener("click", () => {
+      C.setExpositionWarning("");
+    });
     C.byId("exposition-modal-backdrop").addEventListener("click", (ev) => {
       if (ev.target === C.byId("exposition-modal-backdrop")) {
         C.closeExpositionModal();
