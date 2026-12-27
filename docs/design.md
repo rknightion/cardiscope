@@ -1585,7 +1585,8 @@ func EmitOTel(rs rules.RuleSet, opts OTelOptions) (OTelResult, error)
 | :--- | :--- | :--- | :--- |
 | `drop_metric` | `filter` (`metric`) | `<metricPredicate>` (with `regex` -> `IsMatch(metric.name, "^(?s:<re>)$")`) | `exact` (drops at the metric level before iterating datapoints). |
 | `keep_metrics` | `filter` (`metric`) | 1 metric: `metric.name != "<m>"`<br>2+ metrics (sorted, deduped): `not IsMatch(metric.name, "^(?s:<esc1>\|<esc2>...)$")` | `exact`. |
-| `drop_series` | `filter` (`datapoint`, or `metric` if `label == "__name__"`) | `<matchCond(label)>` | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). Parent metric drops automatically if all datapoints drop. |
+| `drop_series` with `label` | `filter` (`datapoint`, or `metric` if `label == "__name__"`) | `<matchCond(label)>` | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). Parent metric drops automatically if all datapoints drop. |
+| `drop_series` with joined `source_labels` | Omitted | None | `unsupported` (`multi_source_filter`); use the Alloy export. |
 | `keep_series` | `filter` (`datapoint`, or `metric` if `label == "__name__"`) | Negated match with `datapoint.attributes[...]` `nil` guard above. | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). |
 | `drop_metric_label` | `transform` (`datapoint`) | `delete_key(datapoint.attributes, "<label>") where <metricPredicate>` | `exact` (`warning` `prometheus_resource_label` if `label` is `job` or `instance`). |
 | `drop_label` | `transform` (`datapoint`) | `delete_matching_keys(datapoint.attributes, "^(?s:<re>)$")` | `exact` (`warning` `prometheus_resource_label` if regex matches `job` or `instance`). `metric.name` is separate from `datapoint.attributes` and guarded by `rules.Validate`. |

@@ -31,6 +31,7 @@ What happens at a series cap is described in [The per-metric cap](configuration.
 | --- | --- |
 | Compressed body | 8 MiB |
 | Decompressed body | 32 MiB |
+| Estimated decoded batch heap | 32 MiB |
 | Series | 20,000 |
 | Label pairs | 320,000 |
 | Labels on one series | 128 |
@@ -39,7 +40,10 @@ What happens at a series cap is described in [The per-metric cap](configuration.
 | Native histograms | 20,000 |
 | Exemplars | 20,000 |
 
-A request over a limit is refused. At most 64 writes are handled at once.
+An estimated decoded batch heap over 32 MiB returns `413` with `decoded batch too large`. Split the
+batch into smaller requests. Other request-wide limits also cause the request to be refused. Series
+over a per-series limit are skipped; valid series in the request can still be recorded. At most 64
+writes are handled at once.
 
 ## Rules
 

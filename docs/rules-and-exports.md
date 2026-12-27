@@ -47,9 +47,11 @@ merge is what you meant.
 For a `drop_series` rule with joined sources, omit `label` and provide 1 to 16 `source_labels`
 and a `regex`. The values are joined with `separator`, which defaults to `;`. Missing labels
 contribute an empty value. The regex matches the whole joined string, including newlines. Alloy
-exports the joined filter, but the OpenTelemetry Collector and Adaptive Metrics exporters mark it
-unsupported. See [Literal value filters](api.md#literal-value-filters) to build a filter for
-selected metrics and values.
+exports the joined filter. The OpenTelemetry Collector and Adaptive Metrics exporters mark it
+`unsupported` and omit it, so matching series can pass through. If no rules
+translate to OpenTelemetry Collector processors, the export contains a no-op filter. Use the Alloy
+export to apply the joined filter. See [Literal value filters](api.md#literal-value-filters) to build
+a filter for selected metrics and values.
 
 API callers updating rules with `PUT /api/v1/rules` must send the matching `If-Match` revision `ETag`
 from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`). If another browser tab changes
