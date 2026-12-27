@@ -204,3 +204,51 @@ func TestEmitSummaryOverflowingMetrics(t *testing.T) {
 		t.Errorf("summary has an Overflowing Metrics section with nothing overflowing:\n%s", got)
 	}
 }
+
+func TestEmitSummaryDropSeriesTargets(t *testing.T) {
+	rs := rules.RuleSet{
+		SchemaVersion: 1,
+		Rules: []rules.Rule{
+			{
+				ID:      "ds-single",
+				Kind:    rules.KindDropSeries,
+				Enabled: true,
+				Label:   "env",
+				Regex:   "dev",
+			},
+			{
+				ID:           "ds-joined",
+				Kind:         rules.KindDropSeries,
+				Enabled:      true,
+				SourceLabels: []string{"__name__", "env"},
+				Regex:        "up;dev",
+			},
+			{
+				ID:      "ds-single-escape",
+				Kind:    rules.KindDropSeries,
+				Enabled: true,
+				Label:   "env|tier",
+				Regex:   "dev|prod`test",
+			},
+			{
+				ID:           "ds-joined-escape",
+				Kind:         rules.KindDropSeries,
+				Enabled:      true,
+				SourceLabels: []string{"lbl|a", "lbl`b"},
+				Regex:        "val|![x](https://example.com)\nnext",
+			},
+		},
+	}
+
+	got := emit.EmitSummary(emit.SummaryInput{CapturedSeries: 1, MetricCount: 1, BaselineSeries: 1}, rs, "", nil)
+	for _, want := range []string{
+		"| `ds-single` | `drop_series` | `env~dev` | exact |\n",
+		"| `ds-joined` | `drop_series` | `__name__,env~up;dev` | exact |\n",
+		"| `ds-single-escape` | `drop_series` | `` env\\|tier~dev\\|prod`test `` | exact |\n",
+		"| `ds-joined-escape` | `drop_series` | `` lbl\\|a,lbl`b~val\\|![x](https://example.com) next `` | exact |\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("summary lacks %q:\n%s", want, got)
+		}
+	}
+}
