@@ -48,6 +48,9 @@ The Overview answers one question: where do my series come from, and what do my 
   **dropped**. Filter by outcome or type, search by name, and tick rows to **Drop selected** or
   **Keep only selected** in one step. Click a row for its detail.
 
+When the selection bar appears or grows over a focused table or pagination control, cardiscope scrolls
+the control into view.
+
 The header buttons paste a snapshot, download or import a [snapshot file](snapshots.md), reset the
 workspace, and copy the current Alloy rules. **Scrape URL** appears when active scraping is enabled.
 
