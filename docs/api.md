@@ -38,6 +38,10 @@ authentication is on or a login cookie is sent.
 | `GET /api/v1/labels/{label_id}` | One label name |
 | `POST /api/v1/labels/values` | Searches captured label values within selected metrics |
 
+Metric detail, label value searches, rule validation, and draft previews and exports share two
+concurrent workspace slots. Further requests wait for a slot. A metric detail request returns
+`503 unavailable` if its context ends while waiting or before the detail can be returned.
+
 Send `{"metrics":["traffic_total","errors_total"],"label":"interface","search":"uplink"}` to
 search values. Metric names are exact; `search` is an optional case-sensitive substring. Results
 are ordered by value and support `page` and `limit`. Each entry counts the captured series across
