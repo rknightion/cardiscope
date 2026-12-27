@@ -1578,9 +1578,16 @@ func (h *Handler) routeIngestExposition(w http.ResponseWriter, r *http.Request) 
 	h.observer.ObserveIngestCounts("exposition", recRes.SamplesRecorded, recRes.HistogramsRecorded)
 	observe(http.StatusOK)
 
+	seriesIngested := len(batch.Series)
+	metricsUpdated := countDistinctBatchMetrics(batch)
+	if recRes.HasAdmissions {
+		seriesIngested = recRes.SeriesAdmitted
+		metricsUpdated = recRes.MetricsUpdated
+	}
+
 	writeJSON(w, http.StatusOK, ExpositionIngestResponse{
-		SeriesIngested:                   len(batch.Series),
-		MetricsUpdated:                   countDistinctBatchMetrics(batch),
+		SeriesIngested:                   seriesIngested,
+		MetricsUpdated:                   metricsUpdated,
 		HistorySamplesDroppedOutOfWindow: recRes.HistorySamplesDroppedOutOfWindow,
 	})
 }

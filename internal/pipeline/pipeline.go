@@ -275,14 +275,17 @@ type ProcessResult struct {
 	Record    RecordResult
 }
 
-// RecordResult reports the counts recorded by Stage 5 for PRW 2.0 Written headers
-// and self-observability counters.
+// RecordResult reports the counts recorded by Stage 5 for PRW 2.0 Written headers,
+// exposition/scrape admission reporting, and self-observability counters.
 type RecordResult struct {
 	SamplesRecorded                  uint64
 	HistogramsRecorded               uint64
 	ExemplarsRecorded                uint64
 	SeriesOverflowed                 uint64
 	HistorySamplesDroppedOutOfWindow uint64
+	SeriesAdmitted                   int
+	MetricsUpdated                   int
+	HasAdmissions                    bool
 }
 
 // Evaluator is Stage 3 of the ingest pipeline.

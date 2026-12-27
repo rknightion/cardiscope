@@ -493,3 +493,91 @@ type fakeAPIResolver func(ctx context.Context, network, host string) ([]netip.Ad
 func (f fakeAPIResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
 	return f(ctx, network, host)
 }
+
+func TestScrapeOnceExcludesRefusedSeriesAndMetrics(t *testing.T) {
+	tok := strings.Repeat("c", config.MinAuthTokenBytes)
+	exporter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		switch r.URL.Path {
+		case "/mixed":
+			_, _ = io.WriteString(w, strings.Join([]string{
+				`seed_scrape_total{id="1"} 2`,
+				`refused_scrape_total{id="1"} 1`,
+				`refused_scrape_total{id="2"} 1`,
+			}, "\n")+"\n")
+		case "/all-refused":
+			_, _ = io.WriteString(w, "# TYPE refused_only_scrape_total counter\nrefused_only_scrape_total{id=\"1\"} 1\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer exporter.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(exporter.URL, "http://"))
+	pol, err := scrape.ParsePolicy([]string{"127.0.0.1:" + portStr}, true)
+	if err != nil {
+		t.Fatalf("ParsePolicy error = %v", err)
+	}
+
+	cfg := config.Defaults()
+	cfg.AuthToken = tok
+	cfg.ResolvedAuthToken = tok
+	cfg.MaxSeriesGlobal = 1
+	cfg.MaxSeriesPerMetricPercent = 100
+	cfg.ScrapeEnabled = true
+
+	store := workspace.New(workspace.Options{Config: cfg})
+	defer store.Close()
+
+	seedBatch(t, store, pipeline.ProtocolExposition, store.StartedAt, []pipeline.SeriesRecord{
+		{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "seed_scrape_total"}, {Name: "id", Value: "1"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+	})
+
+	lim := ingest.NewLimiter()
+	obs := selfobs.NewMetrics(selfobs.MetricsOptions{})
+	scrapeMgr := scrape.NewManager(scrape.ManagerOptions{
+		Policy:         pol,
+		Limiter:        lim,
+		Pipeline:       &pipeline.Pipeline{},
+		Observer:       obs,
+		ScrapeObserver: obs,
+	})
+	defer scrapeMgr.Close()
+
+	h := workspace.CSRF(NewHandler(Options{
+		Workspace: store,
+		Limiter:   lim,
+		Observer:  obs,
+		Scraper:   scrapeMgr,
+	}))
+
+	postScrape := func(path string) ScrapeOnceResponse {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/scrape", strings.NewReader(fmt.Sprintf(`{"url":%q}`, exporter.URL+path)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/scrape (%s) status = %d (%s), want 200", path, rec.Code, rec.Body.String())
+		}
+		var resp ScrapeOnceResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode ScrapeOnceResponse: %v", err)
+		}
+		return resp
+	}
+
+	mixed := postScrape("/mixed")
+	if mixed.SeriesIngested != 1 || mixed.MetricsUpdated != 1 {
+		t.Fatalf("mixed scrape response = %+v, want {SeriesIngested:1 MetricsUpdated:1}", mixed)
+	}
+
+	allRefused := postScrape("/all-refused")
+	if allRefused.SeriesIngested != 0 || allRefused.MetricsUpdated != 0 {
+		t.Fatalf("all-refused scrape response = %+v, want {SeriesIngested:0 MetricsUpdated:0}", allRefused)
+	}
+}
