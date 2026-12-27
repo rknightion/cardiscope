@@ -160,7 +160,7 @@ func (h *Handler) routeScopedValues(w http.ResponseWriter, r *http.Request) {
 	case ctx.Err() != nil, filter.matchedCount == 0:
 		// Skip scanning series when cancelled or no selected metric exists.
 	case filter.matchedCount == 1:
-		ws.Catalogue.VisitMetricSeries(filter.singleMetricID, func(labels []pipeline.LabelPair) bool {
+		ws.Catalogue.VisitMetricSeries(filter.singleMetricID, func(labels []pipeline.LabelPair, _ []uint32) bool {
 			if ctx.Err() != nil {
 				return false
 			}
