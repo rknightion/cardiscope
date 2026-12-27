@@ -1,5 +1,46 @@
 # Changelog
 
+## [1.2.0](https://github.com/rknightion/cardiscope/compare/v1.1.1...v1.2.0) (2026-12-27)
+
+
+### Features
+
+* confirm rule deletion and explain per-series changes ([#366](https://github.com/rknightion/cardiscope/issues/366)) ([8251eb3](https://github.com/rknightion/cardiscope/commit/8251eb3d8d6bb1db688f9e4373446db176ba37cd))
+* preview draft rules, search label values and compare projections ([#356](https://github.com/rknightion/cardiscope/issues/356)) ([de0b332](https://github.com/rknightion/cardiscope/commit/de0b332967f79e6d0d186c86bf2d874386ea71cb))
+* suggest metric and label names in rule forms ([#370](https://github.com/rknightion/cardiscope/issues/370)) ([66934a3](https://github.com/rknightion/cardiscope/commit/66934a316265bbdb29420462b65c2d4814e6e13b))
+* support keyboard chart inspection and zoom ([#369](https://github.com/rknightion/cardiscope/issues/369)) ([a5b68a3](https://github.com/rknightion/cardiscope/commit/a5b68a39032023bd082285acfc0512f23ec74ee1))
+
+
+### Bug Fixes
+
+* **api:** bound concurrent metric detail scans ([#406](https://github.com/rknightion/cardiscope/issues/406)) ([c55937a](https://github.com/rknightion/cardiscope/commit/c55937aa92bb2c25b12f5ceaf16b476f0a22ad79))
+* **api:** match VisitMetricSeries callback signature in scoped values ([#403](https://github.com/rknightion/cardiscope/issues/403)) ([21da1f1](https://github.com/rknightion/cardiscope/commit/21da1f1e10a87976ab1d56291825d23a34bf60e3))
+* **ci:** publish edge images from successful main CI ([#355](https://github.com/rknightion/cardiscope/issues/355)) ([c2b4b15](https://github.com/rknightion/cardiscope/commit/c2b4b1532b6985822217463f2dee3673189fa10a))
+* **deps:** update module github.com/prometheus/common to v0.75.0 ([#348](https://github.com/rknightion/cardiscope/issues/348)) ([afb8471](https://github.com/rknightion/cardiscope/commit/afb8471ee053620b0c770d433e48c2f7af62052e))
+* **emit:** omit filterprocessor join syntax when drop_series has no predicates ([#383](https://github.com/rknightion/cardiscope/issues/383)) ([e2ae7e9](https://github.com/rknightion/cardiscope/commit/e2ae7e97559c3fc1a798b2e33dd04ebf9649d222))
+* **query:** reconcile a page of series in one history scan ([#357](https://github.com/rknightion/cardiscope/issues/357)) ([326ad52](https://github.com/rknightion/cardiscope/commit/326ad52e942cd695d6779e4e97306e66184ea862))
+* require measured query coverage in the soak report ([#367](https://github.com/rknightion/cardiscope/issues/367)) ([6b4a51e](https://github.com/rknightion/cardiscope/commit/6b4a51e0813e0315ac292192ebba6ed303d87d1a))
+* **web:** add skip-to-main link and restore keyboard focus navigation ([#400](https://github.com/rknightion/cardiscope/issues/400)) ([545aa53](https://github.com/rknightion/cardiscope/commit/545aa53bc7e2e55dda521857271da5159afc9412))
+* **web:** clarify empty paste state and keyboard focus on Overview ([#398](https://github.com/rknightion/cardiscope/issues/398)) ([5a309a8](https://github.com/rknightion/cardiscope/commit/5a309a84396c4144709bf1db29e5c3dcf0ee3997))
+* **web:** improve keyboard navigation, contrast and paste handling ([#358](https://github.com/rknightion/cardiscope/issues/358)) ([77e8a05](https://github.com/rknightion/cardiscope/commit/77e8a050e21213d1d5df31ec4ae2c419e0928260))
+* **web:** preserve keyboard focus during refresh and in dialogs ([#354](https://github.com/rknightion/cardiscope/issues/354)) ([c9c953e](https://github.com/rknightion/cardiscope/commit/c9c953e538a0858b3a55ad66533f5a6ba0ccbfeb))
+* **web:** serialize workbench polling, debounce searches, and restore rule focus ([#387](https://github.com/rknightion/cardiscope/issues/387)) ([bc5f5ce](https://github.com/rknightion/cardiscope/commit/bc5f5ce0cb1a08f054505bc38dab81f698ed2925))
+* **web:** sync sticky selection bar height and reveal occluded focused controls ([#395](https://github.com/rknightion/cardiscope/issues/395)) ([8d62250](https://github.com/rknightion/cardiscope/commit/8d622502376f3dd5f2cd0a11fb030c07a577321c))
+
+
+### Performance
+
+* **api:** filter unselected metrics before decoding labels in scoped value search ([#389](https://github.com/rknightion/cardiscope/issues/389)) ([64ea7d5](https://github.com/rknightion/cardiscope/commit/64ea7d589992f900ef45b1240b98abab78563115))
+* **ingest:** pre-size PRW 2.0 label slices from packed labels_refs varint count ([#385](https://github.com/rknightion/cardiscope/issues/385)) ([b431265](https://github.com/rknightion/cardiscope/commit/b431265e20e1880a5e27e026a239059141a913b8))
+* **rules:** memoize regex evaluation in EvalWorkspace and EvalSeries preview paths ([#391](https://github.com/rknightion/cardiscope/issues/391)) ([f1b3755](https://github.com/rknightion/cardiscope/commit/f1b375561736be54ef40b59282384ddc9c978f79))
+* speed up label reads and preview series savings ([#368](https://github.com/rknightion/cardiscope/issues/368)) ([f18bfd4](https://github.com/rknightion/cardiscope/commit/f18bfd42f837e2ca189063734ac88a52fb71267d))
+
+
+### Refactoring
+
+* share histogram decoding and segment output handling ([#375](https://github.com/rknightion/cardiscope/issues/375)) ([974c514](https://github.com/rknightion/cardiscope/commit/974c5142e936b3237bb15a2a2656745fdc5fe4f9))
+* share PRW 2.0 encoder across soak and demo capture tooling ([#380](https://github.com/rknightion/cardiscope/issues/380)) ([9d7da60](https://github.com/rknightion/cardiscope/commit/9d7da60cb6c50e7413207f903432b740566555dd))
+
 ## [1.1.1](https://github.com/rknightion/cardiscope/compare/v1.1.0...v1.1.1) (2026-12-23)
 
 
