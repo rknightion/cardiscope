@@ -53,6 +53,14 @@ the control into view.
 
 The header buttons paste a snapshot, download or import a [snapshot file](snapshots.md), reset the
 workspace, and copy the current Alloy rules. **Scrape URL** appears when active scraping is enabled.
+An empty catalogue with no filters hides the table and filters; a filter with no matches leaves them
+visible. Resetting the workspace clears the Overview filters.
+
+After a successful paste, the dialog clears and closes if you have not edited the text while it was
+being sent. If samples were outside the history window, a dismissible warning in Overview reports how
+many were dropped from history. Their series can still appear in the catalogue; see
+[History limits](limits.md#history). If the paste fails, the dialog keeps the text so you can correct it
+and retry.
 
 If one metric hits its per-metric cap, a warning banner names it and the flag that raises the cap, and an
 **Overflowing only** filter appears. See [the per-metric cap](configuration.md#the-per-metric-cap).
