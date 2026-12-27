@@ -159,20 +159,19 @@
     }
 
     const expKey = JSON.stringify({ rev: C.state.rulesRevision, items: items });
-    if (showAggPicker) {
-      const hasDrafts = Object.keys(C.state.amDraftAggs).length > 0;
-      const activeInside =
-        typeof tbody.contains === "function" &&
-        document.activeElement &&
-        tbody.contains(document.activeElement);
-      if (expKey === C.state.lastExpressibilityKeys[tbodyId] && (hasDrafts || activeInside)) {
-        return;
-      }
-      pruneAMDrafts(items);
-    } else if (expKey === C.state.lastExpressibilityKeys[tbodyId]) {
+    if (expKey === C.state.lastExpressibilityKeys[tbodyId]) {
       return;
     }
+    if (showAggPicker) {
+      pruneAMDrafts(items);
+    }
     C.state.lastExpressibilityKeys[tbodyId] = expKey;
+
+    const active = document.activeElement;
+    const activeInside =
+      typeof tbody.contains === "function" && Boolean(active && tbody.contains(active));
+    const focusRule = activeInside ? active.getAttribute?.("data-agg-rule") : null;
+    const focusControl = activeInside ? active.getAttribute?.("data-agg-control") : null;
 
     tbody.replaceChildren();
     if (items.length === 0) {
@@ -224,6 +223,8 @@
             cb.type = "checkbox";
             cb.value = fn;
             cb.checked = existing.indexOf(fn) !== -1;
+            cb.setAttribute("data-agg-rule", item.rule_id);
+            cb.setAttribute("data-agg-control", fn);
             cb.addEventListener("change", () => {
               const current = checks.filter((c) => c.checked).map((c) => c.value);
               if (current.length > 0) {
@@ -236,8 +237,12 @@
             lbl.append(cb, fn);
             picker.append(lbl);
           });
+          const ruleLabel = found ? `rule ${found.index + 1}` : item.rule_id;
           const applyBtn = C.el("button", "btn btn-sm btn-primary", "Apply");
           applyBtn.type = "button";
+          applyBtn.setAttribute("aria-label", `Apply aggregations for ${ruleLabel}`);
+          applyBtn.setAttribute("data-agg-rule", item.rule_id);
+          applyBtn.setAttribute("data-agg-control", "apply");
           applyBtn.addEventListener("click", () => {
             const chosen = checks.filter((c) => c.checked).map((c) => c.value);
             applyRuleAggregations(item.rule_id, chosen);
@@ -252,6 +257,23 @@
 
       tbody.append(tr);
     });
+
+    if (activeInside) {
+      const controls = Array.from(tbody.querySelectorAll("input")).concat(
+        Array.from(tbody.querySelectorAll("button"))
+      );
+      const exact =
+        focusRule && focusControl
+          ? controls.find(
+              (el) =>
+                el.getAttribute?.("data-agg-rule") === focusRule &&
+                el.getAttribute?.("data-agg-control") === focusControl
+            )
+          : null;
+      const fallbackId = tbodyId === "am-expressibility-tbody" ? "btn-copy-am" : "btn-copy-tf";
+      const target = exact || controls[0] || C.byId(fallbackId);
+      target?.focus?.({ preventScroll: true });
+    }
   }
 
   function buildOTelURL(download) {
