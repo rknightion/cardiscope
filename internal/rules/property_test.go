@@ -487,6 +487,8 @@ func TestPropertyRelabelEvalDeterminismAndInvariants(t *testing.T) {
 		nSeries := rapid.IntRange(1, 5).Draw(rt, "n_series")
 		batchSeries := make([]pipeline.SeriesRecord, 0, nSeries)
 		expected := make([]rules.EvalResult, 0, nSeries)
+		metricIDMap := make(map[string]uint32, nSeries)
+		labelIDMap := make(map[string]uint32, 16)
 		for s := range nSeries {
 			in := drawSeriesLabels(rt, true, true)
 			perm := rapid.Permutation(slices.Clone(in)).Draw(rt, fmt.Sprintf("perm_%d", s))
@@ -527,6 +529,36 @@ func TestPropertyRelabelEvalDeterminismAndInvariants(t *testing.T) {
 			inByName := make(map[string]string, len(normIn))
 			for _, lp := range normIn {
 				inByName[lp.Name] = lp.Value
+			}
+
+			var metricID uint32
+			metricName := inByName[rules.MetricNameLabel]
+			if metricName != "" {
+				var ok bool
+				metricID, ok = metricIDMap[metricName]
+				if !ok {
+					metricID = uint32(len(metricIDMap) + 1) //nolint:gosec // bounded by nSeries <= 5
+					metricIDMap[metricName] = metricID
+				}
+			}
+			labelIDs := make([]uint32, len(in))
+			for i, lp := range in {
+				id, ok := labelIDMap[lp.Name]
+				if !ok {
+					id = uint32(len(labelIDMap) + 1) //nolint:gosec // bounded by distinct label names
+					labelIDMap[lp.Name] = id
+				}
+				labelIDs[i] = id
+			}
+			for pass := range 2 {
+				esOut, esKeep, esMut := ws.EvalSeries(metricID, metricName, in, labelIDs)
+				if esKeep != res1.Keep || esMut != res1.Mutated || !slices.Equal(esOut, res1.Labels) {
+					rt.Fatalf("EvalSeries pass %d mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", pass, esKeep, esMut, esOut, res1.Keep, res1.Mutated, res1.Labels)
+				}
+			}
+			nilEsOut, nilEsKeep, nilEsMut := nilWS.EvalSeries(metricID, metricName, in, labelIDs)
+			if nilEsKeep != nilRes.Keep || nilEsMut != nilRes.Mutated || !slices.Equal(nilEsOut, nilRes.Labels) {
+				rt.Fatalf("nil EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", nilEsKeep, nilEsMut, nilEsOut, nilRes.Keep, nilRes.Mutated, nilRes.Labels)
 			}
 
 			if res1.Keep {

@@ -151,6 +151,7 @@ type EvalWorkspace struct {
 	steps []CompiledStep
 	ws    evalWorkspace
 	out   []pipeline.LabelPair
+	memo  *passMemo
 }
 
 // NewEvalWorkspace constructs a reusable scratch workspace bound to c for
@@ -167,14 +168,34 @@ func (c *CompiledRuleSet) NewEvalWorkspace() *EvalWorkspace {
 // EvalLabels evaluates the bound rule chain against in without mutating in.
 //
 // When keep is true, out holds the normalised post-rule labels sorted by name
-// and aliases workspace scratch memory until the next EvalLabels call; callers
-// that retain the labels across calls must copy them. When keep is false, out
-// is nil. Calling EvalLabels on a nil receiver returns (nil, false, false).
+// and aliases workspace scratch memory until the next EvalLabels or EvalSeries
+// call; callers that retain the labels across calls must copy them. When keep is
+// false, out is nil. Calling EvalLabels on a nil receiver returns (nil, false,
+// false).
 func (w *EvalWorkspace) EvalLabels(in []pipeline.LabelPair) (out []pipeline.LabelPair, keep bool, mutated bool) {
+	return w.eval(in, nil, 0, "", false)
+}
+
+// EvalSeries evaluates the bound rule chain against in without mutating in,
+// using metricID, metricName, and labelIDs for per-workspace regex memoisation.
+// When metricID is non-zero, metricName must match in's __name__ label; when
+// labelIDs is non-nil, its length must match in and each entry must uniquely
+// identify the corresponding label name.
+//
+// The aliasing and return contracts match EvalLabels. Calling EvalSeries on a
+// nil receiver returns (nil, false, false).
+func (w *EvalWorkspace) EvalSeries(metricID uint32, metricName string, in []pipeline.LabelPair, labelIDs []uint32) (out []pipeline.LabelPair, keep bool, mutated bool) {
+	return w.eval(in, labelIDs, metricID, metricName, metricID != 0 && metricName != "")
+}
+
+func (w *EvalWorkspace) eval(in []pipeline.LabelPair, labelIDs []uint32, metricID uint32, metricName string, hasMetricID bool) (out []pipeline.LabelPair, keep bool, mutated bool) {
 	if w == nil {
 		return nil, false, false
 	}
-	outcome := w.ws.eval(in, nil, 0, "", false, w.steps, nil)
+	if len(w.steps) > 0 && w.memo == nil {
+		w.memo = newPassMemo(w.steps)
+	}
+	outcome := w.ws.eval(in, labelIDs, metricID, metricName, hasMetricID, w.steps, w.memo)
 	if !outcome.keep {
 		return nil, false, outcome.mutated
 	}

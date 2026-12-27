@@ -2607,8 +2607,8 @@ func (c *Catalogue) VisitSeries(fn func(metricID uint32, metricName string, labe
 
 // VisitMetricSeries visits only captured series of metricID, without copying
 // labels from other metrics. Like VisitSeries, it calls fn with no locks held.
-// The labels slice is valid only until fn returns.
-func (c *Catalogue) VisitMetricSeries(metricID uint32, fn func(labels []pipeline.LabelPair) bool) {
+// The labels and labelIDs slices are valid only until fn returns.
+func (c *Catalogue) VisitMetricSeries(metricID uint32, fn func(labels []pipeline.LabelPair, labelIDs []uint32) bool) {
 	if metricID == 0 || fn == nil {
 		return
 	}
@@ -2616,8 +2616,8 @@ func (c *Catalogue) VisitMetricSeries(metricID uint32, fn func(labels []pipeline
 	defer putVisitScratch(scratch)
 	var names visitLabelNames
 	for i := range c.shards {
-		if !c.visitShard(i, scratch, &names, metricID, nil, nil, func(_ uint32, _ string, labels []pipeline.LabelPair, _ []uint32) bool {
-			return fn(labels)
+		if !c.visitShard(i, scratch, &names, metricID, nil, nil, func(_ uint32, _ string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+			return fn(labels, labelIDs)
 		}) {
 			return
 		}

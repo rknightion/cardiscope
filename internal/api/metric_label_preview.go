@@ -33,11 +33,11 @@ func previewMetricLabelDrops(ctx context.Context, cat *catalogue.Catalogue, comp
 		pair  uint64
 	}
 	var removals []removal
-	cat.VisitMetricSeries(metric.MetricID, func(in []pipeline.LabelPair) bool {
+	cat.VisitMetricSeries(metric.MetricID, func(in []pipeline.LabelPair, labelIDs []uint32) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		out, keep, _ := eval.EvalLabels(in)
+		out, keep, _ := eval.EvalSeries(metric.MetricID, metric.Name, in, labelIDs)
 		if !keep {
 			return true
 		}

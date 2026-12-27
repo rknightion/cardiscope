@@ -113,8 +113,8 @@ func (c filteredDraftCapture) VisitMetrics(now time.Time, fn func(uint32, string
 
 func (c filteredDraftCapture) VisitSeries(fn func(uint32, string, []pipeline.LabelPair, []uint32) bool) {
 	eval := c.compiled.NewEvalWorkspace()
-	c.draftCapture.VisitSeries(func(id uint32, name string, labels []pipeline.LabelPair, _ []uint32) bool {
-		out, keep, _ := eval.EvalLabels(labels)
+	c.draftCapture.VisitSeries(func(id uint32, name string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		out, keep, _ := eval.EvalSeries(id, name, labels, labelIDs)
 		return !keep || fn(id, name, out, nil)
 	})
 }
@@ -125,8 +125,8 @@ func (c filteredDraftCapture) VisitShards(next func() (int, bool), fn func(int, 
 
 func (c filteredDraftCapture) VisitShardsFiltered(next func() (int, bool), skipFlat []bool, skipSparse map[uint32]struct{}, fn func(int, uint32, string, []pipeline.LabelPair, []uint32) bool) {
 	eval := c.compiled.NewEvalWorkspace()
-	c.draftCapture.VisitShardsFiltered(next, skipFlat, skipSparse, func(shard int, id uint32, name string, labels []pipeline.LabelPair, _ []uint32) bool {
-		out, keep, _ := eval.EvalLabels(labels)
+	c.draftCapture.VisitShardsFiltered(next, skipFlat, skipSparse, func(shard int, id uint32, name string, labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		out, keep, _ := eval.EvalSeries(id, name, labels, labelIDs)
 		return !keep || fn(shard, id, name, out, nil)
 	})
 }

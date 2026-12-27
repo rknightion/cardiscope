@@ -1771,7 +1771,11 @@ func TestEvalWorkspace(t *testing.T) {
 		var nilWS *rules.EvalWorkspace
 		out, keep, mutated := nilWS.EvalLabels([]pipeline.LabelPair{{Name: "__name__", Value: "m"}})
 		if out != nil || keep || mutated {
-			t.Fatalf("nil EvalWorkspace returned (%+v, %v, %v), want (nil, false, false)", out, keep, mutated)
+			t.Fatalf("nil EvalWorkspace.EvalLabels returned (%+v, %v, %v), want (nil, false, false)", out, keep, mutated)
+		}
+		outS, keepS, mutS := nilWS.EvalSeries(1, "m", []pipeline.LabelPair{{Name: "__name__", Value: "m"}}, []uint32{1})
+		if outS != nil || keepS || mutS {
+			t.Fatalf("nil EvalWorkspace.EvalSeries returned (%+v, %v, %v), want (nil, false, false)", outS, keepS, mutS)
 		}
 	})
 
@@ -1869,6 +1873,21 @@ func TestEvalWorkspace(t *testing.T) {
 			t.Fatalf("warmed-up empty EvalLabels allocs/run = %.1f, want 0", allocsEmpty)
 		}
 
+		labelIDs := []uint32{1, 2, 3, 4}
+		out, keep, mut = emptyWS.EvalSeries(1, "svc_requests_total", baseIn, labelIDs)
+		if !keep || mut || len(out) != len(baseIn) {
+			t.Fatalf("warmup empty EvalSeries unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		allocsEmptySeries := testing.AllocsPerRun(100, func() {
+			out, keep, mut = emptyWS.EvalSeries(1, "svc_requests_total", baseIn, labelIDs)
+		})
+		if !keep || mut || len(out) != len(baseIn) {
+			t.Fatalf("steady empty EvalSeries unexpected: keep=%v mut=%v out=%+v", keep, mut, out)
+		}
+		if allocsEmptySeries != 0 {
+			t.Fatalf("warmed-up empty EvalSeries allocs/run = %.1f, want 0", allocsEmptySeries)
+		}
+
 		// 2. With mutating and dropping rules, EvalLabels reuses w.out backing storage and
 		// avoids the per-call work/output slice allocations of CompiledRuleSet.Eval.
 		// (Under -race, Go's stdlib regexp sync.Pool randomly drops bitState objects, so
@@ -1921,6 +1940,166 @@ func TestEvalWorkspace(t *testing.T) {
 		}
 		if wsAllocs >= evalAllocs {
 			t.Fatalf("EvalLabels allocs/run (%.1f) should be strictly less than Eval (%.1f)", wsAllocs, evalAllocs)
+		}
+	})
+}
+
+func TestEvalWorkspaceRegexMemoization(t *testing.T) {
+	compiled, err := rules.Compile(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{ID: "drop-dbg", Kind: rules.KindDropMetric, Enabled: true, Metric: "dbg_", MatchType: rules.MatchPrefix},
+			{ID: "drop-env", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev-.*"},
+			{ID: "rewrite-env", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "([a-z]+)-([0-9]+)", TargetLabel: "tier", Replacement: strPtr("$1_$2")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	ws := compiled.NewEvalWorkspace()
+	in := []pipeline.LabelPair{
+		{Name: "__name__", Value: "svc_requests_total"},
+		{Name: "env", Value: "prod-1"},
+		{Name: "tier", Value: "old"},
+	}
+
+	// Warm up both the workspace scratch slices and passMemo caches.
+	out, keep, mut := ws.EvalLabels(in)
+	want := compiled.Eval(in)
+	if keep != want.Keep || mut != want.Mutated || !slices.Equal(out, want.Labels) {
+		t.Fatalf("EvalLabels mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", keep, mut, out, want.Keep, want.Mutated, want.Labels)
+	}
+
+	// With passMemo active in EvalWorkspace, repeated evaluation of the same
+	// label values hits boolVals and replaceVals without re-running regex
+	// submatch/expansion allocations.
+	allocs := testing.AllocsPerRun(100, func() {
+		out, keep, mut = ws.EvalLabels(in)
+	})
+	if !keep || !mut || !slices.Equal(out, want.Labels) {
+		t.Fatalf("steady EvalLabels mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", keep, mut, out, want.Keep, want.Mutated, want.Labels)
+	}
+	if allocs != 0 {
+		t.Fatalf("warmed-up EvalLabels allocs/run = %.1f, want 0 (regex memoization skipped)", allocs)
+	}
+
+	t.Run("EvalSeries memoizes metric, label, and value regexes", func(t *testing.T) {
+		seriesRules, err := rules.Compile(rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{
+				{ID: "drop-dbg", Kind: rules.KindDropMetric, Enabled: true, Metric: "dbg_.*", MatchType: rules.MatchRegex},
+				{ID: "drop-lbl", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+				{ID: "keep-lbl", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|env|tier"},
+				{ID: "drop-env", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev-.*"},
+				{ID: "rewrite-env", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "([a-z]+)-([0-9]+)", TargetLabel: "tier", Replacement: strPtr("$1_$2")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile seriesRules failed: %v", err)
+		}
+		sws := seriesRules.NewEvalWorkspace()
+		seriesIn := []pipeline.LabelPair{
+			{Name: "__name__", Value: "svc_requests_total"},
+			{Name: "env", Value: "prod-1"},
+			{Name: "tier", Value: "old"},
+			{Name: "tmp_debug", Value: "x"},
+		}
+		seriesIDs := []uint32{1, 2, 3, 4}
+
+		// Exercise sparse IDs (>= maxFlatMemoID = 65536), cleared __name__, and
+		// mismatched labelIDs fallback for parity.
+		sparseIn := []pipeline.LabelPair{
+			{Name: "__name__", Value: "dbg_hidden_total"},
+			{Name: "env", Value: "prod-1"},
+		}
+		sparseOut, sparseKeep, sparseMut := sws.EvalSeries(70000, "dbg_hidden_total", sparseIn, []uint32{70001, 70002})
+		sparseWant := seriesRules.Eval(sparseIn)
+		if sparseKeep != sparseWant.Keep || sparseMut != sparseWant.Mutated || !slices.Equal(sparseOut, sparseWant.Labels) {
+			t.Fatalf("sparse EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", sparseKeep, sparseMut, sparseOut, sparseWant.Keep, sparseWant.Mutated, sparseWant.Labels)
+		}
+		// Warm repeat on sparse ID hits sparse cache.
+		sparseOut2, sparseKeep2, sparseMut2 := sws.EvalSeries(70000, "dbg_hidden_total", sparseIn, []uint32{70001, 70002})
+		if sparseKeep2 != sparseWant.Keep || sparseMut2 != sparseWant.Mutated || !slices.Equal(sparseOut2, sparseWant.Labels) {
+			t.Fatalf("sparse repeat EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", sparseKeep2, sparseMut2, sparseOut2, sparseWant.Keep, sparseWant.Mutated, sparseWant.Labels)
+		}
+
+		// Mismatched labelIDs length falls back to label-name matching without error.
+		fbOut, fbKeep, fbMut := sws.EvalSeries(42, "svc_requests_total", seriesIn, []uint32{1})
+		seriesWant := seriesRules.Eval(seriesIn)
+		if fbKeep != seriesWant.Keep || fbMut != seriesWant.Mutated || !slices.Equal(fbOut, seriesWant.Labels) {
+			t.Fatalf("fallback EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", fbKeep, fbMut, fbOut, seriesWant.Keep, seriesWant.Mutated, seriesWant.Labels)
+		}
+
+		// Warm up with matching labelIDs and check 0 steady-state allocations.
+		gotOut, gotKeep, gotMut := sws.EvalSeries(42, "svc_requests_total", seriesIn, seriesIDs)
+		if gotKeep != seriesWant.Keep || gotMut != seriesWant.Mutated || !slices.Equal(gotOut, seriesWant.Labels) {
+			t.Fatalf("EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", gotKeep, gotMut, gotOut, seriesWant.Keep, seriesWant.Mutated, seriesWant.Labels)
+		}
+		seriesAllocs := testing.AllocsPerRun(100, func() {
+			gotOut, gotKeep, gotMut = sws.EvalSeries(42, "svc_requests_total", seriesIn, seriesIDs)
+		})
+		if !gotKeep || !gotMut || !slices.Equal(gotOut, seriesWant.Labels) {
+			t.Fatalf("steady EvalSeries mismatch: (%v,%v,%+v) vs (%v,%v,%+v)", gotKeep, gotMut, gotOut, seriesWant.Keep, seriesWant.Mutated, seriesWant.Labels)
+		}
+		if seriesAllocs != 0 {
+			t.Fatalf("warmed-up EvalSeries allocs/run = %.1f, want 0", seriesAllocs)
+		}
+	})
+}
+
+func BenchmarkEvalWorkspace(b *testing.B) {
+	compiled, err := rules.Compile(rules.RuleSet{
+		SchemaVersion: rules.SchemaVersion,
+		Rules: []rules.Rule{
+			{ID: "r1", Kind: rules.KindDropMetric, Enabled: true, Metric: "dbg_.*", MatchType: rules.MatchRegex},
+			{ID: "r2", Kind: rules.KindDropLabel, Enabled: true, Regex: "tmp_.*"},
+			{ID: "r3", Kind: rules.KindDropSeries, Enabled: true, Label: "env", Regex: "dev|qa"},
+			{ID: "r4", Kind: rules.KindKeepSeries, Enabled: true, Label: "region", Regex: "eu-.*|us-east"},
+			{ID: "r5", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, Regex: "(prod|staging)", TargetLabel: "tier", Replacement: strPtr("t_$1")},
+			{ID: "r6", Kind: rules.KindKeepLabels, Enabled: true, Regex: "__name__|cluster|env|job|region|tier"},
+		},
+	})
+	if err != nil {
+		b.Fatalf("Compile failed: %v", err)
+	}
+	in := []pipeline.LabelPair{
+		{Name: "__name__", Value: "svc_requests_total"},
+		{Name: "cluster", Value: "c1"},
+		{Name: "env", Value: "prod"},
+		{Name: "job", Value: "api"},
+		{Name: "region", Value: "eu-west"},
+		{Name: "tmp_id", Value: "123"},
+	}
+	labelIDs := []uint32{1, 2, 3, 4, 5, 6}
+	steps := compiled.Steps()
+
+	b.Run("EvalSteps_unmemoized", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := rules.EvalSteps(in, steps)
+			if !res.Keep {
+				b.Fatal("expected keep")
+			}
+		}
+	})
+	b.Run("EvalLabels", func(b *testing.B) {
+		ws := compiled.NewEvalWorkspace()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, keep, _ := ws.EvalLabels(in)
+			if !keep {
+				b.Fatal("expected keep")
+			}
+		}
+	})
+	b.Run("EvalSeries", func(b *testing.B) {
+		ws := compiled.NewEvalWorkspace()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, keep, _ := ws.EvalSeries(42, "svc_requests_total", in, labelIDs)
+			if !keep {
+				b.Fatal("expected keep")
+			}
 		}
 	})
 }

@@ -217,6 +217,46 @@ func TestRecordFastPathAndReadAPI(t *testing.T) {
 	if visited != 2 {
 		t.Fatalf("VisitSeries early stop failed: visited=%d, want 2", visited)
 	}
+
+	// Verify VisitMetricSeries visits only the requested metric's series with matching labelIDs.
+	targetMetric := metrics[0]
+	var metricVisited int
+	seenLabelIDs := make(map[string]uint32)
+	cat.VisitMetricSeries(targetMetric.MetricID, func(labels []pipeline.LabelPair, labelIDs []uint32) bool {
+		metricVisited++
+		if len(labels) != len(labelIDs) {
+			t.Errorf("VisitMetricSeries labels/labelIDs length mismatch: %d vs %d", len(labels), len(labelIDs))
+		}
+		var name string
+		for i, lp := range labels {
+			if labelIDs[i] == 0 {
+				t.Errorf("zero labelID in VisitMetricSeries for %q", lp.Name)
+			}
+			if prev, ok := seenLabelIDs[lp.Name]; ok && prev != labelIDs[i] {
+				t.Errorf("label %q ID changed across VisitMetricSeries: %d -> %d", lp.Name, prev, labelIDs[i])
+			} else {
+				seenLabelIDs[lp.Name] = labelIDs[i]
+			}
+			if lp.Name == "__name__" {
+				name = lp.Value
+			}
+		}
+		if name != targetMetric.Name {
+			t.Errorf("VisitMetricSeries yielded metric %q, want %q", name, targetMetric.Name)
+		}
+		return true
+	})
+	if int64(metricVisited) != targetMetric.ActiveSeries {
+		t.Fatalf("VisitMetricSeries visited %d series, want %d", metricVisited, targetMetric.ActiveSeries)
+	}
+	var stoppedAt int
+	cat.VisitMetricSeries(targetMetric.MetricID, func([]pipeline.LabelPair, []uint32) bool {
+		stoppedAt++
+		return false
+	})
+	if stoppedAt != 1 {
+		t.Fatalf("VisitMetricSeries early stop visited %d series, want 1", stoppedAt)
+	}
 }
 
 func TestImmediateZeroRefcountReclamationAndStaleNaN(t *testing.T) {
