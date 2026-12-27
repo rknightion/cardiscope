@@ -362,3 +362,74 @@ func TestPreviewFPSetZeroAndGrow(t *testing.T) {
 		t.Fatalf("presized(100) too small: cap=%d", len(presized.slots))
 	}
 }
+
+func TestMetricLabelPreviewRepeatedAndPermutedValues(t *testing.T) {
+	cases := []struct {
+		name  string
+		first [2]string
+		other [2]string
+	}{
+		{
+			name:  "repeated_values_do_not_cancel",
+			first: [2]string{"x", "x"},
+			other: [2]string{"y", "y"},
+		},
+		{
+			name:  "permuted_values_stay_distinct",
+			first: [2]string{"x", "y"},
+			other: [2]string{"y", "x"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(3000, 0)
+			store, handler := newTestAPI(t, now)
+			const metric = "assoc_metric_total"
+			seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+				{
+					Labels: []pipeline.LabelPair{
+						{Name: "__name__", Value: metric},
+						{Name: "a", Value: tc.first[0]},
+						{Name: "b", Value: tc.first[1]},
+						{Name: "zone", Value: "test"},
+					},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+				{
+					Labels: []pipeline.LabelPair{
+						{Name: "__name__", Value: metric},
+						{Name: "a", Value: tc.other[0]},
+						{Name: "b", Value: tc.other[1]},
+						{Name: "zone", Value: "test"},
+					},
+					SampleCount: 1,
+					HasNonStale: true,
+				},
+			})
+
+			var metricID uint32
+			for _, m := range store.Catalogue.Metrics(now) {
+				if m.Name == metric {
+					metricID = m.MetricID
+				}
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/metrics/%d", metricID), nil))
+			var resp MetricDetailResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+				t.Fatalf("GET metric detail = %d %s", rec.Code, rec.Body.String())
+			}
+			for _, ls := range resp.Labels {
+				if ls.Name == "zone" {
+					if ls.SeriesAfterDrop != 2 {
+						t.Fatalf("SeriesAfterDrop(zone) = %d, want 2", ls.SeriesAfterDrop)
+					}
+					return
+				}
+			}
+			t.Fatal("label zone missing from metric detail response")
+		})
+	}
+}

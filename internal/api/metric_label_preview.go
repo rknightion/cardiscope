@@ -4,8 +4,8 @@ package api
 
 import (
 	"context"
+	"encoding/binary"
 	"hash/maphash"
-	"math/bits"
 
 	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/pipeline"
@@ -145,13 +145,14 @@ func previewMetricLabelDrops(ctx context.Context, cat *catalogue.Catalogue, comp
 	matched := make([]int, len(labels))
 	baseline := newPreviewFPSet(max(0, int(metric.ActiveSeries)))
 	eval := compiled.NewEvalWorkspace()
-	nameSeed := maphash.MakeSeed()
-	valSeed := maphash.MakeSeed()
+	var hash maphash.Hash
+	hash.SetSeed(maphash.MakeSeed())
 	type removal struct {
 		index int
 		pair  uint64
 	}
 	removals := make([]removal, 0, len(labels))
+	var nameLen [8]byte
 	cat.VisitMetricSeries(metric.MetricID, func(in []pipeline.LabelPair, labelIDs []uint32) bool {
 		if ctx.Err() != nil {
 			return false
@@ -166,7 +167,12 @@ func previewMetricLabelDrops(ctx context.Context, cat *catalogue.Catalogue, comp
 		var exactMatch bool
 		removals = removals[:0]
 		for _, lp := range out {
-			pair := bits.RotateLeft64(maphash.String(nameSeed, lp.Name), 17) ^ maphash.String(valSeed, lp.Value)
+			hash.Reset()
+			binary.LittleEndian.PutUint64(nameLen[:], uint64(len(lp.Name)))
+			_, _ = hash.Write(nameLen[:])
+			_, _ = hash.WriteString(lp.Name)
+			_, _ = hash.WriteString(lp.Value)
+			pair := hash.Sum64()
 			full ^= pair
 			if lp.Name == rules.MetricNameLabel {
 				exactMatch = lp.Value == metric.Name
