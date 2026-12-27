@@ -4,6 +4,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 	"github.com/rknightion/cardiscope/internal/workspace"
@@ -102,5 +104,214 @@ func TestMetricDetailLabelPreviewMatchesDryRun(t *testing.T) {
 				t.Fatalf("dry run left %d series, want %d plus one unaffected", dryRun.Prediction.AfterSeries, *got)
 			}
 		})
+	}
+}
+
+func TestMetricLabelPreviewCollapseAndCancellation(t *testing.T) {
+	now := time.Unix(2000, 0)
+	store, handler := newTestAPI(t, now)
+	const metric = "req_duration_seconds"
+	seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "env", Value: "prod"},
+				{Name: "pod", Value: "pod-1"},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "env", Value: "prod"},
+				{Name: "pod", Value: "pod-2"},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "env", Value: "prod"},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+		{
+			Labels: []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "env", Value: "staging"},
+				{Name: "pod", Value: "pod-3"},
+			},
+			SampleCount: 1,
+			HasNonStale: true,
+		},
+	})
+
+	var metricID uint32
+	for _, m := range store.Catalogue.Metrics(now) {
+		if m.Name == metric {
+			metricID = m.MetricID
+		}
+	}
+
+	detail, found := store.Catalogue.MetricDetail(metricID, 5, now)
+	if !found {
+		t.Fatal("MetricDetail not found")
+	}
+	compiled, _ := store.CompiledRules()
+
+	// Pre-cancelled context must leave SeriesAfterDrop untouched and return promptly.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelledLabels := make([]MetricLabelStat, 0, len(detail.Labels))
+	for _, ls := range detail.Labels {
+		cancelledLabels = append(cancelledLabels, MetricLabelStat{
+			LabelID:         uint64(ls.LabelID),
+			Name:            ls.Name,
+			DistinctValues:  ls.DistinctValues,
+			SeriesAfterDrop: -1,
+		})
+	}
+	previewMetricLabelDrops(cancelledCtx, store.Catalogue, compiled, detail.Metric, cancelledLabels)
+	for _, ls := range cancelledLabels {
+		if ls.SeriesAfterDrop != -1 {
+			t.Fatalf("cancelled preview modified SeriesAfterDrop for %q: got %d, want -1", ls.Name, ls.SeriesAfterDrop)
+		}
+	}
+
+	// Live GET /api/v1/metrics/{id} verifies collapse into pre-existing label-less series
+	// and exact parity with POST /api/v1/rules/validate.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/metrics/%d", metricID), nil))
+	var resp MetricDetailResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+		t.Fatalf("GET metric detail = %d %s", rec.Code, rec.Body.String())
+	}
+	preview := make(map[string]int64, len(resp.Labels))
+	for _, ls := range resp.Labels {
+		preview[ls.Name] = ls.SeriesAfterDrop
+	}
+	// Dropping "pod" collapses (env=prod, pod=pod-1/2) into existing (env=prod) -> 2 series total.
+	if preview["pod"] != 2 {
+		t.Fatalf("SeriesAfterDrop(pod) = %d, want 2", preview["pod"])
+	}
+	// Dropping "env" leaves pod-1, pod-2, {} (from prod without pod), pod-3 -> 4 series total.
+	if preview["env"] != 4 {
+		t.Fatalf("SeriesAfterDrop(env) = %d, want 4", preview["env"])
+	}
+	for _, label := range []string{"pod", "env"} {
+		draft := rules.RuleSet{
+			SchemaVersion: rules.SchemaVersion,
+			Rules: []rules.Rule{{
+				Kind:      rules.KindDropMetricLabel,
+				Enabled:   true,
+				Metric:    metric,
+				MatchType: rules.MatchExact,
+				Label:     label,
+			}},
+		}
+		body, err := json.Marshal(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/rules/validate", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(workspace.HeaderCSRF, "1")
+		check := httptest.NewRecorder()
+		handler.ServeHTTP(check, req)
+		var dryRun RulesValidateResponse
+		if check.Code != http.StatusOK || json.Unmarshal(check.Body.Bytes(), &dryRun) != nil || !dryRun.Valid || dryRun.Prediction == nil {
+			t.Fatalf("POST dry run (%s) = %d %s", label, check.Code, check.Body.String())
+		}
+		if dryRun.Prediction.AfterSeries != preview[label] {
+			t.Fatalf("dry run (%s) AfterSeries = %d, want %d", label, dryRun.Prediction.AfterSeries, preview[label])
+		}
+	}
+}
+
+func BenchmarkPreviewMetricLabelDrops50k20Labels(b *testing.B) {
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	cfg := config.Defaults()
+	cfg.MaxSeriesGlobal = 60_000
+	cfg.MaxSeriesPerMetricPercent = 100
+	store := workspace.New(workspace.Options{Config: cfg, Now: func() time.Time { return now }})
+	b.Cleanup(store.Close)
+
+	const metricName = "bench_preview_20labels_total"
+	const totalSeries = 50_000
+	pipe := &pipeline.Pipeline{}
+	batch := &pipeline.Batch{
+		Protocol:   pipeline.ProtocolPRW2,
+		ReceivedAt: now,
+		Series:     make([]pipeline.SeriesRecord, 0, 1000),
+	}
+	envs := [...]string{"prod", "staging", "dev", "qa"}
+	regions := [...]string{"eu-west", "us-east", "ap-south", "eu-central"}
+	clusters := [...]string{"c1", "c2", "c3"}
+	statuses := [...]string{"200", "204", "400", "404", "500"}
+	methods := [...]string{"GET", "POST", "PUT", "DELETE"}
+	for s := range totalSeries {
+		labels := []pipeline.LabelPair{
+			{Name: "__name__", Value: metricName},
+			{Name: "az", Value: fmt.Sprintf("az-%d", s%3)},
+			{Name: "cluster", Value: clusters[s%len(clusters)]},
+			{Name: "code", Value: statuses[s%len(statuses)]},
+			{Name: "container", Value: fmt.Sprintf("ctr-%d", s%4)},
+			{Name: "env", Value: envs[s%len(envs)]},
+			{Name: "handler", Value: fmt.Sprintf("h-%02d", s%15)},
+			{Name: "instance", Value: fmt.Sprintf("192.0.2.%d:8080", (s%250)+1)},
+			{Name: "job", Value: fmt.Sprintf("svc-%02d", s%10)},
+			{Name: "le", Value: fmt.Sprintf("b-%02d", s%12)},
+			{Name: "method", Value: methods[s%len(methods)]},
+			{Name: "namespace", Value: fmt.Sprintf("ns-%d", s%5)},
+			{Name: "node", Value: fmt.Sprintf("node-%03d", s%100)},
+			{Name: "pod", Value: fmt.Sprintf("pod-%05d", s)},
+			{Name: "region", Value: regions[s%len(regions)]},
+			{Name: "route", Value: fmt.Sprintf("/v1/r%02d", s%20)},
+			{Name: "service", Value: fmt.Sprintf("api-%d", s%8)},
+			{Name: "status", Value: statuses[s%len(statuses)]},
+			{Name: "team", Value: fmt.Sprintf("team-%d", s%6)},
+			{Name: "version", Value: fmt.Sprintf("v%d", s%10)},
+		}
+		batch.Series = append(batch.Series, pipeline.SeriesRecord{
+			Labels:      labels,
+			SampleCount: 1,
+			HasNonStale: true,
+		})
+		if len(batch.Series) == 1000 {
+			if _, err := pipe.ProcessWithRecorder(context.Background(), batch, store.Catalogue); err != nil {
+				b.Fatalf("seed batch: %v", err)
+			}
+			batch.Series = batch.Series[:0]
+		}
+	}
+
+	metrics := store.Catalogue.Metrics(now)
+	if len(metrics) != 1 {
+		b.Fatalf("got %d metrics, want 1", len(metrics))
+	}
+	detail, found := store.Catalogue.MetricDetail(metrics[0].MetricID, 5, now)
+	if !found {
+		b.Fatal("MetricDetail not found")
+	}
+	if len(detail.Labels) != 19 {
+		b.Fatalf("got %d candidate labels, want 19 (20 total with __name__)", len(detail.Labels))
+	}
+	compiled, _ := store.CompiledRules()
+	labels := make([]MetricLabelStat, len(detail.Labels))
+	for i, ls := range detail.Labels {
+		labels[i] = MetricLabelStat{
+			LabelID:        uint64(ls.LabelID),
+			Name:           ls.Name,
+			DistinctValues: ls.DistinctValues,
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		previewMetricLabelDrops(context.Background(), store.Catalogue, compiled, detail.Metric, labels)
 	}
 }

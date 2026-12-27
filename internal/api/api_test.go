@@ -2667,3 +2667,95 @@ func TestRulesIfMatchPrecondition(t *testing.T) {
 		t.Fatalf("concurrent race results: 200=%d 412=%d, want 1 and %d", okCount, precondFailCount, workers-1)
 	}
 }
+
+func TestExpositionIngestExcludesRefusedSeriesAndMetrics(t *testing.T) {
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	postExposition := func(t *testing.T, h http.Handler, payload string) ExpositionIngestResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/exposition", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "text/plain; version=0.0.4")
+		req.Header.Set(workspace.HeaderCSRF, "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/ingest/exposition status = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		var resp ExpositionIngestResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode ExpositionIngestResponse: %v", err)
+		}
+		return resp
+	}
+
+	t.Run("global series limit", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.MaxSeriesGlobal = 2
+		cfg.MaxSeriesPerMetricPercent = 100
+		store := workspace.New(workspace.Options{
+			Config: cfg,
+			Now:    func() time.Time { return now },
+		})
+		t.Cleanup(store.Close)
+		h := workspace.CSRF(NewHandler(Options{
+			Workspace: store,
+			Now:       func() time.Time { return now },
+		}))
+
+		// Seed 1 series.
+		r1 := postExposition(t, h, "kept_metric_total{id=\"1\"} 1\n")
+		if r1.SeriesIngested != 1 || r1.MetricsUpdated != 1 {
+			t.Fatalf("seed ingest = %+v, want {SeriesIngested:1 MetricsUpdated:1}", r1)
+		}
+
+		// Mixed batch: 1 existing update + 1 newly admitted metric/series + 2 refused series (1 unseen metric).
+		r2 := postExposition(t, h, strings.Join([]string{
+			"kept_metric_total{id=\"1\"} 2",
+			"admitted_metric_total{id=\"1\"} 1",
+			"kept_metric_total{id=\"2\"} 1",
+			"refused_metric_total{id=\"1\"} 1",
+		}, "\n")+"\n")
+		if r2.SeriesIngested != 2 || r2.MetricsUpdated != 2 {
+			t.Fatalf("mixed cap ingest = %+v, want {SeriesIngested:2 MetricsUpdated:2}", r2)
+		}
+
+		// All-refused batch with metadata must report 0 ingested series and 0 updated metrics.
+		r3 := postExposition(t, h, strings.Join([]string{
+			"# TYPE refused_only_total counter",
+			"refused_only_total{id=\"1\"} 1",
+			"refused_only_total{id=\"2\"} 2",
+		}, "\n")+"\n")
+		if r3.SeriesIngested != 0 || r3.MetricsUpdated != 0 {
+			t.Fatalf("all-refused ingest = %+v, want {SeriesIngested:0 MetricsUpdated:0}", r3)
+		}
+	})
+
+	t.Run("per-metric series limit", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.MaxSeriesGlobal = 10
+		cfg.MaxSeriesPerMetricPercent = 10 // per-metric cap = 1
+		store := workspace.New(workspace.Options{
+			Config: cfg,
+			Now:    func() time.Time { return now },
+		})
+		t.Cleanup(store.Close)
+		h := workspace.CSRF(NewHandler(Options{
+			Workspace: store,
+			Now:       func() time.Time { return now },
+		}))
+
+		r1 := postExposition(t, h, "capped_metric_total{id=\"1\"} 1\n")
+		if r1.SeriesIngested != 1 || r1.MetricsUpdated != 1 {
+			t.Fatalf("seed ingest = %+v, want {1 1 0}", r1)
+		}
+
+		r2 := postExposition(t, h, strings.Join([]string{
+			"capped_metric_total{id=\"1\"} 2",
+			"capped_metric_total{id=\"2\"} 1",
+			"other_admitted_total{id=\"1\"} 1",
+		}, "\n")+"\n")
+		if r2.SeriesIngested != 2 || r2.MetricsUpdated != 2 {
+			t.Fatalf("per-metric cap mixed ingest = %+v, want {2 2 0}", r2)
+		}
+	})
+}

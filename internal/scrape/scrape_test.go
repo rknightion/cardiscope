@@ -31,6 +31,7 @@ import (
 	"github.com/klauspost/compress/snappy"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/rknightion/cardiscope/internal/catalogue"
 	"github.com/rknightion/cardiscope/internal/config"
 	"github.com/rknightion/cardiscope/internal/ingest"
 	"github.com/rknightion/cardiscope/internal/limit"
@@ -1395,4 +1396,87 @@ func pseudoRandomLabel(seed, n int) string {
 		buf[i] = alphabet[x%uint64(len(alphabet))]
 	}
 	return strconv.Itoa(seed) + "_" + string(buf)
+}
+
+func TestScrapeManagerExcludesRefusedSeriesAndMetrics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		switch r.URL.Path {
+		case "/mixed":
+			_, _ = io.WriteString(w, "seed_mgr_total{id=\"1\"} 2\nrefused_mgr_total{id=\"1\"} 1\n")
+		case "/all-refused":
+			_, _ = io.WriteString(w, "refused_mgr_only{id=\"1\"} 1\nrefused_mgr_only{id=\"2\"} 2\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	pol, err := ParsePolicy([]string{"127.0.0.1:" + portStr}, true)
+	if err != nil {
+		t.Fatalf("ParsePolicy error = %v", err)
+	}
+
+	bcfg := catalogue.DefaultBudgetConfig()
+	bcfg.MaxSeriesGlobal = 1
+	cat := catalogue.New(catalogue.Options{
+		MaxSeries:                 1,
+		MaxSeriesPerMetricPercent: 100,
+		Budget:                    catalogue.NewGlobalBudget(bcfg),
+	})
+	defer cat.Close()
+
+	if _, err := (&pipeline.Pipeline{}).ProcessWithRecorder(context.Background(), &pipeline.Batch{
+		Protocol:   pipeline.ProtocolExposition,
+		ReceivedAt: time.Unix(1000, 0),
+		Series: []pipeline.SeriesRecord{{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: "seed_mgr_total"}, {Name: "id", Value: "1"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		}},
+	}, cat); err != nil {
+		t.Fatalf("seed catalogue error = %v", err)
+	}
+
+	mgr := NewManager(ManagerOptions{
+		Policy:   pol,
+		Limiter:  ingest.NewLimiter(),
+		Pipeline: &pipeline.Pipeline{},
+	})
+	defer mgr.Close()
+
+	sink := TargetSink{Recorder: cat}
+
+	resMixed, err := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/mixed")
+	if err != nil {
+		t.Fatalf("ScrapeOnce(/mixed) error = %v", err)
+	}
+	if resMixed.SeriesIngested != 1 || resMixed.MetricsUpdated != 1 {
+		t.Fatalf("ScrapeOnce(/mixed) = %+v, want SeriesIngested=1 MetricsUpdated=1", resMixed)
+	}
+
+	resRefused, err := mgr.ScrapeOnce(context.Background(), sink, srv.URL+"/all-refused")
+	if err != nil {
+		t.Fatalf("ScrapeOnce(/all-refused) error = %v", err)
+	}
+	if resRefused.SeriesIngested != 0 || resRefused.MetricsUpdated != 0 {
+		t.Fatalf("ScrapeOnce(/all-refused) = %+v, want SeriesIngested=0 MetricsUpdated=0", resRefused)
+	}
+
+	if _, err := mgr.AddTarget(sink, srv.URL+"/mixed", 5*time.Second); err != nil {
+		t.Fatalf("AddTarget error = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		list := mgr.ListTargets()
+		if len(list) == 1 && list[0].ScrapesTotal >= 1 && list[0].LastStatus == "ok" {
+			if list[0].LastSeriesIngested != 1 {
+				t.Fatalf("interval target LastSeriesIngested = %d, want 1", list[0].LastSeriesIngested)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for interval target status: %+v", mgr.ListTargets())
 }
