@@ -32,7 +32,7 @@
     </div>
 
     <nav class="sidebar-nav" role="tablist" aria-label="Workbench views" aria-orientation="vertical">
-      <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="view-overview">
+      <button class="tab-btn" type="button" role="tab" id="tab-overview" data-tab="overview" aria-selected="true" tabindex="0" aria-controls="view-overview">
         <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,40V208H152V40Z" opacity="0.32"></path><path d="M224,200h-8V40a8,8,0,0,0-8-8H152a8,8,0,0,0-8,8V80H96a8,8,0,0,0-8,8v40H48a8,8,0,0,0-8,8v64H32a8,8,0,0,0,0,16H224a8,8,0,0,0,0-16ZM160,48h40V200H160ZM104,96h40V200H104ZM56,144H88v56H56Z"></path></svg>
         <span>Overview</span>
         <span class="tab-count" id="nav-count-overview">0</span>
@@ -92,11 +92,11 @@
       </div>
 
       <div class="sidebar-btn-row">
-        <button class="btn btn-sm" id="btn-poll-toggle" type="button">Pause</button>
+        <button class="btn btn-sm" id="btn-poll-toggle" type="button" aria-label="Pause auto-refresh">Pause</button>
         <button class="btn btn-sm" id="btn-refresh" type="button">Refresh</button>
       </div>
       <div class="sidebar-btn-row">
-        <button class="btn btn-sm" id="theme-toggle" type="button"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M116,36V32a12,12,0,0,1,24,0v4a12,12,0,0,1-24,0Zm80,92a68,68,0,1,1-68-68A68.07,68.07,0,0,1,196,128Zm-24,0a44,44,0,1,0-44,44A44.05,44.05,0,0,0,172,128ZM51.51,68.49a12,12,0,1,0,17-17l-4-4a12,12,0,0,0-17,17Zm0,119-4,4a12,12,0,0,0,17,17l4-4a12,12,0,1,0-17-17ZM196,72a12,12,0,0,0,8.49-3.51l4-4a12,12,0,0,0-17-17l-4,4A12,12,0,0,0,196,72Zm8.49,115.51a12,12,0,0,0-17,17l4,4a12,12,0,0,0,17-17ZM48,128a12,12,0,0,0-12-12H32a12,12,0,0,0,0,24h4A12,12,0,0,0,48,128Zm80,80a12,12,0,0,0-12,12v4a12,12,0,0,0,24,0v-4A12,12,0,0,0,128,208Zm96-92h-4a12,12,0,0,0,0,24h4a12,12,0,0,0,0-24Z"></path></svg>Theme</button>
+        <button class="btn btn-sm" id="theme-toggle" type="button" aria-label="Dark theme" aria-pressed="false"><svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" fill="currentColor" viewBox="0 0 256 256" aria-hidden="true"><path d="M116,36V32a12,12,0,0,1,24,0v4a12,12,0,0,1-24,0Zm80,92a68,68,0,1,1-68-68A68.07,68.07,0,0,1,196,128Zm-24,0a44,44,0,1,0-44,44A44.05,44.05,0,0,0,172,128ZM51.51,68.49a12,12,0,1,0,17-17l-4-4a12,12,0,0,0-17,17Zm0,119-4,4a12,12,0,0,0,17,17l4-4a12,12,0,1,0-17-17ZM196,72a12,12,0,0,0,8.49-3.51l4-4a12,12,0,0,0-17-17l-4,4A12,12,0,0,0,196,72Zm8.49,115.51a12,12,0,0,0-17,17l4,4a12,12,0,0,0,17-17ZM48,128a12,12,0,0,0-12-12H32a12,12,0,0,0,0,24h4A12,12,0,0,0,48,128Zm80,80a12,12,0,0,0-12,12v4a12,12,0,0,0,24,0v-4A12,12,0,0,0,128,208Zm96-92h-4a12,12,0,0,0,0,24h4a12,12,0,0,0,0-24Z"></path></svg>Theme</button>
         <button class="btn btn-sm" id="btn-logout" type="button" hidden>Log out</button>
       </div>
     </div>
@@ -792,8 +792,8 @@
         <span class="view-header-sub" id="output-rev-sub">Generated from rules revision 0</span>
       </header>
 
-      <div class="subtab-bar" role="tablist" aria-label="Output format">
-        <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
+      <div class="subtab-bar" role="tablist" aria-label="Output format" aria-orientation="horizontal">
+        <button class="subtab-btn" type="button" role="tab" id="subtab-alloy" data-output-tab="alloy" aria-selected="true" tabindex="0" aria-controls="output-panel-alloy">Alloy prometheus.relabel</button>
         <button class="subtab-btn" type="button" role="tab" id="subtab-otel" data-output-tab="otel" aria-selected="false" tabindex="-1" aria-controls="output-panel-otel">OpenTelemetry Collector</button>
         <button class="subtab-btn" type="button" role="tab" id="subtab-adaptive" data-output-tab="adaptive" aria-selected="false" tabindex="-1" aria-controls="output-panel-adaptive">Adaptive Metrics JSON</button>
         <button class="subtab-btn" type="button" role="tab" id="subtab-terraform" data-output-tab="terraform" aria-selected="false" tabindex="-1" aria-controls="output-panel-terraform">Terraform HCL</button>

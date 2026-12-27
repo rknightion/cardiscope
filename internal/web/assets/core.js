@@ -503,20 +503,48 @@
     }
   }
 
+  function syncThemeToggle(toggle, theme) {
+    if (!toggle) {
+      return;
+    }
+    toggle.setAttribute("aria-label", "Dark theme");
+    toggle.setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
+  }
+
+  function resolveTheme(root, mql) {
+    const attrTheme = root.getAttribute("data-theme");
+    if (attrTheme === "light" || attrTheme === "dark") {
+      return attrTheme;
+    }
+    return mql?.matches ? "dark" : "light";
+  }
+
   function initTheme() {
     const root = document.documentElement;
     const saved = window.localStorage.getItem("cardiscope-theme");
     if (saved === "light" || saved === "dark") {
       root.setAttribute("data-theme", saved);
     }
+    const mql =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
     const toggle = byId("theme-toggle");
+    syncThemeToggle(toggle, resolveTheme(root, mql));
+    if (mql && typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", () => {
+        if (!root.getAttribute("data-theme")) {
+          syncThemeToggle(toggle, resolveTheme(root, mql));
+        }
+      });
+    }
     if (toggle) {
       toggle.addEventListener("click", () => {
-        const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-        const current = root.getAttribute("data-theme") || (prefersDark ? "dark" : "light");
+        const current = resolveTheme(root, mql);
         const next = current === "dark" ? "light" : "dark";
         root.setAttribute("data-theme", next);
         window.localStorage.setItem("cardiscope-theme", next);
+        syncThemeToggle(toggle, next);
         if (window.CardiscopeCharts && typeof window.CardiscopeCharts.applyTheme === "function") {
           window.CardiscopeCharts.applyTheme();
         }

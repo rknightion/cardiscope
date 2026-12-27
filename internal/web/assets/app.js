@@ -342,7 +342,7 @@
     C.byId("skip-to-main")?.addEventListener("click", (ev) => {
       // Keep the active view's hash; only move focus.
       ev.preventDefault();
-      C.byId("main-content").focus();
+      C.byId("main-content")?.focus?.();
     });
     bindTabKeys(".tab-btn", "ArrowUp", "ArrowDown", (btn) => {
       switchTab(btn.getAttribute("data-tab"), true);
@@ -359,7 +359,12 @@
 
     C.byId("btn-poll-toggle").addEventListener("click", () => {
       C.state.paused = !C.state.paused;
-      C.byId("btn-poll-toggle").textContent = C.state.paused ? "Resume" : "Pause";
+      const pollBtn = C.byId("btn-poll-toggle");
+      pollBtn.textContent = C.state.paused ? "Resume" : "Pause";
+      pollBtn.setAttribute(
+        "aria-label",
+        C.state.paused ? "Resume auto-refresh" : "Pause auto-refresh"
+      );
       C.setPollStatus(C.state.paused ? "paused" : "live");
       if (!C.state.paused) {
         refreshAll();
