@@ -880,6 +880,22 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// MetricDetail scans series label values and previewMetricLabelDrops builds
+	// per-series label-drop projections; share the workspace's
+	// max_concurrent_dry_runs slots so concurrent detail scans bound peak heap
+	// and wait or exit on context cancellation.
+	ctx := r.Context()
+	release, err := ws.AcquireDryRun(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "request ended while waiting for a dry-run slot")
+		return
+	}
+	defer release()
+	if ctx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "request ended before metric detail could be returned")
+		return
+	}
+
 	now := h.now()
 	detail, found := ws.Catalogue.MetricDetail(metricID, topK, now)
 	if !found {
@@ -906,7 +922,11 @@ func (h *Handler) routeMetricDetail(w http.ResponseWriter, r *http.Request) {
 			TopValues:      convertTopValues(ls.TopValues),
 		})
 	}
-	previewMetricLabelDrops(r.Context(), ws.Catalogue, compiled, detail.Metric, labels)
+	previewMetricLabelDrops(ctx, ws.Catalogue, compiled, detail.Metric, labels)
+	if ctx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "request ended before metric detail could be returned")
+		return
+	}
 
 	mp, hasPred := pred.Metrics[detail.Metric.MetricID]
 	writeJSON(w, http.StatusOK, MetricDetailResponse{
