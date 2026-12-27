@@ -9162,3 +9162,253 @@ function findRuleControl(key) {
 		t.Errorf("after moving rule down to bottom, focus = %q, want %q", res.AfterMoveDownToBottom, "up:rD")
 	}
 }
+
+func TestAppJSStickySelectionBarRevealsFocusedControls(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	harness := uiHarnessPrelude + `
+const replaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.focus = function () {
+  if (!this.disabled && !this.hidden) document.activeElement = this;
+};
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  if (this !== document.activeElement && this.contains(document.activeElement)) {
+    document.activeElement = document.body;
+  }
+  replaceChildren.call(this, ...nodes);
+};
+
+const overview = getOrCreate("view-overview");
+const tableWrap = getOrCreate("metrics-table-wrap");
+const tableScroller = new FakeElement("div", "");
+tableScroller.className = "table-wrap";
+tableScroller.setAttribute("tabindex", "0");
+const selectAll = getOrCreate("metrics-select-all");
+selectAll.tagName = "INPUT";
+selectAll.type = "checkbox";
+const tbody = getOrCreate("metrics-tbody");
+tbody.tagName = "TBODY";
+tableScroller.append(selectAll, tbody);
+tableWrap.append(tableScroller);
+const pager = getOrCreate("metrics-pager");
+const selectionBar = getOrCreate("metrics-selection-bar");
+selectionBar.hidden = true;
+overview.append(tableWrap, pager, selectionBar);
+
+const heightUpdates = [];
+overview.style.setProperty = (property, value) => {
+  if (property === "--selection-bar-height") heightUpdates.push(value);
+};
+
+let barHeight = 60;
+let barRectHeight = 60;
+let barTop = 660;
+let barBottom = 720;
+Object.defineProperty(selectionBar, "offsetHeight", {
+  get() { return selectionBar.hidden ? 0 : barHeight; }
+});
+selectionBar.getBoundingClientRect = () =>
+  selectionBar.hidden
+    ? { top: 0, bottom: 0, height: 0 }
+    : { top: barTop, bottom: barBottom, height: barRectHeight };
+
+const scrollCalls = [];
+FakeElement.prototype.scrollIntoView = function (opts) {
+  scrollCalls.push({
+    target: this.getAttribute("data-table-focus") || this.id || this.className || this.tagName,
+    block: opts?.block || ""
+  });
+};
+
+let resizeCallback = null;
+class ResizeObserver {
+  constructor(cb) { this.cb = cb; }
+  observe(el) { if (el === selectionBar) resizeCallback = () => this.cb(); }
+}
+
+const items = [
+  { metric_id: 1, name: "metric_alpha", type: "counter", active_series: 10, after_series: 10 },
+  { metric_id: 2, name: "metric_beta", type: "counter", active_series: 8, after_series: 8 }
+];
+
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, { auth_enabled: false });
+  if (path === "/api/v1/summary") {
+    return jsonResp(200, {
+      workspace: { included_dpm: 1, started_at: "2026-12-26T00:00:00Z", last_reset_at: null },
+      ingest: { metric_count: items.length, captured_series: 18 },
+      prediction: { rules_revision: 0, dropped_by_rule: {}, collapsed_by_rule: {}, mutated_by_rule: {}, collision_warnings: [] }
+    });
+  }
+  if (path === "/api/v1/rules") return jsonResp(200, { revision: 0, ruleset: { schema_version: 1, rules: [] } });
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: items.length, items });
+  throw new Error("unexpected request: " + path);
+}
+
+const windowObj = {
+  document,
+  fetch,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  ResizeObserver,
+  location: { hash: "#overview", origin: "http://127.0.0.1:8080" },
+  addEventListener: () => {}
+};
+
+vm.runInNewContext(appCode, {
+  window: windowObj, document, URLSearchParams, navigator: {},
+  Promise, JSON, Array, Object, Number, String, Boolean, Math, Error, Date
+});
+
+const flush = () => new Promise((r) => setImmediate(r));
+async function settle(n = 20) { for (let i = 0; i < n; i++) await flush(); }
+function findControl(key) {
+  for (const row of tbody.children) {
+    for (const el of row.querySelectorAll("input").concat(row.querySelectorAll("a"))) {
+      if (el.getAttribute("data-table-focus") === key) return el;
+    }
+  }
+  return null;
+}
+
+(async () => {
+  await settle();
+
+  // 1. Checking a row checkbox near the bottom of the viewport synchronously updates
+  // --selection-bar-height and scrolls the obscured checkbox into view.
+  const cbBottom = findControl("select:2");
+  cbBottom.getBoundingClientRect = () => ({ top: 668, bottom: 684, height: 16 });
+  cbBottom.focus();
+  cbBottom.checked = true;
+  cbBottom.dispatch("change");
+  const syncHeightOnShow = heightUpdates[heightUpdates.length - 1] || "";
+  const scrollOnShow = scrollCalls.slice();
+
+  // 2. Checking a checkbox well above the sticky bar does not scroll.
+  getOrCreate("btn-bulk-clear").dispatch("click");
+  scrollCalls.length = 0;
+  const cbTop = findControl("select:1");
+  cbTop.getBoundingClientRect = () => ({ top: 180, bottom: 196, height: 16 });
+  cbTop.focus();
+  cbTop.checked = true;
+  cbTop.dispatch("change");
+  const scrollWhenClear = scrollCalls.slice();
+
+  // 3. Toggling select-all near the bottom of the viewport also reveals it.
+  getOrCreate("btn-bulk-clear").dispatch("click");
+  scrollCalls.length = 0;
+  selectAll.getBoundingClientRect = () => ({ top: 665, bottom: 681, height: 16 });
+  selectAll.focus();
+  selectAll.checked = true;
+  selectAll.dispatch("change");
+  const scrollOnSelectAll = scrollCalls.slice();
+
+  // 4. When the selection bar grows taller and covers a focused link, ResizeObserver reveals it.
+  scrollCalls.length = 0;
+  const linkBottom = findControl("open:1");
+  linkBottom.getBoundingClientRect = () => ({ top: 632, bottom: 652, height: 20 });
+  linkBottom.focus();
+  barHeight = 100;
+  barRectHeight = 100;
+  barTop = 620;
+  resizeCallback?.();
+  const heightAfterGrow = heightUpdates[heightUpdates.length - 1] || "";
+  const scrollOnGrow = scrollCalls.slice();
+
+  // 5. Subpixel selection bar height rounds up, and focusing .table-wrap itself does not scroll.
+  scrollCalls.length = 0;
+  barHeight = 99;
+  barRectHeight = 99.4;
+  barTop = 620.6;
+  tableScroller.getBoundingClientRect = () => ({ top: 180, bottom: 710, height: 530 });
+  tableScroller.focus();
+  resizeCallback?.();
+  const heightAfterSubpixel = heightUpdates[heightUpdates.length - 1] || "";
+  const scrollOnTableWrap = scrollCalls.slice();
+
+  process.stdout.write(JSON.stringify({
+    syncHeightOnShow,
+    scrollOnShow,
+    scrollWhenClear,
+    scrollOnSelectAll,
+    heightAfterGrow,
+    scrollOnGrow,
+    heightAfterSubpixel,
+    scrollOnTableWrap
+  }));
+})().catch((err) => { process.stderr.write(String(err && err.stack || err) + "\n"); process.exit(1); });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sticky selection bar focus harness failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	var res struct {
+		SyncHeightOnShow string `json:"syncHeightOnShow"`
+		ScrollOnShow     []struct {
+			Target string `json:"target"`
+			Block  string `json:"block"`
+		} `json:"scrollOnShow"`
+		ScrollWhenClear []struct {
+			Target string `json:"target"`
+			Block  string `json:"block"`
+		} `json:"scrollWhenClear"`
+		ScrollOnSelectAll []struct {
+			Target string `json:"target"`
+			Block  string `json:"block"`
+		} `json:"scrollOnSelectAll"`
+		HeightAfterGrow string `json:"heightAfterGrow"`
+		ScrollOnGrow    []struct {
+			Target string `json:"target"`
+			Block  string `json:"block"`
+		} `json:"scrollOnGrow"`
+		HeightAfterSubpixel string `json:"heightAfterSubpixel"`
+		ScrollOnTableWrap   []struct {
+			Target string `json:"target"`
+			Block  string `json:"block"`
+		} `json:"scrollOnTableWrap"`
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
+		t.Fatalf("decode sticky selection bar output %q: %v", outBuf.String(), err)
+	}
+
+	if res.SyncHeightOnShow != "60px" {
+		t.Errorf("sync --selection-bar-height on show = %q, want %q", res.SyncHeightOnShow, "60px")
+	}
+	if len(res.ScrollOnShow) != 1 || res.ScrollOnShow[0].Target != "select:2" || res.ScrollOnShow[0].Block != "nearest" {
+		t.Errorf("scroll on showing bar over focused checkbox = %+v, want [{Target:select:2 Block:nearest}]", res.ScrollOnShow)
+	}
+	if len(res.ScrollWhenClear) != 0 {
+		t.Errorf("expected no scroll when focused checkbox is clear of bar, got %+v", res.ScrollWhenClear)
+	}
+	if len(res.ScrollOnSelectAll) != 1 || res.ScrollOnSelectAll[0].Target != "metrics-select-all" || res.ScrollOnSelectAll[0].Block != "nearest" {
+		t.Errorf("scroll on select-all covered by bar = %+v, want [{Target:metrics-select-all Block:nearest}]", res.ScrollOnSelectAll)
+	}
+	if res.HeightAfterGrow != "100px" {
+		t.Errorf("height after selection bar grew = %q, want %q", res.HeightAfterGrow, "100px")
+	}
+	if len(res.ScrollOnGrow) != 1 || res.ScrollOnGrow[0].Target != "open:1" || res.ScrollOnGrow[0].Block != "nearest" {
+		t.Errorf("scroll when bar grew over focused link = %+v, want [{Target:open:1 Block:nearest}]", res.ScrollOnGrow)
+	}
+	if res.HeightAfterSubpixel != "100px" {
+		t.Errorf("subpixel height rounded = %q, want %q", res.HeightAfterSubpixel, "100px")
+	}
+	if len(res.ScrollOnTableWrap) != 0 {
+		t.Errorf("expected no scroll when .table-wrap container is focused, got %+v", res.ScrollOnTableWrap)
+	}
+}
