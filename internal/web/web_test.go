@@ -9412,3 +9412,369 @@ function findControl(key) {
 		t.Errorf("expected no scroll when .table-wrap container is focused, got %+v", res.ScrollOnTableWrap)
 	}
 }
+
+func TestAppJSSkipLinkSidebarAndOutputKeyboardNavigation(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	markup, err := renderIndexForTest(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct keyboard route, tablist metadata, and sidebar toggle semantics in rendered HTML.
+	skipIdx := strings.Index(markup, `id="skip-to-main"`)
+	asideIdx := strings.Index(markup, `<aside class="sidebar"`)
+	mainIdx := strings.Index(markup, `id="main-content"`)
+	if skipIdx < 0 || asideIdx < 0 || mainIdx < 0 || skipIdx >= asideIdx || asideIdx >= mainIdx {
+		t.Errorf("expected skip-to-main (%d) before sidebar (%d) and main-content (%d)", skipIdx, asideIdx, mainIdx)
+	}
+	for _, want := range []string{
+		`href="#main-content"`,
+		`<main class="workspace-main" id="main-content" tabindex="-1">`,
+		`<nav class="sidebar-nav" role="tablist" aria-label="Workbench views" aria-orientation="vertical">`,
+		`id="tab-overview" data-tab="overview" aria-selected="true" tabindex="0"`,
+		`<div class="subtab-bar" role="tablist" aria-label="Output format" aria-orientation="horizontal">`,
+		`id="subtab-alloy" data-output-tab="alloy" aria-selected="true" tabindex="0"`,
+		`id="btn-poll-toggle" type="button" aria-label="Pause auto-refresh"`,
+		`id="theme-toggle" type="button" aria-label="Dark theme" aria-pressed="false"`,
+	} {
+		if !strings.Contains(markup, want) {
+			t.Errorf("index HTML missing %q", want)
+		}
+	}
+
+	loginHandler := NewHandler(Options{
+		ListenAddr:  "127.0.0.1:8080",
+		AuthChecker: func(*http.Request) bool { return false },
+	})
+	loginRec := httptest.NewRecorder()
+	loginHandler.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("GET / login status = %d, want 200", loginRec.Code)
+	}
+	if !strings.Contains(loginRec.Body.String(), `id="theme-toggle" type="button" aria-label="Dark theme" aria-pressed="false"`) {
+		t.Error("login HTML missing accessible name/state on #theme-toggle")
+	}
+
+	// 2. Behavioural checks in Node VM for skip link, tablists, theme/poll toggles, and Output picker focus.
+	const harness = uiHarnessPrelude + `
+const E = getOrCreate;
+const parentOf = new Map();
+function attach(parent, tag, id) {
+  const node = E(id);
+  node.tagName = tag.toUpperCase();
+  parent.append(node);
+  parentOf.set(node, parent);
+  return node;
+}
+function ancestors(node) {
+  const path = [];
+  for (let el = node; el; el = parentOf.get(el)) path.push(el);
+  return path;
+}
+FakeElement.prototype.closest = function (selector) {
+  return ancestors(this).find((el) => selector.split(",").some((s) =>
+    (s.trim() === "[hidden]" && el.hidden) || (s.trim() === "[inert]" && el.inert))) || null;
+};
+FakeElement.prototype.matches = function (selector) { return selector === ":disabled" && this.disabled; };
+Object.defineProperties(FakeElement.prototype, {
+  isConnected: { get() { return ancestors(this).includes(document.body); } },
+  tabIndex: {
+    get() {
+      const a = this.getAttribute("tabindex");
+      if (a !== null) return Number(a);
+      return /^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(this.tagName) || (this.tagName === "A" && this.getAttribute("href")) ? 0 : -1;
+    },
+    set(value) { this.setAttribute("tabindex", value); }
+  },
+  hidden: {
+    get() { return Boolean(this._hidden); },
+    set(value) {
+      this._hidden = Boolean(value);
+      if (value && this.contains(document.activeElement)) document.activeElement = document.body;
+    }
+  }
+});
+FakeElement.prototype.focus = function () {
+  if ((this.tabIndex >= 0 || this.getAttribute("tabindex") !== null) && !this.disabled && !this.closest("[hidden], [inert]")) {
+    document.activeElement = this;
+  }
+};
+const rawAppend = FakeElement.prototype.append;
+FakeElement.prototype.append = function (...nodes) {
+  for (const n of nodes) {
+    if (n && typeof n === "object") parentOf.set(n, this);
+  }
+  return rawAppend.apply(this, nodes);
+};
+const rawReplaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  const hadFocus = this !== document.activeElement && this.contains(document.activeElement);
+  rawReplaceChildren.apply(this, nodes);
+  if (hadFocus && !this.contains(document.activeElement)) document.activeElement = document.body;
+};
+
+const shell = attach(document.body, "div", "app-shell");
+const skipLink = attach(shell, "a", "skip-to-main");
+skipLink.setAttribute("href", "#main-content");
+const aside = attach(shell, "aside", "sidebar");
+const nav = attach(aside, "nav", "sidebar-nav");
+for (const name of ["overview", "explore", "labels", "rules", "output"]) {
+  const btn = attach(nav, "button", "tab-" + name);
+  btn.className = "tab-btn";
+  btn.setAttribute("data-tab", name);
+  btn.setAttribute("aria-selected", name === "overview" ? "true" : "false");
+  btn.setAttribute("tabindex", name === "overview" ? "0" : "-1");
+}
+const pollBtn = attach(aside, "button", "btn-poll-toggle");
+pollBtn.textContent = "Pause";
+const themeBtn = attach(aside, "button", "theme-toggle");
+themeBtn.textContent = "Theme";
+
+const mainEl = attach(shell, "main", "main-content");
+mainEl.setAttribute("tabindex", "-1");
+for (const name of ["overview", "metric", "explore", "labels", "rules"]) {
+  const sec = attach(mainEl, "section", "view-" + name);
+  sec.hidden = name !== "overview";
+}
+const viewOutput = attach(mainEl, "section", "view-output");
+viewOutput.hidden = true;
+const subtabBar = attach(viewOutput, "div", "subtab-bar");
+const subtabNames = ["alloy", "otel", "adaptive", "terraform", "summary"];
+const subtabBtns = subtabNames.map((name) => {
+  const btn = attach(subtabBar, "button", "subtab-" + name);
+  btn.className = "subtab-btn";
+  btn.setAttribute("data-output-tab", name);
+  btn.setAttribute("aria-selected", name === "alloy" ? "true" : "false");
+  btn.setAttribute("tabindex", name === "alloy" ? "0" : "-1");
+  return btn;
+});
+for (const name of subtabNames) {
+  const panel = attach(viewOutput, "div", "output-panel-" + name);
+  panel.hidden = name !== "alloy";
+  if (name === "adaptive") {
+    const tbody = attach(panel, "tbody", "am-expressibility-tbody");
+    tbody.tagName = "TBODY";
+    attach(panel, "button", "btn-copy-am").textContent = "Copy JSON";
+  }
+}
+
+document.querySelectorAll = (sel) => {
+  if (sel === ".tab-btn") return tabBtns;
+  if (sel === ".subtab-btn") return subtabBtns;
+  if (sel === ".seg-btn[data-outcome]") return outcomeBtns;
+  return [];
+};
+
+let rulesState = {
+  ruleset: {
+    schema_version: 1,
+    rules: [
+      { id: "r1", kind: "drop_metric_label", metric: "m1", match_type: "exact", label: "pod", enabled: true },
+      { id: "r2", kind: "drop_metric_label", metric: "m2", match_type: "exact", label: "instance", enabled: true }
+    ]
+  },
+  revision: 1,
+  prediction: {}
+};
+let amPollPhase = 1;
+async function fetch(path, opts) {
+  const method = ((opts && opts.method) || "GET").toUpperCase();
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") return jsonResp(200, { workspace: { included_dpm: 1 }, ingest: { metric_count: 0 }, prediction: {} });
+  if (path === "/api/v1/rules" && method === "GET") return jsonResp(200, rulesState);
+  if (path === "/api/v1/rules" && method === "PUT") {
+    const body = JSON.parse(opts.body);
+    rulesState = { ruleset: body, revision: rulesState.revision + 1, prediction: {} };
+    return jsonResp(200, rulesState);
+  }
+  if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, items: [] });
+  if (path.startsWith("/api/v1/labels?")) return jsonResp(200, { total: 0, items: [] });
+  if (path.startsWith("/api/v1/emit/alloy")) return jsonResp(200, { content: "// alloy" });
+  if (path.startsWith("/api/v1/emit/otel")) return jsonResp(200, { content: "# otel", expressibility: { items: [] } });
+  if (path.startsWith("/api/v1/emit/terraform")) return jsonResp(200, { content: "# tf", expressibility: { items: [] } });
+  if (path === "/api/v1/emit/summary") return jsonResp(200, { markdown: "# summary" });
+  if (path === "/api/v1/emit/adaptive-metrics") {
+    const items = rulesState.ruleset.rules.map((r, idx) => ({
+      rule_id: r.id,
+      status: Array.isArray(r.aggregations) && r.aggregations.length > 0 ? "exact" : "needs_aggregation_choice",
+      reason: amPollPhase === 2 && idx === 0 ? "updated reason" : "choose aggregation"
+    }));
+    return jsonResp(200, { rules: [], expressibility: { items } });
+  }
+  throw new Error("unexpected request: " + path);
+}
+
+let darkPref = true;
+let mqlChange = null;
+const storage = Object.create(null);
+const location = { hash: "#output" };
+const window = {
+  document, fetch, location,
+  localStorage: {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+    setItem: (k, v) => { storage[k] = String(v); }
+  },
+  matchMedia: () => ({
+    get matches() { return darkPref; },
+    addEventListener: (ev, fn) => { if (ev === "change") mqlChange = fn; }
+  }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+async function settle() { for (let i = 0; i < 20; i++) await flush(); }
+function keyEvent(key) {
+  return {
+    key,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() {}
+  };
+}
+
+const errors = [];
+const check = (ok, msg) => { if (!ok) errors.push(msg); };
+
+(async () => {
+  await settle();
+
+  // A. Theme toggle reflects OS preference, OS change when unsaved, and explicit toggle.
+  check(themeBtn.getAttribute("aria-label") === "Dark theme", "themeBtn aria-label = " + themeBtn.getAttribute("aria-label"));
+  check(themeBtn.getAttribute("aria-pressed") === "true", "themeBtn initial aria-pressed = " + themeBtn.getAttribute("aria-pressed"));
+  check(!document.documentElement.getAttribute("data-theme"), "OS theme init should not force data-theme attribute");
+  if (mqlChange) {
+    darkPref = false;
+    mqlChange();
+    check(themeBtn.getAttribute("aria-pressed") === "false", "themeBtn did not update on OS light change");
+  } else {
+    errors.push("initTheme did not subscribe to OS theme preference changes");
+    darkPref = false;
+  }
+  themeBtn.dispatch("click");
+  check(document.documentElement.getAttribute("data-theme") === "dark", "click did not switch to dark theme");
+  check(themeBtn.getAttribute("aria-pressed") === "true", "click did not update themeBtn aria-pressed to true");
+  themeBtn.dispatch("click");
+  check(document.documentElement.getAttribute("data-theme") === "light", "second click did not switch to light theme");
+  check(themeBtn.getAttribute("aria-pressed") === "false", "second click did not update themeBtn aria-pressed to false");
+
+  // B. Poll toggle updates contextual aria-label alongside visible label.
+  pollBtn.dispatch("click");
+  check(pollBtn.textContent === "Resume" && pollBtn.getAttribute("aria-label") === "Resume auto-refresh",
+    "paused pollBtn label/aria-label = " + pollBtn.textContent + " / " + pollBtn.getAttribute("aria-label"));
+  pollBtn.dispatch("click");
+  await settle();
+  check(pollBtn.textContent === "Pause" && pollBtn.getAttribute("aria-label") === "Pause auto-refresh",
+    "resumed pollBtn label/aria-label = " + pollBtn.textContent + " / " + pollBtn.getAttribute("aria-label"));
+
+  // C. Skip link preserves active #output hash and moves focus into #main-content.
+  skipLink.focus();
+  let skipPrevented = false;
+  skipLink.dispatch("click", { preventDefault: () => { skipPrevented = true; } });
+  check(skipPrevented && location.hash === "#output", "skip link changed hash or did not preventDefault");
+  check(document.activeElement === mainEl, "skip link did not focus #main-content");
+
+  // D. Sidebar tablist keyboard navigation (ArrowDown, ArrowUp, End, Home + roving tabindex).
+  E("tab-output").focus();
+  const evDown = keyEvent("ArrowDown");
+  E("tab-output").dispatch("keydown", evDown);
+  await settle();
+  check(evDown.defaultPrevented && document.activeElement === E("tab-overview"), "ArrowDown from last tab did not wrap to Overview");
+  check(tabBtns.filter((b) => b.tabIndex === 0).map((b) => b.id).join() === "tab-overview", "sidebar roving tabindex after wrap");
+  const evEnd = keyEvent("End");
+  E("tab-overview").dispatch("keydown", evEnd);
+  await settle();
+  check(evEnd.defaultPrevented && document.activeElement === E("tab-output"), "End did not move focus to last sidebar tab");
+  const evHome = keyEvent("Home");
+  E("tab-output").dispatch("keydown", evHome);
+  await settle();
+  check(evHome.defaultPrevented && document.activeElement === E("tab-overview"), "Home did not move focus to first sidebar tab");
+  const evUp = keyEvent("ArrowUp");
+  E("tab-overview").dispatch("keydown", evUp);
+  await settle();
+  check(evUp.defaultPrevented && document.activeElement === E("tab-output"), "ArrowUp from first tab did not wrap to Output");
+
+  // E. Output subtab-bar keyboard navigation (ArrowRight, ArrowLeft, End, Home + roving tabindex).
+  E("subtab-alloy").focus();
+  const right1 = keyEvent("ArrowRight");
+  E("subtab-alloy").dispatch("keydown", right1);
+  await settle();
+  check(right1.defaultPrevented && document.activeElement === E("subtab-otel") && !E("output-panel-otel").hidden,
+    "ArrowRight did not switch Output subtab to OTel");
+  check(subtabBtns.filter((b) => b.tabIndex === 0).map((b) => b.id).join() === "subtab-otel",
+    "Output roving tabindex did not isolate subtab-otel");
+  const right2 = keyEvent("ArrowRight");
+  E("subtab-otel").dispatch("keydown", right2);
+  await settle();
+  check(document.activeElement === E("subtab-adaptive") && !E("output-panel-adaptive").hidden,
+    "second ArrowRight did not reach Adaptive Metrics subtab");
+  const endOut = keyEvent("End");
+  E("subtab-adaptive").dispatch("keydown", endOut);
+  await settle();
+  check(document.activeElement === E("subtab-summary") && !E("output-panel-summary").hidden,
+    "End did not reach Markdown summary subtab");
+  const homeOut = keyEvent("Home");
+  E("subtab-summary").dispatch("keydown", homeOut);
+  await settle();
+  check(document.activeElement === E("subtab-alloy") && !E("output-panel-alloy").hidden,
+    "Home did not return to Alloy subtab");
+  const leftWrap = keyEvent("ArrowLeft");
+  E("subtab-alloy").dispatch("keydown", leftWrap);
+  await settle();
+  check(document.activeElement === E("subtab-summary"), "ArrowLeft from first subtab did not wrap to Summary");
+
+  // F. Output expressibility picker accessible labels and focus preservation across poll & Apply.
+  E("subtab-adaptive").dispatch("click");
+  await settle();
+  const tbody = E("am-expressibility-tbody");
+  const row1Apply = tbody.children[0].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  const row2Apply = tbody.children[1].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  check(row1Apply?.getAttribute("aria-label") === "Apply aggregations for rule 1",
+    "row 1 Apply aria-label = " + row1Apply?.getAttribute("aria-label"));
+  check(row2Apply?.getAttribute("aria-label") === "Apply aggregations for rule 2",
+    "row 2 Apply aria-label = " + row2Apply?.getAttribute("aria-label"));
+
+  const r1Sum = tbody.children[0].querySelectorAll("input").find((i) => i.value === "sum");
+  r1Sum.checked = true;
+  r1Sum.dispatch("change");
+  r1Sum.focus();
+  amPollPhase = 2;
+  E("btn-refresh").dispatch("click");
+  await settle();
+  const liveR1Sum = tbody.children[0].querySelectorAll("input").find((i) => i.value === "sum");
+  check(document.activeElement === liveR1Sum, "changed poll dropped focus instead of restoring rule 1 sum checkbox");
+
+  const liveR1Apply = tbody.children[0].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  liveR1Apply.focus();
+  liveR1Apply.dispatch("click");
+  await settle();
+  check((rulesState.ruleset.rules[0].aggregations || []).join() === "sum", "Apply on rule 1 did not save sum aggregation");
+  check(tbody.contains(document.activeElement) && document.activeElement.tagName === "INPUT",
+    "Apply on rule 1 did not move focus to remaining rule 2 picker");
+
+  const r2Sum = tbody.children[1].querySelectorAll("input").find((i) => i.value === "sum");
+  r2Sum.checked = true;
+  r2Sum.dispatch("change");
+  const liveR2Apply = tbody.children[1].querySelectorAll("button").find((b) => b.textContent === "Apply");
+  liveR2Apply.focus();
+  liveR2Apply.dispatch("click");
+  await settle();
+  check((rulesState.ruleset.rules[1].aggregations || []).join() === "sum", "Apply on rule 2 did not save sum aggregation");
+  check(document.activeElement === E("btn-copy-am"), "final Apply dropped focus instead of moving to Copy JSON button");
+
+  if (errors.length) throw new Error(errors.join("\n"));
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("skip link, sidebar, and output keyboard navigation: %v\n%s", err, out)
+	}
+}
