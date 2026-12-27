@@ -615,9 +615,15 @@ func (m *Manager) executeAttempt(ctx context.Context, mode string, sink TargetSi
 
 	m.observer.ObserveIngestCounts("exposition", recRes.SamplesRecorded, recRes.HistogramsRecorded)
 	m.scrapeObserver.ObserveScrape(mode, "ok", dur)
+	seriesIngested := len(batch.Series)
+	metricsUpdated := countDistinctBatchMetrics(batch)
+	if recRes.HasAdmissions {
+		seriesIngested = recRes.SeriesAdmitted
+		metricsUpdated = recRes.MetricsUpdated
+	}
 	return ScrapeResult{
-		SeriesIngested:                   len(batch.Series),
-		MetricsUpdated:                   countDistinctBatchMetrics(batch),
+		SeriesIngested:                   seriesIngested,
+		MetricsUpdated:                   metricsUpdated,
 		HistorySamplesDroppedOutOfWindow: recRes.HistorySamplesDroppedOutOfWindow,
 		Duration:                         dur,
 	}, nil

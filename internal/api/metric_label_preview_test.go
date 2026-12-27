@@ -315,3 +315,50 @@ func BenchmarkPreviewMetricLabelDrops50k20Labels(b *testing.B) {
 		previewMetricLabelDrops(context.Background(), store.Catalogue, compiled, detail.Metric, labels)
 	}
 }
+
+func TestPreviewFPSetZeroAndGrow(t *testing.T) {
+	var set previewFPSet
+	if set.len() != 0 || set.contains(0) || set.contains(42) {
+		t.Fatalf("zero-value previewFPSet non-empty: len=%d", set.len())
+	}
+	if !set.insert(0) || set.insert(0) {
+		t.Fatal("insert(0) must return true once and false on duplicate")
+	}
+	if !set.contains(0) || set.len() != 1 {
+		t.Fatalf("after insert(0): contains(0)=%v len=%d", set.contains(0), set.len())
+	}
+
+	// Insert colliding keys across multiple grow() steps and negative-hint pre-sizing.
+	for i := uint64(1); i <= 200; i++ {
+		key := i << 4 // shares low 4 bits to exercise linear probing
+		if !set.insert(key) {
+			t.Fatalf("first insert(%d) returned false", key)
+		}
+		if set.insert(key) {
+			t.Fatalf("duplicate insert(%d) returned true", key)
+		}
+	}
+	if set.len() != 201 {
+		t.Fatalf("len = %d, want 201", set.len())
+	}
+	if !set.contains(0) {
+		t.Fatal("hasZero lost after grow")
+	}
+	for i := uint64(1); i <= 200; i++ {
+		if !set.contains(i << 4) {
+			t.Fatalf("missing key %d after grow", i<<4)
+		}
+	}
+	if set.contains(99999) {
+		t.Fatal("unexpected hit for absent key")
+	}
+
+	neg := newPreviewFPSet(-5)
+	if neg.len() != 0 || len(neg.slots) != 0 {
+		t.Fatalf("negative hint allocated slots: len=%d cap=%d", neg.len(), len(neg.slots))
+	}
+	presized := newPreviewFPSet(100)
+	if len(presized.slots) == 0 || previewFPSetMaxLoad(len(presized.slots)) < 100 {
+		t.Fatalf("presized(100) too small: cap=%d", len(presized.slots))
+	}
+}

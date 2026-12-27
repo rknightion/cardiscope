@@ -1049,6 +1049,10 @@ func (c *Catalogue) record(
 		commitDPM       = fwd.Accepted
 		commitAnomalies = fwd.Accepted || !fwd.Retryable
 		recordedAnyData bool
+		admittedSeries  int
+		firstMetrics    [8]string
+		nFirstMetrics   int
+		extraMetrics    map[string]struct{}
 	)
 	if trackAdmissions && len(batch.Series) > 0 {
 		admitted = make([]bool, len(batch.Series))
@@ -1074,6 +1078,33 @@ func (c *Catalogue) record(
 		}
 		if admitted != nil {
 			admitted[i] = seriesAdmitted
+		}
+		if seriesAdmitted {
+			admittedSeries++
+			if extraMetrics != nil {
+				extraMetrics[metricName] = struct{}{}
+			} else if !slices.Contains(firstMetrics[:nFirstMetrics], metricName) {
+				if nFirstMetrics < len(firstMetrics) {
+					firstMetrics[nFirstMetrics] = metricName
+					nFirstMetrics++
+				} else {
+					extraMetrics = make(map[string]struct{}, 16)
+					for _, name := range firstMetrics[:nFirstMetrics] {
+						extraMetrics[name] = struct{}{}
+					}
+					extraMetrics[metricName] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if len(batch.Series) > 0 {
+		res.HasAdmissions = true
+		res.SeriesAdmitted = admittedSeries
+		if extraMetrics != nil {
+			res.MetricsUpdated = len(extraMetrics)
+		} else {
+			res.MetricsUpdated = nFirstMetrics
 		}
 	}
 
