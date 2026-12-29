@@ -399,6 +399,12 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 			[]histogram.Span{{Offset: 0, Length: 2}}, []int64{5, 0}, nil),
 	})
 	ts += step
+	// Shift the gauge layout right: recoding must insert the missing left bucket
+	// into a copy of this histogram, not into the caller's input.
+	intGauge := makeIntHistogram(2, 0.001, 10, 3, 17.0, histogram.GaugeType,
+		[]histogram.Span{{Offset: 1, Length: 2}}, []int64{3, 1}, nil)
+	intHistObs = append(intHistObs, csgObservation{Kind: csgObsHistogram, TimestampMs: ts, Histogram: intGauge})
+	ts += step
 	// StaleNaN in histogram Sum, followed by fresh histogram with StartTimestampMs != 0.
 	intHistObs = append(intHistObs, csgObservation{
 		Kind:        csgObsHistogram,
@@ -442,6 +448,8 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		})
 		ts += step
 	}
+	floatGauge := makeFloatHistogram(3, 0.001, 15.5, 1.5, 22.0, histogram.GaugeType,
+		[]histogram.Span{{Offset: 1, Length: 2}}, []float64{6.0, 8.0}, nil)
 	fltHistObs = append(fltHistObs,
 		csgObservation{
 			Kind:        csgObsFloatHistogram,
@@ -476,10 +484,15 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		csgObservation{
 			Kind:           csgObsFloatHistogram,
 			TimestampMs:    ts + 5*step,
+			FloatHistogram: floatGauge,
+		},
+		csgObservation{
+			Kind:           csgObsFloatHistogram,
+			TimestampMs:    ts + 6*step,
 			FloatHistogram: &histogram.FloatHistogram{Sum: staleVal},
 		},
 	)
-	ts += 6 * step
+	ts += 7 * step
 	for i := range 130 {
 		c := 10.0 + float64(i)*1.5
 		st := int64(1_700_004_900_000)
@@ -583,6 +596,14 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 	if !slices.Equal(origSpans, intHistObs[callerCheckIdx].Histogram.PositiveSpans) ||
 		!slices.Equal(origBuckets, intHistObs[callerCheckIdx].Histogram.PositiveBuckets) {
 		t.Fatal("csgWriter mutated caller histogram spans/buckets in place")
+	}
+
+	wantGaugeSpans := []histogram.Span{{Offset: 1, Length: 2}}
+	if !slices.Equal(intGauge.PositiveSpans, wantGaugeSpans) || !slices.Equal(intGauge.PositiveBuckets, []int64{3, 1}) {
+		t.Fatal("csgWriter mutated caller integer gauge spans/buckets in place")
+	}
+	if !slices.Equal(floatGauge.PositiveSpans, wantGaugeSpans) || !slices.Equal(floatGauge.PositiveBuckets, []float64{6, 8}) {
+		t.Fatal("csgWriter mutated caller float gauge spans/buckets in place")
 	}
 
 	// Verify 0600 file permissions on Unix.
@@ -744,6 +765,29 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 					t.Fatalf("metric %s sample[%d]: float CounterReset chunk header lost: got %v", m.name, i, got.reset)
 				}
 			}
+		}
+	}
+}
+
+func TestCSGWriterRejectsNilHistograms(t *testing.T) {
+	w, err := newCSGWriterInRoot(openTestRoot(t), "seg-nil.csg", csgWriterOptions{})
+	if err != nil {
+		t.Fatalf("newCSGWriterInRoot: %v", err)
+	}
+	t.Cleanup(func() { _ = w.abort() })
+	for _, tc := range []struct {
+		kind csgObsKind
+		want string
+	}{
+		{csgObsHistogram, "history: nil integer histogram observation"},
+		{csgObsFloatHistogram, "history: nil float histogram observation"},
+	} {
+		err := w.addSeries(csgSeriesInput{
+			Labels:       makeCanonicalLabels("__name__", "nil_histogram"),
+			Observations: []csgObservation{{Kind: tc.kind, TimestampMs: 1}},
+		})
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("addSeries with nil histogram kind %v: got %v, want %q", tc.kind, err, tc.want)
 		}
 	}
 }
