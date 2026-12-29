@@ -66,8 +66,6 @@
       ruleMode: "before",
       rangeSec: 3600,
       chartHandle: null,
-      chartSeq: 0,
-      seriesSeq: 0,
       zoomed: false,
       seriesPage: 1,
       seriesLimit: 50,
@@ -86,7 +84,6 @@
       ruleMode: "before",
       autoRefresh: false,
       refreshTimer: null,
-      querySeq: 0,
       zoomed: false,
       zoomBounds: null,
       chartHandle: null,
@@ -466,7 +463,7 @@
     return payload;
   }
 
-  async function promPost(endpoint, paramsObj) {
+  async function promPost(endpoint, paramsObj, { signal } = {}) {
     const form = new URLSearchParams();
     Object.keys(paramsObj || {}).forEach((k) => {
       const v = paramsObj[k];
@@ -484,7 +481,8 @@
     return apiFetch(`/api/v1/prom/api/v1/${endpoint}`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: form.toString()
+      body: form.toString(),
+      signal
     });
   }
 

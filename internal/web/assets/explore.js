@@ -4,6 +4,7 @@
   "use strict";
 
   const C = window.Cardiscope;
+  const exploreRequest = C.createLatestRequest();
 
   // Queries can contain label values. Keep them in page memory only.
   const historyLimit = 10;
@@ -132,8 +133,6 @@
   }
 
   async function runExploreQuery({ autoRefresh = false } = {}) {
-    const seq = ++C.state.explore.querySeq;
-    const reqEpoch = C.state.workspaceEpoch;
     const queryStr = (C.byId("explore-query-input").value || "").trim();
     const warnBox = C.byId("explore-warnings");
     const warnText = C.byId("explore-warnings-text");
@@ -152,11 +151,13 @@
     histSec.hidden = true;
 
     if (!queryStr) {
+      exploreRequest.abort();
       errText.textContent = "Enter a PromQL query expression first.";
       errBox.hidden = false;
       return;
     }
     if (C.currentSnapshot()) {
+      exploreRequest.abort();
       destroyExploreChart();
       warnText.textContent = C.SNAPSHOT_HISTORY_OFF;
       warnBox.hidden = false;
@@ -171,7 +172,13 @@
     const stepChoice = C.byId("explore-step").value || "auto";
     const step = stepChoice === "auto" ? C.computeAutoStep(rangeSec) : stepChoice;
     const nowSec = Math.floor(Date.now() / 1000);
-    const startSec = nowSec - rangeSec;
+    const ruleMode = C.state.explore.ruleMode;
+    const rangeParams = {
+      query: queryStr,
+      start: nowSec - rangeSec,
+      end: nowSec,
+      rule_mode: ruleMode
+    };
 
     destroyExploreChart();
     C.state.explore.zoomed = false;
@@ -179,20 +186,16 @@
     C.state.explore.lastFormatted = null;
     resetBtn.disabled = true;
 
+    const req = exploreRequest.next(C.state.workspaceEpoch);
+    const isCurrent = () => req.isCurrent() && C.state.activeTab === "explore";
     const t0 = Date.now();
     try {
-      const resp = await C.promPost("query_range", {
-        query: queryStr,
-        start: startSec,
-        end: nowSec,
-        step: step,
-        rule_mode: C.state.explore.ruleMode
-      });
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        seq !== C.state.explore.querySeq ||
-        C.state.activeTab !== "explore"
-      ) {
+      const resp = await C.promPost(
+        "query_range",
+        { ...rangeParams, step },
+        { signal: req.signal }
+      );
+      if (!isCurrent()) {
         return;
       }
       const durMs = Date.now() - t0;
@@ -247,16 +250,16 @@
         metaEl.textContent = `${histSeries.length} histogram series \u00b7 ${durMs} ms`;
       } else {
         // Fallback to instant query (e.g. scalar expression like 1+1 or instant vector)
-        const inst = await C.promPost("query", {
-          query: queryStr,
-          time: nowSec,
-          rule_mode: C.state.explore.ruleMode
-        });
-        if (
-          !C.isCurrentWorkspace(reqEpoch) ||
-          seq !== C.state.explore.querySeq ||
-          C.state.activeTab !== "explore"
-        ) {
+        const inst = await C.promPost(
+          "query",
+          {
+            query: queryStr,
+            time: nowSec,
+            rule_mode: ruleMode
+          },
+          { signal: req.signal }
+        );
+        if (!isCurrent()) {
           return;
         }
         destroyExploreChart();
@@ -300,40 +303,29 @@
         metaEl.textContent = `${durMs} ms`;
       }
 
-      // Load matching exemplars cleanly (best effort, never fails main chart)
-      loadExploreExemplars(queryStr, startSec, nowSec, reqEpoch, seq);
+      // Keep the same request live until the best-effort exemplar fetch finishes.
+      await loadExploreExemplars(rangeParams, req.signal, isCurrent);
     } catch (err) {
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        seq !== C.state.explore.querySeq ||
-        C.state.activeTab !== "explore"
-      ) {
+      if (C.isAbortError(err) || !isCurrent()) {
         return;
       }
       errText.textContent = err.message || "Query execution failed";
       errBox.hidden = false;
       container.replaceChildren(C.el("div", "chart-empty-note", "Query failed."));
       C.byId("explore-stats-wrap").hidden = true;
+    } finally {
+      req.finish();
     }
   }
 
-  async function loadExploreExemplars(queryStr, startSec, endSec, reqEpoch, seq) {
+  async function loadExploreExemplars(rangeParams, signal, isCurrent) {
     const tbody = C.byId("explore-exemplars-tbody");
     if (!tbody) {
       return;
     }
     try {
-      const resp = await C.promPost("query_exemplars", {
-        query: queryStr,
-        start: startSec,
-        end: endSec,
-        rule_mode: C.state.explore.ruleMode
-      });
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        seq !== C.state.explore.querySeq ||
-        C.state.activeTab !== "explore"
-      ) {
+      const resp = await C.promPost("query_exemplars", rangeParams, { signal });
+      if (!isCurrent()) {
         return;
       }
       const list = resp?.data || [];
@@ -366,12 +358,8 @@
         emptyTr.append(emptyTd);
         tbody.append(emptyTr);
       }
-    } catch (_err) {
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        seq !== C.state.explore.querySeq ||
-        C.state.activeTab !== "explore"
-      ) {
+    } catch (err) {
+      if (C.isAbortError(err) || !isCurrent()) {
         return;
       }
       tbody.replaceChildren();
@@ -392,6 +380,6 @@
     destroyExploreChart: destroyExploreChart,
     mountExploreChart: mountExploreChart,
     runExploreQuery: runExploreQuery,
-    loadExploreExemplars: loadExploreExemplars
+    abortExploreRequest: () => exploreRequest.abort()
   });
 })();

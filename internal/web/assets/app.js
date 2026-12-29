@@ -41,12 +41,11 @@
       target = "overview";
     }
     if (C.state.activeTab === "metric" && target !== "metric") {
-      C.state.metricDetail.chartSeq++;
-      C.state.metricDetail.seriesSeq++;
+      C.abortMetricDetailRequests();
       C.destroyMetricChart();
     }
     if (C.state.activeTab === "explore" && target !== "explore") {
-      C.state.explore.querySeq++;
+      C.abortExploreRequest();
       C.destroyExploreChart();
       C.stopExploreAutoRefresh();
     }

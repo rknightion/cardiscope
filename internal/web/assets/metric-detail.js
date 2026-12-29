@@ -4,6 +4,15 @@
   "use strict";
 
   const C = window.Cardiscope;
+  const chartRequest = C.createLatestRequest();
+  const seriesRequest = C.createLatestRequest();
+  let traceSeq = 0;
+
+  function abortMetricDetailRequests() {
+    chartRequest.abort();
+    seriesRequest.abort();
+    traceSeq++;
+  }
 
   function isClassicHistogramBucket(metric) {
     return Boolean(
@@ -298,8 +307,6 @@
     if (!detail) {
       return;
     }
-    const seq = ++C.state.metricDetail.chartSeq;
-    const reqEpoch = C.state.workspaceEpoch;
     const reqMetricId = C.state.metricDetail.metricId;
     const m = detail.metric;
     const container = C.byId("metric-chart-container");
@@ -325,6 +332,7 @@
       `Default query for ${m.type}. Click Open in Explore to customise.`;
 
     if (C.currentSnapshot()) {
+      chartRequest.abort();
       warnText.textContent = C.SNAPSHOT_HISTORY_OFF;
       warnBox.hidden = false;
       container.replaceChildren(
@@ -335,6 +343,7 @@
     }
     const histEnabled = !(C.state.summary?.history && !C.state.summary.history.enabled);
     if (!histEnabled) {
+      chartRequest.abort();
       warnText.textContent =
         "History is off (-history-retention=0s), so charts have no time-series data. Restart with retention > 0s.";
       warnBox.hidden = false;
@@ -347,20 +356,24 @@
     const startSec = nowSec - C.state.metricDetail.rangeSec;
     const step = computeAutoStep(C.state.metricDetail.rangeSec);
 
+    const req = chartRequest.next(C.state.workspaceEpoch);
+    const isCurrent = () =>
+      req.isCurrent() &&
+      C.state.metricDetail.metricId === reqMetricId &&
+      C.state.activeTab === "metric";
     try {
-      let resp = await C.promPost("query_range", {
-        query: queryStr,
-        start: startSec,
-        end: nowSec,
-        step: step,
-        rule_mode: C.state.metricDetail.ruleMode
-      });
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== reqMetricId ||
-        seq !== C.state.metricDetail.chartSeq ||
-        C.state.activeTab !== "metric"
-      ) {
+      let resp = await C.promPost(
+        "query_range",
+        {
+          query: queryStr,
+          start: startSec,
+          end: nowSec,
+          step: step,
+          rule_mode: C.state.metricDetail.ruleMode
+        },
+        { signal: req.signal }
+      );
+      if (!isCurrent()) {
         return;
       }
       let result = resp?.data?.result || [];
@@ -369,19 +382,18 @@
         (m.type === "counter" || m.has_native_histogram || m.type === "histogram")
       ) {
         const fallbackQuery = buildDefaultMetricQuery(m, detail.labels, true);
-        const fbResp = await C.promPost("query_range", {
-          query: fallbackQuery,
-          start: startSec,
-          end: nowSec,
-          step: step,
-          rule_mode: C.state.metricDetail.ruleMode
-        });
-        if (
-          !C.isCurrentWorkspace(reqEpoch) ||
-          C.state.metricDetail.metricId !== reqMetricId ||
-          seq !== C.state.metricDetail.chartSeq ||
-          C.state.activeTab !== "metric"
-        ) {
+        const fbResp = await C.promPost(
+          "query_range",
+          {
+            query: fallbackQuery,
+            start: startSec,
+            end: nowSec,
+            step: step,
+            rule_mode: C.state.metricDetail.ruleMode
+          },
+          { signal: req.signal }
+        );
+        if (!isCurrent()) {
           return;
         }
         const fbRes = fbResp?.data?.result || [];
@@ -431,18 +443,15 @@
         C.byId("metric-chart-stats-wrap").hidden = true;
       }
     } catch (err) {
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== reqMetricId ||
-        seq !== C.state.metricDetail.chartSeq ||
-        C.state.activeTab !== "metric"
-      ) {
+      if (C.isAbortError(err) || !isCurrent()) {
         return;
       }
       warnText.textContent = `Chart query failed: ${err.message}`;
       warnBox.hidden = false;
       container.replaceChildren(C.el("div", "chart-empty-note", "Unable to render chart."));
       C.byId("metric-chart-stats-wrap").hidden = true;
+    } finally {
+      req.finish();
     }
   }
 
@@ -487,17 +496,11 @@
     return out;
   }
 
-  let traceSeq = 0;
-
   async function traceMetricSeries(labels) {
     const seq = ++traceSeq;
-    const seriesSeq = C.state.metricDetail.seriesSeq;
     const epoch = C.state.workspaceEpoch;
     const current = () =>
-      seq === traceSeq &&
-      seriesSeq === C.state.metricDetail.seriesSeq &&
-      C.isCurrentWorkspace(epoch) &&
-      C.state.activeTab === "metric";
+      seq === traceSeq && C.isCurrentWorkspace(epoch) && C.state.activeTab === "metric";
     const panel = C.byId("metric-rule-trace");
     const status = C.byId("metric-rule-trace-status");
     const steps = C.byId("metric-rule-trace-steps");
@@ -545,9 +548,13 @@
     if (!detail) {
       return;
     }
-    const seq = ++C.state.metricDetail.seriesSeq;
-    const reqEpoch = C.state.workspaceEpoch;
+    const req = seriesRequest.next(C.state.workspaceEpoch);
     const reqMetricId = C.state.metricDetail.metricId;
+    const isCurrent = () =>
+      req.isCurrent() &&
+      C.state.metricDetail.metricId === reqMetricId &&
+      C.state.activeTab === "metric";
+    traceSeq++;
     const tbody = C.byId("metric-series-tbody");
     const infoEl = C.byId("metric-series-info");
     const histSection = C.byId("metric-histogram-section");
@@ -570,14 +577,10 @@
     try {
       const resp = await C.apiFetch("/api/v1/history/series", {
         method: "POST",
-        json: body
+        json: body,
+        signal: req.signal
       });
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== reqMetricId ||
-        seq !== C.state.metricDetail.seriesSeq ||
-        C.state.activeTab !== "metric"
-      ) {
+      if (!isCurrent()) {
         return;
       }
       const items = resp?.items || [];
@@ -692,12 +695,7 @@
         exSection.hidden = true;
       }
     } catch (err) {
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== reqMetricId ||
-        seq !== C.state.metricDetail.seriesSeq ||
-        C.state.activeTab !== "metric"
-      ) {
+      if (C.isAbortError(err) || !isCurrent()) {
         return;
       }
       infoEl.textContent = "Unavailable";
@@ -710,6 +708,8 @@
       tbody.append(trErr);
       histSection.hidden = true;
       exSection.hidden = true;
+    } finally {
+      req.finish();
     }
   }
 
@@ -907,8 +907,7 @@
     C.state.metricDetail.seriesTotal = 0;
     C.state.metricDetail.seriesItems = [];
     C.state.metricDetail.histogramItems = [];
-    C.state.metricDetail.chartSeq++;
-    C.state.metricDetail.seriesSeq++;
+    abortMetricDetailRequests();
     destroyMetricChart();
 
     const titleEl = C.byId("metric-detail-title");
@@ -1101,6 +1100,10 @@
 
   async function openMetricDetail(metricId, updateHash) {
     const reqEpoch = C.state.workspaceEpoch;
+    const isCurrent = () =>
+      C.isCurrentWorkspace(reqEpoch) &&
+      C.state.metricDetail.metricId === metricId &&
+      C.state.activeTab === "metric";
     const isSameMetric = Boolean(C.state.metricDetail.data?.metric?.metric_id === metricId);
     C.state.metricDetail.metricId = metricId;
     if (!isSameMetric) {
@@ -1121,18 +1124,14 @@
 
     try {
       const detail = await C.apiFetch(`/api/v1/metrics/${metricId}?top_k=20`);
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== metricId ||
-        C.state.activeTab !== "metric"
-      ) {
+      if (!isCurrent()) {
         return;
       }
       C.state.metricDetail.data = detail;
       renderMetricDetail(detail);
       await Promise.all([loadMetricDetailChart(), loadMetricDetailSeries()]);
     } catch (err) {
-      if (!C.isCurrentWorkspace(reqEpoch) || C.state.metricDetail.metricId !== metricId) {
+      if (!isCurrent()) {
         return;
       }
       const errMsg = err?.message ? err.message : "Failed to load metric detail";
@@ -1155,6 +1154,7 @@
     updateMetricModeButtons: updateMetricModeButtons,
     computeAutoStep: computeAutoStep,
     destroyMetricChart: destroyMetricChart,
+    abortMetricDetailRequests: abortMetricDetailRequests,
     renderStatsTable: renderStatsTable,
     formatBucketBound: formatBucketBound,
     renderHistogramBucketsTable: renderHistogramBucketsTable,
