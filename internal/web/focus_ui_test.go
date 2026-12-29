@@ -25,6 +25,45 @@ func runFocusUIHarness(t *testing.T, scenario string) {
 	}
 }
 
+func TestAppJSFailedLoginReturnsFocus(t *testing.T) {
+	runFocusUIHarness(t, `
+document.body.setAttribute("data-page", "login");
+FakeElement.prototype.focus = function () { if (!this.disabled) document.activeElement = this; };
+const tokenField = getOrCreate("login-token");
+const submit = getOrCreate("btn-login-submit");
+let disabled = false;
+Object.defineProperty(submit, "disabled", {
+  get: () => disabled,
+  set: (value) => {
+    disabled = value;
+    if (disabled && document.activeElement === submit) document.activeElement = document.body;
+  }
+});
+const window = {
+  document,
+  localStorage: { getItem: () => null },
+  location: { assign: () => { throw new Error("unexpected sign-in redirect"); } },
+  fetch: async (path, opts) => {
+    if (path !== "/api/v1/auth/login" || opts.method !== "POST") throw new Error("unexpected sign-in request");
+    return jsonResp(401, { error: { message: "Access token declined" } });
+  }
+};
+vm.runInNewContext(appCode, { window, document });
+
+(async () => {
+  tokenField.value = "example-input";
+  submit.focus();
+  getOrCreate("login-form").dispatch("submit");
+  if (!submit.disabled) throw new Error("expected submit to be disabled while sign-in is pending");
+  await new Promise((resolve) => setImmediate(resolve));
+  if (submit.disabled || getOrCreate("login-error").hidden || getOrCreate("login-error-text").textContent !== "Access token declined") {
+    throw new Error("expected the failed sign-in message and an enabled submit button");
+  }
+  if (document.activeElement !== tokenField) throw new Error("failed sign-in did not return focus to the token field");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`)
+}
+
 func TestAppJSDynamicTableKeyboardFocus(t *testing.T) {
 	runFocusUIHarness(t, `
 FakeElement.prototype.focus = function () { document.activeElement = this; };
