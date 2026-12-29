@@ -597,9 +597,8 @@
   function resetWorkspaceContext() {
     C.state.workspaceEpoch++;
     C.state.rulesMutationSeq++;
-    C.state.metricDetail.chartSeq++;
-    C.state.metricDetail.seriesSeq++;
-    C.state.explore.querySeq++;
+    C.abortMetricDetailRequests();
+    C.abortExploreRequest();
     C.state.outputSeqs.alloy++;
     C.state.outputSeqs.otel++;
     C.state.outputSeqs.am++;
