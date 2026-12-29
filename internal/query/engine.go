@@ -702,120 +702,78 @@ func (e *Engine) Series(ctx context.Context, req SeriesRequest) (out *SeriesResu
 
 // LabelNames implements /prom/api/v1/labels discovery with optional match[]
 // selectors and rule_mode projection.
-func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (out *LabelNamesResult, retErr error) {
-	start := time.Now()
-	defer func() {
-		if e != nil && e.obs != nil {
-			e.obs.ObserveQuery("labels", outcomeForError(retErr), time.Since(start))
-		}
-	}()
-
-	if req.Store == nil {
-		return nil, newError(ErrHistoryDisabled, ErrHistoryDisabled.Error())
-	}
-	ruleMode, err := normaliseRuleMode(req.RuleMode)
+func (e *Engine) LabelNames(ctx context.Context, req LabelNamesRequest) (*LabelNamesResult, error) {
+	names, warnings, err := e.discoverLabels(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}
-	matcherSets, err := parsePromSelectors(e.parser, req.Match)
-	if err != nil {
-		return nil, err
-	}
-	effLimit, err := resolvePromLimit(req.Limit, e.maxSeriesLimit, e.maxSeriesLimit)
-	if err != nil {
-		return nil, err
-	}
-	mint, maxt, err := resolveOptionalTimeBounds(req.Start, req.End)
-	if err != nil {
-		return nil, err
-	}
-
-	qctx, finish, err := e.admit(ctx, req.Timeout)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
-
-	qable := &ruleOverlayQueryable{
-		store:    req.Store,
-		ruleMode: ruleMode,
-		compiled: req.CompiledRules,
-		mem:      e.mem,
-	}
-	qrRaw, err := qable.Querier(mint, maxt)
-	if err != nil {
-		return nil, mapError(qctx, err)
-	}
-	defer func() { _ = qrRaw.Close() }()
-	qr := qrRaw.(*ruleOverlayQuerier)
-
-	lease := poolLease{pool: e.mem}
-	defer lease.release()
-
-	nameSet := make(map[string]struct{})
-	if len(matcherSets) == 0 {
-		if lErr := qr.collectLabelNamesInto(qctx, nil, nameSet, &lease); lErr != nil {
-			return nil, mapError(qctx, lErr)
-		}
-	} else {
-		for _, ms := range matcherSets {
-			if lErr := qr.collectLabelNamesInto(qctx, ms, nameSet, &lease); lErr != nil {
-				return nil, mapError(qctx, lErr)
-			}
-		}
-	}
-
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	slices.Sort(names)
-	if len(names) > effLimit {
-		names = names[:effLimit]
-	}
-	return &LabelNamesResult{
-		Names:    names,
-		Warnings: dedupStrings(qr.snap.Warnings()),
-	}, nil
+	return &LabelNamesResult{Names: names, Warnings: warnings}, nil
 }
 
 // LabelValues implements /prom/api/v1/label/{name}/values discovery with
 // optional match[] selectors and rule_mode projection.
-func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *LabelValuesResult, retErr error) {
+func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (*LabelValuesResult, error) {
+	values, warnings, err := e.discoverLabels(ctx, LabelNamesRequest{
+		Store:         req.Store,
+		RuleMode:      req.RuleMode,
+		CompiledRules: req.CompiledRules,
+		RulesRevision: req.RulesRevision,
+		Match:         req.Match,
+		Start:         req.Start,
+		End:           req.End,
+		Timeout:       req.Timeout,
+		Limit:         req.Limit,
+	}, &req.Name)
+	if err != nil {
+		return nil, err
+	}
+	return &LabelValuesResult{Values: values, Warnings: warnings}, nil
+}
+
+// discoverLabels returns label names if name is nil, or values for that label otherwise.
+func (e *Engine) discoverLabels(ctx context.Context, req LabelNamesRequest, name *string) (items, warnings []string, retErr error) {
 	start := time.Now()
+	endpoint := "labels"
+	if name != nil {
+		endpoint = "label_values"
+	}
 	defer func() {
 		if e != nil && e.obs != nil {
-			e.obs.ObserveQuery("label_values", outcomeForError(retErr), time.Since(start))
+			e.obs.ObserveQuery(endpoint, outcomeForError(retErr), time.Since(start))
 		}
 	}()
 
 	if req.Store == nil {
-		return nil, newError(ErrHistoryDisabled, ErrHistoryDisabled.Error())
+		return nil, nil, newError(ErrHistoryDisabled, ErrHistoryDisabled.Error())
 	}
-	name, err := normaliseLabelName(req.Name)
-	if err != nil {
-		return nil, err
+	var labelName string
+	if name != nil {
+		var err error
+		labelName, err = normaliseLabelName(*name)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	ruleMode, err := normaliseRuleMode(req.RuleMode)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	matcherSets, err := parsePromSelectors(e.parser, req.Match)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	effLimit, err := resolvePromLimit(req.Limit, e.maxSeriesLimit, e.maxSeriesLimit)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	mint, maxt, err := resolveOptionalTimeBounds(req.Start, req.End)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	qctx, finish, err := e.admit(ctx, req.Timeout)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer finish()
 
@@ -827,7 +785,7 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 	}
 	qrRaw, err := qable.Querier(mint, maxt)
 	if err != nil {
-		return nil, mapError(qctx, err)
+		return nil, nil, mapError(qctx, err)
 	}
 	defer func() { _ = qrRaw.Close() }()
 	qr := qrRaw.(*ruleOverlayQuerier)
@@ -835,31 +793,30 @@ func (e *Engine) LabelValues(ctx context.Context, req LabelValuesRequest) (out *
 	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
-	valSet := make(map[string]struct{})
+	seen := make(map[string]struct{})
 	if len(matcherSets) == 0 {
-		if lErr := qr.collectLabelValuesInto(qctx, name, nil, valSet, &lease); lErr != nil {
-			return nil, mapError(qctx, lErr)
+		matcherSets = [][]*labels.Matcher{nil}
+	}
+	for _, ms := range matcherSets {
+		if name == nil {
+			err = qr.collectLabelNamesInto(qctx, ms, seen, &lease)
+		} else {
+			err = qr.collectLabelValuesInto(qctx, labelName, ms, seen, &lease)
 		}
-	} else {
-		for _, ms := range matcherSets {
-			if lErr := qr.collectLabelValuesInto(qctx, name, ms, valSet, &lease); lErr != nil {
-				return nil, mapError(qctx, lErr)
-			}
+		if err != nil {
+			return nil, nil, mapError(qctx, err)
 		}
 	}
 
-	vals := make([]string, 0, len(valSet))
-	for v := range valSet {
-		vals = append(vals, v)
+	items = make([]string, 0, len(seen))
+	for item := range seen {
+		items = append(items, item)
 	}
-	slices.Sort(vals)
-	if len(vals) > effLimit {
-		vals = vals[:effLimit]
+	slices.Sort(items)
+	if len(items) > effLimit {
+		items = items[:effLimit]
 	}
-	return &LabelValuesResult{
-		Values:   vals,
-		Warnings: dedupStrings(qr.snap.Warnings()),
-	}, nil
+	return items, dedupStrings(qr.snap.Warnings()), nil
 }
 
 // Exemplars implements /prom/api/v1/query_exemplars using the upstream PromQL
