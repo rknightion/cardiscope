@@ -200,7 +200,7 @@
     renderValidationErrors([], "rule-form-errors");
   }
 
-  function resolveRuleFocusFallback(focusKey, controls, rules) {
+  function resolveRuleFocusFallback(focusKey, controls, rows) {
     const findControl = (key) =>
       controls.find((el) => !el.disabled && el.getAttribute("data-table-focus") === key);
 
@@ -216,15 +216,12 @@
       );
     }
     if (focusKey.startsWith("delete:")) {
-      if (rules.length > 0) {
-        const targetIdx =
+      if (rows.length > 0) {
+        const target =
           deletedRule && focusKey === `delete:${deletedRule.rule.id}`
-            ? Math.min(deletedRule.index, rules.length - 1)
-            : 0;
-        const targetRule = rules[targetIdx];
-        if (targetRule) {
-          return findControl(`delete:${targetRule.id}`);
-        }
+            ? rows.find(({ idx }) => idx >= deletedRule.index) || rows.at(-1)
+            : rows[0];
+        return findControl(`delete:${target.rule.id}`);
       }
       const undoBtn = C.byId("btn-undo-delete-rule");
       if (undoBtn && !undoBtn.hidden && !undoBtn.disabled) {
@@ -236,6 +233,10 @@
       }
     }
     return null;
+  }
+
+  function ruleSearchQuery() {
+    return (C.byId("rules-search")?.value || "").trim().toLowerCase();
   }
 
   function renderRulesList() {
@@ -262,20 +263,40 @@
       pred?.collapsed_by_rule?.[r.id] || 0,
       pred?.mutated_by_rule?.[r.id] || 0
     ]);
-    const restore = C.beginTableUpdate(container, [rules, effects]);
-    if (restore && rules) {
-      renderRuleRows(container, rules, effects);
-      restore((focusKey, controls) => resolveRuleFocusFallback(focusKey, controls, rules));
+    const query = ruleSearchQuery();
+    const restore = C.beginTableUpdate(container, [rules, effects, query]);
+    if (!restore) {
+      return;
+    }
+    const rows = (rules || [])
+      .map((rule, idx) => ({ rule, idx, match: describeRule(rule) }))
+      .filter(
+        ({ rule, match }) =>
+          !query ||
+          match.toLowerCase().includes(query) ||
+          (rule.comment || "").toLowerCase().includes(query)
+      );
+    const searchStatus = C.byId("rules-search-status");
+    const note =
+      query && rules ? `${rows.length} of ${rules.length} rules · Clear search to reorder.` : "";
+    if (searchStatus.textContent !== note) {
+      searchStatus.textContent = note;
+    }
+    if (rules) {
+      renderRuleRows(container, rows, effects, rules.length, Boolean(query));
+      restore((focusKey, controls) => resolveRuleFocusFallback(focusKey, controls, rows));
     }
   }
 
-  function renderRuleRows(container, rules, effects) {
-    if (rules.length === 0) {
+  function renderRuleRows(container, rows, effects, ruleCount, filtered) {
+    if (rows.length === 0) {
       const trEmpty = C.el("tr");
       const tdEmpty = C.el(
         "td",
         "meta",
-        "No rules configured yet. Use Overview actions, Metric Detail, or Add rule below."
+        ruleCount > 0
+          ? "No rules match your search."
+          : "No rules configured yet. Use Overview actions, Metric Detail, or Add rule below."
       );
       tdEmpty.setAttribute("colspan", "7");
       trEmpty.append(tdEmpty);
@@ -283,7 +304,7 @@
       return;
     }
 
-    rules.forEach((r, idx) => {
+    rows.forEach(({ rule: r, idx, match }) => {
       const ruleId = r.id;
       const tr = C.el("tr", r.enabled ? "" : "row-disabled");
 
@@ -294,8 +315,11 @@
       upBtn.type = "button";
       upBtn.setAttribute("aria-label", `Move rule ${idx + 1} up`);
       upBtn.setAttribute("data-table-focus", `up:${ruleId}`);
-      upBtn.disabled = idx === 0;
+      upBtn.disabled = filtered || idx === 0;
       upBtn.addEventListener("click", () => {
+        if (upBtn.disabled || ruleSearchQuery()) {
+          return;
+        }
         enqueueRuleEdit((next) => {
           const targetIdx = findRuleIndex(next.rules, ruleId, idx);
           if (targetIdx <= 0) {
@@ -311,8 +335,11 @@
       downBtn.type = "button";
       downBtn.setAttribute("aria-label", `Move rule ${idx + 1} down`);
       downBtn.setAttribute("data-table-focus", `down:${ruleId}`);
-      downBtn.disabled = idx === rules.length - 1;
+      downBtn.disabled = filtered || idx === ruleCount - 1;
       downBtn.addEventListener("click", () => {
+        if (downBtn.disabled || ruleSearchQuery()) {
+          return;
+        }
         enqueueRuleEdit((next) => {
           const targetIdx = findRuleIndex(next.rules, ruleId, idx);
           if (targetIdx < 0 || targetIdx >= next.rules.length - 1) {
@@ -330,7 +357,7 @@
       if (ruleUsesNonLegacyName(r)) {
         kindTd.append(" ", C.el("span", "mini-badge mini-badge-accent", "UTF-8"));
       }
-      const matchTd = C.el("td", "mono-cell", describeRule(r));
+      const matchTd = C.el("td", "mono-cell", match);
       const commentTd = C.el("td", "type-text", r.comment || "");
 
       const effTd = C.el("td", "col-nowrap");
