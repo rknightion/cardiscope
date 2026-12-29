@@ -929,13 +929,17 @@ func (e *Engine) Exemplars(ctx context.Context, req ExemplarsRequest) (out *Exem
 				if ex.TimestampMs > cur.ex.TimestampMs || (ex.TimestampMs == cur.ex.TimestampMs && preKey < cur.preKey) {
 					oldBytes := int64(len(cur.preKey)) + labelPairsBytes(cur.ex.Labels)
 					newBytes := int64(len(preKey)) + labelPairsBytes(ex.Labels)
-					if newBytes > oldBytes {
-						if err := lease.acquire(newBytes - oldBytes); err != nil {
+					delta := newBytes - oldBytes
+					if delta > 0 {
+						if err := lease.acquire(delta); err != nil {
 							return err
 						}
 					}
 					cur.ex = ex
 					cur.preKey = preKey
+					if delta < 0 {
+						lease.releasePartial(-delta)
+					}
 				}
 				return nil
 			}
