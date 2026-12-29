@@ -418,7 +418,9 @@ func decodeHistogram(hb []byte, readStartTS bool, totals *batchTotals, retain bo
 		case 10: // repeated double negative_counts (packed or unpacked)
 			isFloat = true
 			var err error
-			b, negCounts, err = consumeBucketFloats(b, typ, totals, &sampleBuckets, negCounts, markInvalid, &invalidReason)
+			b, negCounts, err = consumeFixed64Floats(
+				b, typ, &totals.histogramBuckets, &sampleBuckets, negCounts, markInvalid, &invalidReason, &bucketFloatField,
+			)
 			if err != nil {
 				return decodedHistogram{}, err
 			}
@@ -464,7 +466,9 @@ func decodeHistogram(hb []byte, readStartTS bool, totals *batchTotals, retain bo
 		case 13: // repeated double positive_counts (packed or unpacked)
 			isFloat = true
 			var err error
-			b, posCounts, err = consumeBucketFloats(b, typ, totals, &sampleBuckets, posCounts, markInvalid, &invalidReason)
+			b, posCounts, err = consumeFixed64Floats(
+				b, typ, &totals.histogramBuckets, &sampleBuckets, posCounts, markInvalid, &invalidReason, &bucketFloatField,
+			)
 			if err != nil {
 				return decodedHistogram{}, err
 			}
@@ -497,7 +501,9 @@ func decodeHistogram(hb []byte, readStartTS bool, totals *batchTotals, retain bo
 
 		case 16: // repeated double custom_values (packed or unpacked)
 			var err error
-			b, customValues, err = consumeCustomValues(b, typ, totals, &sampleCustom, customValues, markInvalid, &invalidReason)
+			b, customValues, err = consumeFixed64Floats(
+				b, typ, &totals.customValues, &sampleCustom, customValues, markInvalid, &invalidReason, &customValueField,
+			)
 			if err != nil {
 				return decodedHistogram{}, err
 			}
@@ -734,98 +740,64 @@ func consumeSignedDeltas(
 	}
 }
 
-func consumeBucketFloats(
-	b []byte,
-	typ protowire.Type,
-	totals *batchTotals,
-	sampleBuckets *int,
-	dst []float64,
-	markInvalid func(string),
-	invalidReason *string,
-) ([]byte, []float64, error) {
-	switch typ {
-	case protowire.Fixed64Type:
-		v, m := protowire.ConsumeFixed64(b)
-		if m < 0 {
-			return nil, nil, errors.New("malformed histogram counts")
-		}
-		b = b[m:]
-		totals.histogramBuckets++
-		if totals.histogramBuckets > config.MaxHistogramBucketsPerRequest {
-			return nil, nil, errors.New("histogram buckets limit exceeded")
-		}
-		*sampleBuckets++
-		if *sampleBuckets > config.MaxHistogramBucketsPerSample {
-			markInvalid("histogram_buckets_limit_exceeded")
-			return b, dst, nil
-		}
-		if *invalidReason == "" {
-			dst = append(dst, math.Float64frombits(v))
-		}
-		return b, dst, nil
-
-	case protowire.BytesType:
-		packed, m := protowire.ConsumeBytes(b)
-		if m < 0 {
-			return nil, nil, errors.New("malformed packed histogram counts")
-		}
-		b = b[m:]
-		if len(packed)%8 != 0 {
-			return nil, nil, errors.New("malformed packed histogram counts length")
-		}
-		count := len(packed) / 8
-		totals.histogramBuckets += count
-		if totals.histogramBuckets > config.MaxHistogramBucketsPerRequest {
-			return nil, nil, errors.New("histogram buckets limit exceeded")
-		}
-		*sampleBuckets += count
-		if *sampleBuckets > config.MaxHistogramBucketsPerSample {
-			markInvalid("histogram_buckets_limit_exceeded")
-			return b, dst, nil
-		}
-		if *invalidReason == "" && count > 0 {
-			if dst == nil {
-				dst = make([]float64, 0, count)
-			}
-			for len(packed) > 0 {
-				v, k := protowire.ConsumeFixed64(packed)
-				if k < 0 {
-					return nil, nil, errors.New("malformed packed histogram counts")
-				}
-				packed = packed[k:]
-				dst = append(dst, math.Float64frombits(v))
-			}
-		}
-		return b, dst, nil
-
-	default:
-		return nil, nil, errors.New("malformed histogram counts wire type")
-	}
+type fixed64FloatField struct {
+	maxPerRequest         int
+	maxPerSample          int
+	sampleLimitReason     string
+	requestLimitMessage   string
+	malformedUnpacked     string
+	malformedPacked       string
+	malformedPackedLength string
+	malformedWireType     string
 }
 
-func consumeCustomValues(
+var (
+	bucketFloatField = fixed64FloatField{
+		maxPerRequest:         config.MaxHistogramBucketsPerRequest,
+		maxPerSample:          config.MaxHistogramBucketsPerSample,
+		sampleLimitReason:     "histogram_buckets_limit_exceeded",
+		requestLimitMessage:   "histogram buckets limit exceeded",
+		malformedUnpacked:     "malformed histogram counts",
+		malformedPacked:       "malformed packed histogram counts",
+		malformedPackedLength: "malformed packed histogram counts length",
+		malformedWireType:     "malformed histogram counts wire type",
+	}
+	customValueField = fixed64FloatField{
+		maxPerRequest:         config.MaxCustomValuesPerRequest,
+		maxPerSample:          config.MaxCustomValuesPerSample,
+		sampleLimitReason:     "histogram_custom_values_limit_exceeded",
+		requestLimitMessage:   "custom values limit exceeded",
+		malformedUnpacked:     "malformed histogram custom_values",
+		malformedPacked:       "malformed packed histogram custom_values",
+		malformedPackedLength: "malformed packed histogram custom_values length",
+		malformedWireType:     "malformed histogram custom_values wire type",
+	}
+)
+
+func consumeFixed64Floats(
 	b []byte,
 	typ protowire.Type,
-	totals *batchTotals,
-	sampleCustom *int,
+	requestCount *int,
+	sampleCount *int,
 	dst []float64,
 	markInvalid func(string),
 	invalidReason *string,
+	field *fixed64FloatField,
 ) ([]byte, []float64, error) {
 	switch typ {
 	case protowire.Fixed64Type:
 		v, m := protowire.ConsumeFixed64(b)
 		if m < 0 {
-			return nil, nil, errors.New("malformed histogram custom_values")
+			return nil, nil, errors.New(field.malformedUnpacked)
 		}
 		b = b[m:]
-		totals.customValues++
-		if totals.customValues > config.MaxCustomValuesPerRequest {
-			return nil, nil, errors.New("custom values limit exceeded")
+		*requestCount++
+		if *requestCount > field.maxPerRequest {
+			return nil, nil, errors.New(field.requestLimitMessage)
 		}
-		*sampleCustom++
-		if *sampleCustom > config.MaxCustomValuesPerSample {
-			markInvalid("histogram_custom_values_limit_exceeded")
+		*sampleCount++
+		if *sampleCount > field.maxPerSample {
+			markInvalid(field.sampleLimitReason)
 			return b, dst, nil
 		}
 		if *invalidReason == "" {
@@ -836,20 +808,20 @@ func consumeCustomValues(
 	case protowire.BytesType:
 		packed, m := protowire.ConsumeBytes(b)
 		if m < 0 {
-			return nil, nil, errors.New("malformed packed histogram custom_values")
+			return nil, nil, errors.New(field.malformedPacked)
 		}
 		b = b[m:]
 		if len(packed)%8 != 0 {
-			return nil, nil, errors.New("malformed packed histogram custom_values length")
+			return nil, nil, errors.New(field.malformedPackedLength)
 		}
 		count := len(packed) / 8
-		totals.customValues += count
-		if totals.customValues > config.MaxCustomValuesPerRequest {
-			return nil, nil, errors.New("custom values limit exceeded")
+		*requestCount += count
+		if *requestCount > field.maxPerRequest {
+			return nil, nil, errors.New(field.requestLimitMessage)
 		}
-		*sampleCustom += count
-		if *sampleCustom > config.MaxCustomValuesPerSample {
-			markInvalid("histogram_custom_values_limit_exceeded")
+		*sampleCount += count
+		if *sampleCount > field.maxPerSample {
+			markInvalid(field.sampleLimitReason)
 			return b, dst, nil
 		}
 		if *invalidReason == "" && count > 0 {
@@ -859,7 +831,7 @@ func consumeCustomValues(
 			for len(packed) > 0 {
 				v, k := protowire.ConsumeFixed64(packed)
 				if k < 0 {
-					return nil, nil, errors.New("malformed packed histogram custom_values")
+					return nil, nil, errors.New(field.malformedPacked)
 				}
 				packed = packed[k:]
 				dst = append(dst, math.Float64frombits(v))
@@ -868,7 +840,7 @@ func consumeCustomValues(
 		return b, dst, nil
 
 	default:
-		return nil, nil, errors.New("malformed histogram custom_values wire type")
+		return nil, nil, errors.New(field.malformedWireType)
 	}
 }
 
