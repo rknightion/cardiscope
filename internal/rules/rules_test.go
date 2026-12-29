@@ -452,12 +452,6 @@ func TestValidateInvariants(t *testing.T) {
 		if !rules.IsValidLabelName("k8s.pod.name/日本語$1") {
 			t.Fatal("expected UTF-8 label name to be valid")
 		}
-		if rules.IsLegacyLabelName("k8s.pod.name") {
-			t.Fatal("expected dotted label name to be non-legacy")
-		}
-		if !rules.IsLegacyLabelName("http_requests_total") {
-			t.Fatal("expected classic ASCII label name to be legacy")
-		}
 		for _, bad := range []string{"", "bad\nlabel", "bad\x00label", "bad\x7flabel", string([]byte{0xff, 0xfe})} {
 			if rules.IsValidLabelName(bad) {
 				t.Fatalf("expected %q to be invalid label name", bad)

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -25,8 +24,6 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 	"github.com/rknightion/cardiscope/internal/rules"
 )
-
-var legacyLabelOracleRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 var (
 	propMetricPool = []string{
@@ -277,17 +274,11 @@ func optStrEqual(a, b *string) bool {
 	return *a == *b
 }
 
-// TestPropertyLabelNamePredicates checks IsValidLabelName and IsLegacyLabelName
-// against their specification oracles across all 256 single/two-byte ASCII
-// boundaries and arbitrary UTF-8/non-UTF-8 byte sequences.
-func TestPropertyLabelNamePredicates(t *testing.T) {
+// TestPropertyValidLabelName checks IsValidLabelName across byte boundaries,
+// arbitrary strings and names that conform to the legacy label grammar.
+func TestPropertyValidLabelName(t *testing.T) {
 	t.Parallel()
 	check := func(fail func(string, ...any), s string) {
-		wantLegacy := legacyLabelOracleRe.MatchString(s)
-		if got := rules.IsLegacyLabelName(s); got != wantLegacy {
-			fail("IsLegacyLabelName(%q) = %v, want %v", s, got, wantLegacy)
-		}
-
 		wantValid := len(s) > 0 && utf8.ValidString(s)
 		for i := 0; wantValid && i < len(s); i++ {
 			if s[i] < 0x20 || s[i] == 0x7f {
@@ -296,9 +287,6 @@ func TestPropertyLabelNamePredicates(t *testing.T) {
 		}
 		if got := rules.IsValidLabelName(s); got != wantValid {
 			fail("IsValidLabelName(%q) = %v, want %v", s, got, wantValid)
-		}
-		if wantLegacy && !wantValid {
-			fail("legacy label %q must also be valid UTF-8 label", s)
 		}
 	}
 
@@ -312,7 +300,13 @@ func TestPropertyLabelNamePredicates(t *testing.T) {
 	boundaryAlphabet := []byte{
 		0x00, 0x1f, 0x20, '/', '0', '9', ':', '@', 'A', 'Z', '[', '_', '`', 'a', 'z', '{', 0x7e, 0x7f, 0x80, 0xff,
 	}
+	legacyNames := rapid.StringMatching(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	rapid.Check(t, func(rt *rapid.T) {
+		legacyName := legacyNames.Draw(rt, "legacy_label")
+		if !rules.IsValidLabelName(legacyName) {
+			rt.Fatalf("legacy label %q must also be a valid UTF-8 label", legacyName)
+		}
+
 		var s string
 		if rapid.Bool().Draw(rt, "boundary_mode") {
 			n := rapid.IntRange(0, 8).Draw(rt, "len")

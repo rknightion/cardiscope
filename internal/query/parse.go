@@ -73,33 +73,6 @@ func ParseTimestamp(s string) (time.Time, error) {
 	return time.Time{}, newError(ErrBadData, "invalid timestamp")
 }
 
-// ParseExemplarSelectors parses a PromQL expression using the upstream PromQL
-// parser and extracts its metric selectors as history.Matcher sets without
-// exposing prometheus/* types to callers.
-func ParseExemplarSelectors(expr string) ([][]history.Matcher, error) {
-	if strings.TrimSpace(expr) == "" {
-		return nil, newError(ErrBadData, "query parameter is required")
-	}
-	p := parser.NewParser(parser.Options{})
-	parsed, err := p.ParseExpr(expr)
-	if err != nil {
-		return nil, newError(ErrBadData, "invalid query expression")
-	}
-	raw := parser.ExtractSelectors(parsed)
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := make([][]history.Matcher, len(raw))
-	for i, ms := range raw {
-		hms, err := labelsMatchersToHistory(ms)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = hms
-	}
-	return out, nil
-}
-
 func normaliseRuleMode(mode string) (string, error) {
 	switch mode {
 	case "", RuleModeBefore:
