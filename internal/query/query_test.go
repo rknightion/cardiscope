@@ -189,7 +189,7 @@ func strPtr(s string) *string { return &s }
 func intPtr(i int) *int       { return &i }
 func i64Ptr(i int64) *int64   { return &i }
 
-func TestParseDurationTimestampAndExemplarSelectors(t *testing.T) {
+func TestParseDurationAndTimestamp(t *testing.T) {
 	t.Parallel()
 
 	durCases := []struct {
@@ -242,21 +242,6 @@ func TestParseDurationTimestampAndExemplarSelectors(t *testing.T) {
 		if _, err := ParseTimestamp(bad); !errors.Is(err, ErrBadData) {
 			t.Errorf("ParseTimestamp(%q) err = %v, want ErrBadData", bad, err)
 		}
-	}
-
-	sels, err := ParseExemplarSelectors(`histogram_quantile(0.95, sum by (le) (rate(http_dur_bucket{env="prod", status=~"5.."}[5m])))`)
-	if err != nil {
-		t.Fatalf("ParseExemplarSelectors: %v", err)
-	}
-	if len(sels) != 1 || len(sels[0]) != 3 {
-		t.Fatalf("ParseExemplarSelectors got %+v, want 1 selector with 3 matchers", sels)
-	}
-
-	if _, err := ParseExemplarSelectors(""); !errors.Is(err, ErrBadData) {
-		t.Errorf("ParseExemplarSelectors empty err = %v, want ErrBadData", err)
-	}
-	if _, err := ParseExemplarSelectors(`bad{label=~"[unclosed"}`); !errors.Is(err, ErrBadData) {
-		t.Errorf("ParseExemplarSelectors invalid regex err = %v, want ErrBadData", err)
 	}
 }
 

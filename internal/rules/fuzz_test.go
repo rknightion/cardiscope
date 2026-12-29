@@ -192,10 +192,6 @@ func FuzzEvalRelabel(f *testing.F) {
 	f.Add("m", "bad\x00lbl", "v", "[unclosed", ";", "out", "$1")
 
 	f.Fuzz(func(t *testing.T, metricName, labelName, labelVal, regexExpr, sep, target, repl string) {
-		if rules.IsLegacyLabelName(labelName) && !rules.IsValidLabelName(labelName) {
-			t.Fatalf("IsLegacyLabelName(%q) is true but IsValidLabelName is false", labelName)
-		}
-
 		// CompileRelabelRegexp must never panic and must compile deterministically.
 		re1, err1 := rules.CompileRelabelRegexp(regexExpr)
 		re2, err2 := rules.CompileRelabelRegexp(regexExpr)

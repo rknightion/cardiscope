@@ -327,27 +327,6 @@ func IsValidLabelName(name string) bool {
 	return true
 }
 
-// IsLegacyLabelName reports whether name conforms to the pre-3.0 Prometheus
-// legacy label grammar ^[a-zA-Z_][a-zA-Z0-9_]*$.
-func IsLegacyLabelName(name string) bool {
-	if len(name) == 0 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if i == 0 {
-			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' {
-				return false
-			}
-			continue
-		}
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
-			return false
-		}
-	}
-	return true
-}
-
 // IsValidAggregation reports whether agg is one of the five verified Grafana
 // Cloud Adaptive Metrics aggregation functions.
 func IsValidAggregation(agg string) bool {
