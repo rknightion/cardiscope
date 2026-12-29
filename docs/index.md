@@ -26,9 +26,9 @@ reaches a paid backend, and export the rules you settle on.
   estimated samples per minute, with the label values that drive cardinality.
 - **Preview rules before you ship them.** Add drop, keep and relabel rules and watch active series,
   billable series and projected cost change at once. A dry run changes nothing.
-- **Export copy-ready config.** Grafana Alloy `prometheus.relabel` blocks, OpenTelemetry Collector
-  `filter` and `transform` YAML, Grafana Cloud Adaptive Metrics JSON, Terraform HCL, and a Markdown
-  change summary.
+- **Export copy-ready config.** Grafana Alloy `prometheus.relabel` blocks, Prometheus relabel YAML,
+  OpenTelemetry Collector `filter` and `transform` YAML, Grafana Cloud Adaptive Metrics JSON,
+  Terraform HCL, and a Markdown change summary.
 - **Query what arrived.** Rolling sample history feeds charts, a PromQL Explore view and a read-only
   Prometheus API that you can point Grafana at.
 - **Review offline.** Save a [snapshot](snapshots.md) of the captured series and load it into another

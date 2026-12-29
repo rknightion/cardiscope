@@ -141,8 +141,9 @@ Once metrics appear in the Overview, run through the core loop on the live data:
 3. **Check the impact.** Watch **Series after rules** and **Billable series** drop immediately in
    the Overview. Open **Explore** and toggle **Before** and **After** to check that a PromQL query
    still returns what you expect.
-4. **Export the config.** Open **Output**, pick Grafana Alloy, OpenTelemetry Collector, Adaptive
-   Metrics JSON, or Terraform HCL, and copy the generated rules into your pipeline.
+4. **Export the config.** Open **Output**, pick Grafana Alloy, Prometheus relabel YAML,
+   OpenTelemetry Collector, Adaptive Metrics JSON, or Terraform HCL, and copy the generated rules
+   into your pipeline. Check the [export guidance](rules-and-exports.md#exports) before applying them.
 
 ## Other ways to install
 

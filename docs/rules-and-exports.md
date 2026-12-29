@@ -1,6 +1,6 @@
 ---
 title: Rules and exports
-description: Write keep, drop and relabel rules, preview their effect on series and cost, then export Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform and Markdown output.
+description: Write keep, drop and relabel rules, preview their effect on series and cost, then export configuration for your pipeline.
 kind: guide
 reader: user
 ---
@@ -46,12 +46,12 @@ merge is what you meant.
 
 For a `drop_series` or `keep_series` rule with joined sources, omit `label` and provide 1 to 16 `source_labels`
 and a `regex`. The values are joined with `separator`, which defaults to `;`. Missing labels
-contribute an empty value. The regex matches the whole joined string, including newlines. Alloy
-exports the joined filter. The OpenTelemetry Collector and Adaptive Metrics exporters mark it
-`unsupported` and omit it, so series the filter would drop can pass through. If no rules
-translate to OpenTelemetry Collector processors, the export contains a no-op filter. Use the Alloy
-export to apply the joined filter. See [Literal value filters](api.md#literal-value-filters) to build
-a filter for selected metrics and values.
+contribute an empty value. The regex matches the whole joined string, including newlines. Alloy and
+Prometheus relabel YAML export the joined filter. The OpenTelemetry Collector and Adaptive Metrics
+exporters mark it `unsupported` and omit it, so series the filter would drop can pass through. If no
+rules translate to OpenTelemetry Collector processors, the export contains a no-op filter. Use the
+Alloy or Prometheus relabel YAML export to apply the joined filter. See [Literal value filters](api.md#literal-value-filters)
+to build a filter for selected metrics and values.
 
 In the rule editor, enter source labels as comma-separated names or a JSON array. Source labels
 take precedence over **Label** for series rules. Leave **Separator** blank for the default, or
@@ -72,11 +72,12 @@ the rules while you edit, the workbench reloads the latest set instead of silent
 Samples per minute are estimated from what arrived recently, so the billable figures are estimates.
 Series counts are the series `cardiscope` holds.
 
-!!! note "Dropping a label in Alloy vs Adaptive Metrics"
+!!! note "Dropping a label with relabelling vs Adaptive Metrics"
     Alloy `prometheus.relabel` drops labels without summing values: when multiple series collapse into
-    one, one sample wins per timestamp. That is safe for redundant labels or when you drop the metric,
-    but can distort counters if you drop a label that splits traffic. Grafana Cloud Adaptive Metrics
-    aggregates across the dropped label using the aggregation you choose on the **Output** view.
+    one, one sample wins per timestamp. Prometheus relabelling also drops labels without summing values.
+    That is safe for redundant labels or when you drop the metric, but can distort counters if you drop
+    a label that splits traffic. Grafana Cloud Adaptive Metrics aggregates across the dropped label
+    using the aggregation you choose on the **Output** view.
 
 ### Previewing a two-stage rollout
 
@@ -98,15 +99,17 @@ not mix individual rule resources and a ruleset for the same segment.
 
 ## Exports
 
-The **Output** view and the `/api/v1/emit/*` endpoints (add `?download=true` for a file) emit five
+The **Output** view and the `/api/v1/emit/*` endpoints (add `?download=true` for a file) emit six
 formats from the same rule set. An API client comparing alternatives can also
 [preview and export unsaved candidates](api.md#unsaved-candidates) without replacing the saved rules.
+Prometheus relabel YAML is available for saved rules only.
 
 ![The Output view showing the generated Alloy prometheus.relabel blocks.](assets/screenshots/export-alloy.png)
 
 | Format | Endpoint | What you get |
 | --- | --- | --- |
 | Alloy `prometheus.relabel` | `GET /api/v1/emit/alloy` | Copy-ready River blocks, checked against `alloy fmt` and `alloy validate`, with optional Fleet Management pipeline headers |
+| Prometheus relabel YAML | `GET /api/v1/emit/relabel-yaml` | A list of relabel configurations for the saved rules |
 | OpenTelemetry Collector | `GET /api/v1/emit/otel` | `filter` and `transform` processor YAML (`error_mode: ignore`) using OTTL `metric_conditions` and `metric_statements`, with a per-rule expressibility note and an optional `processor_name` |
 | Adaptive Metrics JSON | `GET /api/v1/emit/adaptive-metrics` | Grafana Cloud Adaptive Metrics rules, with per-rule expressibility and aggregation choice |
 | Terraform HCL | `GET /api/v1/emit/terraform` | `terraform fmt` canonical `grafana-adaptive-metrics_rule` resources for the `grafana/grafana-adaptive-metrics` provider, with optional `segment` and `include_provider=true` |
@@ -124,7 +127,17 @@ equivalent. A rule such as a regex `drop_series` has no Adaptive Metrics form an
 For Adaptive Metrics, a rule that needs an aggregation choice shows a banner. Pick the aggregation in the
 table and press **Apply**.
 
+The Prometheus YAML export omits disabled rules and steps that Prometheus rejects or the exporter
+cannot represent. Omitted steps have warning comments in the YAML, so review and resolve them before
+applying the configuration or those steps will not take effect. If no steps remain, the export contains
+an empty list.
+
 ### Applying exported rules
+
+For Prometheus, open **Prometheus relabel YAML** in **Output** and download `relabel-configs.yaml`
+or copy the displayed list. Paste it under `metric_relabel_configs` or `write_relabel_configs` in
+your Prometheus configuration. The API returns the YAML in a JSON `content` field, or as a raw YAML
+file with `?download=true`.
 
 In Grafana Alloy, insert the exported `prometheus.relabel` block between `prometheus.scrape` and
 `prometheus.remote_write` so metrics are filtered before they leave the agent:
