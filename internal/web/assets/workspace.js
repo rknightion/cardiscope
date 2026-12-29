@@ -520,6 +520,7 @@
     });
     [
       "alloy-output",
+      "relabel-yaml-output",
       "otel-output",
       "am-output",
       "tf-output",

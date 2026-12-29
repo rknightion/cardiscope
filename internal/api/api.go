@@ -325,6 +325,11 @@ type AlloyEmitResponse struct {
 	Content string `json:"content"`
 }
 
+// RelabelYAMLEmitResponse wraps the Prometheus relabel YAML returned by GET /api/v1/emit/relabel-yaml.
+type RelabelYAMLEmitResponse struct {
+	Content string `json:"content"`
+}
+
 // OTelEmitResponse is returned by GET /api/v1/emit/otel.
 type OTelEmitResponse struct {
 	Content        string                    `json:"content"`
@@ -527,6 +532,7 @@ func NewHandler(opts Options) *Handler {
 	h.mux.HandleFunc("/api/v1/rules/preview", h.routeRulesPreview)
 	h.mux.HandleFunc("/api/v1/rules/preview/emit/{target}", h.routeDraftEmit)
 	h.mux.HandleFunc("/api/v1/emit/alloy", h.routeEmitAlloy)
+	h.mux.HandleFunc("/api/v1/emit/relabel-yaml", h.routeEmitRelabelYAML)
 	h.mux.HandleFunc("/api/v1/emit/otel", h.routeEmitOTel)
 	h.mux.HandleFunc("/api/v1/emit/adaptive-metrics", h.routeEmitAdaptiveMetrics)
 	h.mux.HandleFunc("/api/v1/emit/terraform", h.routeEmitTerraform)
@@ -1379,6 +1385,39 @@ func (h *Handler) routeEmitAlloy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, AlloyEmitResponse{Content: content})
+}
+
+func (h *Handler) routeEmitRelabelYAML(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	ws, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	download, ok := parseOptionalBool(w, r.URL.Query(), "download")
+	if !ok {
+		return
+	}
+
+	rs, _ := ws.Rules()
+	content, err := emit.EmitRelabelYAML(rs)
+	if err != nil {
+		h.logger.Error("failed to emit relabel YAML")
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to emit relabel YAML")
+		return
+	}
+
+	if download {
+		const filename = "relabel-configs.yaml"
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, filename, time.Time{}, strings.NewReader(content))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, RelabelYAMLEmitResponse{Content: content})
 }
 
 func (h *Handler) routeEmitOTel(w http.ResponseWriter, r *http.Request) {

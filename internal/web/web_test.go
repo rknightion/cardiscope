@@ -10049,6 +10049,8 @@ func TestAppJSSkipLinkSidebarAndOutputKeyboardNavigation(t *testing.T) {
 		`id="tab-overview" data-tab="overview" aria-selected="true" tabindex="0"`,
 		`<div class="subtab-bar" role="tablist" aria-label="Output format" aria-orientation="horizontal">`,
 		`id="subtab-alloy" data-output-tab="alloy" aria-selected="true" tabindex="0"`,
+		`id="subtab-relabel-yaml" data-output-tab="relabel-yaml" aria-selected="false" tabindex="-1" aria-controls="output-panel-relabel-yaml"`,
+		`href="/api/v1/emit/relabel-yaml?download=true"`,
 		`id="btn-poll-toggle" type="button" aria-label="Pause auto-refresh"`,
 		`id="theme-toggle" type="button" aria-label="Dark theme" aria-pressed="false"`,
 	} {
@@ -10154,7 +10156,7 @@ for (const name of ["overview", "metric", "explore", "labels", "rules"]) {
 const viewOutput = attach(mainEl, "section", "view-output");
 viewOutput.hidden = true;
 const subtabBar = attach(viewOutput, "div", "subtab-bar");
-const subtabNames = ["alloy", "otel", "adaptive", "terraform", "summary"];
+const subtabNames = ["alloy", "relabel-yaml", "otel", "adaptive", "terraform", "summary"];
 const subtabBtns = subtabNames.map((name) => {
   const btn = attach(subtabBar, "button", "subtab-" + name);
   btn.className = "subtab-btn";
@@ -10166,6 +10168,7 @@ const subtabBtns = subtabNames.map((name) => {
 for (const name of subtabNames) {
   const panel = attach(viewOutput, "div", "output-panel-" + name);
   panel.hidden = name !== "alloy";
+  if (name === "relabel-yaml") attach(panel, "pre", "relabel-yaml-output");
   if (name === "adaptive") {
     const tbody = attach(panel, "tbody", "am-expressibility-tbody");
     tbody.tagName = "TBODY";
@@ -10205,6 +10208,7 @@ async function fetch(path, opts) {
   if (path.startsWith("/api/v1/metrics?")) return jsonResp(200, { total: 0, items: [] });
   if (path.startsWith("/api/v1/labels?")) return jsonResp(200, { total: 0, items: [] });
   if (path.startsWith("/api/v1/emit/alloy")) return jsonResp(200, { content: "// alloy" });
+  if (path === "/api/v1/emit/relabel-yaml") return jsonResp(200, { content: '- action: "drop"\n' });
   if (path.startsWith("/api/v1/emit/otel")) return jsonResp(200, { content: "# otel", expressibility: { items: [] } });
   if (path.startsWith("/api/v1/emit/terraform")) return jsonResp(200, { content: "# tf", expressibility: { items: [] } });
   if (path === "/api/v1/emit/summary") return jsonResp(200, { markdown: "# summary" });
@@ -10313,15 +10317,19 @@ const check = (ok, msg) => { if (!ok) errors.push(msg); };
   const right1 = keyEvent("ArrowRight");
   E("subtab-alloy").dispatch("keydown", right1);
   await settle();
-  check(right1.defaultPrevented && document.activeElement === E("subtab-otel") && !E("output-panel-otel").hidden,
-    "ArrowRight did not switch Output subtab to OTel");
-  check(subtabBtns.filter((b) => b.tabIndex === 0).map((b) => b.id).join() === "subtab-otel",
-    "Output roving tabindex did not isolate subtab-otel");
-  const right2 = keyEvent("ArrowRight");
-  E("subtab-otel").dispatch("keydown", right2);
+  check(right1.defaultPrevented && document.activeElement === E("subtab-relabel-yaml") && !E("output-panel-relabel-yaml").hidden,
+    "ArrowRight did not switch Output subtab to Prometheus relabel YAML");
+  check(subtabBtns.filter((b) => b.tabIndex === 0).map((b) => b.id).join() === "subtab-relabel-yaml",
+    "Output roving tabindex did not isolate subtab-relabel-yaml");
+  check(E("relabel-yaml-output").textContent === '- action: "drop"\n', "Relabel YAML subtab did not render the API response");
+  E("subtab-relabel-yaml").dispatch("keydown", keyEvent("ArrowRight"));
+  await settle();
+  check(document.activeElement === E("subtab-otel") && !E("output-panel-otel").hidden && E("output-panel-relabel-yaml").hidden,
+    "ArrowRight did not switch from Prometheus relabel YAML to OTel");
+  E("subtab-otel").dispatch("keydown", keyEvent("ArrowRight"));
   await settle();
   check(document.activeElement === E("subtab-adaptive") && !E("output-panel-adaptive").hidden,
-    "second ArrowRight did not reach Adaptive Metrics subtab");
+    "ArrowRight did not switch from OTel to Adaptive Metrics");
   const endOut = keyEvent("End");
   E("subtab-adaptive").dispatch("keydown", endOut);
   await settle();

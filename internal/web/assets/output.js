@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Output views: Alloy, OpenTelemetry Collector, Adaptive Metrics, Terraform HCL, and Markdown summary. */
+/* Output views: Alloy, Prometheus relabel YAML, OpenTelemetry Collector, Adaptive Metrics, Terraform HCL, and Markdown summary. */
 (() => {
   "use strict";
 
@@ -39,7 +39,8 @@
   }
 
   async function loadOutputPanel(seqKey, outputId, getURL, render, formatError) {
-    const seq = ++C.state.outputSeqs[seqKey];
+    const seq = (C.state.outputSeqs[seqKey] ?? 0) + 1;
+    C.state.outputSeqs[seqKey] = seq;
     const reqEpoch = C.state.workspaceEpoch;
     const current = () => C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs[seqKey];
     updateExportLinks();
@@ -65,6 +66,18 @@
         out.textContent = resp.content || "";
       },
       (err) => `// Error generating Alloy configuration: ${err.message}`
+    );
+  }
+
+  function loadRelabelYAMLOutput() {
+    return loadOutputPanel(
+      "relabel",
+      "relabel-yaml-output",
+      () => "/api/v1/emit/relabel-yaml",
+      (resp, out) => {
+        out.textContent = resp.content || "";
+      },
+      (err) => `# Error generating Prometheus relabel YAML: ${err.message}`
     );
   }
 
@@ -432,6 +445,7 @@
     let target = subtab;
     if (
       target !== "alloy" &&
+      target !== "relabel-yaml" &&
       target !== "otel" &&
       target !== "adaptive" &&
       target !== "terraform" &&
@@ -445,7 +459,7 @@
       btn.setAttribute("aria-selected", selected ? "true" : "false");
       btn.tabIndex = selected ? 0 : -1;
     });
-    ["alloy", "otel", "adaptive", "terraform", "summary"].forEach((name) => {
+    ["alloy", "relabel-yaml", "otel", "adaptive", "terraform", "summary"].forEach((name) => {
       const panel = C.byId(`output-panel-${name}`);
       if (panel) {
         panel.hidden = name !== target;
@@ -455,7 +469,9 @@
   }
 
   async function refreshOutputSubTab() {
-    if (C.state.outputSubTab === "otel") {
+    if (C.state.outputSubTab === "relabel-yaml") {
+      await loadRelabelYAMLOutput();
+    } else if (C.state.outputSubTab === "otel") {
       await loadOTelOutput();
     } else if (C.state.outputSubTab === "adaptive") {
       await loadAdaptiveMetricsOutput();
