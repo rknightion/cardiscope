@@ -88,6 +88,17 @@ test filter="":
 tools-check:
     cd tools/relabeldiff && CGO_ENABLED=1 go test -race ./...
 
+# Compile what `check`, `tools-check`, `bench-load` and the e2e suite compile, running no tests, so
+# CI can save the Go caches for a tree its pull request already tested
+[group('check')]
+[no-exit-message]
+check-warm-cache: vet
+    CGO_ENABLED=1 go test -race -exec=true ./...
+    cd tools/relabeldiff && CGO_ENABLED=1 go test -race -exec=true ./...
+    go test -tags=loadbudget -exec=true ./internal/rules ./internal/ingest ./internal/workspace ./internal/catalogue
+    CGO_ENABLED=1 go test -tags=e2e -race -exec=true ./test/e2e/...
+    CGO_ENABLED=0 go build ./...
+
 # Install, lint and bundle the standalone video project
 [group('check')]
 [working-directory('tools/video')]
