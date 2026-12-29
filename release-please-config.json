@@ -6,7 +6,8 @@
   "packages": {
     ".": {
       "changelog-path": "CHANGELOG.md",
-      "package-name": "cardiscope"
+      "package-name": "cardiscope",
+      "exclude-paths": ["tools/video"]
     }
   },
   "changelog-sections": [
