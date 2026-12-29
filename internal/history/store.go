@@ -914,28 +914,11 @@ func (s *Store) Snapshot(mint, maxt int64) (*ReadSnapshot, error) {
 	}, nil
 }
 
-// Purge clears all active, pending, and sealed history for the workspace,
-// cancels in-flight seals and coalesces, resets eviction watermarks and
-// degradation backoff, and unlinks detached files once all pinned query
-// snapshots release.
-func (s *Store) Purge() {
-	if s == nil || s.mgr == nil {
-		return
-	}
-
+// detachScratchFilesLocked clears the store's spools, segments, and retained
+// sample metadata. The caller must hold metaMu and release the returned refs
+// after dropping it.
+func (s *Store) detachScratchFilesLocked() []*fileRef {
 	var toRelease []*fileRef
-
-	s.metaMu.Lock()
-	if s.closed {
-		s.metaMu.Unlock()
-		return
-	}
-	s.purgeGen++
-	if s.storeCancel != nil {
-		s.storeCancel()
-	}
-	s.storeCtx, s.storeCancel = context.WithCancel(s.mgr.workerCtx)
-
 	if s.activeSpool != nil {
 		sp := s.activeSpool
 		s.activeSpool = nil
@@ -966,11 +949,35 @@ func (s *Store) Purge() {
 	clear(s.sealedSegments)
 	s.sealedSegments = nil
 
-	s.diskEvictedUntilMs = 0
 	s.hasRetainedSamples = false
 	s.oldestRetainedSampleMs = 0
 	s.updateActiveRAMLocked()
 	s.broadcastSealWaitLocked()
+	return toRelease
+}
+
+// Purge clears all active, pending, and sealed history for the workspace,
+// cancels in-flight seals and coalesces, resets eviction watermarks and
+// degradation backoff, and unlinks detached files once all pinned query
+// snapshots release.
+func (s *Store) Purge() {
+	if s == nil || s.mgr == nil {
+		return
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return
+	}
+	s.purgeGen++
+	if s.storeCancel != nil {
+		s.storeCancel()
+	}
+	s.storeCtx, s.storeCancel = context.WithCancel(s.mgr.workerCtx)
+
+	s.diskEvictedUntilMs = 0
+	toRelease := s.detachScratchFilesLocked()
 	s.metaMu.Unlock()
 
 	s.mgr.releaseFileRefs(toRelease...)
@@ -988,8 +995,6 @@ func (s *Store) Close() {
 		return
 	}
 
-	var toRelease []*fileRef
-
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
@@ -1002,40 +1007,7 @@ func (s *Store) Close() {
 		s.storeCancel()
 	}
 
-	if s.activeSpool != nil {
-		sp := s.activeSpool
-		s.activeSpool = nil
-		_ = sp.closeForSeal()
-		if sp.fileRef != nil {
-			_ = sp.fileRef.MarkDeleted()
-			toRelease = append(toRelease, sp.fileRef)
-		}
-	}
-	for _, pe := range s.pendingSpools {
-		if pe != nil && pe.spool != nil && pe.spool.fileRef != nil {
-			_ = pe.spool.fileRef.MarkDeleted()
-			toRelease = append(toRelease, pe.spool.fileRef)
-		}
-	}
-	clear(s.pendingSpools)
-	s.pendingSpools = nil
-
-	for _, seg := range s.sealedSegments {
-		if seg != nil {
-			seg.markDeleted()
-			if seg.file != nil {
-				_ = seg.file.MarkDeleted()
-				toRelease = append(toRelease, seg.file)
-			}
-		}
-	}
-	clear(s.sealedSegments)
-	s.sealedSegments = nil
-
-	s.hasRetainedSamples = false
-	s.oldestRetainedSampleMs = 0
-	s.updateActiveRAMLocked()
-	s.broadcastSealWaitLocked()
+	toRelease := s.detachScratchFilesLocked()
 	s.metaMu.Unlock()
 
 	// Release store-owned refs and remove workspace/ immediately if no external
