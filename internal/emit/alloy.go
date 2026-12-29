@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package emit renders validated RuleSets into copy-ready Grafana Alloy
-// prometheus.relabel blocks, OpenTelemetry Collector filter/transform
-// processor YAML, Grafana Cloud Adaptive Metrics JSON and Terraform HCL, and
-// Markdown change summaries.
+// prometheus.relabel blocks, Prometheus relabel config YAML, OpenTelemetry
+// Collector filter/transform processor YAML, Grafana Cloud Adaptive Metrics
+// JSON and Terraform HCL, and Markdown change summaries.
 package emit
 
 import (

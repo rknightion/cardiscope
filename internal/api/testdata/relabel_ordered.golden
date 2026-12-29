@@ -1,0 +1,17 @@
+# Remove pod identifier
+- action: "replace"
+  source_labels: ["__name__"]
+  regex: "app\\.requests"
+  target_label: "pod.$$id"
+  replacement: ""
+- action: "keep"
+  source_labels: ["service.name", "true"]
+  separator: "\n\u0085\""
+  regex: "api\\n\u0085\"prod"
+- action: "labeldrop"
+  regex: "tmp_.*"
+- action: "replace"
+  source_labels: ["service.name", "true"]
+  separator: ""
+  regex: "(.*)"
+  target_label: "service_tier"
