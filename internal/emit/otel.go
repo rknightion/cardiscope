@@ -255,7 +255,7 @@ func translateOTelRule(r *rules.Rule, step rules.CompiledStep, diag *ruleDiag) (
 		base.exprs = []string{expr}
 		return base, []string{rules.MetricNameLabel}, nil
 
-	case rules.KindDropSeries:
+	case rules.KindDropSeries, rules.KindKeepSeries:
 		if r.Label == "" {
 			base.kind = otelKindOmitted
 			diag.addReason("unsupported", "multi_source_filter", "Use the Alloy export for a filter over joined source labels.")
@@ -268,21 +268,11 @@ func translateOTelRule(r *rules.Rule, step rules.CompiledStep, diag *ruleDiag) (
 		} else {
 			base.ctx = otelCtxDatapoint
 		}
-		base.exprs = []string{ottlMatchCond(r.Label, step)}
-		if isPrometheusResourceLabel(r.Label) {
-			diag.addReason("warning", "prometheus_resource_label", otelResLabelGuidance)
-		}
-		return base, []string{r.Label}, nil
-
-	case rules.KindKeepSeries:
-		base.kind = otelKindFilter
-		base.readLabel = r.Label
-		if r.Label == rules.MetricNameLabel {
-			base.ctx = otelCtxMetric
+		if r.Kind == rules.KindKeepSeries {
+			base.exprs = []string{ottlNegatedMatchCond(r.Label, step)}
 		} else {
-			base.ctx = otelCtxDatapoint
+			base.exprs = []string{ottlMatchCond(r.Label, step)}
 		}
-		base.exprs = []string{ottlNegatedMatchCond(r.Label, step)}
 		if isPrometheusResourceLabel(r.Label) {
 			diag.addReason("warning", "prometheus_resource_label", otelResLabelGuidance)
 		}

@@ -826,12 +826,19 @@
               "",
               `${tv.value === "" ? '"" (empty)' : tv.value} (${C.formatInt(tv.series_count)})`
             );
-            const dropValBtn = C.el("button", "btn btn-sm", "Drop series matching value");
-            dropValBtn.type = "button";
-            dropValBtn.addEventListener("click", () => {
+            const scopedDrop = C.el("button", "btn btn-sm", "Drop series on this metric");
+            scopedDrop.type = "button";
+            scopedDrop.addEventListener("click", () => {
+              C.actionDropScopedSeriesValue(m.name, ls.name, tv.value);
+            });
+            const globalDrop = C.el("button", "btn btn-sm", "Drop series on all metrics");
+            globalDrop.type = "button";
+            globalDrop.addEventListener("click", () => {
               C.actionDropSeriesValue(ls.name, tv.value);
             });
-            vRow.append(vLeft, dropValBtn);
+            const actions = C.el("div", "toolbar-group");
+            actions.append(scopedDrop, globalDrop);
+            vRow.append(vLeft, actions);
             topList.append(vRow);
           });
           valsTd.append(topList);
