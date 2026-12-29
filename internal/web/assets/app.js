@@ -18,6 +18,11 @@
 
   function activateTabView(name, updateHash) {
     C.state.activeTab = name;
+    const title =
+      name === "metric"
+        ? C.state.metricDetail.data?.metric?.name || "Metric detail"
+        : name[0].toUpperCase() + name.slice(1);
+    document.title = `${title} - cardiscope`;
     const navHighlight = name === "metric" ? "overview" : name;
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const selected = btn.getAttribute("data-tab") === navHighlight;

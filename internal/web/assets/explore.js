@@ -264,8 +264,10 @@
         }
         destroyExploreChart();
         const instData = inst?.data;
+        let summary = "No samples in this range";
         instantBody.replaceChildren();
         if (instData?.resultType === "scalar" && Array.isArray(instData.result)) {
+          summary = "Scalar result";
           const sTr = C.el("tr");
           sTr.append(
             C.el("td", "mono-cell", "scalar"),
@@ -281,6 +283,7 @@
           Array.isArray(instData.result) &&
           instData.result.length > 0
         ) {
+          summary = `${C.formatInt(instData.result.length)} instant series`;
           instData.result.forEach((v) => {
             const vTr = C.el("tr");
             const valStr = v.value ? String(v.value[1]) : v.histogram ? "histogram" : "-";
@@ -300,7 +303,7 @@
           );
         }
         C.byId("explore-stats-wrap").hidden = true;
-        metaEl.textContent = `${durMs} ms`;
+        metaEl.textContent = `${summary} \u00b7 ${durMs} ms`;
       }
 
       // Keep the same request live until the best-effort exemplar fetch finishes.

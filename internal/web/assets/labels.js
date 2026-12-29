@@ -198,6 +198,10 @@
       const actTd = C.el("td", "actions-cell");
       const dropValBtn = C.el("button", "btn btn-sm", "Drop series matching value");
       dropValBtn.type = "button";
+      dropValBtn.setAttribute(
+        "aria-label",
+        `Drop series matching value ${detail.label.name}=${JSON.stringify(tv.value)}`
+      );
       dropValBtn.addEventListener("click", () => {
         C.actionDropSeriesValue(detail.label.name, tv.value);
       });
@@ -222,7 +226,7 @@
     const metTable = C.el("table", "data-table");
     const metHead = C.el("thead");
     const mHtr = C.el("tr");
-    mHtr.append(C.el("th", "", "Affected metric (up to 100)"), C.el("th", "col-num", ""));
+    mHtr.append(C.el("th", "", "Affected metric (up to 100)"), C.el("th", "col-num", "Action"));
     metHead.append(mHtr);
     const metTbody = C.el("tbody");
     (detail.metrics || []).forEach((metricName, index) => {
@@ -240,6 +244,10 @@
       const actTd = C.el("td", "actions-cell");
       const dropOnBtn = C.el("button", "btn btn-sm btn-ghost", "Drop on this metric");
       dropOnBtn.type = "button";
+      dropOnBtn.setAttribute(
+        "aria-label",
+        `Drop on this metric: ${detail.label.name} from ${metricName}`
+      );
       dropOnBtn.addEventListener("click", () => {
         C.actionDropMetricLabel(metricName, detail.label.name);
       });
