@@ -87,6 +87,12 @@ worth keeping and press **Keep only ticked labels** to write the matching `drop_
 use **Dry run** to see the effect first. **Drop metric** and **Open in Explore** are in the header.
 Native histograms show their buckets here too.
 
+Select **Show values** for a label to drop series with a displayed value. **Drop series on this
+metric** adds a filter at the start of the rules, matching the received metric name and label value.
+**Drop series on all metrics** adds a rule at the end, affecting every metric with a matching label
+value at that point in the rules. Check the [export limitations](rules-and-exports.md#rules) before
+applying a metric-specific filter downstream.
+
 In the Series table, choose **Before rules** and select **Trace rules** on an active series to see
 how the saved rules change its labels. An After row can combine several inputs, so it cannot identify
 one series to trace. See [Relabel traces](api.md#relabel-traces) for the outcomes and limits.

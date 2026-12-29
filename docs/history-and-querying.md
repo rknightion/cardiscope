@@ -40,6 +40,10 @@ enabled, add the custom HTTP header `Authorization: Bearer <token>`.
 histogram and exemplar payloads plus the rule outcome for each series. It needs the
 `X-Cardiscope-CSRF: 1` header or an `Authorization: Bearer` header.
 
+For `rule_mode=after`, rules that do not change labels can be evaluated while scanning, retaining
+only the requested page. Rules that change labels can collapse or reorder series, so cardiscope
+retains and sorts the surviving identities within the query memory budget before paging.
+
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/api/v1/history/series \
   -H 'Content-Type: application/json' \

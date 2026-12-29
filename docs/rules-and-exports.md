@@ -36,7 +36,7 @@ The kinds of rule are:
 | `drop_label` | Drops a label from every metric |
 | `keep_labels` | Keeps only the listed labels |
 | `drop_series` | Drops series whose label value or joined source-label values match a regex |
-| `keep_series` | Keeps only series whose value for a label matches a regex |
+| `keep_series` | Keeps only series whose label value or joined source-label values match a regex |
 | `replace` | A relabel `replace` with source labels, separator, regex, target label and replacement |
 
 You rarely need to write these by hand. The Overview, Metric Detail and Labels views create them from a
@@ -44,14 +44,18 @@ click. **Add rule** is for the rest. **Dry run** validates a rule and shows its 
 saving it, and the view shows a warning when a rule collapses many series into few, so you can check the
 merge is what you meant.
 
-For a `drop_series` rule with joined sources, omit `label` and provide 1 to 16 `source_labels`
+For a `drop_series` or `keep_series` rule with joined sources, omit `label` and provide 1 to 16 `source_labels`
 and a `regex`. The values are joined with `separator`, which defaults to `;`. Missing labels
 contribute an empty value. The regex matches the whole joined string, including newlines. Alloy
 exports the joined filter. The OpenTelemetry Collector and Adaptive Metrics exporters mark it
-`unsupported` and omit it, so matching series can pass through. If no rules
+`unsupported` and omit it, so series the filter would drop can pass through. If no rules
 translate to OpenTelemetry Collector processors, the export contains a no-op filter. Use the Alloy
 export to apply the joined filter. See [Literal value filters](api.md#literal-value-filters) to build
 a filter for selected metrics and values.
+
+In the rule editor, enter source labels as comma-separated names or a JSON array. Source labels
+take precedence over **Label** for series rules. Leave **Separator** blank for the default, or
+enter `""` for no separator. A JSON string can represent a separator containing a newline.
 
 API callers updating rules with `PUT /api/v1/rules` must send the matching `If-Match` revision `ETag`
 from `GET /api/v1/rules` (`428` when omitted, `412` when stale or `*`). If another browser tab changes
