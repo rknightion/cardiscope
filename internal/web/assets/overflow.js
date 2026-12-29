@@ -59,90 +59,79 @@
     return "";
   }
 
+  const overflowKeys = new WeakMap();
+
   function renderOverflow(ingest) {
     const ov = ingest?.overflow || {};
     const kind = overflowState(ingest);
     const count = Number(ov.metrics_overflowing || 0);
     const live = C.formatLiveWindow(ingest?.active_window_seconds);
-    const limits = ov.limits || {};
+    const reason = ov.cap_overflow_reason || "series_limit";
+    const liveOverflow = kind === "fail" || kind === "warn";
+    const showFilter = count > 0;
+    let headline = "";
+    let sidebarText = "";
+    if (kind === "fail") {
+      const refusal =
+        reason === "series_limit"
+          ? "Series cap reached: new series of every metric are being refused."
+          : `${overflowLimitLabel(reason)} reached (${reason}): only new series that need ${OVERFLOW_LIMIT_NEEDS[reason] || "more of it"} are being refused; other new series are still captured.`;
+      headline = `${refusal} This clears by itself ${live} after the last refusal.`;
+      sidebarText = overflowLimitLabel(reason);
+    } else if (kind === "warn") {
+      const metrics = `${count}${count === 1 ? " metric" : " metrics"}`;
+      headline = `${metrics} over the per-metric cap: new series of ${count === 1 ? "this metric are" : "these metrics are"} being refused while other metrics are still captured. This clears by itself ${live} after the last refusal.`;
+      sidebarText = `Overflow: ${metrics}`;
+    } else if (kind === "earlier") {
+      if (C.currentSnapshot()) {
+        // A frozen snapshot reports the source's cap: say what the file lacks.
+        const missing = Number(ingest.overflow_estimated_series || 0);
+        headline = `The source hit ${ingest.cap_reason || "a limit"}; ${missing > 0 ? `about ${C.formatInt(missing)} series were` : "some series were"} not captured and are not in this snapshot. Predictions cover captured series only.`;
+        sidebarText = "Source hit a limit";
+      } else {
+        headline = `A workspace limit (${ingest.cap_reason || "limit"}) was reached earlier; data captured around then may be incomplete. No series has been refused for ${live}. No reset is needed for capture to continue; Reset workspace clears this notice together with all captured data.`;
+        sidebarText = "Limit reached earlier";
+      }
+    }
+    const badge = () =>
+      kind === "fail"
+        ? C.statusBadge("fail", "\u25CF", "FAIL")
+        : C.statusBadge("warn", "\u25C6", "WARN");
 
     const banner = C.byId("banner-overflow");
     if (banner) {
-      if (!kind) {
-        banner.hidden = true;
-        banner.className = "banner banner-warn";
-        banner.setAttribute("role", "status");
-        banner.replaceChildren();
-      } else {
-        let badge;
-        const body = C.el("div", "banner-body");
-        if (kind === "fail") {
-          banner.className = "banner banner-fail";
-          banner.setAttribute("role", "alert");
-          badge = C.statusBadge("fail", "\u25CF", "FAIL");
-          const reason = ov.cap_overflow_reason || "series_limit";
-          const headline =
-            reason === "series_limit"
-              ? "Series cap reached: new series of every metric are being refused."
-              : `${overflowLimitLabel(reason)} reached (${reason}): only new series that need ${OVERFLOW_LIMIT_NEEDS[reason] || "more of it"} are being refused; other new series are still captured.`;
-          body.append(
-            C.el(
-              "p",
-              "banner-line",
-              `${headline} This clears by itself ${live} after the last refusal.`
-            )
-          );
-        } else if (kind === "warn") {
-          banner.className = "banner banner-warn";
-          banner.setAttribute("role", "status");
-          badge = C.statusBadge("warn", "\u25C6", "WARN");
-          body.append(
-            C.el(
-              "p",
-              "banner-line",
-              `${count}${count === 1 ? " metric" : " metrics"} over the per-metric cap: new series of ${count === 1 ? "this metric are" : "these metrics are"} being refused while other metrics are still captured. This clears by itself ${live} after the last refusal.`
-            )
-          );
-        } else if (C.currentSnapshot()) {
-          // A frozen snapshot reports the source's cap: say what the file lacks.
-          banner.className = "banner banner-warn";
-          banner.setAttribute("role", "status");
-          badge = C.statusBadge("warn", "\u25C6", "WARN");
-          const missing = Number(ingest.overflow_estimated_series || 0);
-          body.append(
-            C.el(
-              "p",
-              "banner-line",
-              `The source hit ${ingest.cap_reason || "a limit"}; ${missing > 0 ? `about ${C.formatInt(missing)} series were` : "some series were"} not captured and are not in this snapshot. Predictions cover captured series only.`
-            )
-          );
+      const top = liveOverflow && Array.isArray(ov.top) ? ov.top : [];
+      const rows = top.map((m) => {
+        const captured = C.formatInt(m.captured_series);
+        const detail = hasEstimate(m.estimated_series)
+          ? `${m.estimate_partial ? "at least " : "about "}${C.formatInt(m.estimated_series)} series not captured (${captured} captured)`
+          : `count not estimated (${captured} captured)`;
+        return [m.name, detail];
+      });
+      const more = rows.length > 0 ? Math.max(0, count - rows.length) : 0;
+      const fix = liveOverflow
+        ? overflowFixText(kind === "fail" ? reason : "metric_series_limit", ov.limits)
+        : "";
+      const showButton = liveOverflow && showFilter;
+      // Key the visible content, not the whole summary, so quiet polls leave the live region alone.
+      const key = JSON.stringify([kind, headline, rows, more, fix, showButton]);
+      if (overflowKeys.get(banner) !== key) {
+        banner.className = kind === "fail" ? "banner banner-fail" : "banner banner-warn";
+        banner.setAttribute("role", kind === "fail" ? "alert" : "status");
+        if (!kind) {
+          banner.hidden = true;
+          banner.replaceChildren();
         } else {
-          banner.className = "banner banner-warn";
-          banner.setAttribute("role", "status");
-          badge = C.statusBadge("warn", "\u25C6", "WARN");
-          body.append(
-            C.el(
-              "p",
-              "banner-line",
-              `A workspace limit (${ingest.cap_reason || "limit"}) was reached earlier; data captured around then may be incomplete. No series has been refused for ${live}. No reset is needed for capture to continue; Reset workspace clears this notice together with all captured data.`
-            )
-          );
-        }
-
-        if (kind !== "earlier") {
-          const top = Array.isArray(ov.top) ? ov.top : [];
-          if (top.length > 0) {
+          const body = C.el("div", "banner-body");
+          body.append(C.el("p", "banner-line", headline));
+          if (rows.length > 0) {
             const list = C.el("ul", "banner-list");
-            top.forEach((m) => {
+            rows.forEach(([name, detail]) => {
               const li = C.el("li");
-              const detail = hasEstimate(m.estimated_series)
-                ? `${m.estimate_partial ? "at least " : "about "}${C.formatInt(m.estimated_series)} series not captured (${C.formatInt(m.captured_series)} captured)`
-                : `count not estimated (${C.formatInt(m.captured_series)} captured)`;
-              li.append(C.el("code", "mono", m.name), `: ${detail}`);
+              li.append(C.el("code", "mono", name), `: ${detail}`);
               list.append(li);
             });
-            if (count > top.length) {
-              const more = count - top.length;
+            if (more > 0) {
               list.append(
                 C.el(
                   "li",
@@ -153,67 +142,58 @@
             }
             body.append(list);
           }
-          body.append(
-            C.el(
-              "p",
-              "banner-note",
-              "Label statistics, predictions, exports and history cover captured series only; a capped metric keeps the series that arrived first."
-            )
-          );
-          const fix = overflowFixText(
-            kind === "fail" ? ov.cap_overflow_reason || "series_limit" : "metric_series_limit",
-            limits
-          );
+          if (liveOverflow) {
+            body.append(
+              C.el(
+                "p",
+                "banner-note",
+                "Label statistics, predictions, exports and history cover captured series only; a capped metric keeps the series that arrived first."
+              )
+            );
+          }
           if (fix) {
             body.append(C.el("p", "banner-line", fix));
           }
+          const children = [badge(), body];
+          if (showButton) {
+            const showBtn = C.el("button", "btn btn-sm", "Show overflowing metrics");
+            showBtn.type = "button";
+            showBtn.addEventListener("click", showOverflowingMetrics);
+            children.push(showBtn);
+          }
+          banner.replaceChildren(...children);
+          banner.hidden = false;
         }
-        banner.replaceChildren(badge, body);
-        if (kind !== "earlier" && count > 0) {
-          const showBtn = C.el("button", "btn btn-sm", "Show overflowing metrics");
-          showBtn.type = "button";
-          showBtn.addEventListener("click", showOverflowingMetrics);
-          banner.append(showBtn);
-        }
-        banner.hidden = false;
+        overflowKeys.set(banner, key);
       }
     }
 
     const line = C.byId("sidebar-overflow-line");
     if (line) {
-      if (!kind) {
-        line.hidden = true;
-        line.replaceChildren();
-      } else {
-        const link = C.el("a", "sidebar-overflow-link");
-        link.setAttribute("href", "#overview");
-        if (kind === "fail") {
-          link.append(
-            C.statusBadge("fail", "\u25CF", "FAIL"),
-            ` ${overflowLimitLabel(ov.cap_overflow_reason || "series_limit")}`
-          );
-        } else if (kind === "warn") {
-          link.append(
-            C.statusBadge("warn", "\u25C6", "WARN"),
-            ` Overflow: ${count}${count === 1 ? " metric" : " metrics"}`
-          );
-        } else if (C.currentSnapshot()) {
-          link.append(C.statusBadge("warn", "\u25C6", "WARN"), " Source hit a limit");
+      // The link's action can change even when its wording does not.
+      const key = JSON.stringify([kind, sidebarText, showFilter]);
+      if (overflowKeys.get(line) !== key) {
+        if (!kind) {
+          line.hidden = true;
+          line.replaceChildren();
         } else {
-          link.append(C.statusBadge("warn", "\u25C6", "WARN"), " Limit reached earlier");
+          const link = C.el("a", "sidebar-overflow-link");
+          link.setAttribute("href", "#overview");
+          link.append(badge(), ` ${sidebarText}`);
+          link.addEventListener("click", (ev) => {
+            if (ev && typeof ev.preventDefault === "function") {
+              ev.preventDefault();
+            }
+            if (showFilter) {
+              showOverflowingMetrics();
+            } else {
+              C.switchTab("overview", true);
+            }
+          });
+          line.replaceChildren(link);
+          line.hidden = false;
         }
-        link.addEventListener("click", (ev) => {
-          if (ev && typeof ev.preventDefault === "function") {
-            ev.preventDefault();
-          }
-          if (count > 0) {
-            showOverflowingMetrics();
-          } else {
-            C.switchTab("overview", true);
-          }
-        });
-        line.replaceChildren(link);
-        line.hidden = false;
+        overflowKeys.set(line, key);
       }
     }
 
