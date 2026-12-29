@@ -827,6 +827,85 @@ func TestRuleOverlayPushdownCollapseAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestExemplarsAfterCollapsePoolBalance(t *testing.T) {
+	t.Parallel()
+
+	const metric, groups, poolBytes = "exemplar_pool_gauge", 128, 112 << 10
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	old := now.Add(-3 * time.Minute)
+	large := now.Add(-2 * time.Minute)
+	newest := now.Add(-time.Minute)
+	// Canonical series order is group, then pod. Each group's winner grows and
+	// then shrinks before the next group, so only one large winner is needed at once.
+	winners := []struct {
+		pod, trace string
+		stamp      time.Time
+	}{
+		{"a", "old", old},
+		{"b" + strings.Repeat("x", 1024), strings.Repeat("x", 120), large},
+		{"c", "new", newest},
+	}
+	for i := range groups {
+		for _, winner := range winners {
+			recordFloatSeries(store, now, []pipeline.LabelPair{
+				{Name: "__name__", Value: metric},
+				{Name: "group", Value: fmt.Sprintf("g-%03d", i)},
+				{Name: "pod", Value: winner.pod},
+			}, nil, struct {
+				ts     int64
+				val    float64
+				labels []pipeline.LabelPair
+			}{ts: winner.stamp.UnixMilli(), labels: []pipeline.LabelPair{{Name: "trace_id", Value: winner.trace}}})
+		}
+	}
+	if err := store.ForceSeal(t.Context()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+	compiled := mustCompileRules(t, rules.RuleSet{Rules: []rules.Rule{
+		{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: metric, MatchType: rules.MatchExact, Label: "pod"},
+	}})
+	eng := NewEngine(nil)
+	t.Cleanup(func() { _ = eng.Close() })
+	eng.mem = limit.NewBytePool(poolBytes)
+
+	for _, tc := range []struct {
+		name, trace string
+		end         time.Time
+		wantErr     error
+	}{
+		{name: "initial", trace: "old", end: old},
+		{name: "growth", end: large, wantErr: ErrLimitExceeded},
+		{name: "shrink", trace: "new", end: newest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := eng.Exemplars(t.Context(), ExemplarsRequest{
+				Store: store, RuleMode: RuleModeAfter, CompiledRules: compiled,
+				Query: metric, Start: &old, End: &tc.end, Limit: groups,
+			})
+			if balance := eng.mem.GlobalUsed(); balance != 0 {
+				t.Errorf("query pool balance after Exemplars = %d, want 0", balance)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Exemplars under constrained pool: got %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if len(res.Series) != groups {
+				t.Fatalf("got %d exemplar series, want %d", len(res.Series), groups)
+			}
+			for i, ser := range res.Series {
+				group := fmt.Sprintf("g-%03d", i)
+				if len(ser.SeriesLabels) != 2 || ser.SeriesLabels["__name__"] != metric || ser.SeriesLabels["group"] != group ||
+					len(ser.Exemplars) != 1 || ser.Exemplars[0].Labels["trace_id"] != tc.trace || ser.Exemplars[0].TimestampMs != tc.end.UnixMilli() {
+					t.Fatalf("group %s: got %+v, want one exemplar with trace %q at %d", group, ser, tc.trace, tc.end.UnixMilli())
+				}
+			}
+		})
+	}
+}
+
 func TestHistorySeriesPaginationAndBucketBudget(t *testing.T) {
 	t.Parallel()
 
