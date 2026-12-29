@@ -127,7 +127,7 @@ func writeTestL0Segment(
 	if err != nil {
 		t.Fatalf("finish(%s): %v", relPath, err)
 	}
-	ref := newFileRef(root, relPath, budget, liveRefs, nil)
+	ref := newFileRefWithHooks(root, relPath, budget, liveRefs, nil, nil)
 	ref.Reconcile(0, env.fileSize)
 	return &sealedSegment{
 		relPath:        relPath,
@@ -1178,7 +1178,7 @@ func makeSizedSegment(
 	_, _ = f.Write([]byte("CSG1"))
 	_ = f.Close()
 
-	ref := newFileRef(root, relPath, budget, liveRefs, nil)
+	ref := newFileRefWithHooks(root, relPath, budget, liveRefs, nil, nil)
 	ref.Reconcile(0, accountedSize)
 	return &sealedSegment{
 		relPath:        relPath,
@@ -2208,16 +2208,14 @@ func TestDiskDegradationProbeRecoveryAndSingleFlight(t *testing.T) {
 			t.Fatalf("probe ran before backoff elapsed: attempted=%v recovered=%v called=%v", attempted, recovered, probeCalled)
 		}
 
-		// At +30s with insufficient free space via statFSFn: attempted=true, recovered=false, backoff advances to +60s.
-		prevStat := statFSFn
-		statFSFn = func(string) (fsStats, error) {
-			return fsStats{freeBytes: 3 << 20}, nil // < 2 * 2 MiB
-		}
-		t.Cleanup(func() { statFSFn = prevStat })
-
+		// At +30s with insufficient free space: attempted=true, recovered=false, backoff advances to +60s.
 		attempted, recovered = deg.tryProbeRecovery(
 			baseNow.Add(30*time.Second),
-			func() (bool, error) { return checkFreeSpaceForProbe(t.TempDir(), 2<<20) },
+			func() (bool, error) {
+				return checkFreeSpaceForProbeWith(t.TempDir(), 2<<20, func(string) (fsStats, error) {
+					return fsStats{freeBytes: 3 << 20}, nil // < 2 * 2 MiB
+				})
+			},
 			func() error { t.Fatalf("probeOp must not run when free space is insufficient"); return nil },
 		)
 		if !attempted || recovered {
@@ -2238,13 +2236,14 @@ func TestDiskDegradationProbeRecoveryAndSingleFlight(t *testing.T) {
 			t.Fatalf("after resetBackoff: isDegraded = (%q, %v), want (%q, false)", r, active, degradedReasonDiskFull)
 		}
 
-		// Now statFSFn reports ample free space (>= 2 * 2 MiB) -> probe succeeds and clears degraded mode!
-		statFSFn = func(string) (fsStats, error) {
-			return fsStats{freeBytes: 10 << 20}, nil
-		}
+		// Now ample free space (>= 2 * 2 MiB) lets the probe clear degraded mode.
 		attempted, recovered = deg.tryProbeRecovery(
 			baseNow.Add(45*time.Second),
-			func() (bool, error) { return checkFreeSpaceForProbe(t.TempDir(), 2<<20) },
+			func() (bool, error) {
+				return checkFreeSpaceForProbeWith(t.TempDir(), 2<<20, func(string) (fsStats, error) {
+					return fsStats{freeBytes: 10 << 20}, nil
+				})
+			},
 			func() error { return nil },
 		)
 		if !attempted || !recovered {

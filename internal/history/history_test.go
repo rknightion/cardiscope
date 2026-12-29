@@ -1144,9 +1144,9 @@ func TestFileRefLifecycleAndLiveRefs(t *testing.T) {
 
 	var liveRefs atomic.Int64
 	var zeroLiveCalls atomic.Int32
-	ref := m.newScratchFileRef(relPath, &liveRefs, func() {
+	ref := newFileRefWithHooks(m.root, relPath, m.budget, &liveRefs, func() {
 		zeroLiveCalls.Add(1)
-	})
+	}, m.faultHooks)
 	if liveRefs.Load() != 1 {
 		t.Fatalf("liveRefs = %d, want 1", liveRefs.Load())
 	}
@@ -1246,8 +1246,8 @@ func TestFileRefOverDecrementDoesNotStealSiblingBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fileA := m.newScratchFileRef(relA, nil, nil)
-	fileB := m.newScratchFileRef(relB, nil, nil)
+	fileA := newFileRefWithHooks(m.root, relA, m.budget, nil, nil, m.faultHooks)
+	fileB := newFileRefWithHooks(m.root, relB, m.budget, nil, nil, m.faultHooks)
 
 	if got := fileA.Reserve(4096); got != 4096 {
 		t.Fatalf("fileA.Reserve(4096) = %d, want 4096", got)

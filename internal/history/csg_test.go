@@ -29,6 +29,34 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
+// These ReaderAt adapters let format tests exercise the CSG decoders without a
+// segmentReader's file cache or read-ahead.
+func readTOC(r io.ReaderAt, env csgEnvelope, pool *zstdCodecPool, mem *limit.BytePool) (*csgTOC, func(), error) {
+	return readTOCWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, pool, mem)
+}
+
+// Pass metricCount >= 0 when the exact count is known (including zero), or < 0
+// when unknown.
+func readPostings(r io.ReaderAt, env csgEnvelope, metricCount int, pool *zstdCodecPool, mem *limit.BytePool) (*csgPostings, func(), error) {
+	return readPostingsWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, metricCount, pool, mem)
+}
+
+func readSubIndex(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, pool *zstdCodecPool, mem *limit.BytePool) (*csgSubIndex, func(), error) {
+	return readSubIndexWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, ref, pool, mem)
+}
+
+func readChunkBytes(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool) ([]byte, func(), error) {
+	return readChunkBytesWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, ref, desc, mem)
+}
+
 func openTestRoot(t *testing.T) *os.Root {
 	t.Helper()
 	root, err := os.OpenRoot(t.TempDir())
@@ -1623,7 +1651,7 @@ func TestSegmentReaderFDCapAndBytePoolAccounting(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readTOC(%d): %v", i, err)
 				}
-				postings, relPost, err := sr.readPostings(src, len(toc.metrics))
+				postings, relPost, err := sr.readPostingsWithMem(src, len(toc.metrics), sr.mem)
 				if err != nil {
 					relTOC()
 					t.Fatalf("readPostings(%d): %v", i, err)

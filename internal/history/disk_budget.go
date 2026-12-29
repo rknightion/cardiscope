@@ -214,10 +214,6 @@ type fileRef struct {
 	pendingUnlink int64
 }
 
-func newFileRef(root *os.Root, relPath string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
-	return newFileRefWithHooks(root, relPath, budget, liveRefs, onZeroLive, nil)
-}
-
 func newFileRefWithHooks(root *os.Root, relPath string, budget *diskBudget, liveRefs *atomic.Int64, onZeroLive func(), hooks *StorageFaultHooks) *fileRef {
 	if liveRefs != nil {
 		liveRefs.Add(1)

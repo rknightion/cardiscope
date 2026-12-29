@@ -220,12 +220,8 @@ func (d *diskDegradation) tryProbeRecovery(
 	return true, false
 }
 
-// checkFreeSpaceForProbe verifies that dir's filesystem reports at least
+// checkFreeSpaceForProbeWith verifies that dir's filesystem reports at least
 // 2 * effectiveSpoolMaxBytes free space before attempting a recovery write.
-func checkFreeSpaceForProbe(dir string, effectiveSpoolMaxBytes int64) (bool, error) {
-	return checkFreeSpaceForProbeWith(dir, effectiveSpoolMaxBytes, statFSFn)
-}
-
 func checkFreeSpaceForProbeWith(dir string, effectiveSpoolMaxBytes int64, statFn func(string) (fsStats, error)) (bool, error) {
 	if effectiveSpoolMaxBytes < spoolMinEffectiveMaxBytes {
 		effectiveSpoolMaxBytes = spoolMinEffectiveMaxBytes

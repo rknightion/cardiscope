@@ -898,12 +898,6 @@ func sweepOneSibling(parentRoot *os.Root, parentDir, name string, logger *slog.L
 	_ = parentRoot.Remove(name)
 }
 
-// newScratchFileRef constructs a ref-counted scratch file handle rooted inside
-// Manager's verified os.Root and accounted against Manager's atomic diskBudget.
-func (m *Manager) newScratchFileRef(relPath string, liveRefs *atomic.Int64, onZeroLive func()) *fileRef {
-	return newFileRefWithHooks(m.root, relPath, m.budget, liveRefs, onZeroLive, m.faultHooks)
-}
-
 // Enabled reports whether scratch-disk history storage is active.
 func (m *Manager) Enabled() bool {
 	if m == nil {
