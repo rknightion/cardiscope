@@ -441,7 +441,7 @@
     }
   }
 
-  function switchOutputSubTab(subtab) {
+  function activateOutputSubTab(subtab) {
     let target = subtab;
     if (
       target !== "alloy" &&
@@ -465,7 +465,6 @@
         panel.hidden = name !== target;
       }
     });
-    refreshOutputSubTab();
   }
 
   async function refreshOutputSubTab() {
@@ -504,7 +503,7 @@
     loadAdaptiveMetricsOutput: loadAdaptiveMetricsOutput,
     loadSummaryOutput: loadSummaryOutput,
     updateExportLinks: updateExportLinks,
-    switchOutputSubTab: switchOutputSubTab,
+    activateOutputSubTab: activateOutputSubTab,
     refreshOutputSubTab: refreshOutputSubTab
   });
 })();
