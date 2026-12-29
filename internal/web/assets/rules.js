@@ -69,7 +69,9 @@
         return `regex: ${r.regex}`;
       case "drop_series":
       case "keep_series":
-        return `${r.label} =~ /${r.regex}/`;
+        return r.label
+          ? `${r.label} =~ /${r.regex}/`
+          : `[${(r.source_labels || []).join(", ")}] joined with ${JSON.stringify(r.separator ?? ";")} =~ /${r.regex}/`;
       case "replace":
         return `[${(r.source_labels || []).join(", ")}] =~ /${r.regex}/ -> ${r.target_label} = ${
           r.replacement === undefined || r.replacement === null
@@ -113,10 +115,18 @@
     C.byId("rule-metrics").value = Array.isArray(rule.metrics) ? rule.metrics.join("\n") : "";
     C.byId("rule-label").value = rule.label || "";
     C.byId("rule-regex").value = rule.regex || "";
-    C.byId("rule-source-labels").value = Array.isArray(rule.source_labels)
-      ? rule.source_labels.join(",")
-      : "";
-    C.byId("rule-separator").value = typeof rule.separator === "string" ? rule.separator : "";
+    const sources = !isSeriesRule(rule.kind) || !rule.label ? rule.source_labels || [] : [];
+    const csv = sources.join(",");
+    C.byId("rule-source-labels").value =
+      csv.startsWith("[") || sources.some((s) => s.includes(",") || s !== s.trim())
+        ? JSON.stringify(sources)
+        : csv;
+    const sep = sources.length ? rule.separator : undefined;
+    // The single-line field strips literal line breaks, including the separator in scoped rules.
+    C.byId("rule-separator").value =
+      typeof sep === "string" && (sep === "" || sep.startsWith('"') || /[\r\n]/.test(sep))
+        ? JSON.stringify(sep)
+        : (sep ?? "");
     C.byId("rule-target-label").value = rule.target_label || "";
     C.byId("rule-replacement").value = typeof rule.replacement === "string" ? rule.replacement : "";
     C.byId("rule-comment").value = rule.comment || "";
@@ -387,7 +397,7 @@
           return false;
         }
         const current = cloneRules();
-        const plan = mutatorFn(current);
+        const plan = await mutatorFn(current);
         if (!plan?.ruleset) {
           return false;
         }
@@ -826,6 +836,18 @@
     });
   }
 
+  function actionDropScopedSeriesValue(metricName, labelName, value) {
+    return enqueueRuleEdit(async (next) => {
+      const { ruleset } = await C.apiFetch("/api/v1/rules/scoped-values", {
+        method: "POST",
+        json: { metrics: [metricName], label: labelName, mode: "exclude", values: [value] }
+      });
+      // Match the received name and value shown in Metric Detail, before any relabel rules alter them.
+      next.rules.unshift(...ruleset.rules);
+      return { ruleset: next, toast: `Added series drop for ${metricName} only` };
+    });
+  }
+
   function actionDropLabelGlobally(labelName) {
     if (labelName === "__name__") {
       C.showToast("Cannot drop __name__");
@@ -914,32 +936,32 @@
     ["drop_metric_label", "Remove one named label from matching metrics."],
     ["drop_label", "Remove labels whose names match the regex."],
     ["keep_labels", "Keep only labels whose names match the regex. The metric name is retained."],
-    ["drop_series", "Drop series when the selected label's value matches the regex."],
-    ["keep_series", "Keep only series whose selected label value matches the regex."],
+    ["drop_series", "Drop matching series. If supplied, Source labels take the place of Label."],
+    ["keep_series", "Keep matching series. If supplied, Source labels take the place of Label."],
     ["replace", "Match the joined source label values, then set or remove the target label."]
   ]);
+
+  function isSeriesRule(kind) {
+    return kind === "drop_series" || kind === "keep_series";
+  }
 
   function updateRuleFormFields() {
     clearRuleNameSuggestions();
     const kind = C.byId("rule-kind").value;
+    const series = isSeriesRule(kind);
     C.byId("rule-kind-hint").textContent = ruleKindHints.get(kind) || "";
     C.byId("field-metric").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-match-type").hidden = !(kind === "drop_metric" || kind === "drop_metric_label");
     C.byId("field-metrics").hidden = kind !== "keep_metrics";
-    C.byId("field-label").hidden = !(
-      kind === "drop_metric_label" ||
-      kind === "drop_series" ||
-      kind === "keep_series"
-    );
+    C.byId("field-label").hidden = !(kind === "drop_metric_label" || series);
     C.byId("field-regex").hidden = !(
       kind === "drop_label" ||
       kind === "keep_labels" ||
-      kind === "drop_series" ||
-      kind === "keep_series" ||
+      series ||
       kind === "replace"
     );
-    C.byId("field-source-labels").hidden = kind !== "replace";
-    C.byId("field-separator").hidden = kind !== "replace";
+    C.byId("field-source-labels").hidden = !(kind === "replace" || series);
+    C.byId("field-separator").hidden = !(kind === "replace" || series);
     C.byId("field-target-label").hidden = kind !== "replace";
     C.byId("field-replacement").hidden = kind !== "replace";
 
@@ -967,17 +989,19 @@
     ) {
       draft.aggregations = existing.aggregations.slice();
     }
-    if (existing.kind === "replace" && draft.kind === "replace") {
-      if (
-        !Object.hasOwn(draft, "separator") &&
-        Object.hasOwn(existing, "separator") &&
-        existing.separator === ""
-      ) {
-        draft.separator = "";
+    if (existing.kind === draft.kind) {
+      // Textareas normalise carriage returns; retain them if the text was not edited.
+      for (const field of ["regex", "replacement"]) {
+        if (
+          typeof existing[field] === "string" &&
+          draft[field] === existing[field].replace(/\r\n?/g, "\n")
+        ) {
+          draft[field] = existing[field];
+        }
       }
       if (
-        !Object.hasOwn(draft, "replacement") &&
-        Object.hasOwn(existing, "replacement") &&
+        draft.kind === "replace" &&
+        draft.replacement === undefined &&
         existing.replacement === ""
       ) {
         draft.replacement = "";
@@ -986,8 +1010,39 @@
     return draft;
   }
 
+  function readSourceLabels() {
+    const text = C.byId("rule-source-labels").value.trim();
+    if (text.startsWith("[")) {
+      try {
+        const labels = JSON.parse(text);
+        if (Array.isArray(labels) && labels.every((label) => typeof label === "string")) {
+          return labels;
+        }
+      } catch (_err) {
+        // Not a JSON array; interpret the field as comma-separated names.
+      }
+    }
+    return text
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function readSeparator() {
+    const text = C.byId("rule-separator").value;
+    if (text.startsWith('"')) {
+      try {
+        return JSON.parse(text);
+      } catch (_err) {
+        // An unquoted separator can include a literal quote.
+      }
+    }
+    return text || undefined;
+  }
+
   function buildRuleFromForm() {
     const kind = C.byId("rule-kind").value;
+    const series = isSeriesRule(kind);
     const r = { kind: kind, enabled: true };
     if (C.state.editingRuleId) {
       r.id = C.state.editingRuleId;
@@ -1006,27 +1061,17 @@
         .map((s) => s.trim())
         .filter(Boolean);
     }
-    if (kind === "drop_metric_label" || kind === "drop_series" || kind === "keep_series") {
+    const sources = kind === "replace" || series ? readSourceLabels() : [];
+    if (kind === "replace" || sources.length) {
+      r.source_labels = sources;
+      r.separator = readSeparator();
+    } else if (kind === "drop_metric_label" || series) {
       r.label = C.byId("rule-label").value.trim();
     }
-    if (
-      kind === "drop_label" ||
-      kind === "keep_labels" ||
-      kind === "drop_series" ||
-      kind === "keep_series" ||
-      kind === "replace"
-    ) {
+    if (kind === "drop_label" || kind === "keep_labels" || series || kind === "replace") {
       r.regex = C.byId("rule-regex").value;
     }
     if (kind === "replace") {
-      r.source_labels = C.byId("rule-source-labels")
-        .value.split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const sep = C.byId("rule-separator").value;
-      if (sep !== "") {
-        r.separator = sep;
-      }
       r.target_label = C.byId("rule-target-label").value.trim();
       const rep = C.byId("rule-replacement").value;
       if (rep !== "") {
@@ -1098,6 +1143,7 @@
     actionKeepOnlySelectedLabels: actionKeepOnlySelectedLabels,
     actionDryRunMetricLabels: actionDryRunMetricLabels,
     actionDropSeriesValue: actionDropSeriesValue,
+    actionDropScopedSeriesValue: actionDropScopedSeriesValue,
     actionDropLabelGlobally: actionDropLabelGlobally,
     updateRuleFormFields: updateRuleFormFields,
     bindRuleNameSuggestions: bindRuleNameSuggestions,

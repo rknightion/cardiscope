@@ -282,14 +282,12 @@ func describeRuleTarget(r rules.Rule) string {
 		return fmt.Sprintf("%d metrics", len(r.Metrics))
 	case rules.KindDropLabel, rules.KindKeepLabels:
 		return r.Regex
-	case rules.KindDropSeries:
+	case rules.KindDropSeries, rules.KindKeepSeries:
 		label := r.Label
 		if label == "" {
 			label = strings.Join(r.SourceLabels, ",")
 		}
 		return fmt.Sprintf("%s~%s", label, r.Regex)
-	case rules.KindKeepSeries:
-		return fmt.Sprintf("%s~%s", r.Label, r.Regex)
 	case rules.KindReplace:
 		return fmt.Sprintf("%s -> %s", strings.Join(r.SourceLabels, ","), r.TargetLabel)
 	default:

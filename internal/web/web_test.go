@@ -660,8 +660,8 @@ function flush() {
   showValuesBtn.dispatch("click");
   await flush();
 
-  const detailButtons = byIdMap.get("metric-detail-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series matching value");
-  if (detailButtons.length !== 2) throw new Error("expected 2 Drop series matching value buttons, got " + detailButtons.length);
+  const detailButtons = byIdMap.get("metric-detail-labels").querySelectorAll("button").filter((b) => b.textContent === "Drop series on all metrics");
+  if (detailButtons.length !== 2) throw new Error("expected 2 global series drop buttons, got " + detailButtons.length);
 
   detailButtons[0].dispatch("click"); // value === ""
   detailButtons[1].dispatch("click"); // value === "prod.eu+1"

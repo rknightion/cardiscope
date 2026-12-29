@@ -410,7 +410,7 @@ func Validate(rs RuleSet) []FieldError {
 	for i := range rs.Rules {
 		r := &rs.Rules[i]
 		rid := r.ID
-		joinedDrop := r.Kind == KindDropSeries && r.Label == ""
+		joinedSeries := (r.Kind == KindDropSeries || r.Kind == KindKeepSeries) && r.Label == ""
 
 		// Validate ID if provided.
 		if rid != "" {
@@ -488,7 +488,7 @@ func Validate(rs RuleSet) []FieldError {
 				}
 			}
 		}
-		if r.Kind != KindReplace && !joinedDrop && len(r.SourceLabels) > 0 {
+		if r.Kind != KindReplace && !joinedSeries && len(r.SourceLabels) > 0 {
 			if len(r.SourceLabels) > config.MaxRuleSourceLabels {
 				addErr(rid, "source_labels", fmt.Sprintf("source_labels count %d exceeds maximum %d", len(r.SourceLabels), config.MaxRuleSourceLabels))
 			} else {
@@ -539,7 +539,7 @@ func Validate(rs RuleSet) []FieldError {
 			}
 
 		case KindDropSeries, KindKeepSeries:
-			if joinedDrop && len(r.SourceLabels) > 0 {
+			if joinedSeries && len(r.SourceLabels) > 0 {
 				validateSourceLabels(r, rid, addErr)
 			} else {
 				validateRequiredLabel(r.Label, rid, "label", addErr)
@@ -864,12 +864,15 @@ func compileRule(r *Rule) (CompiledStep, error) {
 		base.Regex = re
 		return base, nil
 
-	case KindDropSeries:
+	case KindDropSeries, KindKeepSeries:
 		re, err := CompileRelabelRegexp(r.Regex)
 		if err != nil {
 			return CompiledStep{}, err
 		}
 		base.Action = ActionDrop
+		if r.Kind == KindKeepSeries {
+			base.Action = ActionKeep
+		}
 		if r.Label != "" {
 			base.SourceLabels = []string{r.Label}
 		} else {
@@ -879,17 +882,6 @@ func compileRule(r *Rule) (CompiledStep, error) {
 				base.SeparatorSet = true
 			}
 		}
-		base.RawRegex = r.Regex
-		base.Regex = re
-		return base, nil
-
-	case KindKeepSeries:
-		re, err := CompileRelabelRegexp(r.Regex)
-		if err != nil {
-			return CompiledStep{}, err
-		}
-		base.Action = ActionKeep
-		base.SourceLabels = []string{r.Label}
 		base.RawRegex = r.Regex
 		base.Regex = re
 		return base, nil

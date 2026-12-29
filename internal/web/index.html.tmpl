@@ -727,16 +727,16 @@
               <input class="mono" id="rule-label" type="text" placeholder="pod" list="rule-label-suggestions" autocomplete="off">
             </label>
             <label class="field" id="field-source-labels" hidden>
-              <span class="micro-label">Source labels (comma-separated)</span>
+              <span class="micro-label">Source labels (comma-separated or JSON array)</span>
               <input class="mono" id="rule-source-labels" type="text" placeholder="env,region">
             </label>
             <label class="field field-narrow" id="field-separator" hidden>
-              <span class="micro-label">Separator (default ;)</span>
+              <span class="micro-label">Separator (default ;, &quot;&quot; for none)</span>
               <input class="mono" id="rule-separator" type="text" placeholder=";">
             </label>
             <label class="field" id="field-regex" hidden>
               <span class="micro-label">Regex (RE2)</span>
-              <input class="mono" id="rule-regex" type="text" placeholder="debug_.*">
+              <textarea class="mono" id="rule-regex" rows="1" placeholder="debug_.*"></textarea>
             </label>
             <label class="field" id="field-target-label" hidden>
               <span class="micro-label">Target label</span>
@@ -744,7 +744,7 @@
             </label>
             <label class="field field-narrow" id="field-replacement" hidden>
               <span class="micro-label">Replacement ($1)</span>
-              <input class="mono" id="rule-replacement" type="text" placeholder="$1">
+              <textarea class="mono" id="rule-replacement" rows="1" placeholder="$1"></textarea>
             </label>
             <label class="field">
               <span class="micro-label">Comment</span>
