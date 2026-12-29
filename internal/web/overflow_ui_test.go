@@ -191,7 +191,22 @@ const topLive = [
   // Show overflowing metrics: Overview filtered and sorted by overflow.
   const showBtn = getOrCreate("banner-overflow").querySelectorAll("button").find((b) => b.textContent === "Show overflowing metrics");
   if (!showBtn) throw new Error("no Show overflowing metrics button in the live banner");
-  showBtn.dispatch("click");
+  const banner = getOrCreate("banner-overflow");
+  const line = getOrCreate("sidebar-overflow-line");
+  const sidebarLink = line.querySelector("a");
+  await scenario(true, "series_limit", overflow({
+    cap_overflowing: true, cap_overflow_reason: "series_limit", metrics_overflowing: 2, metrics_estimated: 1, top: topLive
+  }));
+  out.sameBannerButton = showBtn === banner.querySelector("button");
+  out.sameSidebarLink = sidebarLink !== null && sidebarLink === line.querySelector("a");
+
+  const changedTop = topLive.map((m, i) => i === 0 ? { ...m, estimated_series: 48121 } : m);
+  out.updatedBannerText = (await scenario(true, "series_limit", overflow({
+    cap_overflowing: true, cap_overflow_reason: "series_limit", metrics_overflowing: 2, metrics_estimated: 1, top: changedTop
+  }))).text;
+  out.sameSidebarLinkAfterEstimate = sidebarLink !== null && sidebarLink === line.querySelector("a");
+
+  banner.querySelector("button").dispatch("click");
   await settle();
   const lastList = fetchLog.filter((f) => f.path.startsWith("/api/v1/metrics?")).pop();
   out.showFetch = lastList ? lastList.path : "";
@@ -271,6 +286,10 @@ type overflowUIResult struct {
 	OverviewText              string              `json:"overviewText"`
 	ToggleText                string              `json:"toggleText"`
 	ToggleHidden              bool                `json:"toggleHidden"`
+	SameBannerButton          bool                `json:"sameBannerButton"`
+	SameSidebarLink           bool                `json:"sameSidebarLink"`
+	UpdatedBannerText         string              `json:"updatedBannerText"`
+	SameSidebarAfterEstimate  bool                `json:"sameSidebarLinkAfterEstimate"`
 	ShowFetch                 string              `json:"showFetch"`
 	SortValue                 string              `json:"sortValue"`
 	TogglePressed             string              `json:"togglePressed"`
@@ -357,6 +376,17 @@ func wantWarn(t *testing.T, what string, s overflowBannerState) {
 	}
 	if s.SidebarHidden || !strings.Contains(s.SidebarText, "WARN") || !strings.Contains(s.SidebarBadgeClass, "status-warn") {
 		t.Errorf("%s sidebar line = hidden %v, %q (%q); want a visible WARN line", what, s.SidebarHidden, s.SidebarText, s.SidebarBadgeClass)
+	}
+}
+
+func TestAppJSOverflowPollKeepsNodes(t *testing.T) {
+	res := runOverflowUIHarness(t)
+	if !res.SameBannerButton || !res.SameSidebarLink {
+		t.Errorf("identical poll replaced overflow controls: button retained = %v, link retained = %v", res.SameBannerButton, res.SameSidebarLink)
+	}
+	wantContains(t, "banner after estimate changes", res.UpdatedBannerText, "about 48,121 series not captured")
+	if !res.SameSidebarAfterEstimate {
+		t.Error("estimate-only change replaced the sidebar link")
 	}
 }
 

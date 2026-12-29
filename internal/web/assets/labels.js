@@ -178,6 +178,7 @@
 
     // Top values table
     const valWrap = C.el("div", "table-wrap");
+    valWrap.setAttribute("tabindex", "0");
     const valTable = C.el("table", "data-table");
     const valHead = C.el("thead");
     const vHtr = C.el("tr");
@@ -217,6 +218,7 @@
 
     // Affected metrics table with per-metric Drop on this metric
     const metWrap = C.el("div", "table-wrap");
+    metWrap.setAttribute("tabindex", "0");
     const metTable = C.el("table", "data-table");
     const metHead = C.el("thead");
     const mHtr = C.el("tr");
