@@ -687,6 +687,13 @@
 
     /* Explore controls */
     C.byId("btn-explore-run").addEventListener("click", () => C.runExploreQuery());
+    for (const id of ["explore-range", "explore-step"]) {
+      C.byId(id).addEventListener("change", () => {
+        if ((C.byId("explore-query-input").value || "").trim()) {
+          C.runExploreQuery();
+        }
+      });
+    }
     C.byId("btn-explore-clear-history").addEventListener("click", C.clearExploreHistory);
     C.byId("explore-history").addEventListener("change", (ev) => {
       if (ev.target.value) {

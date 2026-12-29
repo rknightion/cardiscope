@@ -19,6 +19,10 @@ func TestAppJSPreviewRequestContext(t *testing.T) {
 	t.Run("MetricMetadataError", func(t *testing.T) { runPreviewUIHarness(t, obsoleteMetricMetadataError) })
 }
 
+func TestAppJSExploreRangeStepChanges(t *testing.T) {
+	runPreviewUIHarness(t, exploreRangeStepChanges)
+}
+
 func runPreviewUIHarness(t *testing.T, scenario string) {
 	t.Helper()
 	nodeBin, err := exec.LookPath("node")
@@ -193,6 +197,50 @@ async function scenario() {
   await flush();
   assert.equal(resetRange.aborted, true, "resetting the workspace did not abort its Explore request");
   assert.equal(getOrCreate("explore-error").hidden, true, "workspace reset displayed an abort error");
+}
+`
+
+const exploreRangeStepChanges = `
+async function scenario() {
+  click("tab-explore");
+  const input = getOrCreate("explore-query-input");
+  const range = getOrCreate("explore-range");
+  const step = getOrCreate("explore-step");
+  const change = (control, value) => {
+    control.value = value;
+    control.dispatch("change");
+  };
+  input.value = "sample_initial";
+  range.value = "3600";
+  step.value = "15s";
+  click("btn-explore-run");
+  let pending = take(rangePath);
+
+  input.value = "  sample_current  ";
+  for (const [label, control, value, rangeSeconds, stepValue] of [
+    ["Range", range, "900", 900, "15s"],
+    ["Step", step, "1m", 900, "1m"],
+  ]) {
+    change(control, value);
+    await flush();
+    assert.equal(requests.length, 1, label + " change should submit exactly one Explore query");
+    assert.equal(pending.aborted, true, label + " change did not abort the superseded query");
+    pending = take(rangePath);
+    const params = new URLSearchParams(pending.body);
+    assert.equal(params.get("query"), "sample_current", label + " change did not use the current query");
+    assert.equal(Number(params.get("end")) - Number(params.get("start")), rangeSeconds);
+    assert.equal(params.get("step"), stepValue);
+  }
+
+  input.value = "";
+  change(range, "300");
+  input.value = " \n ";
+  change(step, "auto");
+  await flush();
+  assert.equal(requests.length, 0, "Range or Step change submitted a blank query");
+  assert.equal(pending.aborted, false, "blank query edit interrupted the in-flight query");
+  assert.equal(getOrCreate("explore-error").hidden, true, "blank query edit displayed a query error");
+  click("tab-overview");
 }
 `
 
