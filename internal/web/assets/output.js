@@ -38,22 +38,34 @@
     return `/api/v1/emit/alloy${qs ? `?${qs}` : ""}`;
   }
 
-  async function loadAlloyOutput() {
-    const seq = ++C.state.outputSeqs.alloy;
+  async function loadOutputPanel(seqKey, outputId, getURL, render, formatError) {
+    const seq = ++C.state.outputSeqs[seqKey];
     const reqEpoch = C.state.workspaceEpoch;
+    const current = () => C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs[seqKey];
     updateExportLinks();
-    const out = C.byId("alloy-output");
+    const out = C.byId(outputId);
     try {
-      const resp = await C.apiFetch(buildAlloyURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.alloy) {
-        return;
+      const resp = await C.apiFetch(getURL());
+      if (current()) {
+        render(resp, out);
       }
-      out.textContent = resp.content || "";
     } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.alloy) {
-        out.textContent = `// Error generating Alloy configuration: ${err.message}`;
+      if (current() && out) {
+        out.textContent = formatError(err);
       }
     }
+  }
+
+  function loadAlloyOutput() {
+    return loadOutputPanel(
+      "alloy",
+      "alloy-output",
+      () => buildAlloyURL(false),
+      (resp, out) => {
+        out.textContent = resp.content || "";
+      },
+      (err) => `// Error generating Alloy configuration: ${err.message}`
+    );
   }
 
   async function quickCopyAlloyRules() {
@@ -310,22 +322,14 @@
     renderExpressibilityTable("otel-expressibility-tbody", items, false);
   }
 
-  async function loadOTelOutput() {
-    const seq = ++C.state.outputSeqs.otel;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("otel-output");
-    try {
-      const resp = await C.apiFetch(buildOTelURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.otel) {
-        return;
-      }
-      renderOTelOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.otel && out) {
-        out.textContent = `# Error generating OpenTelemetry Collector YAML: ${err.message}`;
-      }
-    }
+  function loadOTelOutput() {
+    return loadOutputPanel(
+      "otel",
+      "otel-output",
+      () => buildOTelURL(false),
+      renderOTelOutput,
+      (err) => `# Error generating OpenTelemetry Collector YAML: ${err.message}`
+    );
   }
 
   function buildTerraformURL(download) {
@@ -355,22 +359,14 @@
     renderExpressibilityTable("tf-expressibility-tbody", items, true);
   }
 
-  async function loadTerraformOutput() {
-    const seq = ++C.state.outputSeqs.tf;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("tf-output");
-    try {
-      const resp = await C.apiFetch(buildTerraformURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.tf) {
-        return;
-      }
-      renderTerraformOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.tf && out) {
-        out.textContent = `# Error generating Terraform HCL: ${err.message}`;
-      }
-    }
+  function loadTerraformOutput() {
+    return loadOutputPanel(
+      "tf",
+      "tf-output",
+      () => buildTerraformURL(false),
+      renderTerraformOutput,
+      (err) => `# Error generating Terraform HCL: ${err.message}`
+    );
   }
 
   function renderAdaptiveMetricsOutput(resp) {
@@ -383,40 +379,26 @@
     renderExpressibilityTable("am-expressibility-tbody", items, true);
   }
 
-  async function loadAdaptiveMetricsOutput() {
-    const seq = ++C.state.outputSeqs.am;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("am-output");
-    try {
-      const resp = await C.apiFetch("/api/v1/emit/adaptive-metrics");
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.am) {
-        return;
-      }
-      renderAdaptiveMetricsOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.am) {
-        out.textContent = `// Error generating Adaptive Metrics JSON: ${err.message}`;
-      }
-    }
+  function loadAdaptiveMetricsOutput() {
+    return loadOutputPanel(
+      "am",
+      "am-output",
+      () => "/api/v1/emit/adaptive-metrics",
+      renderAdaptiveMetricsOutput,
+      (err) => `// Error generating Adaptive Metrics JSON: ${err.message}`
+    );
   }
 
-  async function loadSummaryOutput() {
-    const seq = ++C.state.outputSeqs.summary;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("summary-output");
-    try {
-      const resp = await C.apiFetch("/api/v1/emit/summary");
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.summary) {
-        return;
-      }
-      out.textContent = resp?.markdown || "";
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.summary) {
-        out.textContent = `# Error generating summary\n\n${err.message}`;
-      }
-    }
+  function loadSummaryOutput() {
+    return loadOutputPanel(
+      "summary",
+      "summary-output",
+      () => "/api/v1/emit/summary",
+      (resp, out) => {
+        out.textContent = resp?.markdown || "";
+      },
+      (err) => `# Error generating summary\n\n${err.message}`
+    );
   }
 
   function updateExportLinks() {
