@@ -505,16 +505,9 @@ func encodeSeriesObservations(obs []csgObservation) ([]encodedChunk, int64, int6
 			})
 			i = j
 
-		case csgObsHistogram:
+		case csgObsHistogram, csgObsFloatHistogram:
 			var err error
-			chunks, i, err = encodeIntHistogramRun(obs, i, chunks)
-			if err != nil {
-				return nil, 0, 0, err
-			}
-
-		case csgObsFloatHistogram:
-			var err error
-			chunks, i, err = encodeFloatHistogramRun(obs, i, chunks)
+			chunks, i, err = encodeHistogramRun(obs, i, chunks)
 			if err != nil {
 				return nil, 0, 0, err
 			}
@@ -527,7 +520,16 @@ func encodeSeriesObservations(obs []csgObservation) ([]encodedChunk, int64, int6
 	return chunks, obs[0].TimestampMs, obs[len(obs)-1].TimestampMs, nil
 }
 
-func encodeIntHistogramRun(obs []csgObservation, start int, dst []encodedChunk) ([]encodedChunk, int, error) {
+func encodeHistogramRun(obs []csgObservation, start int, dst []encodedChunk) ([]encodedChunk, int, error) {
+	kind := obs[start].Kind
+	isFloat := kind == csgObsFloatHistogram
+	sampleName, appenderName := "integer histogram", "histogram"
+	stEncoding := chunkenc.EncHistogramST
+	if isFloat {
+		sampleName, appenderName = "float histogram", "float histogram"
+		stEncoding = chunkenc.EncFloatHistogramST
+	}
+
 	var (
 		curChunk chunkenc.Chunk
 		curApp   chunkenc.Appender
@@ -558,171 +560,80 @@ func encodeIntHistogramRun(obs []csgObservation, start int, dst []encodedChunk) 
 	}
 
 	i := start
-	for i < len(obs) && obs[i].Kind == csgObsHistogram {
+	for i < len(obs) && obs[i].Kind == kind {
 		o := obs[i]
-		if o.Histogram == nil {
-			return nil, i, errors.New("history: nil integer histogram observation")
-		}
 		// Copy before passing to chunkenc because backward-insert recoding
 		// mutates span and bucket slices on the passed histogram in place.
-		hCopy := o.Histogram.Copy()
+		var h *histogram.Histogram
+		var fh *histogram.FloatHistogram
+		if isFloat {
+			if o.FloatHistogram == nil {
+				return nil, i, fmt.Errorf("history: nil %s observation", sampleName)
+			}
+			fh = o.FloatHistogram.Copy()
+		} else {
+			if o.Histogram == nil {
+				return nil, i, fmt.Errorf("history: nil %s observation", sampleName)
+			}
+			h = o.Histogram.Copy()
+		}
 
-		needNew := curChunk == nil ||
+		fresh := curChunk == nil ||
 			curCount >= config.HistoryChunkMaxSamples ||
 			(!curHasST && o.StartTimestampMs != 0)
-		if needNew {
+		var priorApp chunkenc.Appender
+		if fresh {
 			flush()
-			if o.StartTimestampMs != 0 {
-				curChunk = chunkenc.NewHistogramSTChunk()
-				curHasST = true
-			} else {
-				curChunk = chunkenc.NewHistogramChunk()
-				curHasST = false
-			}
-			var err error
-			curApp, err = curChunk.Appender()
-			if err != nil {
-				return nil, i, fmt.Errorf("history: create histogram appender: %w", err)
-			}
-			newChk, _, nextApp, err := curApp.AppendHistogram(prevApp, o.StartTimestampMs, o.TimestampMs, hCopy, false)
-			if err != nil {
-				return nil, i, fmt.Errorf("history: append integer histogram: %w", err)
-			}
-			if newChk != nil {
-				curChunk = newChk
-				curHasST = newChk.Encoding() == chunkenc.EncHistogramST
-			}
-			curApp = nextApp
-			curMinTS = o.TimestampMs
-			curMaxTS = o.TimestampMs
-			curCount = 1
-			i++
-			continue
-		}
-
-		newChk, isRecoded, nextApp, err := curApp.AppendHistogram(nil, o.StartTimestampMs, o.TimestampMs, hCopy, false)
-		if err != nil {
-			return nil, i, fmt.Errorf("history: append integer histogram: %w", err)
-		}
-		switch {
-		case newChk == nil:
-			curApp = nextApp
-			curMaxTS = o.TimestampMs
-			curCount++
-		case isRecoded:
-			curChunk = newChk
-			curApp = nextApp
-			curMaxTS = o.TimestampMs
-			curCount++
-		default:
-			flush()
-			curChunk = newChk
-			curApp = nextApp
-			curHasST = newChk.Encoding() == chunkenc.EncHistogramST
-			curMinTS = o.TimestampMs
-			curMaxTS = o.TimestampMs
-			curCount = 1
-		}
-		i++
-	}
-	flush()
-	return dst, i, nil
-}
-
-func encodeFloatHistogramRun(obs []csgObservation, start int, dst []encodedChunk) ([]encodedChunk, int, error) {
-	var (
-		curChunk chunkenc.Chunk
-		curApp   chunkenc.Appender
-		prevApp  chunkenc.Appender
-		curMinTS int64
-		curMaxTS int64
-		curCount int
-		curHasST bool
-	)
-
-	flush := func() {
-		if curChunk == nil {
-			return
-		}
-		curChunk.Compact()
-		raw := append([]byte(nil), curChunk.Bytes()...)
-		dst = append(dst, encodedChunk{
-			enc:   curChunk.Encoding(),
-			data:  raw,
-			minTS: curMinTS,
-			maxTS: curMaxTS,
-		})
-		prevApp = curApp
-		curChunk = nil
-		curApp = nil
-		curCount = 0
-		curHasST = false
-	}
-
-	i := start
-	for i < len(obs) && obs[i].Kind == csgObsFloatHistogram {
-		o := obs[i]
-		if o.FloatHistogram == nil {
-			return nil, i, errors.New("history: nil float histogram observation")
-		}
-		fhCopy := o.FloatHistogram.Copy()
-
-		needNew := curChunk == nil ||
-			curCount >= config.HistoryChunkMaxSamples ||
-			(!curHasST && o.StartTimestampMs != 0)
-		if needNew {
-			flush()
-			if o.StartTimestampMs != 0 {
+			curHasST = o.StartTimestampMs != 0
+			switch {
+			case isFloat && curHasST:
 				curChunk = chunkenc.NewFloatHistogramSTChunk()
-				curHasST = true
-			} else {
+			case isFloat:
 				curChunk = chunkenc.NewFloatHistogramChunk()
-				curHasST = false
+			case curHasST:
+				curChunk = chunkenc.NewHistogramSTChunk()
+			default:
+				curChunk = chunkenc.NewHistogramChunk()
 			}
 			var err error
 			curApp, err = curChunk.Appender()
 			if err != nil {
-				return nil, i, fmt.Errorf("history: create float histogram appender: %w", err)
+				return nil, i, fmt.Errorf("history: create %s appender: %w", appenderName, err)
 			}
-			newChk, _, nextApp, err := curApp.AppendFloatHistogram(prevApp, o.StartTimestampMs, o.TimestampMs, fhCopy, false)
-			if err != nil {
-				return nil, i, fmt.Errorf("history: append float histogram: %w", err)
-			}
-			if newChk != nil {
-				curChunk = newChk
-				curHasST = newChk.Encoding() == chunkenc.EncFloatHistogramST
-			}
-			curApp = nextApp
-			curMinTS = o.TimestampMs
-			curMaxTS = o.TimestampMs
-			curCount = 1
-			i++
-			continue
+			priorApp = prevApp
 		}
 
-		newChk, isRecoded, nextApp, err := curApp.AppendFloatHistogram(nil, o.StartTimestampMs, o.TimestampMs, fhCopy, false)
+		var (
+			newChk    chunkenc.Chunk
+			isRecoded bool
+			nextApp   chunkenc.Appender
+			err       error
+		)
+		if isFloat {
+			newChk, isRecoded, nextApp, err = curApp.AppendFloatHistogram(priorApp, o.StartTimestampMs, o.TimestampMs, fh, false)
+		} else {
+			newChk, isRecoded, nextApp, err = curApp.AppendHistogram(priorApp, o.StartTimestampMs, o.TimestampMs, h, false)
+		}
 		if err != nil {
-			return nil, i, fmt.Errorf("history: append float histogram: %w", err)
+			return nil, i, fmt.Errorf("history: append %s: %w", sampleName, err)
 		}
-		switch {
-		case newChk == nil:
-			curApp = nextApp
-			curMaxTS = o.TimestampMs
-			curCount++
-		case isRecoded:
+
+		if newChk != nil {
+			if !fresh && !isRecoded {
+				flush()
+				fresh = true
+			}
 			curChunk = newChk
-			curApp = nextApp
-			curMaxTS = o.TimestampMs
-			curCount++
-		default:
-			flush()
-			curChunk = newChk
-			curApp = nextApp
-			curHasST = newChk.Encoding() == chunkenc.EncFloatHistogramST
+			if fresh {
+				curHasST = newChk.Encoding() == stEncoding
+			}
+		}
+		if fresh {
 			curMinTS = o.TimestampMs
-			curMaxTS = o.TimestampMs
-			curCount = 1
 		}
+		curApp = nextApp
+		curMaxTS = o.TimestampMs
+		curCount++
 		i++
 	}
 	flush()

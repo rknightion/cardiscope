@@ -345,14 +345,6 @@ func checkSliceCount(count uint32, minEntryBytes uint64, remaining int) error {
 	return nil
 }
 
-// readTOC lazily reads, CRC32C-verifies, Zstd-decompresses (<= 4 MiB), and
-// validates the Metric Directory TOC of a .csg v1 segment via io.ReaderAt.
-func readTOC(r io.ReaderAt, env csgEnvelope, pool *zstdCodecPool, mem *limit.BytePool) (*csgTOC, func(), error) {
-	return readTOCWithReader(func(dst []byte, off int64) error {
-		return readFullAt(r, dst, off)
-	}, env, pool, mem)
-}
-
 func readTOCWithReader(
 	readRange func(dst []byte, off int64) error,
 	env csgEnvelope,
@@ -501,16 +493,6 @@ func parseTOC(raw []byte, env csgEnvelope, res *poolReservation) (*csgTOC, error
 		return nil, fmt.Errorf("%w: trailing %d bytes in toc", errCorruptSegment, br.remaining())
 	}
 	return &csgTOC{metrics: metrics}, nil
-}
-
-// readPostings lazily reads, CRC32C-verifies, Zstd-decompresses (<= 4 MiB),
-// and validates the Tier-1 inverted postings section via io.ReaderAt.
-// Pass metricCount >= 0 when the segment's exact metric count is known (0
-// validates that no metric ordinals appear), or < 0 when unknown.
-func readPostings(r io.ReaderAt, env csgEnvelope, metricCount int, pool *zstdCodecPool, mem *limit.BytePool) (*csgPostings, func(), error) {
-	return readPostingsWithReader(func(dst []byte, off int64) error {
-		return readFullAt(r, dst, off)
-	}, env, metricCount, pool, mem)
 }
 
 func readPostingsWithReader(
@@ -698,14 +680,6 @@ func parsePostings(raw []byte, metricCount int, res *poolReservation) (*csgPosti
 		truncated: flags&csgPostingsFlagTruncated != 0,
 		labels:    out,
 	}, nil
-}
-
-// readSubIndex lazily reads, CRC32C-verifies, Zstd-decompresses (<= 4 MiB),
-// and validates one metric sub-block's symbol table and series descriptors.
-func readSubIndex(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, pool *zstdCodecPool, mem *limit.BytePool) (*csgSubIndex, func(), error) {
-	return readSubIndexWithReader(func(dst []byte, off int64) error {
-		return readFullAt(r, dst, off)
-	}, env, ref, pool, mem)
 }
 
 func readSubIndexWithReader(
@@ -1029,14 +1003,6 @@ func parseSubIndex(raw []byte, ref csgSubBlockRef, res *poolReservation) (*csgSu
 	}, nil
 }
 
-// readChunkBytes reads one raw chunkenc payload via io.ReaderAt with optional
-// BytePool accounting.
-func readChunkBytes(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool) ([]byte, func(), error) {
-	return readChunkBytesWithReader(func(dst []byte, off int64) error {
-		return readFullAt(r, dst, off)
-	}, env, ref, desc, mem)
-}
-
 func readChunkBytesWithReader(
 	readRange func(dst []byte, off int64) error,
 	env csgEnvelope,
@@ -1269,10 +1235,6 @@ func (sr *segmentReader) readTOCWithMem(src csgSegmentSource, mem *limit.BytePoo
 	return readTOCWithReader(func(dst []byte, off int64) error {
 		return sr.readAt(src, dst, off)
 	}, src.env, sr.zstdPool, mem)
-}
-
-func (sr *segmentReader) readPostings(src csgSegmentSource, metricCount int) (*csgPostings, func(), error) {
-	return sr.readPostingsWithMem(src, metricCount, sr.mem)
 }
 
 func (sr *segmentReader) readPostingsWithMem(src csgSegmentSource, metricCount int, mem *limit.BytePool) (*csgPostings, func(), error) {

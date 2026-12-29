@@ -29,6 +29,34 @@ import (
 	"github.com/rknightion/cardiscope/internal/pipeline"
 )
 
+// These ReaderAt adapters let format tests exercise the CSG decoders without a
+// segmentReader's file cache or read-ahead.
+func readTOC(r io.ReaderAt, env csgEnvelope, pool *zstdCodecPool, mem *limit.BytePool) (*csgTOC, func(), error) {
+	return readTOCWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, pool, mem)
+}
+
+// Pass metricCount >= 0 when the exact count is known (including zero), or < 0
+// when unknown.
+func readPostings(r io.ReaderAt, env csgEnvelope, metricCount int, pool *zstdCodecPool, mem *limit.BytePool) (*csgPostings, func(), error) {
+	return readPostingsWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, metricCount, pool, mem)
+}
+
+func readSubIndex(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, pool *zstdCodecPool, mem *limit.BytePool) (*csgSubIndex, func(), error) {
+	return readSubIndexWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, ref, pool, mem)
+}
+
+func readChunkBytes(r io.ReaderAt, env csgEnvelope, ref csgSubBlockRef, desc csgChunkDesc, mem *limit.BytePool) ([]byte, func(), error) {
+	return readChunkBytesWithReader(func(dst []byte, off int64) error {
+		return readFullAt(r, dst, off)
+	}, env, ref, desc, mem)
+}
+
 func openTestRoot(t *testing.T) *os.Root {
 	t.Helper()
 	root, err := os.OpenRoot(t.TempDir())
@@ -399,6 +427,12 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 			[]histogram.Span{{Offset: 0, Length: 2}}, []int64{5, 0}, nil),
 	})
 	ts += step
+	// Shift the gauge layout right: recoding must insert the missing left bucket
+	// into a copy of this histogram, not into the caller's input.
+	intGauge := makeIntHistogram(2, 0.001, 10, 3, 17.0, histogram.GaugeType,
+		[]histogram.Span{{Offset: 1, Length: 2}}, []int64{3, 1}, nil)
+	intHistObs = append(intHistObs, csgObservation{Kind: csgObsHistogram, TimestampMs: ts, Histogram: intGauge})
+	ts += step
 	// StaleNaN in histogram Sum, followed by fresh histogram with StartTimestampMs != 0.
 	intHistObs = append(intHistObs, csgObservation{
 		Kind:        csgObsHistogram,
@@ -442,6 +476,8 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		})
 		ts += step
 	}
+	floatGauge := makeFloatHistogram(3, 0.001, 15.5, 1.5, 22.0, histogram.GaugeType,
+		[]histogram.Span{{Offset: 1, Length: 2}}, []float64{6.0, 8.0}, nil)
 	fltHistObs = append(fltHistObs,
 		csgObservation{
 			Kind:        csgObsFloatHistogram,
@@ -476,10 +512,15 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 		csgObservation{
 			Kind:           csgObsFloatHistogram,
 			TimestampMs:    ts + 5*step,
+			FloatHistogram: floatGauge,
+		},
+		csgObservation{
+			Kind:           csgObsFloatHistogram,
+			TimestampMs:    ts + 6*step,
 			FloatHistogram: &histogram.FloatHistogram{Sum: staleVal},
 		},
 	)
-	ts += 6 * step
+	ts += 7 * step
 	for i := range 130 {
 		c := 10.0 + float64(i)*1.5
 		st := int64(1_700_004_900_000)
@@ -583,6 +624,14 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 	if !slices.Equal(origSpans, intHistObs[callerCheckIdx].Histogram.PositiveSpans) ||
 		!slices.Equal(origBuckets, intHistObs[callerCheckIdx].Histogram.PositiveBuckets) {
 		t.Fatal("csgWriter mutated caller histogram spans/buckets in place")
+	}
+
+	wantGaugeSpans := []histogram.Span{{Offset: 1, Length: 2}}
+	if !slices.Equal(intGauge.PositiveSpans, wantGaugeSpans) || !slices.Equal(intGauge.PositiveBuckets, []int64{3, 1}) {
+		t.Fatal("csgWriter mutated caller integer gauge spans/buckets in place")
+	}
+	if !slices.Equal(floatGauge.PositiveSpans, wantGaugeSpans) || !slices.Equal(floatGauge.PositiveBuckets, []float64{6, 8}) {
+		t.Fatal("csgWriter mutated caller float gauge spans/buckets in place")
 	}
 
 	// Verify 0600 file permissions on Unix.
@@ -744,6 +793,29 @@ func TestCSGLosslessRoundTripFloatsHistogramsMixedAndExemplars(t *testing.T) {
 					t.Fatalf("metric %s sample[%d]: float CounterReset chunk header lost: got %v", m.name, i, got.reset)
 				}
 			}
+		}
+	}
+}
+
+func TestCSGWriterRejectsNilHistograms(t *testing.T) {
+	w, err := newCSGWriterInRoot(openTestRoot(t), "seg-nil.csg", csgWriterOptions{})
+	if err != nil {
+		t.Fatalf("newCSGWriterInRoot: %v", err)
+	}
+	t.Cleanup(func() { _ = w.abort() })
+	for _, tc := range []struct {
+		kind csgObsKind
+		want string
+	}{
+		{csgObsHistogram, "history: nil integer histogram observation"},
+		{csgObsFloatHistogram, "history: nil float histogram observation"},
+	} {
+		err := w.addSeries(csgSeriesInput{
+			Labels:       makeCanonicalLabels("__name__", "nil_histogram"),
+			Observations: []csgObservation{{Kind: tc.kind, TimestampMs: 1}},
+		})
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("addSeries with nil histogram kind %v: got %v, want %q", tc.kind, err, tc.want)
 		}
 	}
 }
@@ -1579,7 +1651,7 @@ func TestSegmentReaderFDCapAndBytePoolAccounting(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readTOC(%d): %v", i, err)
 				}
-				postings, relPost, err := sr.readPostings(src, len(toc.metrics))
+				postings, relPost, err := sr.readPostingsWithMem(src, len(toc.metrics), sr.mem)
 				if err != nil {
 					relTOC()
 					t.Fatalf("readPostings(%d): %v", i, err)
