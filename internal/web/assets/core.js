@@ -587,6 +587,7 @@
         errText.textContent = err.message || "Sign in failed";
         errBanner.hidden = false;
         submitBtn.disabled = false;
+        tokenInput.focus();
       }
     });
   }
