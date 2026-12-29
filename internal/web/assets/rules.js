@@ -83,10 +83,64 @@
     }
   }
 
+  const ruleFormFields = new Set([
+    "kind",
+    "metric",
+    "match-type",
+    "metrics",
+    "label",
+    "source-labels",
+    "separator",
+    "regex",
+    "target-label",
+    "replacement",
+    "comment"
+  ]);
+  const invalidRuleInputs = new Set();
+
+  function clearRuleFormInvalidInputs(listId) {
+    for (const input of invalidRuleInputs) {
+      input.removeAttribute("aria-invalid");
+      const descriptions = (input.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter((id) => id && id !== listId);
+      if (descriptions.length) {
+        input.setAttribute("aria-describedby", descriptions.join(" "));
+      } else {
+        input.removeAttribute("aria-describedby");
+      }
+    }
+    invalidRuleInputs.clear();
+  }
+
+  function markRuleFormInputInvalid({ field, rule_id: ruleId }, listId) {
+    const fieldName = field?.replaceAll("_", "-");
+    const editingId = C.state.editingRuleId;
+    if (
+      !ruleFormFields.has(fieldName) ||
+      C.byId(`field-${fieldName}`)?.hidden ||
+      (editingId && ruleId && editingId !== ruleId)
+    ) {
+      return;
+    }
+    const input = C.byId(`rule-${fieldName}`);
+    if (!input || invalidRuleInputs.has(input)) {
+      return;
+    }
+    const hint = input.getAttribute("aria-describedby");
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", hint ? `${hint} ${listId}` : listId);
+    invalidRuleInputs.add(input);
+  }
+
   function renderValidationErrors(fieldErrors, listId) {
     const list = C.byId(listId);
     if (!list) {
       return;
+    }
+    const ruleForm = listId === "rule-form-errors";
+    if (ruleForm) {
+      clearRuleFormInvalidInputs(listId);
     }
     list.replaceChildren();
     if (!fieldErrors || fieldErrors.length === 0) {
@@ -97,13 +151,15 @@
       const prefix = fe.rule_id ? `[${fe.rule_id}] ` : "";
       const detail = fe.field ? `${fe.field}: ${fe.message}` : fe.message;
       list.append(C.el("li", "", `${prefix}${detail}`));
+      if (ruleForm) {
+        markRuleFormInputInvalid(fe, listId);
+      }
     });
     list.hidden = false;
     list.focus();
   }
 
   function startEditRule(rule) {
-    renderValidationErrors([], "rule-form-errors");
     C.state.editingRuleId = rule.id;
     C.byId("add-rule-heading").textContent = "Edit rule";
     C.byId("btn-submit-rule").textContent = "Save changes";
@@ -334,12 +390,14 @@
       const actTd = C.el("td", "actions-cell");
       const editBtn = C.el("button", "btn btn-sm btn-ghost", "Edit");
       editBtn.type = "button";
+      editBtn.setAttribute("aria-label", `Edit rule ${idx + 1}`);
       editBtn.setAttribute("data-table-focus", `edit:${ruleId}`);
       editBtn.addEventListener("click", () => {
         startEditRule(r);
       });
       const delBtn = C.el("button", "btn btn-sm btn-ghost", "Delete");
       delBtn.type = "button";
+      delBtn.setAttribute("aria-label", `Delete rule ${idx + 1}`);
       delBtn.setAttribute("data-table-focus", `delete:${ruleId}`);
       delBtn.addEventListener("click", () => {
         enqueueRuleEdit((next) => {
@@ -947,6 +1005,7 @@
 
   function updateRuleFormFields() {
     clearRuleNameSuggestions();
+    renderValidationErrors([], "rule-form-errors");
     const kind = C.byId("rule-kind").value;
     const series = isSeriesRule(kind);
     C.byId("rule-kind-hint").textContent = ruleKindHints.get(kind) || "";

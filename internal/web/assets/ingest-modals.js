@@ -186,6 +186,7 @@
       const actTd = C.el("td", "col-num");
       const stopBtn = C.el("button", "btn btn-sm btn-danger", "Stop");
       stopBtn.type = "button";
+      stopBtn.setAttribute("aria-label", `Stop scraping ${t.url}`);
       stopBtn.setAttribute("data-table-focus", `stop:${t.id}`);
       stopBtn.addEventListener("click", () => {
         deleteScrapeTarget(t.id, stopBtn);

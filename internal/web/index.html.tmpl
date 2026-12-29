@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cardiscope - metric preview workbench</title>
+<title>Overview - cardiscope</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%231d6a8a'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/assets/vendor/uplot.min.css?v={{.AssetHash}}">
 <link rel="stylesheet" href="/assets/app.css?v={{.AssetHash}}">
@@ -374,7 +374,7 @@
         <div class="section-head">
           <h2>Labels</h2>
           <span class="spacer"></span>
-          <span class="meta" id="metric-labels-dryrun-out"></span>
+          <span class="meta" id="metric-labels-dryrun-out" role="status"></span>
           <button class="btn btn-primary" id="btn-keep-selected-labels" type="button">Keep only ticked labels</button>
           <button class="btn" id="btn-metric-labels-dryrun" type="button">Dry run</button>
         </div>
@@ -500,7 +500,7 @@
         <div class="section-head">
           <h2>Result</h2>
           <span class="spacer"></span>
-          <span class="meta" id="explore-result-meta">Run a PromQL query to inspect samples</span>
+          <span class="meta" id="explore-result-meta" role="status">Run a PromQL query to inspect samples</span>
           <button class="btn btn-sm" id="btn-explore-reset-zoom" type="button" disabled>Reset zoom</button>
         </div>
 
@@ -670,9 +670,11 @@
         </div>
       </div>
 
-      <div class="banner banner-warn" id="rules-collisions" hidden>
-        <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
-        <div class="banner-text" id="rules-collisions-list"></div>
+      <div id="rules-collisions" role="status">
+        <div class="banner banner-warn" id="rules-collisions-banner" hidden>
+          <span class="status-badge status-warn"><span aria-hidden="true">&#9670;</span> WARN</span>
+          <div class="banner-text" id="rules-collisions-list"></div>
+        </div>
       </div>
 
       <div class="table-pad rules-table-pad">

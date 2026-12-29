@@ -145,26 +145,27 @@
   }
 
   function renderCollisions(warnings) {
-    const box = C.byId("rules-collisions");
+    const box = C.byId("rules-collisions-banner");
     const list = C.byId("rules-collisions-list");
     if (!box || !list) {
       return;
     }
-    list.replaceChildren();
-    if (!warnings || warnings.length === 0) {
-      box.hidden = true;
+    const messages = (warnings || []).map(
+      (cw) =>
+        `${cw.metric}: ${C.formatInt(cw.series_count)} collapsed series after dropping [${(cw.dropped_labels || []).join(", ")}]`
+    );
+    const hidden = messages.length === 0;
+    if (box.hidden !== hidden) {
+      box.hidden = hidden;
+    }
+    // Polling should not reannounce an unchanged warning.
+    if (
+      list.children.length === messages.length &&
+      messages.every((message, i) => list.children[i].textContent === message)
+    ) {
       return;
     }
-    warnings.forEach((cw) => {
-      list.append(
-        C.el(
-          "div",
-          "",
-          `${cw.metric}: ${C.formatInt(cw.series_count)} collapsed series after dropping [${(cw.dropped_labels || []).join(", ")}]`
-        )
-      );
-    });
-    box.hidden = false;
+    list.replaceChildren(...messages.map((message) => C.el("div", "", message)));
   }
 
   function formatAffectingRulesText(affecting) {
@@ -498,6 +499,7 @@
         if (hasDropRule) {
           const keepBtn = C.el("button", "btn btn-sm rule-keep-inline", "Keep");
           keepBtn.type = "button";
+          keepBtn.setAttribute("aria-label", `Keep ${m.name}`);
           keepBtn.setAttribute("data-table-focus", `keep:${m.metric_id}`);
           keepBtn.addEventListener("click", (ev) => {
             C.stopEv(ev);

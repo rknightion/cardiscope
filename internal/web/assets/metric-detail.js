@@ -603,8 +603,9 @@
         trEmpty.append(tdEmpty);
         tbody.append(trEmpty);
       } else {
-        items.forEach((it) => {
+        items.forEach((it, index) => {
           const tr = C.el("tr");
+          const seriesLabels = C.formatLabelMap(it.labels, true);
           let latestText = "-";
           if (it.latest_histogram) {
             latestText = `count=${formatBucketBound(it.latest_histogram.count)} sum=${formatBucketBound(it.latest_histogram.sum)}`;
@@ -616,13 +617,19 @@
           if (body.rule_mode === "before" && it.active_in_catalogue) {
             const trace = C.el("button", "btn btn-sm", "Trace rules");
             trace.type = "button";
+            const context =
+              seriesLabels.length > 120 ? `${seriesLabels.slice(0, 120)}\u2026` : seriesLabels;
+            trace.setAttribute(
+              "aria-label",
+              `Trace rules for series ${startIdx + index}: ${context}`
+            );
             trace.setAttribute("aria-controls", "metric-rule-trace");
             trace.addEventListener("click", () => traceMetricSeries(it.labels));
             ruleTd.append(" ", trace);
           }
 
           tr.append(
-            C.el("td", "mono-cell", C.formatLabelMap(it.labels, true)),
+            C.el("td", "mono-cell", seriesLabels),
             C.el("td", "", it.active_in_catalogue ? "Active" : "History only"),
             ruleTd,
             C.el("td", "col-num", latestText),
@@ -743,6 +750,7 @@
     function valuesToggle(name, expanded, text) {
       const btn = C.el("button", "btn btn-sm btn-ghost", text);
       btn.type = "button";
+      btn.setAttribute("aria-label", `${text} for ${name}`);
       btn.setAttribute("data-expand-label", name);
       btn.setAttribute("aria-expanded", expanded ? "true" : "false");
       btn.addEventListener("click", () => {
@@ -828,13 +836,19 @@
               "",
               `${tv.value === "" ? '"" (empty)' : tv.value} (${C.formatInt(tv.series_count)})`
             );
+            const labelValue = `${ls.name}=${JSON.stringify(tv.value)}`;
             const scopedDrop = C.el("button", "btn btn-sm", "Drop series on this metric");
             scopedDrop.type = "button";
+            scopedDrop.setAttribute(
+              "aria-label",
+              `Drop series on this metric: ${labelValue} on ${m.name}`
+            );
             scopedDrop.addEventListener("click", () => {
               C.actionDropScopedSeriesValue(m.name, ls.name, tv.value);
             });
             const globalDrop = C.el("button", "btn btn-sm", "Drop series on all metrics");
             globalDrop.type = "button";
+            globalDrop.setAttribute("aria-label", `Drop series on all metrics: ${labelValue}`);
             globalDrop.addEventListener("click", () => {
               C.actionDropSeriesValue(ls.name, tv.value);
             });
@@ -850,6 +864,7 @@
       const actTd = C.el("td", "actions-cell");
       const dropLblBtn = C.el("button", "btn btn-sm btn-danger", "Drop label on this metric");
       dropLblBtn.type = "button";
+      dropLblBtn.setAttribute("aria-label", `Drop label on this metric: ${ls.name} from ${m.name}`);
       dropLblBtn.addEventListener("click", () => {
         C.actionDropMetricLabel(m.name, ls.name);
       });
@@ -1044,6 +1059,7 @@
 
   function renderMetricDetail(detail) {
     const m = detail.metric;
+    document.title = `${m.name} - cardiscope`;
     C.byId("metric-detail-title").textContent = m.name;
     const typeDisp = m.has_native_histogram ? "native histogram" : m.type;
     C.byId("metric-detail-crumb").textContent =
