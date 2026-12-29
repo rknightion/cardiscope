@@ -1342,6 +1342,69 @@ func TestHistorySeriesAfterCollapseExemplarOnlyWinnerPreservesSample(t *testing.
 	}
 }
 
+func TestHistorySeriesAfterCollapseExemplarPoolBalance(t *testing.T) {
+	t.Parallel()
+
+	const metric = "exemplar_balance_gauge"
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, store := newTestHistoryStore(t, now)
+	stamp := now.Add(-time.Minute).UnixMilli()
+	large := strings.Repeat("x", 120)
+	for i, row := range []struct{ pod, trace string }{
+		{"a", "old"}, {"b", large}, {"c", "new"}, {"d", ""},
+	} {
+		series := []pipeline.LabelPair{{Name: "__name__", Value: metric}, {Name: "pod", Value: row.pod}}
+		// The tied sample timestamps keep the same ChunkRef throughout the collapse.
+		samples := []pipeline.FloatSample{{TimestampMs: stamp, Value: float64(i)}}
+		if row.trace == "" {
+			recordFloatSeries(store, now, series, samples)
+			continue
+		}
+		recordFloatSeries(store, now, series, samples, struct {
+			ts     int64
+			val    float64
+			labels []pipeline.LabelPair
+		}{ts: stamp - 10 + int64(i), labels: []pipeline.LabelPair{{Name: "trace_id", Value: row.trace}}})
+	}
+	if err := store.ForceSeal(t.Context()); err != nil {
+		t.Fatalf("ForceSeal: %v", err)
+	}
+
+	compiled := mustCompileRules(t, rules.RuleSet{Rules: []rules.Rule{
+		{Kind: rules.KindDropMetricLabel, Enabled: true, Metric: metric, MatchType: rules.MatchExact, Label: "pod"},
+	}})
+	eng := NewEngine(nil)
+	t.Cleanup(func() { _ = eng.Close() })
+	eng.mem = limit.NewBytePool(64 << 10)
+	used := make(map[string]int64)
+	res, err := eng.HistorySeries(t.Context(), HistorySeriesRequest{
+		Store: store, Metric: metric, CompiledRules: compiled, RuleMode: RuleModeAfter, EndMs: i64Ptr(now.UnixMilli()),
+		HasSeries: func(ls []pipeline.LabelPair) bool {
+			// Observe the previous row's reservation before this row is processed.
+			used[ls[1].Value] = eng.mem.GlobalUsed()
+			return true
+		},
+	})
+	if balance := eng.mem.GlobalUsed(); balance != 0 {
+		t.Errorf("query pool balance after HistorySeries = %d, want 0", balance)
+	}
+	if err != nil {
+		t.Fatalf("HistorySeries under constrained pool: %v", err)
+	}
+	if len(used) != 4 || res.Total != 1 || len(res.Items) != 1 || res.CollapsedSeriesCount != 3 {
+		t.Fatalf("unexpected collapse: visited=%d total=%d items=%d collapsed=%d", len(used), res.Total, len(res.Items), res.CollapsedSeriesCount)
+	}
+	if ex := res.Items[0].LatestExemplar; ex == nil || ex.Labels["trace_id"] != "new" || ex.TimestampMs != stamp-8 {
+		t.Errorf("LatestExemplar = %+v, want new at %d", ex, stamp-8)
+	}
+	if growth := used["c"] - used["b"]; growth != int64(len(large)-len("old")) {
+		t.Errorf("large exemplar increased query pool usage by %d bytes, want %d", growth, len(large)-len("old"))
+	}
+	if excess := used["d"] - used["b"]; excess != 0 {
+		t.Errorf("smaller exemplar left %d excess bytes in the query pool, want 0", excess)
+	}
+}
+
 func TestHistorySeriesAfterCollapseMidChunkEndMsPicksTrueLatestSample(t *testing.T) {
 	t.Parallel()
 
