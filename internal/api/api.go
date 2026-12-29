@@ -270,6 +270,7 @@ type LabelDetailResponse struct {
 	Label     LabelRow   `json:"label"`
 	TopValues []TopValue `json:"top_values"`
 	Metrics   []string   `json:"metrics"`
+	MetricIDs []uint64   `json:"metric_ids"` // indexed in the same order as Metrics
 }
 
 // CollisionWarning reports a content-free post-rule series collapse warning.
@@ -1014,9 +1015,9 @@ func (h *Handler) routeLabelDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	metrics := detail.Metrics
-	if metrics == nil {
-		metrics = []string{}
+	metricIDs := make([]uint64, len(detail.MetricIDs))
+	for i, id := range detail.MetricIDs {
+		metricIDs[i] = uint64(id)
 	}
 
 	writeJSON(w, http.StatusOK, LabelDetailResponse{
@@ -1027,7 +1028,8 @@ func (h *Handler) routeLabelDetail(w http.ResponseWriter, r *http.Request) {
 			MetricCount:    detail.Label.MetricCount,
 		},
 		TopValues: convertTopValues(detail.TopValues),
-		Metrics:   metrics,
+		Metrics:   detail.Metrics,
+		MetricIDs: metricIDs,
 	})
 }
 

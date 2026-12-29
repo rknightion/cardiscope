@@ -757,7 +757,10 @@
       });
       checkTd.append(cb);
 
-      const nameTd = C.el("td", "mono-cell", ls.name);
+      const nameTd = C.el("td", "mono-cell");
+      const labelLink = C.el("a", "metric-link", ls.name);
+      labelLink.setAttribute("href", `#labels/${ls.label_id}`);
+      nameTd.append(labelLink);
       const distTd = C.el("td", "col-num", C.formatInt(ls.distinct_values));
       const seriesTd = C.el("td", "col-num", C.formatInt(ls.series_after_drop));
 

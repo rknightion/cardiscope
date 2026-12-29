@@ -5,9 +5,11 @@
 
   const C = window.Cardiscope;
   const labelsRequest = C.createLatestRequest();
+  const labelDetailRequest = C.createLatestRequest();
 
   function abortLabelsRequest() {
     labelsRequest.abort();
+    labelDetailRequest.abort();
   }
 
   function renderLabelsTable(resp) {
@@ -68,17 +70,20 @@
           if (t && (t.tagName === "BUTTON" || t.tagName === "A")) {
             return;
           }
-          openLabelDetail(lr.label_id);
+          selectLabel(lr.label_id);
         });
 
         const nameTd = C.el("td", "mono-cell");
         const link = C.el("a", "metric-link", lr.name);
-        link.setAttribute("href", "#labels");
+        link.setAttribute("href", `#labels/${lr.label_id}`);
         link.setAttribute("data-table-focus", `open:${lr.label_id}`);
         link.addEventListener("click", (ev) => {
+          if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+            return;
+          }
           ev.preventDefault();
           C.stopEv(ev);
-          openLabelDetail(lr.label_id);
+          selectLabel(lr.label_id);
         });
         nameTd.append(link);
 
@@ -103,8 +108,21 @@
     }
   }
 
+  function selectLabel(labelId) {
+    openLabelDetail(labelId);
+    window.location.hash = `#labels/${labelId}`;
+  }
+
   async function openLabelDetail(labelId) {
-    const reqEpoch = C.state.workspaceEpoch;
+    const req = labelDetailRequest.next(C.state.workspaceEpoch);
+    const titleEl = C.byId("label-detail-title");
+    if (C.state.selectedLabelId !== labelId) {
+      C.state.openLabelDetail = null;
+      titleEl.textContent = "Loading label...";
+      C.byId("label-detail-meta").textContent = "";
+      C.byId("btn-label-drop-everywhere").hidden = true;
+      C.byId("label-detail-body").replaceChildren();
+    }
     C.state.selectedLabelId = labelId;
     const tbody = C.byId("labels-tbody");
     if (tbody) {
@@ -117,16 +135,22 @@
       });
     }
     try {
-      const detail = await C.apiFetch(`/api/v1/labels/${labelId}?top_k=20`);
-      if (!C.isCurrentWorkspace(reqEpoch)) {
+      const fetchOpts = req.signal ? { signal: req.signal } : undefined;
+      const detail = await C.apiFetch(`/api/v1/labels/${labelId}?top_k=20`, fetchOpts);
+      if (!req.isCurrent()) {
         return;
       }
       C.state.openLabelDetail = detail;
       renderLabelDetailPane(detail);
     } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch)) {
+      if (req.isCurrent()) {
+        if (!C.state.openLabelDetail) {
+          titleEl.textContent = "Label unavailable";
+        }
         C.showToast(`Failed to load label detail: ${err.message}`);
       }
+    } finally {
+      req.finish();
     }
   }
 
@@ -199,9 +223,18 @@
     mHtr.append(C.el("th", "", "Affected metric (up to 100)"), C.el("th", "col-num", ""));
     metHead.append(mHtr);
     const metTbody = C.el("tbody");
-    (detail.metrics || []).forEach((metricName) => {
+    (detail.metrics || []).forEach((metricName, index) => {
       const tr = C.el("tr");
-      tr.append(C.el("td", "mono-cell", metricName));
+      const nameTd = C.el("td", "mono-cell");
+      const metricId = detail.metric_ids?.[index];
+      if (metricId) {
+        const link = C.el("a", "metric-link", metricName);
+        link.setAttribute("href", `#metric/${metricId}`);
+        nameTd.append(link);
+      } else {
+        nameTd.textContent = metricName;
+      }
+      tr.append(nameTd);
       const actTd = C.el("td", "actions-cell");
       const dropOnBtn = C.el("button", "btn btn-sm btn-ghost", "Drop on this metric");
       dropOnBtn.type = "button";
