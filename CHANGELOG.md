@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.3.0](https://github.com/rknightion/cardiscope/compare/v1.2.1...v1.3.0) (2026-12-29)
+
+
+### Features
+
+* export saved rules as Prometheus relabel YAML ([#484](https://github.com/rknightion/cardiscope/issues/484)) ([987d2ca](https://github.com/rknightion/cardiscope/commit/987d2ca5b9dc5ec78a1c4eeef3ea2c72d04e7694))
+* keep a clearable Explore query history in page memory ([#472](https://github.com/rknightion/cardiscope/issues/472)) ([d6e962f](https://github.com/rknightion/cardiscope/commit/d6e962fd9acd9869418f77f8890f26eb20c8ae7c))
+* link label and metric details using opaque identifiers ([#475](https://github.com/rknightion/cardiscope/issues/475)) ([46caa1e](https://github.com/rknightion/cardiscope/commit/46caa1ec894b5f0d38d2042fd001e7fb278ebe5b))
+* restore Explore controls and Output format from shared links ([#490](https://github.com/rknightion/cardiscope/issues/490)) ([359ab74](https://github.com/rknightion/cardiscope/commit/359ab74d0ed462f7f5ecb57867c5f9288f26bede))
+* search rules by description or comment ([#487](https://github.com/rknightion/cardiscope/issues/487)) ([2ed0333](https://github.com/rknightion/cardiscope/commit/2ed033359409955cf78be6f83fd841163bdceba4))
+
+
+### Bug Fixes
+
+* cancel obsolete previews and preserve submitted query settings ([#483](https://github.com/rknightion/cardiscope/issues/483)) ([d305718](https://github.com/rknightion/cardiscope/commit/d305718b34a350aaae3ac755ba598ccc5e52a48d))
+* distinguish metric-scoped and global series drops ([#467](https://github.com/rknightion/cardiscope/issues/467)) ([0a261bf](https://github.com/rknightion/cardiscope/commit/0a261bf3e9d5317883c0c6e1bd575549107ef8b3))
+* keep applied aggregation choices editable through output refresh ([#476](https://github.com/rknightion/cardiscope/issues/476)) ([a38e16b](https://github.com/rknightion/cardiscope/commit/a38e16bb8fb29c8e6f4de44ea77b27acfd06e23c))
+* keep keyboard focus through polling and table updates ([#480](https://github.com/rknightion/cardiscope/issues/480)) ([04d53c8](https://github.com/rknightion/cardiscope/commit/04d53c87dbfb9b2c580ce6ac330490886f0bc0ce))
+* label workbench actions and announce validation and updates ([#485](https://github.com/rknightion/cardiscope/issues/485)) ([8d72217](https://github.com/rknightion/cardiscope/commit/8d72217ffbf59b128418bfbda2db8ef22e1755fd))
+* rerun the current Explore query on range and step changes ([#486](https://github.com/rknightion/cardiscope/issues/486)) ([ba82fe1](https://github.com/rknightion/cardiscope/commit/ba82fe142fe3a6e3e2a8ad92a05c63c9f267e93b))
+* return excess exemplar bytes to the query pool ([#481](https://github.com/rknightion/cardiscope/issues/481)) ([4783594](https://github.com/rknightion/cardiscope/commit/4783594f2a5017033bddbd166ed92c0211499080))
+
+
+### Performance
+
+* stream series previews for non-mutating rules ([#468](https://github.com/rknightion/cardiscope/issues/468)) ([0611d89](https://github.com/rknightion/cardiscope/commit/0611d8903ab2a4e790f1638b26785b7bed2e0876))
+
+
+### Refactoring
+
+* share histogram encoding and scratch file detachment ([#471](https://github.com/rknightion/cardiscope/issues/471)) ([ae8e4a0](https://github.com/rknightion/cardiscope/commit/ae8e4a09cfe762e2fb5366a06a061a938bfd04eb))
+* share label discovery and remove unused internal exports ([#473](https://github.com/rknightion/cardiscope/issues/473)) ([9a52d81](https://github.com/rknightion/cardiscope/commit/9a52d812eba8341bd4f551e3fc81fcd0827f9555))
+* share Prometheus request setup across seven handlers ([#474](https://github.com/rknightion/cardiscope/issues/474)) ([fedb574](https://github.com/rknightion/cardiscope/commit/fedb574b9ec8645ddf4a8591812b11a9f9a54c77))
+* share the fixed-width histogram float decoder ([#478](https://github.com/rknightion/cardiscope/issues/478)) ([fb058d0](https://github.com/rknightion/cardiscope/commit/fb058d01d5cf83a7682ec14f818a45ab9ef5522a))
+
 ## [1.2.1](https://github.com/rknightion/cardiscope/compare/v1.2.0...v1.2.1) (2026-12-27)
 
 
