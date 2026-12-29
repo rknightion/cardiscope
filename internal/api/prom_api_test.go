@@ -1201,6 +1201,68 @@ func TestPromAPIStatusTableCapsGuardrailsAndCancellation(t *testing.T) {
 	}
 }
 
+func TestPromAPIRequestSetupPrecedence(t *testing.T) {
+	const prefix = "/api/v1/prom/api/v1/"
+	token := strings.Repeat("a", 64)
+	fix := newPromTestFixture(t, func(cfg *config.Config) {
+		cfg.AuthToken = token
+		cfg.ResolvedAuthToken = token
+	})
+	request := func(method, target string, authenticated bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, prefix+target, nil)
+		if authenticated {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		fix.csrfWrap.ServeHTTP(rec, req)
+		return rec
+	}
+
+	fix.readiness.SetDraining()
+	for _, tc := range []struct {
+		endpoint, disallowedMethod, allow string
+	}{
+		{"query", http.MethodPut, "GET, POST"},
+		{"query_range", http.MethodPut, "GET, POST"},
+		{"series", http.MethodPut, "GET, POST"},
+		{"labels", http.MethodPut, "GET, POST"},
+		{"label/env/values", http.MethodPost, "GET"},
+		{"query_exemplars", http.MethodPut, "GET, POST"},
+		{"metadata", http.MethodPost, "GET"},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			target := tc.endpoint + "?timeout=invalid&limit=%ZZ"
+			assertPromError(t, request(tc.disallowedMethod, target, false), http.StatusUnauthorized, promErrTypeUnauthorized)
+			rec := request(tc.disallowedMethod, target, true)
+			assertPromError(t, rec, http.StatusMethodNotAllowed, "bad_data")
+			if allow := rec.Header().Get("Allow"); allow != tc.allow {
+				t.Errorf("Allow = %q, want %q", allow, tc.allow)
+			}
+			assertPromError(t, request(http.MethodGet, target, true), http.StatusServiceUnavailable, "unavailable")
+		})
+	}
+	fix.readiness.SetReady()
+
+	for _, tc := range []struct {
+		name, target, want string
+	}{
+		{"query string before time", "query?time=invalid&limit=%ZZ", "invalid query string"},
+		{"instant time before timeout", "query?time=invalid&timeout=invalid&limit=-1", "invalid time parameter"},
+		{"range start before end", "query_range?start=invalid&end=invalid&step=invalid&timeout=invalid", "invalid or missing start parameter"},
+		{"range end before step", "query_range?start=0&end=invalid&step=invalid&timeout=invalid", "invalid or missing end parameter"},
+		{"range step before timeout", "query_range?start=0&end=1&step=invalid&timeout=invalid&limit=-1", "invalid or missing step parameter"},
+		{"optional bounds before timeout", "series?end=invalid&timeout=invalid&limit=-1", "invalid end parameter"},
+		{"timeout before limit", "metadata?timeout=invalid&limit=-1", "invalid timeout parameter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := assertPromError(t, request(http.MethodGet, tc.target, true), http.StatusBadRequest, "bad_data")
+			if body.Error != tc.want {
+				t.Errorf("error = %q, want %q", body.Error, tc.want)
+			}
+		})
+	}
+}
+
 func TestPromAPIHistoryDisabledReturns503(t *testing.T) {
 	fix := newPromTestFixture(t, func(cfg *config.Config) {
 		cfg.HistoryRetention = 0
