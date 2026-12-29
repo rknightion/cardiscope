@@ -10,6 +10,17 @@ import (
 )
 
 func TestAppJSPreviewCancellation(t *testing.T) {
+	t.Run("MetricDetail", func(t *testing.T) { runPreviewUIHarness(t, metricPreviewCancellation) })
+	t.Run("Explore", func(t *testing.T) { runPreviewUIHarness(t, explorePreviewCancellation) })
+}
+
+func TestAppJSPreviewRequestContext(t *testing.T) {
+	t.Run("ExploreRuleMode", func(t *testing.T) { runPreviewUIHarness(t, exploreSubmittedRuleMode) })
+	t.Run("MetricMetadataError", func(t *testing.T) { runPreviewUIHarness(t, obsoleteMetricMetadataError) })
+}
+
+func runPreviewUIHarness(t *testing.T, scenario string) {
+	t.Helper()
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		if os.Getenv("CI") == "true" {
@@ -17,26 +28,17 @@ func TestAppJSPreviewCancellation(t *testing.T) {
 		}
 		t.Skipf("node binary not found on PATH: %v", err)
 	}
-	for _, tc := range []struct {
-		name     string
-		scenario string
-	}{
-		{"MetricDetail", metricPreviewCancellation},
-		{"Explore", explorePreviewCancellation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), nodeBin, "-e", uiHarnessPrelude+previewHarness+tc.scenario+previewHarnessRun)
-			cmd.Stdin = bytes.NewReader(appJSBody)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("preview UI harness: %v\n%s", err, out)
-			}
-		})
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", uiHarnessPrelude+previewHarness+scenario+previewHarnessRun)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("preview UI harness: %v\n%s", err, out)
 	}
 }
 
 const previewHarness = `
 const assert = require("node:assert/strict");
 const seriesPath = "/api/v1/history/series";
+const deferredMetadataPath = "/api/v1/metrics/3?top_k=20";
 const promPath = "/api/v1/prom/api/v1/";
 const rangePath = promPath + "query_range";
 const instantPath = promPath + "query";
@@ -47,14 +49,19 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 const afterMode = new FakeElement("button");
 afterMode.setAttribute("data-rule-mode", "after");
+const exploreAfterMode = new FakeElement("button");
+exploreAfterMode.setAttribute("data-rule-mode", "after");
 const querySelectorAll = document.querySelectorAll;
-document.querySelectorAll = (selector) =>
-  selector === ".metric-mode-btn" ? [afterMode] : querySelectorAll(selector);
+document.querySelectorAll = (selector) => {
+  if (selector === ".metric-mode-btn") return [afterMode];
+  if (selector === ".explore-mode-btn") return [exploreAfterMode];
+  return querySelectorAll(selector);
+};
 
-function fetch(path, { signal } = {}) {
-  if (path === seriesPath || path.startsWith(promPath)) {
+function fetch(path, { body, signal } = {}) {
+  if (path === seriesPath || path.startsWith(promPath) || path === deferredMetadataPath) {
     return new Promise((resolve, reject) => {
-      const req = { path, resolve, reject, aborted: false };
+      const req = { path, body, resolve, reject, aborted: false };
       requests.push(req);
       signal?.addEventListener("abort", () => {
         req.aborted = true;
@@ -186,6 +193,64 @@ async function scenario() {
   await flush();
   assert.equal(resetRange.aborted, true, "resetting the workspace did not abort its Explore request");
   assert.equal(getOrCreate("explore-error").hidden, true, "workspace reset displayed an abort error");
+}
+`
+
+const exploreSubmittedRuleMode = `
+async function scenario() {
+  click("tab-explore");
+  const input = getOrCreate("explore-query-input");
+  input.value = "sample_total";
+  click("btn-explore-run");
+  const range = take(rangePath);
+
+  // Changing the mode with an empty editor does not submit a replacement query.
+  input.value = "";
+  exploreAfterMode.dispatch("click");
+  assert.equal(exploreAfterMode.getAttribute("aria-pressed"), "true", "mode control did not change");
+  range.resolve(emptyMatrix());
+  await flush();
+  const instant = take(instantPath);
+  instant.resolve(jsonResp(200, { data: { resultType: "scalar", result: [1, "42"] } }));
+  await flush();
+  const exemplars = take(exemplarsPath);
+
+  const mode = (req) => new URLSearchParams(req.body).get("rule_mode");
+  assert.deepEqual([mode(range), mode(instant), mode(exemplars)], ["before", "before", "before"],
+    "Explore stages did not retain the submitted rule mode");
+  exemplars.resolve(jsonResp(200, { data: [] }));
+  await flush();
+
+  input.value = "sample_total";
+  click("btn-explore-run");
+  assert.equal(mode(take(rangePath)), "after", "next Explore run did not use the newly selected mode");
+  click("tab-overview");
+}
+`
+
+const obsoleteMetricMetadataError = `
+async function scenario() {
+  const toast = getOrCreate("toast");
+  toast.hidden = true;
+  navigate("#metric/3");
+  const request = take(deferredMetadataPath);
+  const title = getOrCreate("metric-detail-title");
+  const loadingTitle = title.textContent;
+  click("btn-metric-back");
+  assert.equal(getOrCreate("view-metric").hidden, true, "Metric Detail is still active");
+
+  const unavailable = () => jsonResp(503, { error: "Synthetic metric unavailable" });
+  request.resolve(unavailable());
+  await flush();
+  assert.equal(toast.hidden, true, "obsolete Metric Detail metadata failure displayed a toast");
+  assert.equal(title.textContent, loadingTitle, "obsolete metadata failure rewrote the hidden view");
+
+  navigate("#metric/3");
+  take(deferredMetadataPath).resolve(unavailable());
+  await flush();
+  assert.equal(toast.hidden, false, "active Metric Detail metadata failure did not display a toast");
+  assert.match(toast.textContent, /Synthetic metric unavailable/);
+  assert.equal(title.textContent, "Metric unavailable");
 }
 `
 
