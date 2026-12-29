@@ -713,7 +713,7 @@
     }
   }
 
-  function renderMetricDetailLabels(detail) {
+  function renderMetricDetailLabels(detail, focusLabel) {
     const m = detail.metric;
     const container = C.byId("metric-detail-labels");
     container.replaceChildren();
@@ -725,6 +725,7 @@
     }
 
     const wrap = C.el("div", "table-wrap");
+    wrap.setAttribute("tabindex", "0");
     const table = C.el("table", "data-table");
     const thead = C.el("thead");
     const htr = C.el("tr");
@@ -737,6 +738,26 @@
       C.el("th", "col-num", "Action")
     );
     thead.append(htr);
+
+    let focusButton;
+    function valuesToggle(name, expanded, text) {
+      const btn = C.el("button", "btn btn-sm btn-ghost", text);
+      btn.type = "button";
+      btn.setAttribute("data-expand-label", name);
+      btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      btn.addEventListener("click", () => {
+        if (expanded) {
+          delete C.state.metricDetail.expandedLabels[name];
+        } else {
+          C.state.metricDetail.expandedLabels[name] = true;
+        }
+        renderMetricDetailLabels(detail, name);
+      });
+      if (name === focusLabel) {
+        focusButton = btn;
+      }
+      return btn;
+    }
 
     const tbody = C.el("tbody");
     detail.labels.forEach((ls) => {
@@ -777,15 +798,7 @@
           C.statusBadge("warn", "\u25C6", "WARN"),
           " One series per value. Samples hidden"
         );
-        const showOneBtn = C.el("button", "btn btn-sm btn-ghost", "Show 20");
-        showOneBtn.type = "button";
-        showOneBtn.setAttribute("data-expand-label", ls.name);
-        showOneBtn.setAttribute("aria-expanded", "false");
-        showOneBtn.addEventListener("click", () => {
-          C.state.metricDetail.expandedLabels[ls.name] = true;
-          renderMetricDetailLabels(detail);
-        });
-        warnSummary.append(warnLeft, showOneBtn);
+        warnSummary.append(warnLeft, valuesToggle(ls.name, false, "Show 20"));
         valsTd.append(warnSummary);
       } else if (topVals.length === 0) {
         valsTd.append(C.el("span", "meta", "-"));
@@ -801,23 +814,9 @@
 
         const summaryRow = C.el("div", "label-values-summary");
         summaryRow.append(C.el("span", "label-values-summary-text", summaryStr));
-        const toggleBtn = C.el(
-          "button",
-          "btn btn-sm btn-ghost",
-          expanded ? "Hide values" : "Show values"
+        summaryRow.append(
+          valuesToggle(ls.name, expanded, expanded ? "Hide values" : "Show values")
         );
-        toggleBtn.type = "button";
-        toggleBtn.setAttribute("data-expand-label", ls.name);
-        toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
-        toggleBtn.addEventListener("click", () => {
-          if (C.state.metricDetail.expandedLabels[ls.name]) {
-            delete C.state.metricDetail.expandedLabels[ls.name];
-          } else {
-            C.state.metricDetail.expandedLabels[ls.name] = true;
-          }
-          renderMetricDetailLabels(detail);
-        });
-        summaryRow.append(toggleBtn);
         valsTd.append(summaryRow);
 
         if (expanded) {
@@ -863,6 +862,7 @@
     table.append(thead, tbody);
     wrap.append(table);
     container.append(wrap);
+    focusButton?.focus();
   }
 
   function setMetricDetailActionsEnabled(enabled) {
