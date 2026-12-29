@@ -1622,6 +1622,132 @@ function checkTab(action, tab, endpoint) {
 	}
 }
 
+func TestAppJSLabelMetricLinks(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("node binary is required in CI for app.js behaviour test: %v", err)
+		}
+		t.Skipf("node binary not found on PATH: %v", err)
+	}
+
+	const harness = uiHarnessPrelude + `
+const assert = require("node:assert/strict");
+const E = getOrCreate;
+const metricName = "demo/α?m=#%";
+const offPage = { label_id: 72, name: "zone/β?l=#%", distinct_values: 1, metric_count: 2 };
+const first = { label_id: 11, name: "instance_zone", distinct_values: 2, metric_count: 1 };
+const detail = (label, metrics, metric_ids) => jsonResp(200, { label, metrics, metric_ids, top_values: [] });
+let releaseFirst;
+let delayFirst = false;
+let hasLabels = true;
+let poll;
+let startedAt = "2026-12-03T20:00:00Z";
+const detailRequests = [];
+async function fetch(path) {
+  if (path === "/api/v1/auth/me") return jsonResp(200, {});
+  if (path === "/api/v1/summary") return jsonResp(200, {
+    workspace: { included_dpm: 1, started_at: startedAt },
+    ingest: { metric_count: 2, captured_series: 2 }, prediction: {}, history: { enabled: false }
+  });
+  if (path === "/api/v1/rules") return jsonResp(200, { ruleset: { rules: [] }, revision: 0 });
+  if (path.startsWith("/api/v1/labels?")) {
+    if (!hasLabels) return jsonResp(200, { total: 0, items: [] });
+    const limit = Number(new URL(path, "https://example.com").searchParams.get("limit"));
+    const items = Array.from({ length: limit }, (_, i) => i === 0 ? first : {
+      label_id: 100 + i, name: "demo_" + i, distinct_values: 1, metric_count: 1
+    });
+    return jsonResp(200, { total: limit + 1, items });
+  }
+  if (path === "/api/v1/labels/72?top_k=20") {
+    detailRequests.push(72);
+    return detail(offPage, [metricName, "demo_z_total"], [8, 3]);
+  }
+  if (path === "/api/v1/labels/11?top_k=20") {
+    detailRequests.push(11);
+    if (delayFirst) await new Promise((resolve) => { releaseFirst = resolve; });
+    return detail(first, [metricName], [8]);
+  }
+  if (path === "/api/v1/metrics/8?top_k=20") return jsonResp(200, {
+    metric: { metric_id: 8, name: metricName, type: "gauge", active_series: 1 },
+    labels: [{ ...offPage, series_after_drop: 1 }]
+  });
+  if (path === "/api/v1/history/series") return jsonResp(200, { items: [], total: 0, page: 1, limit: 50 });
+  throw new Error("unexpected request: " + path);
+}
+let onHashChange;
+let hash = "#labels/72";
+const window = {
+  document, fetch, AbortController,
+  location: {
+    get hash() { return hash; },
+    set hash(next) {
+      if (next === hash) return;
+      hash = next;
+      setImmediate(() => onHashChange());
+    }
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false }),
+  setInterval: (fn) => { poll = fn; return 1; }, clearInterval: () => {},
+  setTimeout: () => 1, clearTimeout: () => {},
+  addEventListener: (name, fn) => { if (name === "hashchange") onHashChange = fn; }
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const follow = (link) => { window.location.hash = link.getAttribute("href"); };
+
+(async () => {
+  await flush();
+  assert.equal(E("view-labels").hidden, false, "direct label link must show Labels");
+  assert.equal(E("label-detail-title").textContent, offPage.name);
+  assert.ok(!E("labels-tbody").textContent.includes(offPage.name), "fixture label must not be on page one");
+  assert.deepEqual(detailRequests, [72], "page one must not auto-select over the deep link");
+
+  const metrics = E("label-detail-body").querySelectorAll("a");
+  assert.deepEqual(metrics.map((link) => [link.textContent, link.getAttribute("href")]), [
+    [metricName, "#metric/8"], ["demo_z_total", "#metric/3"]
+  ]);
+  follow(metrics[0]);
+  await flush();
+  assert.equal(E("view-metric").hidden, false);
+  assert.equal(E("metric-detail-title").textContent, metricName);
+  const labelLink = E("metric-detail-labels").querySelector("a");
+  assert.equal(labelLink.textContent, offPage.name);
+  assert.equal(labelLink.getAttribute("href"), "#labels/72");
+  follow(labelLink);
+  await flush();
+  assert.equal(E("view-labels").hidden, false);
+  assert.equal(E("label-detail-title").textContent, offPage.name);
+
+  delayFirst = true;
+  E("labels-tbody").querySelector("a").dispatch("click");
+  await flush();
+  assert.equal(hash, "#labels/11");
+  assert.deepEqual(detailRequests, [72, 72, 11], "selecting a row must fetch its detail once");
+  follow(labelLink);
+  await flush();
+  releaseFirst();
+  await flush();
+  assert.equal(E("label-detail-title").textContent, offPage.name, "late detail must not overwrite the current label");
+
+  hasLabels = false;
+  startedAt = "2026-12-03T21:00:00Z";
+  poll();
+  await flush();
+  assert.equal(hash, "#labels", "a workspace restart must discard the old detail URL");
+  assert.ok(!E("label-detail-title").textContent.includes(offPage.name), "old label title must be cleared");
+  assert.equal(E("btn-label-drop-everywhere").hidden, true);
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", harness)
+	cmd.Stdin = bytes.NewReader(appJSBody)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("label and metric navigation: %v\n%s", err, out)
+	}
+}
+
 func TestAppJSRejectsStaleRulePolls(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {

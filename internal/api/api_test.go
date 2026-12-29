@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -358,6 +359,44 @@ func TestSummaryMetricsLabelsOpaqueUTF8AndRawValues(t *testing.T) {
 	h.ServeHTTP(recBig, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/metrics/%d", uint64(1)<<32+utf8MetricID), nil))
 	if recBig.Code != http.StatusNotFound {
 		t.Errorf("overflow uint64 metric_id status = %d, want 404", recBig.Code)
+	}
+}
+
+func TestLabelDetailMetricIDs(t *testing.T) {
+	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	store, h := newTestAPI(t, now)
+	wantNames := []string{"demo/α?x=#%", "demo_z_total"}
+	// Admit the last name first so name order does not match metric ID order.
+	for _, name := range slices.Backward(wantNames) {
+		seedBatch(t, store, pipeline.ProtocolPRW2, now, []pipeline.SeriesRecord{{
+			Labels:      []pipeline.LabelPair{{Name: "__name__", Value: name}, {Name: "zone", Value: "sample"}},
+			SampleCount: 1,
+			HasNonStale: true,
+		}})
+	}
+
+	var labels LabelsResponse
+	getJSON(t, h, "/api/v1/labels?q=zone", &labels)
+	if len(labels.Items) != 1 {
+		t.Fatalf("GET /labels?q=zone = %+v, want one label", labels.Items)
+	}
+	var detail struct {
+		Metrics   []string `json:"metrics"`
+		MetricIDs []uint64 `json:"metric_ids"`
+	}
+	getJSON(t, h, fmt.Sprintf("/api/v1/labels/%d", labels.Items[0].LabelID), &detail)
+	if !slices.Equal(detail.Metrics, wantNames) {
+		t.Errorf("metrics = %q, want %q", detail.Metrics, wantNames)
+	}
+	if len(detail.MetricIDs) != len(wantNames) {
+		t.Fatalf("metric_ids = %v, want one ID per metric", detail.MetricIDs)
+	}
+	for i, id := range detail.MetricIDs {
+		var metric MetricDetailResponse
+		getJSON(t, h, fmt.Sprintf("/api/v1/metrics/%d", id), &metric)
+		if metric.Metric.Name != wantNames[i] {
+			t.Errorf("metric_ids[%d] points to %q, want %q", i, metric.Metric.Name, wantNames[i])
+		}
 	}
 }
 

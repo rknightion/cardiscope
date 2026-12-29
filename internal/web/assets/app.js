@@ -70,6 +70,14 @@
       C.openMetricDetail(Number(metricMatch[1]), false);
       return;
     }
+    const labelMatch = raw.match(/^labels\/(\d+)$/);
+    if (labelMatch) {
+      if (C.state.activeTab !== "labels") {
+        switchTab("labels", false, options);
+      }
+      C.openLabelDetail(Number(labelMatch[1]));
+      return;
+    }
     const target = validTab(raw) && raw !== "metric" ? raw : "overview";
     switchTab(target, false, options);
   }
@@ -349,9 +357,15 @@
     });
 
     window.addEventListener("hashchange", () => {
-      // Tab clicks activate the view before their hashchange event arrives.
+      // Tab clicks and Labels row selections update the view before hashchange.
       const active = C.state.activeTab;
-      if (active !== "metric" && window.location.hash === `#${active}`) {
+      const hash = window.location.hash;
+      if (
+        (active !== "metric" && hash === `#${active}`) ||
+        (active === "labels" &&
+          C.state.selectedLabelId !== null &&
+          hash === `#labels/${C.state.selectedLabelId}`)
+      ) {
         return;
       }
       navigateFromHash();

@@ -385,11 +385,12 @@ type LabelSummary struct {
 }
 
 // LabelDetailSnapshot holds label cardinality summary, top-K values, and up to
-// MaxLabelDetailMetrics sorted affected metric names.
+// MaxLabelDetailMetrics sorted affected metric names with their corresponding IDs.
 type LabelDetailSnapshot struct {
 	Label     LabelSummary
 	TopValues []ValueCount
 	Metrics   []string
+	MetricIDs []uint32 // indexed in the same order as Metrics
 }
 
 // labelPairID is the compact 8-byte label reference stored inside seriesEntry.
@@ -3281,7 +3282,7 @@ func (c *Catalogue) LabelList(now time.Time) []LabelSummary {
 }
 
 // LabelDetail computes lazy exact top-K values and up to
-// MaxLabelDetailMetrics sorted affected metric names for labelID.
+// MaxLabelDetailMetrics sorted affected metric names and IDs for labelID.
 func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, bool) {
 	c.purgeMu.RLock()
 	defer c.purgeMu.RUnlock()
@@ -3299,25 +3300,29 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 	c.metaMu.RUnlock()
 
 	vals := make(map[string]int64)
-	metricSet := make(map[string]struct{})
+	metricIDsByName := make(map[string]uint32)
 
 	c.scanLabelEntries(nil, func(entry *seriesEntry, _ uint32) {
 		for _, lp := range entry.labels {
 			if lp.labelID == labelID {
 				vals[c.values.getLocked(lp.valueID)]++
-				metricSet[entry.metric.name] = struct{}{}
+				metricIDsByName[entry.metric.name] = entry.metric.id
 				break
 			}
 		}
 	})
 
-	metrics := make([]string, 0, len(metricSet))
-	for name := range metricSet {
+	metrics := make([]string, 0, len(metricIDsByName))
+	for name := range metricIDsByName {
 		metrics = append(metrics, name)
 	}
 	slices.Sort(metrics)
 	if len(metrics) > MaxLabelDetailMetrics {
 		metrics = metrics[:MaxLabelDetailMetrics]
+	}
+	metricIDs := make([]uint32, len(metrics))
+	for i, name := range metrics {
+		metricIDs[i] = metricIDsByName[name]
 	}
 
 	return LabelDetailSnapshot{
@@ -3325,10 +3330,11 @@ func (c *Catalogue) LabelDetail(labelID uint32, topK int) (LabelDetailSnapshot, 
 			LabelID:        labelID,
 			Name:           labelName,
 			DistinctValues: len(vals),
-			MetricCount:    len(metricSet),
+			MetricCount:    len(metricIDsByName),
 		},
 		TopValues: rankTopValues(vals, topK),
 		Metrics:   metrics,
+		MetricIDs: metricIDs,
 	}, true
 }
 

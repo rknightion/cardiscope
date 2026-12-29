@@ -561,6 +561,9 @@
     if (labelsCount) {
       labelsCount.textContent = "0 labels";
     }
+    C.byId("label-detail-title").textContent = "Select a label";
+    C.byId("label-detail-meta").textContent = "";
+    C.byId("btn-label-drop-everywhere").hidden = true;
     C.renderCollisions([]);
     C.renderValidationErrors([], "rule-form-errors");
     C.renderValidationErrors([], "rule-import-errors");
@@ -656,6 +659,8 @@
     }
     if (C.state.activeTab === "metric") {
       C.activateTabView("overview", true);
+    } else if (C.state.activeTab === "labels" && window.location.hash?.startsWith("#labels/")) {
+      C.activateTabView("labels", true);
     }
     clearWorkspaceViews();
     C.updateExportLinks();
