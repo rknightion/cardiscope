@@ -1100,6 +1100,10 @@
 
   async function openMetricDetail(metricId, updateHash) {
     const reqEpoch = C.state.workspaceEpoch;
+    const isCurrent = () =>
+      C.isCurrentWorkspace(reqEpoch) &&
+      C.state.metricDetail.metricId === metricId &&
+      C.state.activeTab === "metric";
     const isSameMetric = Boolean(C.state.metricDetail.data?.metric?.metric_id === metricId);
     C.state.metricDetail.metricId = metricId;
     if (!isSameMetric) {
@@ -1120,18 +1124,14 @@
 
     try {
       const detail = await C.apiFetch(`/api/v1/metrics/${metricId}?top_k=20`);
-      if (
-        !C.isCurrentWorkspace(reqEpoch) ||
-        C.state.metricDetail.metricId !== metricId ||
-        C.state.activeTab !== "metric"
-      ) {
+      if (!isCurrent()) {
         return;
       }
       C.state.metricDetail.data = detail;
       renderMetricDetail(detail);
       await Promise.all([loadMetricDetailChart(), loadMetricDetailSeries()]);
     } catch (err) {
-      if (!C.isCurrentWorkspace(reqEpoch) || C.state.metricDetail.metricId !== metricId) {
+      if (!isCurrent()) {
         return;
       }
       const errMsg = err?.message ? err.message : "Failed to load metric detail";

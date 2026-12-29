@@ -172,7 +172,13 @@
     const stepChoice = C.byId("explore-step").value || "auto";
     const step = stepChoice === "auto" ? C.computeAutoStep(rangeSec) : stepChoice;
     const nowSec = Math.floor(Date.now() / 1000);
-    const startSec = nowSec - rangeSec;
+    const ruleMode = C.state.explore.ruleMode;
+    const rangeParams = {
+      query: queryStr,
+      start: nowSec - rangeSec,
+      end: nowSec,
+      rule_mode: ruleMode
+    };
 
     destroyExploreChart();
     C.state.explore.zoomed = false;
@@ -186,13 +192,7 @@
     try {
       const resp = await C.promPost(
         "query_range",
-        {
-          query: queryStr,
-          start: startSec,
-          end: nowSec,
-          step: step,
-          rule_mode: C.state.explore.ruleMode
-        },
+        { ...rangeParams, step },
         { signal: req.signal }
       );
       if (!isCurrent()) {
@@ -255,7 +255,7 @@
           {
             query: queryStr,
             time: nowSec,
-            rule_mode: C.state.explore.ruleMode
+            rule_mode: ruleMode
           },
           { signal: req.signal }
         );
@@ -304,7 +304,7 @@
       }
 
       // Keep the same request live until the best-effort exemplar fetch finishes.
-      await loadExploreExemplars(queryStr, startSec, nowSec, req.signal, isCurrent);
+      await loadExploreExemplars(rangeParams, req.signal, isCurrent);
     } catch (err) {
       if (C.isAbortError(err) || !isCurrent()) {
         return;
@@ -318,22 +318,13 @@
     }
   }
 
-  async function loadExploreExemplars(queryStr, startSec, endSec, signal, isCurrent) {
+  async function loadExploreExemplars(rangeParams, signal, isCurrent) {
     const tbody = C.byId("explore-exemplars-tbody");
     if (!tbody) {
       return;
     }
     try {
-      const resp = await C.promPost(
-        "query_exemplars",
-        {
-          query: queryStr,
-          start: startSec,
-          end: endSec,
-          rule_mode: C.state.explore.ruleMode
-        },
-        { signal }
-      );
+      const resp = await C.promPost("query_exemplars", rangeParams, { signal });
       if (!isCurrent()) {
         return;
       }
