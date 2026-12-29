@@ -62,7 +62,7 @@ writes are handled at once.
 | Samples per query | 1,000,000 |
 | Steps in a range query | 1,200 |
 | Native histogram results | 10 series and 120 steps |
-| Series merged into one by the rules (`rule_mode=after`) | 1,000 |
+| Series merged into one by the rules in `query` or `query_range` (`rule_mode=after`) | 1,000 |
 | Query request size | 64 KiB by `POST`, 16 KiB by `GET` |
 
 ## Active scraping
