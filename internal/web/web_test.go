@@ -1069,6 +1069,7 @@ let serverRules = {
 };
 let serverRev = 1;
 let amPhase = 1;
+let appliedGuidance = "";
 let putPayloads = [];
 
 function jsonResp(status, body, extraHeaders) {
@@ -1155,12 +1156,17 @@ async function fakeFetch(path, opts) {
         }
       });
     }
+    const aggregations = serverRules.rules[0].aggregations || [];
+    const applied = aggregations.length > 0;
     return jsonResp(200, {
-      rules: [{ metric: "rpc_duration", drop_labels: ["pod"], aggregations: ["sum", "count"] }],
+      rules: applied ? [{ metric: "rpc_duration", drop_labels: ["pod"], aggregations }] : [],
       expressibility: {
-        items: [
-          { rule_id: "rule-summary-1", status: "exact", reason: "exact" }
-        ]
+        items: [{
+          rule_id: "rule-summary-1",
+          status: applied ? "exact" : "needs_aggregation_choice",
+          reason: applied ? "exact" : "summary_quantile_series",
+          guidance: appliedGuidance
+        }]
       }
     });
   }
@@ -1244,7 +1250,39 @@ function flush() {
   applyBtn.dispatch("click");
   for (let i = 0; i < 20; i++) await flush();
 
-  const finalInputCount = tbody.children[0].querySelectorAll("input").length;
+  const pickerInputs = () => tbody.children[0].querySelectorAll("input");
+  const checked = () => pickerInputs().filter((c) => c.checked).map((c) => c.value).join();
+  const submitPicker = () => tbody.children[0].querySelector("button").dispatch("click");
+
+  // 4. Exact rows retain the applied choices and can save a different selection.
+  if (checked() !== "sum,count") throw new Error("applied picker did not preselect sum,count");
+  const appliedCountBox = pickerInputs().find((c) => c.value === "count");
+  appliedCountBox.checked = false;
+  appliedCountBox.dispatch("change");
+  submitPicker();
+  for (let i = 0; i < 20; i++) await flush();
+  if (checked() !== "sum") throw new Error("edited aggregation did not render as sum");
+  const output = byIdMap.get("am-output");
+  if (JSON.parse(output.textContent)[0]?.aggregations.join() !== "sum") {
+    throw new Error("Adaptive Metrics output did not reflect the edited aggregation");
+  }
+
+  // 5. A poll which replaces the row must not re-tick an explicitly emptied draft.
+  const appliedSumBox = pickerInputs().find((c) => c.value === "sum");
+  appliedSumBox.checked = false;
+  appliedSumBox.dispatch("change");
+  appliedGuidance = "Updated guidance for the applied rule.";
+  byIdMap.get("btn-refresh").dispatch("click");
+  for (let i = 0; i < 15; i++) await flush();
+  if (pickerInputs().length === 0 || pickerInputs().includes(appliedSumBox) || checked() !== "") {
+    throw new Error("rerender did not preserve the emptied aggregation draft");
+  }
+  submitPicker();
+  for (let i = 0; i < 20; i++) await flush();
+  if (pickerInputs().length === 0 || checked() !== "" || !byIdMap.get("am-choice-banner") ||
+      byIdMap.get("am-choice-banner").hidden || JSON.parse(output.textContent).length !== 0) {
+    throw new Error("clearing aggregations did not restore the choice-required state");
+  }
 
   process.stdout.write(JSON.stringify({
     identicalPollPreservedRow,
@@ -1252,9 +1290,7 @@ function flush() {
     identicalPollChecked,
     changedPollRowCount,
     changedPollChecked,
-    putPayloads,
-    finalRowCount: tbody.children.length,
-    finalInputCount
+    putPayloads
   }));
 })().catch((err) => {
   process.stderr.write(String(err && err.stack || err) + "\n");
@@ -1278,8 +1314,6 @@ function flush() {
 		ChangedPollRowCount         int             `json:"changedPollRowCount"`
 		ChangedPollChecked          []string        `json:"changedPollChecked"`
 		PutPayloads                 []rules.RuleSet `json:"putPayloads"`
-		FinalRowCount               int             `json:"finalRowCount"`
-		FinalInputCount             int             `json:"finalInputCount"`
 	}
 	if err := json.Unmarshal(outBuf.Bytes(), &res); err != nil {
 		t.Fatalf("decode harness output %q: %v", outBuf.String(), err)
@@ -1300,14 +1334,18 @@ function flush() {
 	if strings.Join(res.ChangedPollChecked, ",") != "sum,count" {
 		t.Errorf("changed-response poll checked = %v, want [sum count]", res.ChangedPollChecked)
 	}
-	if len(res.PutPayloads) != 1 || len(res.PutPayloads[0].Rules) != 1 {
-		t.Fatalf("expected 1 PUT /rules payload, got %+v", res.PutPayloads)
+	wantAggregations := []string{"sum,count", "sum", ""}
+	if len(res.PutPayloads) != len(wantAggregations) {
+		t.Fatalf("expected %d PUT /rules payloads, got %+v", len(wantAggregations), res.PutPayloads)
 	}
-	if got := strings.Join(res.PutPayloads[0].Rules[0].Aggregations, ","); got != "sum,count" {
-		t.Errorf("PUT aggregations = %q, want sum,count", got)
-	}
-	if res.FinalRowCount != 1 || res.FinalInputCount != 0 {
-		t.Errorf("after Apply: rows=%d inputs=%d, want 1 row with 0 picker inputs", res.FinalRowCount, res.FinalInputCount)
+	for i, want := range wantAggregations {
+		gotRules := res.PutPayloads[i].Rules
+		if len(gotRules) != 1 || gotRules[0].ID != "rule-summary-1" {
+			t.Fatalf("PUT %d changed the rule identity: %+v", i+1, gotRules)
+		}
+		if got := strings.Join(gotRules[0].Aggregations, ","); got != want {
+			t.Errorf("PUT %d aggregations = %q, want %q", i+1, got, want)
+		}
 	}
 }
 
@@ -10199,8 +10237,8 @@ const check = (ok, msg) => { if (!ok) errors.push(msg); };
   liveR1Apply.dispatch("click");
   await settle();
   check((rulesState.ruleset.rules[0].aggregations || []).join() === "sum", "Apply on rule 1 did not save sum aggregation");
-  check(tbody.contains(document.activeElement) && document.activeElement.tagName === "INPUT",
-    "Apply on rule 1 did not move focus to remaining rule 2 picker");
+  check(document.activeElement === tbody.children[0].querySelector("button"),
+    "Apply on rule 1 did not restore focus to its Apply button");
 
   const r2Sum = tbody.children[1].querySelectorAll("input").find((i) => i.value === "sum");
   r2Sum.checked = true;
@@ -10210,7 +10248,8 @@ const check = (ok, msg) => { if (!ok) errors.push(msg); };
   liveR2Apply.dispatch("click");
   await settle();
   check((rulesState.ruleset.rules[1].aggregations || []).join() === "sum", "Apply on rule 2 did not save sum aggregation");
-  check(document.activeElement === E("btn-copy-am"), "final Apply dropped focus instead of moving to Copy JSON button");
+  check(document.activeElement === tbody.children[1].querySelector("button"),
+    "Apply on rule 2 did not restore focus to its Apply button");
 
   if (errors.length) throw new Error(errors.join("\n"));
 })().catch((err) => { console.error(err); process.exitCode = 1; });

@@ -38,22 +38,34 @@
     return `/api/v1/emit/alloy${qs ? `?${qs}` : ""}`;
   }
 
-  async function loadAlloyOutput() {
-    const seq = ++C.state.outputSeqs.alloy;
+  async function loadOutputPanel(seqKey, outputId, getURL, render, formatError) {
+    const seq = ++C.state.outputSeqs[seqKey];
     const reqEpoch = C.state.workspaceEpoch;
+    const current = () => C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs[seqKey];
     updateExportLinks();
-    const out = C.byId("alloy-output");
+    const out = C.byId(outputId);
     try {
-      const resp = await C.apiFetch(buildAlloyURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.alloy) {
-        return;
+      const resp = await C.apiFetch(getURL());
+      if (current()) {
+        render(resp, out);
       }
-      out.textContent = resp.content || "";
     } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.alloy) {
-        out.textContent = `// Error generating Alloy configuration: ${err.message}`;
+      if (current() && out) {
+        out.textContent = formatError(err);
       }
     }
+  }
+
+  function loadAlloyOutput() {
+    return loadOutputPanel(
+      "alloy",
+      "alloy-output",
+      () => buildAlloyURL(false),
+      (resp, out) => {
+        out.textContent = resp.content || "";
+      },
+      (err) => `// Error generating Alloy configuration: ${err.message}`
+    );
   }
 
   async function quickCopyAlloyRules() {
@@ -93,26 +105,27 @@
   }
 
   async function applyRuleAggregations(ruleID, selected) {
-    if (!selected || selected.length === 0) {
-      C.showToast("Select at least one aggregation function");
-      return false;
-    }
     return C.enqueueRuleEdit((next) => {
-      let updated = false;
-      for (let i = 0; i < next.rules.length; i++) {
-        if (next.rules[i].id === ruleID) {
-          next.rules[i].aggregations = selected.slice();
-          updated = true;
-          break;
-        }
-      }
-      if (!updated) {
+      const rule = next.rules.find((r) => r.id === ruleID && r.kind === "drop_metric_label");
+      if (!rule) {
         C.showToast("Rule not found in current ruleset");
         return null;
       }
+      const clearing = selected.length === 0;
+      if (clearing) {
+        if (!rule.aggregations?.length) {
+          C.showToast("Select at least one aggregation function");
+          return null;
+        }
+        delete rule.aggregations;
+      } else {
+        rule.aggregations = selected.slice();
+      }
       return {
         ruleset: next,
-        toast: "Updated Adaptive Metrics aggregations",
+        toast: clearing
+          ? "Cleared Adaptive Metrics aggregations"
+          : "Updated Adaptive Metrics aggregations",
         onSuccess: () => {
           delete C.state.amDraftAggs[ruleID];
           C.state.lastExpressibilityKeys = Object.create(null);
@@ -121,14 +134,18 @@
     });
   }
 
+  function hasAggregationPicker(item, rule) {
+    return (
+      rule?.kind === "drop_metric_label" &&
+      (item.status === "needs_aggregation_choice" || rule.aggregations?.length > 0)
+    );
+  }
+
   function pruneAMDrafts(items) {
     const keep = Object.create(null);
     items.forEach((item) => {
-      if (item.status === "needs_aggregation_choice") {
-        const found = findRuleByID(item.rule_id);
-        if (found && found.rule.kind === "drop_metric_label") {
-          keep[item.rule_id] = true;
-        }
+      if (hasAggregationPicker(item, findRuleByID(item.rule_id)?.rule)) {
+        keep[item.rule_id] = true;
       }
     });
     Object.keys(C.state.amDraftAggs).forEach((id) => {
@@ -204,19 +221,22 @@
 
       if (showAggPicker) {
         const actionTd = C.el("td");
-        if (
-          item.status === "needs_aggregation_choice" &&
-          found &&
-          found.rule.kind === "drop_metric_label"
-        ) {
+        if (hasAggregationPicker(item, found?.rule)) {
           const picker = C.el("div", "agg-picker");
-          const draft = C.state.amDraftAggs[item.rule_id];
-          const existing = Array.isArray(draft)
-            ? draft
-            : Array.isArray(found.rule.aggregations)
-              ? found.rule.aggregations
-              : [];
+          const saved = found.rule.aggregations || [];
+          const existing = C.state.amDraftAggs[item.rule_id] ?? saved;
           const checks = [];
+          const chosenAggregations = () => checks.filter((c) => c.checked).map((c) => c.value);
+          const ruleLabel = `rule ${found.index + 1}`;
+          const applyBtn = C.el("button", "btn btn-sm btn-primary");
+          applyBtn.type = "button";
+          applyBtn.setAttribute("data-agg-rule", item.rule_id);
+          applyBtn.setAttribute("data-agg-control", "apply");
+          const updateApplyLabel = (chosen) => {
+            const action = saved.length > 0 && chosen.length === 0 ? "Clear" : "Apply";
+            applyBtn.textContent = action;
+            applyBtn.setAttribute("aria-label", `${action} aggregations for ${ruleLabel}`);
+          };
           C.AM_AGGREGATION_CHOICES.forEach((fn) => {
             const lbl = C.el("label", "agg-option");
             const cb = C.el("input");
@@ -226,26 +246,17 @@
             cb.setAttribute("data-agg-rule", item.rule_id);
             cb.setAttribute("data-agg-control", fn);
             cb.addEventListener("change", () => {
-              const current = checks.filter((c) => c.checked).map((c) => c.value);
-              if (current.length > 0) {
-                C.state.amDraftAggs[item.rule_id] = current;
-              } else {
-                delete C.state.amDraftAggs[item.rule_id];
-              }
+              const chosen = chosenAggregations();
+              C.state.amDraftAggs[item.rule_id] = chosen;
+              updateApplyLabel(chosen);
             });
             checks.push(cb);
             lbl.append(cb, fn);
             picker.append(lbl);
           });
-          const ruleLabel = found ? `rule ${found.index + 1}` : item.rule_id;
-          const applyBtn = C.el("button", "btn btn-sm btn-primary", "Apply");
-          applyBtn.type = "button";
-          applyBtn.setAttribute("aria-label", `Apply aggregations for ${ruleLabel}`);
-          applyBtn.setAttribute("data-agg-rule", item.rule_id);
-          applyBtn.setAttribute("data-agg-control", "apply");
+          updateApplyLabel(chosenAggregations());
           applyBtn.addEventListener("click", () => {
-            const chosen = checks.filter((c) => c.checked).map((c) => c.value);
-            applyRuleAggregations(item.rule_id, chosen);
+            applyRuleAggregations(item.rule_id, chosenAggregations());
           });
           picker.append(applyBtn);
           actionTd.append(picker);
@@ -311,22 +322,14 @@
     renderExpressibilityTable("otel-expressibility-tbody", items, false);
   }
 
-  async function loadOTelOutput() {
-    const seq = ++C.state.outputSeqs.otel;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("otel-output");
-    try {
-      const resp = await C.apiFetch(buildOTelURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.otel) {
-        return;
-      }
-      renderOTelOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.otel && out) {
-        out.textContent = `# Error generating OpenTelemetry Collector YAML: ${err.message}`;
-      }
-    }
+  function loadOTelOutput() {
+    return loadOutputPanel(
+      "otel",
+      "otel-output",
+      () => buildOTelURL(false),
+      renderOTelOutput,
+      (err) => `# Error generating OpenTelemetry Collector YAML: ${err.message}`
+    );
   }
 
   function buildTerraformURL(download) {
@@ -356,22 +359,14 @@
     renderExpressibilityTable("tf-expressibility-tbody", items, true);
   }
 
-  async function loadTerraformOutput() {
-    const seq = ++C.state.outputSeqs.tf;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("tf-output");
-    try {
-      const resp = await C.apiFetch(buildTerraformURL(false));
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.tf) {
-        return;
-      }
-      renderTerraformOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.tf && out) {
-        out.textContent = `# Error generating Terraform HCL: ${err.message}`;
-      }
-    }
+  function loadTerraformOutput() {
+    return loadOutputPanel(
+      "tf",
+      "tf-output",
+      () => buildTerraformURL(false),
+      renderTerraformOutput,
+      (err) => `# Error generating Terraform HCL: ${err.message}`
+    );
   }
 
   function renderAdaptiveMetricsOutput(resp) {
@@ -384,40 +379,26 @@
     renderExpressibilityTable("am-expressibility-tbody", items, true);
   }
 
-  async function loadAdaptiveMetricsOutput() {
-    const seq = ++C.state.outputSeqs.am;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("am-output");
-    try {
-      const resp = await C.apiFetch("/api/v1/emit/adaptive-metrics");
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.am) {
-        return;
-      }
-      renderAdaptiveMetricsOutput(resp);
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.am) {
-        out.textContent = `// Error generating Adaptive Metrics JSON: ${err.message}`;
-      }
-    }
+  function loadAdaptiveMetricsOutput() {
+    return loadOutputPanel(
+      "am",
+      "am-output",
+      () => "/api/v1/emit/adaptive-metrics",
+      renderAdaptiveMetricsOutput,
+      (err) => `// Error generating Adaptive Metrics JSON: ${err.message}`
+    );
   }
 
-  async function loadSummaryOutput() {
-    const seq = ++C.state.outputSeqs.summary;
-    const reqEpoch = C.state.workspaceEpoch;
-    updateExportLinks();
-    const out = C.byId("summary-output");
-    try {
-      const resp = await C.apiFetch("/api/v1/emit/summary");
-      if (!C.isCurrentWorkspace(reqEpoch) || seq !== C.state.outputSeqs.summary) {
-        return;
-      }
-      out.textContent = resp?.markdown || "";
-    } catch (err) {
-      if (C.isCurrentWorkspace(reqEpoch) && seq === C.state.outputSeqs.summary) {
-        out.textContent = `# Error generating summary\n\n${err.message}`;
-      }
-    }
+  function loadSummaryOutput() {
+    return loadOutputPanel(
+      "summary",
+      "summary-output",
+      () => "/api/v1/emit/summary",
+      (resp, out) => {
+        out.textContent = resp?.markdown || "";
+      },
+      (err) => `# Error generating summary\n\n${err.message}`
+    );
   }
 
   function updateExportLinks() {
