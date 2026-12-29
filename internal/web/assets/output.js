@@ -93,26 +93,27 @@
   }
 
   async function applyRuleAggregations(ruleID, selected) {
-    if (!selected || selected.length === 0) {
-      C.showToast("Select at least one aggregation function");
-      return false;
-    }
     return C.enqueueRuleEdit((next) => {
-      let updated = false;
-      for (let i = 0; i < next.rules.length; i++) {
-        if (next.rules[i].id === ruleID) {
-          next.rules[i].aggregations = selected.slice();
-          updated = true;
-          break;
-        }
-      }
-      if (!updated) {
+      const rule = next.rules.find((r) => r.id === ruleID && r.kind === "drop_metric_label");
+      if (!rule) {
         C.showToast("Rule not found in current ruleset");
         return null;
       }
+      const clearing = selected.length === 0;
+      if (clearing) {
+        if (!rule.aggregations?.length) {
+          C.showToast("Select at least one aggregation function");
+          return null;
+        }
+        delete rule.aggregations;
+      } else {
+        rule.aggregations = selected.slice();
+      }
       return {
         ruleset: next,
-        toast: "Updated Adaptive Metrics aggregations",
+        toast: clearing
+          ? "Cleared Adaptive Metrics aggregations"
+          : "Updated Adaptive Metrics aggregations",
         onSuccess: () => {
           delete C.state.amDraftAggs[ruleID];
           C.state.lastExpressibilityKeys = Object.create(null);
@@ -121,14 +122,18 @@
     });
   }
 
+  function hasAggregationPicker(item, rule) {
+    return (
+      rule?.kind === "drop_metric_label" &&
+      (item.status === "needs_aggregation_choice" || rule.aggregations?.length > 0)
+    );
+  }
+
   function pruneAMDrafts(items) {
     const keep = Object.create(null);
     items.forEach((item) => {
-      if (item.status === "needs_aggregation_choice") {
-        const found = findRuleByID(item.rule_id);
-        if (found && found.rule.kind === "drop_metric_label") {
-          keep[item.rule_id] = true;
-        }
+      if (hasAggregationPicker(item, findRuleByID(item.rule_id)?.rule)) {
+        keep[item.rule_id] = true;
       }
     });
     Object.keys(C.state.amDraftAggs).forEach((id) => {
@@ -204,19 +209,22 @@
 
       if (showAggPicker) {
         const actionTd = C.el("td");
-        if (
-          item.status === "needs_aggregation_choice" &&
-          found &&
-          found.rule.kind === "drop_metric_label"
-        ) {
+        if (hasAggregationPicker(item, found?.rule)) {
           const picker = C.el("div", "agg-picker");
-          const draft = C.state.amDraftAggs[item.rule_id];
-          const existing = Array.isArray(draft)
-            ? draft
-            : Array.isArray(found.rule.aggregations)
-              ? found.rule.aggregations
-              : [];
+          const saved = found.rule.aggregations || [];
+          const existing = C.state.amDraftAggs[item.rule_id] ?? saved;
           const checks = [];
+          const chosenAggregations = () => checks.filter((c) => c.checked).map((c) => c.value);
+          const ruleLabel = `rule ${found.index + 1}`;
+          const applyBtn = C.el("button", "btn btn-sm btn-primary");
+          applyBtn.type = "button";
+          applyBtn.setAttribute("data-agg-rule", item.rule_id);
+          applyBtn.setAttribute("data-agg-control", "apply");
+          const updateApplyLabel = (chosen) => {
+            const action = saved.length > 0 && chosen.length === 0 ? "Clear" : "Apply";
+            applyBtn.textContent = action;
+            applyBtn.setAttribute("aria-label", `${action} aggregations for ${ruleLabel}`);
+          };
           C.AM_AGGREGATION_CHOICES.forEach((fn) => {
             const lbl = C.el("label", "agg-option");
             const cb = C.el("input");
@@ -226,26 +234,17 @@
             cb.setAttribute("data-agg-rule", item.rule_id);
             cb.setAttribute("data-agg-control", fn);
             cb.addEventListener("change", () => {
-              const current = checks.filter((c) => c.checked).map((c) => c.value);
-              if (current.length > 0) {
-                C.state.amDraftAggs[item.rule_id] = current;
-              } else {
-                delete C.state.amDraftAggs[item.rule_id];
-              }
+              const chosen = chosenAggregations();
+              C.state.amDraftAggs[item.rule_id] = chosen;
+              updateApplyLabel(chosen);
             });
             checks.push(cb);
             lbl.append(cb, fn);
             picker.append(lbl);
           });
-          const ruleLabel = found ? `rule ${found.index + 1}` : item.rule_id;
-          const applyBtn = C.el("button", "btn btn-sm btn-primary", "Apply");
-          applyBtn.type = "button";
-          applyBtn.setAttribute("aria-label", `Apply aggregations for ${ruleLabel}`);
-          applyBtn.setAttribute("data-agg-rule", item.rule_id);
-          applyBtn.setAttribute("data-agg-control", "apply");
+          updateApplyLabel(chosenAggregations());
           applyBtn.addEventListener("click", () => {
-            const chosen = checks.filter((c) => c.checked).map((c) => c.value);
-            applyRuleAggregations(item.rule_id, chosen);
+            applyRuleAggregations(item.rule_id, chosenAggregations());
           });
           picker.append(applyBtn);
           actionTd.append(picker);
