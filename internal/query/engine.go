@@ -1237,13 +1237,16 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 						if cur.bestEx != nil {
 							oldExBytes = labelPairsBytes(cur.bestEx.Labels)
 						}
-						newExBytes := labelPairsBytes(hdr.LatestExemplar.Labels)
-						if newExBytes > oldExBytes {
-							if err := lease.acquire(newExBytes - oldExBytes); err != nil {
+						delta := labelPairsBytes(hdr.LatestExemplar.Labels) - oldExBytes
+						if delta > 0 {
+							if err := lease.acquire(delta); err != nil {
 								return err
 							}
 						}
 						cur.bestEx = hdr.LatestExemplar
+						if delta < 0 {
+							lease.releasePartial(-delta)
+						}
 					}
 				}
 				return nil
