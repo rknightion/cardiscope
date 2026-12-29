@@ -668,7 +668,16 @@
     });
 
     /* Explore controls */
-    C.byId("btn-explore-run").addEventListener("click", C.runExploreQuery);
+    C.byId("btn-explore-run").addEventListener("click", () => C.runExploreQuery());
+    C.byId("btn-explore-clear-history").addEventListener("click", C.clearExploreHistory);
+    C.byId("explore-history").addEventListener("change", (ev) => {
+      if (ev.target.value) {
+        const input = C.byId("explore-query-input");
+        input.value = ev.target.value;
+        ev.target.value = "";
+        input.focus();
+      }
+    });
     C.byId("explore-query-input").addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();

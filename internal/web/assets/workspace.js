@@ -629,6 +629,7 @@
     C.state.explore.zoomed = false;
     C.state.explore.zoomBounds = null;
     C.state.explore.lastFormatted = null;
+    C.clearExploreHistory();
     C.state.amDraftAggs = Object.create(null);
     C.state.lastExpressibilityKeys = Object.create(null);
     resetOverviewFilters();
