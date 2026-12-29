@@ -154,19 +154,7 @@ func (h *Handler) routePromNotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
-	if !ok {
-		return
-	}
-	if !requirePromMethods(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
+	sess, vals, ok := h.preparePromRequest(w, r, http.MethodGet, http.MethodPost)
 	if !ok {
 		return
 	}
@@ -180,11 +168,7 @@ func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		evalTime = parsed
 	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
+	timeout, lim, ok := parsePromTimeoutAndLimit(w, vals)
 	if !ok {
 		return
 	}
@@ -211,19 +195,7 @@ func (h *Handler) routePromQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
-	if !ok {
-		return
-	}
-	if !requirePromMethods(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
+	sess, vals, ok := h.preparePromRequest(w, r, http.MethodGet, http.MethodPost)
 	if !ok {
 		return
 	}
@@ -243,11 +215,7 @@ func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
 		writePromError(w, http.StatusBadRequest, "bad_data", "invalid or missing step parameter")
 		return
 	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
+	timeout, lim, ok := parsePromTimeoutAndLimit(w, vals)
 	if !ok {
 		return
 	}
@@ -276,49 +244,21 @@ func (h *Handler) routePromQueryRange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
+	req, ok := h.preparePromSelection(w, r, http.MethodGet, http.MethodPost)
 	if !ok {
 		return
 	}
-	if !requirePromMethods(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
-	if !ok {
-		return
-	}
-
-	startPtr, endPtr, ok := h.parsePromOptionalBounds(w, sess, vals)
-	if !ok {
-		return
-	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
-	if !ok {
-		return
-	}
-
-	ruleMode := vals.Get("rule_mode")
-	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Series(r.Context(), query.SeriesRequest{
-		Store:         sess.History,
-		RuleMode:      ruleMode,
-		CompiledRules: compiled,
-		RulesRevision: rulesRev,
-		Match:         vals["match[]"],
-		Start:         startPtr,
-		End:           endPtr,
-		Timeout:       timeout,
-		Limit:         lim,
+		Store:         req.sess.History,
+		RuleMode:      req.ruleMode,
+		CompiledRules: req.compiledRules,
+		RulesRevision: req.rulesRevision,
+		Match:         req.vals["match[]"],
+		Start:         req.start,
+		End:           req.end,
+		Timeout:       req.timeout,
+		Limit:         req.limit,
 	})
 	if err != nil {
 		h.writePromQueryError(w, r, err)
@@ -333,49 +273,21 @@ func (h *Handler) routePromSeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
+	req, ok := h.preparePromSelection(w, r, http.MethodGet, http.MethodPost)
 	if !ok {
 		return
 	}
-	if !requirePromMethods(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
-	if !ok {
-		return
-	}
-
-	startPtr, endPtr, ok := h.parsePromOptionalBounds(w, sess, vals)
-	if !ok {
-		return
-	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
-	if !ok {
-		return
-	}
-
-	ruleMode := vals.Get("rule_mode")
-	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelNames(r.Context(), query.LabelNamesRequest{
-		Store:         sess.History,
-		RuleMode:      ruleMode,
-		CompiledRules: compiled,
-		RulesRevision: rulesRev,
-		Match:         vals["match[]"],
-		Start:         startPtr,
-		End:           endPtr,
-		Timeout:       timeout,
-		Limit:         lim,
+		Store:         req.sess.History,
+		RuleMode:      req.ruleMode,
+		CompiledRules: req.compiledRules,
+		RulesRevision: req.rulesRevision,
+		Match:         req.vals["match[]"],
+		Start:         req.start,
+		End:           req.end,
+		Timeout:       req.timeout,
+		Limit:         req.limit,
 	})
 	if err != nil {
 		h.writePromQueryError(w, r, err)
@@ -390,50 +302,22 @@ func (h *Handler) routePromLabels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
+	req, ok := h.preparePromSelection(w, r, http.MethodGet)
 	if !ok {
 		return
 	}
-	if !requirePromMethods(w, r, http.MethodGet) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
-	if !ok {
-		return
-	}
-
-	startPtr, endPtr, ok := h.parsePromOptionalBounds(w, sess, vals)
-	if !ok {
-		return
-	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
-	if !ok {
-		return
-	}
-
-	ruleMode := vals.Get("rule_mode")
-	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.LabelValues(r.Context(), query.LabelValuesRequest{
-		Store:         sess.History,
-		RuleMode:      ruleMode,
-		CompiledRules: compiled,
-		RulesRevision: rulesRev,
+		Store:         req.sess.History,
+		RuleMode:      req.ruleMode,
+		CompiledRules: req.compiledRules,
+		RulesRevision: req.rulesRevision,
 		Name:          r.PathValue("name"),
-		Match:         vals["match[]"],
-		Start:         startPtr,
-		End:           endPtr,
-		Timeout:       timeout,
-		Limit:         lim,
+		Match:         req.vals["match[]"],
+		Start:         req.start,
+		End:           req.end,
+		Timeout:       req.timeout,
+		Limit:         req.limit,
 	})
 	if err != nil {
 		h.writePromQueryError(w, r, err)
@@ -448,49 +332,21 @@ func (h *Handler) routePromLabelValues(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
+	req, ok := h.preparePromSelection(w, r, http.MethodGet, http.MethodPost)
 	if !ok {
 		return
 	}
-	if !requirePromMethods(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
-	if !ok {
-		return
-	}
-
-	startPtr, endPtr, ok := h.parsePromOptionalBounds(w, sess, vals)
-	if !ok {
-		return
-	}
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
-	if !ok {
-		return
-	}
-
-	ruleMode := vals.Get("rule_mode")
-	compiled, rulesRev := snapshotRulesForMode(sess, ruleMode)
 
 	res, err := h.query.Exemplars(r.Context(), query.ExemplarsRequest{
-		Store:         sess.History,
-		RuleMode:      ruleMode,
-		CompiledRules: compiled,
-		RulesRevision: rulesRev,
-		Query:         vals.Get("query"),
-		Start:         startPtr,
-		End:           endPtr,
-		Timeout:       timeout,
-		Limit:         lim,
+		Store:         req.sess.History,
+		RuleMode:      req.ruleMode,
+		CompiledRules: req.compiledRules,
+		RulesRevision: req.rulesRevision,
+		Query:         req.vals.Get("query"),
+		Start:         req.start,
+		End:           req.end,
+		Timeout:       req.timeout,
+		Limit:         req.limit,
 	})
 	if err != nil {
 		h.writePromQueryError(w, r, err)
@@ -505,28 +361,12 @@ func (h *Handler) routePromQueryExemplars(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.lookupWorkspaceForProm(w, r)
-	if !ok {
-		return
-	}
-	if !requirePromMethods(w, r, http.MethodGet) {
-		return
-	}
-	if h.readiness.IsDraining() {
-		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
-		return
-	}
-
-	vals, ok := parsePromParams(w, r)
+	sess, vals, ok := h.preparePromRequest(w, r, http.MethodGet)
 	if !ok {
 		return
 	}
 
-	timeout, ok := parsePromTimeout(w, vals)
-	if !ok {
-		return
-	}
-	lim, ok := parsePromLimit(w, vals)
+	timeout, lim, ok := parsePromTimeoutAndLimit(w, vals)
 	if !ok {
 		return
 	}
@@ -570,6 +410,63 @@ func (h *Handler) routePromMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writePromSuccess(w, data, nil)
+}
+
+func (h *Handler) preparePromRequest(w http.ResponseWriter, r *http.Request, allowed ...string) (*workspace.Workspace, url.Values, bool) {
+	sess, ok := h.lookupWorkspaceForProm(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	if !requirePromMethods(w, r, allowed...) {
+		return nil, nil, false
+	}
+	if h.readiness.IsDraining() {
+		writePromError(w, http.StatusServiceUnavailable, "unavailable", "server is shutting down")
+		return nil, nil, false
+	}
+
+	vals, ok := parsePromParams(w, r)
+	return sess, vals, ok
+}
+
+type promSelectionRequest struct {
+	sess          *workspace.Workspace
+	vals          url.Values
+	start, end    *time.Time
+	timeout       time.Duration
+	limit         int
+	ruleMode      string
+	compiledRules *rules.CompiledRuleSet
+	rulesRevision uint64
+}
+
+func (h *Handler) preparePromSelection(w http.ResponseWriter, r *http.Request, allowed ...string) (promSelectionRequest, bool) {
+	sess, vals, ok := h.preparePromRequest(w, r, allowed...)
+	if !ok {
+		return promSelectionRequest{}, false
+	}
+	start, end, ok := h.parsePromOptionalBounds(w, sess, vals)
+	if !ok {
+		return promSelectionRequest{}, false
+	}
+	timeout, limit, ok := parsePromTimeoutAndLimit(w, vals)
+	if !ok {
+		return promSelectionRequest{}, false
+	}
+
+	ruleMode := vals.Get("rule_mode")
+	compiled, revision := snapshotRulesForMode(sess, ruleMode)
+	return promSelectionRequest{
+		sess:          sess,
+		vals:          vals,
+		start:         start,
+		end:           end,
+		timeout:       timeout,
+		limit:         limit,
+		ruleMode:      ruleMode,
+		compiledRules: compiled,
+		rulesRevision: revision,
+	}, true
 }
 
 // lookupWorkspaceForProm enforces the cohesive /prom/ auth, CSRF, and origin
@@ -783,6 +680,15 @@ func promGetQueryParamBytes(vals url.Values) int {
 		total += len(m)
 	}
 	return total
+}
+
+func parsePromTimeoutAndLimit(w http.ResponseWriter, vals url.Values) (time.Duration, int, bool) {
+	timeout, ok := parsePromTimeout(w, vals)
+	if !ok {
+		return 0, 0, false
+	}
+	limit, ok := parsePromLimit(w, vals)
+	return timeout, limit, ok
 }
 
 func parsePromTimeout(w http.ResponseWriter, vals url.Values) (time.Duration, bool) {
