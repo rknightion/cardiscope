@@ -5,6 +5,27 @@
 
   const C = window.Cardiscope;
 
+  // Queries can contain label values. Keep them in page memory only.
+  const historyLimit = 10;
+  let recentQueries = [];
+
+  function updateExploreHistory(query) {
+    recentQueries = query
+      ? [query, ...recentQueries.filter((q) => q !== query)].slice(0, historyLimit)
+      : [];
+    const select = C.byId("explore-history");
+    const prompt = C.el("option", "", "Load a recent query...");
+    prompt.value = "";
+    select.replaceChildren(prompt);
+    for (const q of recentQueries) {
+      const option = C.el("option", "", q);
+      option.value = q;
+      select.append(option);
+    }
+    select.disabled = recentQueries.length === 0;
+    C.byId("btn-explore-clear-history").disabled = select.disabled;
+  }
+
   function populateExploreExamples() {
     const sel = C.byId("explore-examples");
     if (!sel) {
@@ -68,7 +89,7 @@
         return;
       }
       if ((C.byId("explore-query-input").value || "").trim()) {
-        runExploreQuery();
+        runExploreQuery({ autoRefresh: true });
       }
     }, C.EXPLORE_REFRESH_MS);
   }
@@ -110,7 +131,7 @@
     C.renderStatsTable("explore-stats-tbody", "explore-stats-wrap", formatted, handle);
   }
 
-  async function runExploreQuery() {
+  async function runExploreQuery({ autoRefresh = false } = {}) {
     const seq = ++C.state.explore.querySeq;
     const reqEpoch = C.state.workspaceEpoch;
     const queryStr = (C.byId("explore-query-input").value || "").trim();
@@ -143,6 +164,9 @@
       return;
     }
 
+    if (!autoRefresh) {
+      updateExploreHistory(queryStr);
+    }
     const rangeSec = Number(C.byId("explore-range").value || 3600);
     const stepChoice = C.byId("explore-step").value || "auto";
     const step = stepChoice === "auto" ? C.computeAutoStep(rangeSec) : stepChoice;
@@ -360,6 +384,7 @@
   }
 
   Object.assign(C, {
+    clearExploreHistory: () => updateExploreHistory(),
     populateExploreExamples: populateExploreExamples,
     updateExploreModeButtons: updateExploreModeButtons,
     stopExploreAutoRefresh: stopExploreAutoRefresh,

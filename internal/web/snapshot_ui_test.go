@@ -220,6 +220,34 @@ vm.runInContext(appCode, vm.createContext({
   const out = {};
   out.live = readOnlyView();
 
+  // Live Explore history stays on this page and belongs to the current workspace.
+  E("tab-explore").dispatch("click");
+  await settle();
+  const input = E("explore-query-input");
+  const history = E("explore-history");
+  const recent = () => history.querySelectorAll("option").map(o => o.value).filter(Boolean);
+  async function runQuery(query) {
+    input.value = query;
+    E("btn-explore-run").dispatch("click");
+    await settle();
+  }
+  for (let i = 0; i <= 10; i++) await runQuery("example_metric_" + i);
+  await runQuery("example_metric_5");
+  assert.deepEqual(recent(), [5, 10, 9, 8, 7, 6, 4, 3, 2, 1].map(i => "example_metric_" + i));
+  const callsBeforeRecall = promCalls();
+  assert.ok(callsBeforeRecall > 0);
+  history.value = recent()[1];
+  history.dispatch("change");
+  assert.equal(input.value, "example_metric_10");
+  E("btn-explore-clear-history").dispatch("click");
+  assert.deepEqual(recent(), []);
+  assert.equal(input.value, "example_metric_10");
+  assert.equal(promCalls(), callsBeforeRecall);
+  await runQuery("example_metric_1");
+  assert.deepEqual(recent(), ["example_metric_1"]);
+  E("tab-overview").dispatch("click");
+  await settle();
+
   // Export dialog: opens, and following the download link closes it.
   E("btn-open-snapshot-export").dispatch("click");
   out.exportOpen = !E("snapshot-export-modal-backdrop").hidden;
@@ -310,6 +338,7 @@ vm.runInContext(appCode, vm.createContext({
   out.exploreWarnHidden = E("explore-warnings").hidden;
   out.exploreWarn = E("explore-warnings-text").textContent;
   out.promCallsInSnapshot = promCalls() - promBefore;
+  assert.deepEqual(recent(), [], "import must discard live history and snapshot queries must not be saved");
   // Rule suggestions use the imported catalogue, not sample history.
   E("tab-rules").dispatch("click");
   E("rule-kind").value = "drop_metric_label";
