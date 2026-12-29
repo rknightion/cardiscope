@@ -30,6 +30,7 @@ jobs:
     with:
       runs-on: ubuntu-latest
       skip-docs-only-lint: true
+      skip-actionlint-without-workflow-changes: true
       check-privacy: false
       check-zizmor: false
 
