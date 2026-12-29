@@ -15,8 +15,8 @@ asked to change cardiscope's code instead, stop here and read
 
 `cardiscope` is one Go binary with an embedded web UI. It receives Prometheus remote-write (or a pasted
 `/metrics` snapshot), holds the series and label cardinality in memory, previews keep, drop and relabel
-rules, and exports the result as Grafana Alloy, OpenTelemetry Collector, Grafana Cloud Adaptive Metrics
-and Terraform config. It has no database and no account. One process is one workspace.
+rules, and exports the result as Grafana Alloy, Prometheus relabel YAML, OpenTelemetry Collector,
+Grafana Cloud Adaptive Metrics and Terraform config. It has no database and no account. One process is one workspace.
 
 ## Decide first
 
@@ -138,7 +138,7 @@ the browser. Responses are JSON.
 | Read the rules and their revision | `GET /api/v1/rules` |
 | Replace the rules | `PUT /api/v1/rules` with `If-Match: "<revision>"` |
 | Check rules without saving them | `POST /api/v1/rules/validate` |
-| Export config | `GET /api/v1/emit/alloy`, `/otel`, `/adaptive-metrics`, `/terraform`, `/summary` (add `?download=true` for a raw file) |
+| Export config | `GET /api/v1/emit/alloy`, `/relabel-yaml`, `/otel`, `/adaptive-metrics`, `/terraform`, `/summary` (add `?download=true` for a raw file) |
 
 A rule set is `{"schema_version":1,"rules":[...]}`. For example, this drops every label named `user_id`:
 

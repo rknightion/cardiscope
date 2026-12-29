@@ -66,6 +66,7 @@ size is 50 and the maximum is 200.
 | `POST /api/v1/rules/preview` | Previews an unsaved candidate against the capture |
 | `POST /api/v1/rules/preview/emit/{target}` | Exports an unsaved candidate from its preview |
 | `GET /api/v1/emit/alloy` | Grafana Alloy config |
+| `GET /api/v1/emit/relabel-yaml` | Prometheus relabel YAML for saved rules |
 | `GET /api/v1/emit/otel` | OpenTelemetry Collector config |
 | `GET /api/v1/emit/adaptive-metrics` | Adaptive Metrics JSON |
 | `GET /api/v1/emit/terraform` | Terraform HCL |
