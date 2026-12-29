@@ -3,6 +3,21 @@ name: Docker Security
 on:
   push:
     branches: [main]
+    paths:
+      - 'Dockerfile*'
+      - '**/*.dockerfile'
+      - '.dockerignore'
+      - '.hadolint.yaml'
+      - '.trivyignore*'
+      - 'go.mod'
+      - 'go.sum'
+      - '**.go'
+      - 'internal/web/**'
+      - 'deploy/**'
+      - 'tools/video/package.json'
+      - 'tools/video/pnpm-lock.yaml'
+      - 'LICENSE'
+      - '.github/workflows/docker-security.yml'
   schedule:
     - cron: '33 5 * * 2'
   workflow_dispatch:
