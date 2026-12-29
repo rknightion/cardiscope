@@ -1140,34 +1140,46 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 	}
 
 	applyAfter := ruleMode == RuleModeAfter && req.CompiledRules != nil && req.CompiledRules.StepCount() > 0
+	scanReq, impossible, err := buildPushdownScanRequest(ruleMode, req.CompiledRules, parsedMatchers, e.mem)
+	if err != nil {
+		return nil, mapError(qctx, err)
+	}
 
 	var (
 		total        int
 		collapsedCnt int
 		pageSlice    []pageCandidate
-		afterScanReq history.ScanRequest
 	)
 
 	lease := poolLease{pool: e.mem}
 	defer lease.release()
 
-	if !applyAfter {
-		// Streaming O(limit) pagination directly in canonical (__name__ asc, labels.Compare asc) order.
-		hms, convErr := labelsMatchersToHistory(parsedMatchers)
-		if convErr != nil {
-			return nil, convErr
-		}
-		scanReq := history.ScanRequest{
-			Matchers: hms,
-			Mem:      e.mem,
+	switch {
+	case impossible:
+		// No series can match; leave the page empty without scanning.
+	case !applyAfter || !hasMutatingStep(req.CompiledRules):
+		// Without label mutations, ScanSeries already merges identical labels
+		// and visits them in canonical order. Retain only the requested page.
+		var ws *rules.EvalWorkspace
+		if req.CompiledRules != nil && req.CompiledRules.StepCount() > 0 {
+			ws = req.CompiledRules.NewEvalWorkspace()
 		}
 		scanErr := snap.ScanSeries(qctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
 			if err := qctx.Err(); err != nil {
 				return err
 			}
+			if applyAfter {
+				if req.CompiledRules.DropsMetricByNameOnly(hdr.Metric) {
+					return nil
+				}
+				postPairs, keep, _ := ws.EvalLabels(hdr.Labels)
+				if !keep || !matchesAllPromMatchers(postPairs, parsedMatchers) {
+					return nil
+				}
+			}
 			idx := total
 			total++
-			if pageOverflow || idx < offset || idx >= offset+pageLimit {
+			if pageOverflow || idx < offset || idx-offset >= pageLimit {
 				return nil
 			}
 			refBytes := ref.RetainedBytes()
@@ -1192,150 +1204,136 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 			return nil, mapError(qctx, scanErr)
 		}
 
-		// Evaluate rules and Catalogue.HasSeries only for the <= limit page items.
-		var ws *rules.EvalWorkspace
-		if req.CompiledRules != nil && req.CompiledRules.StepCount() > 0 {
-			ws = req.CompiledRules.NewEvalWorkspace()
-		}
+		// Catalogue lookups, and before-mode rule outcomes, only need the page.
 		for i := range pageSlice {
 			cand := &pageSlice[i]
-			if ws == nil {
-				cand.ruleOutcome = "kept"
-			} else {
+			cand.ruleOutcome = "kept"
+			if !applyAfter && ws != nil {
 				_, keep, mutated := ws.EvalLabels(cand.labels)
 				switch {
 				case !keep:
 					cand.ruleOutcome = "dropped"
 				case mutated:
 					cand.ruleOutcome = "mutated"
-				default:
-					cand.ruleOutcome = "kept"
 				}
 			}
 			if req.HasSeries != nil {
 				cand.activeInCatalogue = req.HasSeries(cand.labels)
 			}
 		}
-	} else {
-		// rule_mode="after": omit dropped series, deduplicate collapsed post-rule
-		// series with NO QueryMaxCollapseFanIn cap (bounded only by QueryMemPool).
-		scanReq, impossible, pErr := buildPushdownScanRequest(ruleMode, req.CompiledRules, parsedMatchers, e.mem)
-		if pErr != nil {
-			return nil, mapError(qctx, pErr)
-		}
-		afterScanReq = scanReq
-		if !impossible {
-			ws := req.CompiledRules.NewEvalWorkspace()
-			byPostKey := make(map[string]int)
-			var allPost []pageCandidate
-			preSurviving := 0
+	default:
+		// Mutating rules may collapse or reorder series. Deduplicate all survivors
+		// without a QueryMaxCollapseFanIn cap (bounded only by QueryMemPool).
+		ws := req.CompiledRules.NewEvalWorkspace()
+		byPostKey := make(map[string]int)
+		var allPost []pageCandidate
+		preSurviving := 0
 
-			scanErr := snap.ScanSeries(qctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
-				if err := qctx.Err(); err != nil {
-					return err
-				}
-				if req.CompiledRules.DropsMetricByNameOnly(hdr.Metric) {
-					return nil
-				}
-				postPairs, keep, mutated := ws.EvalLabels(hdr.Labels)
-				if !keep {
-					return nil
-				}
-				if !matchesAllPromMatchers(postPairs, parsedMatchers) {
-					return nil
-				}
-				preSurviving++
+		scanErr := snap.ScanSeries(qctx, scanReq, func(hdr history.SeriesHeader, ref history.ChunkRef) error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			if req.CompiledRules.DropsMetricByNameOnly(hdr.Metric) {
+				return nil
+			}
+			postPairs, keep, mutated := ws.EvalLabels(hdr.Labels)
+			if !keep {
+				return nil
+			}
+			if !matchesAllPromMatchers(postPairs, parsedMatchers) {
+				return nil
+			}
+			preSurviving++
 
-				active := req.HasSeries != nil && req.HasSeries(hdr.Labels)
-				postKey := canonicalLabelPairsKey(postPairs)
+			active := req.HasSeries != nil && req.HasSeries(hdr.Labels)
+			postKey := canonicalLabelPairsKey(postPairs)
 
-				if idx, exists := byPostKey[postKey]; exists {
-					cur := &allPost[idx]
-					cur.collapsed = true
-					if mutated {
-						cur.ruleOutcome = "mutated"
+			if idx, exists := byPostKey[postKey]; exists {
+				cur := &allPost[idx]
+				cur.collapsed = true
+				if mutated {
+					cur.ruleOutcome = "mutated"
+				}
+				if active {
+					cur.activeInCatalogue = true
+				}
+				preKey := pairsToPromLabels(hdr.Labels).String()
+				if hdr.LastTimestampMs > cur.lastTS || (hdr.LastTimestampMs == cur.lastTS && preKey < cur.preKey) {
+					newRefBytes := ref.RetainedBytes()
+					delta := (int64(len(preKey)) - int64(len(cur.preKey))) + (newRefBytes - cur.refBytes)
+					if delta > 0 {
+						if err := lease.acquire(delta); err != nil {
+							return err
+						}
 					}
-					if active {
-						cur.activeInCatalogue = true
+					cur.lastTS = hdr.LastTimestampMs
+					cur.ref = ref
+					cur.refBytes = newRefBytes
+					cur.preKey = preKey
+					if delta < 0 {
+						lease.releasePartial(-delta)
 					}
-					preKey := pairsToPromLabels(hdr.Labels).String()
-					if hdr.LastTimestampMs > cur.lastTS || (hdr.LastTimestampMs == cur.lastTS && preKey < cur.preKey) {
-						newRefBytes := ref.RetainedBytes()
-						delta := (int64(len(preKey)) - int64(len(cur.preKey))) + (newRefBytes - cur.refBytes)
-						if delta > 0 {
-							if err := lease.acquire(delta); err != nil {
+				}
+				if hdr.LatestExemplar != nil {
+					if cur.bestEx == nil || hdr.LatestExemplar.TimestampMs > cur.bestEx.TimestampMs {
+						var oldExBytes int64
+						if cur.bestEx != nil {
+							oldExBytes = labelPairsBytes(cur.bestEx.Labels)
+						}
+						newExBytes := labelPairsBytes(hdr.LatestExemplar.Labels)
+						if newExBytes > oldExBytes {
+							if err := lease.acquire(newExBytes - oldExBytes); err != nil {
 								return err
 							}
 						}
-						cur.lastTS = hdr.LastTimestampMs
-						cur.ref = ref
-						cur.refBytes = newRefBytes
-						cur.preKey = preKey
-						if delta < 0 {
-							lease.releasePartial(-delta)
-						}
+						cur.bestEx = hdr.LatestExemplar
 					}
-					if hdr.LatestExemplar != nil {
-						if cur.bestEx == nil || hdr.LatestExemplar.TimestampMs > cur.bestEx.TimestampMs {
-							var oldExBytes int64
-							if cur.bestEx != nil {
-								oldExBytes = labelPairsBytes(cur.bestEx.Labels)
-							}
-							newExBytes := labelPairsBytes(hdr.LatestExemplar.Labels)
-							if newExBytes > oldExBytes {
-								if err := lease.acquire(newExBytes - oldExBytes); err != nil {
-									return err
-								}
-							}
-							cur.bestEx = hdr.LatestExemplar
-						}
-					}
-					return nil
 				}
-
-				preKeyEst := estPromLabelsStringBytes(hdr.Labels)
-				refBytes := ref.RetainedBytes()
-				var exBytes int64
-				if hdr.LatestExemplar != nil {
-					exBytes = labelPairsBytes(hdr.LatestExemplar.Labels)
-				}
-				charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + refBytes + exBytes + 192
-				if err := lease.acquire(charge); err != nil {
-					return err
-				}
-				preKey := pairsToPromLabels(hdr.Labels).String()
-				outcome := "kept"
-				if mutated {
-					outcome = "mutated"
-				}
-				cand := pageCandidate{
-					labels:            cloneLabelPairs(postPairs),
-					postKey:           postKey,
-					ref:               ref,
-					refBytes:          refBytes,
-					lastTS:            hdr.LastTimestampMs,
-					bestEx:            hdr.LatestExemplar,
-					ruleOutcome:       outcome,
-					activeInCatalogue: active,
-					preKey:            preKey,
-				}
-				byPostKey[postKey] = len(allPost)
-				allPost = append(allPost, cand)
 				return nil
-			})
-			if scanErr != nil {
-				return nil, mapError(qctx, scanErr)
 			}
 
-			slices.SortFunc(allPost, func(a, b pageCandidate) int {
-				return compareMetricThenLabels(a.labels, b.labels)
-			})
-			total = len(allPost)
-			collapsedCnt = preSurviving - total
-			if !pageOverflow && offset < total {
-				endIdx := min(offset+pageLimit, total)
-				pageSlice = allPost[offset:endIdx]
+			preKeyEst := estPromLabelsStringBytes(hdr.Labels)
+			refBytes := ref.RetainedBytes()
+			var exBytes int64
+			if hdr.LatestExemplar != nil {
+				exBytes = labelPairsBytes(hdr.LatestExemplar.Labels)
 			}
+			charge := int64(len(postKey)) + preKeyEst + labelPairsBytes(postPairs) + refBytes + exBytes + 192
+			if err := lease.acquire(charge); err != nil {
+				return err
+			}
+			preKey := pairsToPromLabels(hdr.Labels).String()
+			outcome := "kept"
+			if mutated {
+				outcome = "mutated"
+			}
+			cand := pageCandidate{
+				labels:            cloneLabelPairs(postPairs),
+				postKey:           postKey,
+				ref:               ref,
+				refBytes:          refBytes,
+				lastTS:            hdr.LastTimestampMs,
+				bestEx:            hdr.LatestExemplar,
+				ruleOutcome:       outcome,
+				activeInCatalogue: active,
+				preKey:            preKey,
+			}
+			byPostKey[postKey] = len(allPost)
+			allPost = append(allPost, cand)
+			return nil
+		})
+		if scanErr != nil {
+			return nil, mapError(qctx, scanErr)
+		}
+
+		slices.SortFunc(allPost, func(a, b pageCandidate) int {
+			return compareMetricThenLabels(a.labels, b.labels)
+		})
+		total = len(allPost)
+		collapsedCnt = preSurviving - total
+		if !pageOverflow && offset < total {
+			endIdx := min(offset+pageLimit, total)
+			pageSlice = allPost[offset:endIdx]
 		}
 	}
 
@@ -1367,7 +1365,7 @@ func (e *Engine) HistorySeries(ctx context.Context, req HistorySeriesRequest) (o
 		}
 	}
 	if len(pending) > 0 {
-		if err := resolveCollapsedLatestSamples(qctx, snap, afterScanReq, req.CompiledRules, parsedMatchers, effMint, endMs, pending); err != nil {
+		if err := resolveCollapsedLatestSamples(qctx, snap, scanReq, req.CompiledRules, parsedMatchers, effMint, endMs, pending); err != nil {
 			return nil, mapError(qctx, err)
 		}
 	}
