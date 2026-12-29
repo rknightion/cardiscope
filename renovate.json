@@ -8,6 +8,11 @@
   ],
   "packageRules": [
     {
+      "description": "Use chore commits for video tooling updates",
+      "matchFileNames": ["tools/video/**"],
+      "semanticCommitType": "chore"
+    },
+    {
       "description": "Keep the video project within its typescript-eslint peer range",
       "matchManagers": ["npm"],
       "matchFileNames": ["tools/video/package.json"],
