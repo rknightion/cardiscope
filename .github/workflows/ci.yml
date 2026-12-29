@@ -14,9 +14,13 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # On a push to main whose tree the merged pull request already tested, tested_tree is 'true': the
+  # image build skips, and `check` only fills the caches it owns instead of running its tests.
   changes:
     permissions:
       contents: read
+      pull-requests: read # the pull request merged by a push
+      checks: read # that pull request's check runs
     uses: rknightion/.github/.github/workflows/changes.yml@5219cef42be4ef05913f17b3a601b6abf7e1f003 # v1.69.13
     with:
       vended-paths: |
@@ -29,6 +33,9 @@ jobs:
         .github/privacy/identifier-patterns.txt
         .grafana/Dockerfile
         .vended.json
+      tested-check: |
+        ci-success
+        docker image build
 
   check:
     name: just check
@@ -81,6 +88,7 @@ jobs:
           ls -l "${provider_bin}"
 
       - name: Install pinned Grafana Alloy
+        if: needs.changes.outputs.tested_tree != 'true'
         run: |
           set -euo pipefail
           zip_path="${RUNNER_TEMP}/alloy-linux-amd64.zip"
@@ -98,7 +106,13 @@ jobs:
           printf '%s\n' "${alloy_bin}" >> "${GITHUB_PATH}"
           "${alloy_bin}/alloy" --version
 
+      # Only a main push saves these caches, so a tested tree still compiles into them.
+      - name: Fill the Go caches (tested tree)
+        if: needs.changes.outputs.tested_tree == 'true'
+        run: just check-warm-cache </dev/null
+
       - name: Run full gate
+        if: needs.changes.outputs.tested_tree != 'true'
         env:
           FORBIDDEN_WORDS_PATTERN: ${{ secrets.FORBIDDEN_WORDS_PATTERN }}
           CARDISCOPE_REQUIRE_ALLOY: "1"
@@ -108,12 +122,15 @@ jobs:
         run: just check </dev/null
 
       - name: Run differential tests
+        if: needs.changes.outputs.tested_tree != 'true'
         run: just tools-check </dev/null
 
       - name: Run 100k load budget and throughput check
+        if: needs.changes.outputs.tested_tree != 'true'
         run: just bench-load </dev/null
 
       - name: Run live Alloy E2E suite
+        if: needs.changes.outputs.tested_tree != 'true'
         env:
           CARDISCOPE_REQUIRE_ALLOY: "1"
         run: CGO_ENABLED=1 go test -tags=e2e -race -count=1 ./test/e2e/...
@@ -217,7 +234,7 @@ jobs:
   docker-build:
     name: docker image build
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: needs.changes.outputs.app == 'true' && needs.changes.outputs.tested_tree != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -265,18 +282,36 @@ jobs:
           echo "A required job did not pass: ${RESULTS}"
           exit 1
 
-      - name: Fail if an application suite was skipped without a verdict
+      # A skipped job reports success. It counts as a pass only when changes succeeded and said the
+      # suites need not run: app 'false', or, on a push, tested_tree 'true' (rknightion/.github
+      # docs/changes/README.md).
+      - name: Fail if an application suite was skipped without a tested verdict
         env:
+          EVENT: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           APP: ${{ needs.changes.outputs.app }}
-          SUITES: ${{ needs.check.result }} ${{ needs.docker-build.result }}
+          TESTED: ${{ needs.changes.outputs.tested_tree }}
+          CHECK: ${{ needs.check.result }}
+          SUITES: ${{ needs.docker-build.result }}
         run: |
           if [[ "$CHANGES" != success || ( "$APP" != true && "$APP" != false ) ]]; then
             echo "::error::changes gave no verdict (result $CHANGES, app '$APP')"
             exit 1
           fi
+          if [[ "$TESTED" != true && "$TESTED" != false ]]; then
+            echo "::error::changes gave no tested_tree verdict ('$TESTED')"
+            exit 1
+          fi
+          if [[ "$APP" == true && "$CHECK" != success ]]; then
+            echo "::error::check had to run, and ended $CHECK"
+            exit 1
+          fi
+          must_run="$APP"
+          if [[ "$EVENT" == push && "$TESTED" == true ]]; then
+            must_run=false
+          fi
           for result in $SUITES; do
-            if [[ "$APP" == true && "$result" != success ]]; then
+            if [[ "$must_run" == true && "$result" != success ]]; then
               echo "::error::the application suites had to run, and one ended $result"
               exit 1
             fi
