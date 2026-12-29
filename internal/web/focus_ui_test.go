@@ -4,8 +4,12 @@ package web
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +64,131 @@ vm.runInNewContext(appCode, { window, document });
     throw new Error("expected the failed sign-in message and an enabled submit button");
   }
   if (document.activeElement !== tokenField) throw new Error("failed sign-in did not return focus to the token field");
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+`)
+}
+
+func TestAppJSRulesSearch(t *testing.T) {
+	rec := httptest.NewRecorder()
+	NewHandler(Options{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	searchInput := regexp.MustCompile(`<input\b[^>]*\bid="rules-search"[^>]*>`).FindString(rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(searchInput, `type="search"`) {
+		t.Fatalf("workbench did not serve the rules search field (HTTP %d)", rec.Code)
+	}
+
+	runFocusUIHarness(t, `
+const assert = require("node:assert/strict");
+const keys = new FakeElement("document");
+document.addEventListener = keys.addEventListener.bind(keys);
+FakeElement.prototype.focus = function () { if (!this.disabled) document.activeElement = this; };
+const replaceChildren = FakeElement.prototype.replaceChildren;
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  if (this !== document.activeElement && this.contains(document.activeElement)) document.activeElement = document.body;
+  replaceChildren.call(this, ...nodes);
+};
+const querySelectorAll = FakeElement.prototype.querySelectorAll;
+FakeElement.prototype.querySelectorAll = function (sel) {
+  if (sel === "[data-table-focus]") {
+    return [...this.querySelectorAll("button"), ...this.querySelectorAll("input")]
+      .filter((el) => el.getAttribute("data-table-focus") !== null);
+  }
+  return querySelectorAll.call(this, sel);
+};
+const search = new FakeElement("input", "rules-search");
+byIdMap.set(search.id, search);
+const comment = new FakeElement("input", "rule-comment");
+byIdMap.set(comment.id, comment);
+
+let revision = 1;
+let ruleset = { schema_version: 1, rules: [
+  { id: "base", kind: "drop_metric", metric: "app_requests_total", match_type: "exact", enabled: true },
+  { id: "debug", kind: "drop_metric", metric: "app_debug_total", match_type: "exact", comment: "Temporary diagnostics", enabled: true },
+  { id: "queue", kind: "drop_metric", metric: "app_queue_depth", match_type: "exact", comment: "Diagnostics only", enabled: false }
+] };
+const prediction = () => ({ rules_revision: revision, dropped_by_rule: { debug: 7 } });
+const writes = [];
+const window = {
+  document,
+  fetch: async (path, opts) => {
+    if (path === "/api/v1/auth/me") return jsonResp(200, {});
+    if (path === "/api/v1/summary") return jsonResp(200, { workspace: {}, ingest: {}, prediction: prediction() });
+    if (path === "/api/v1/rules") {
+      if (opts?.method === "PUT") {
+        ruleset = JSON.parse(opts.body);
+        writes.push(ruleset.rules.map((r) => r.id));
+        revision++;
+      }
+      return jsonResp(200, { ruleset, revision, prediction: prediction() });
+    }
+    throw new Error("unexpected request: " + path);
+  },
+  localStorage: { getItem: () => null },
+  matchMedia: () => ({ matches: false }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  location: { hash: "#rules", origin: "https://example.com" },
+  addEventListener: () => {}
+};
+vm.runInNewContext(appCode, { window, document, URLSearchParams, navigator: {} });
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const list = getOrCreate("rules-list");
+const rows = () => list.querySelectorAll("tr").filter((row) => row.querySelector("button"));
+const matches = () => rows().map((row) => row.children[2].textContent);
+const button = (name) => list.querySelectorAll("button").find((el) => el.getAttribute("aria-label") === name);
+const type = (value) => { search.value = value; search.dispatch("input"); };
+function slash() {
+  let prevented = false;
+  keys.dispatch("keydown", { key: "/", preventDefault: () => { prevented = true; } });
+  return prevented;
+}
+
+(async () => {
+  await flush();
+  const all = ["exact: app_requests_total", "exact: app_debug_total", "exact: app_queue_depth"];
+  assert.deepEqual(matches(), all);
+  const staleMove = button("Move rule 2 up");
+  comment.focus();
+  assert.equal(slash(), false, "slash is not captured in a rule form field");
+  assert.equal(document.activeElement, comment);
+  document.body.focus();
+  assert.equal(slash(), true, "slash is captured outside a form field");
+  assert.equal(document.activeElement, search, "slash focuses rules search");
+
+  type("  TEMPorary  ");
+  assert.deepEqual(matches(), [all[1]], "search matches comments without case or outer whitespace");
+  assert.equal(document.activeElement, search, "filtering keeps focus in the search field");
+  assert.match(rows()[0].textContent, /7 dropped/, "the visible rule keeps its own effects");
+  for (const name of ["Move rule 2 up", "Move rule 2 down"]) {
+    assert.equal(button(name)?.disabled, true, "filtered rows keep their rule number and cannot move");
+    button(name).dispatch("click");
+  }
+  staleMove.dispatch("click");
+  await flush();
+  assert.deepEqual(writes, [], "move events while filtering do not save an order");
+
+  type("QUEUE_DEPTH");
+  assert.deepEqual(matches(), [all[2]], "a match description can find a disabled rule");
+  type("absent");
+  assert.deepEqual(matches(), []);
+  assert.match(getOrCreate("rules-search-status").textContent, /0 of 3/);
+  type("exact");
+  assert.deepEqual(matches(), all);
+  assert.equal(button("Move rule 2 down")?.disabled, true, "even a search matching every row locks reordering");
+  type("");
+  assert.deepEqual(matches(), all, "clearing restores the full list in saved order");
+  assert.equal(button("Move rule 2 up")?.disabled, false);
+  button("Move rule 2 up").dispatch("click");
+  await flush();
+  assert.deepEqual(writes, [["debug", "base", "queue"]], "reordering again saves the full ruleset");
+  assert.deepEqual(matches(), [all[1], all[0], all[2]]);
+
+  type("diagnostics");
+  const remove = button("Delete rule 1");
+  remove.focus();
+  remove.dispatch("click");
+  await flush();
+  assert.deepEqual(writes[1], ["base", "queue"], "deleting a filtered row preserves hidden rules");
+  assert.deepEqual(matches(), [all[2]], "the search survives a rule edit");
+  assert.equal(document.activeElement, button("Delete rule 2"), "delete focus skips hidden rows");
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 `)
 }

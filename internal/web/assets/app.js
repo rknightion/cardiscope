@@ -790,7 +790,8 @@
     });
     C.byId("exposition-form").addEventListener("submit", C.submitExpositionPayload);
 
-    /* Rules workbench forms */
+    /* Rules workbench */
+    C.byId("rules-search").addEventListener("input", C.renderRulesList);
     C.bindRuleNameSuggestions();
     C.byId("rule-kind").addEventListener("change", C.updateRuleFormFields);
     C.updateRuleFormFields();
@@ -1003,6 +1004,9 @@
         } else if (C.state.activeTab === "labels") {
           ev.preventDefault();
           C.byId("labels-search").focus();
+        } else if (C.state.activeTab === "rules") {
+          ev.preventDefault();
+          C.byId("rules-search").focus();
         }
       }
     });
