@@ -16,6 +16,39 @@
     );
   }
 
+  // Explore and Output can change history entries without changing the active tab.
+  let appliedViewHash = null;
+  let editingExploreHash = false;
+
+  function writeViewHash(hash, replace = false) {
+    appliedViewHash = hash;
+    if (window.location.hash !== hash) {
+      if (replace) {
+        window.history.replaceState(window.history.state, "", hash);
+      } else {
+        window.location.hash = hash;
+      }
+    }
+  }
+
+  function updateExploreHash(editing = false) {
+    const hash = C.buildExploreHash();
+    const replace = editing && editingExploreHash;
+    // Keep the prior entry but replace successive edits to the same draft.
+    editingExploreHash = editing && (replace || window.location.hash !== hash);
+    writeViewHash(hash, replace);
+  }
+
+  function runExploreFromControls() {
+    updateExploreHash();
+    return C.runExploreQuery();
+  }
+
+  function updateOutputHash() {
+    const subtab = C.state.outputSubTab;
+    writeViewHash(subtab === "alloy" ? "#output" : `#output/${subtab}`);
+  }
+
   function activateTabView(name, updateHash) {
     C.state.activeTab = name;
     const title =
@@ -35,7 +68,12 @@
         sec.hidden = t !== name;
       }
     });
-    if (updateHash && name !== "metric") {
+    editingExploreHash = false;
+    if (updateHash && name === "explore") {
+      updateExploreHash();
+    } else if (updateHash && name === "output") {
+      updateOutputHash();
+    } else if (updateHash && name !== "metric") {
       window.location.hash = `#${name}`;
     }
   }
@@ -80,6 +118,18 @@
         switchTab("labels", false, options);
       }
       C.openLabelDetail(Number(labelMatch[1]));
+      return;
+    }
+    if (raw === "explore" || raw.startsWith("explore?")) {
+      C.restoreExploreHash(raw.slice("explore?".length));
+      appliedViewHash = window.location.hash;
+      switchTab("explore", false, options);
+      return;
+    }
+    if (raw === "output" || raw.startsWith("output/")) {
+      C.activateOutputSubTab(raw.slice("output/".length));
+      appliedViewHash = window.location.hash;
+      switchTab("output", false, options);
       return;
     }
     const target = validTab(raw) && raw !== "metric" ? raw : "overview";
@@ -361,11 +411,13 @@
     });
 
     window.addEventListener("hashchange", () => {
-      // Tab clicks and Labels row selections update the view before hashchange.
+      // App-owned writes update the view before hashchange.
       const active = C.state.activeTab;
       const hash = window.location.hash;
+      const extendedView = active === "explore" || active === "output";
       if (
-        (active !== "metric" && hash === `#${active}`) ||
+        (extendedView && hash === appliedViewHash) ||
+        (!extendedView && active !== "metric" && hash === `#${active}`) ||
         (active === "labels" &&
           C.state.selectedLabelId !== null &&
           hash === `#labels/${C.state.selectedLabelId}`)
@@ -686,13 +738,15 @@
     });
 
     /* Explore controls */
-    C.byId("btn-explore-run").addEventListener("click", () => C.runExploreQuery());
+    C.byId("btn-explore-run").addEventListener("click", runExploreFromControls);
+    const runIfQuery = () => {
+      updateExploreHash();
+      if (C.byId("explore-query-input").value.trim()) {
+        C.runExploreQuery();
+      }
+    };
     for (const id of ["explore-range", "explore-step"]) {
-      C.byId(id).addEventListener("change", () => {
-        if ((C.byId("explore-query-input").value || "").trim()) {
-          C.runExploreQuery();
-        }
-      });
+      C.byId(id).addEventListener("change", runIfQuery);
     }
     C.byId("btn-explore-clear-history").addEventListener("click", C.clearExploreHistory);
     C.byId("explore-history").addEventListener("change", (ev) => {
@@ -700,28 +754,28 @@
         const input = C.byId("explore-query-input");
         input.value = ev.target.value;
         ev.target.value = "";
+        updateExploreHash();
         input.focus();
       }
     });
+    C.byId("explore-query-input").addEventListener("input", () => updateExploreHash(true));
     C.byId("explore-query-input").addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();
-        C.runExploreQuery();
+        runExploreFromControls();
       }
     });
     C.byId("explore-examples").addEventListener("change", (ev) => {
       if (ev.target.value) {
         C.byId("explore-query-input").value = ev.target.value;
-        C.runExploreQuery();
+        runExploreFromControls();
       }
     });
     document.querySelectorAll(".explore-mode-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         C.state.explore.ruleMode = btn.getAttribute("data-rule-mode") || "before";
         C.updateExploreModeButtons();
-        if ((C.byId("explore-query-input").value || "").trim()) {
-          C.runExploreQuery();
-        }
+        runIfQuery();
       });
     });
     C.byId("explore-autorefresh").addEventListener("change", (ev) => {
@@ -939,7 +993,9 @@
 
     /* Output sub-tabs */
     bindTabKeys(".subtab-btn", "ArrowLeft", "ArrowRight", (btn) => {
-      C.switchOutputSubTab(btn.getAttribute("data-output-tab"));
+      C.activateOutputSubTab(btn.getAttribute("data-output-tab"));
+      updateOutputHash();
+      C.refreshOutputSubTab();
     });
     C.byId("alloy-options-form").addEventListener("submit", (ev) => {
       ev.preventDefault();

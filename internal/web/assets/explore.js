@@ -5,8 +5,10 @@
 
   const C = window.Cardiscope;
   const exploreRequest = C.createLatestRequest();
+  const defaultRange = "3600";
+  const defaultStep = "auto";
 
-  // Queries can contain label values. Keep them in page memory only.
+  // The recent-query list is page-local; the active editor is shared via the URL fragment.
   const historyLimit = 10;
   let recentQueries = [];
 
@@ -73,6 +75,76 @@
     });
   }
 
+  function readExploreControls() {
+    return {
+      query: C.byId("explore-query-input").value,
+      range: C.byId("explore-range").value || defaultRange,
+      step: C.byId("explore-step").value || defaultStep,
+      ruleMode: C.state.explore.ruleMode
+    };
+  }
+
+  function buildExploreHash() {
+    const { query, range, step, ruleMode } = readExploreControls();
+    const params = new URLSearchParams();
+    if (query) params.set("q", query);
+    if (range !== defaultRange) params.set("range", range);
+    if (step !== defaultStep) params.set("step", step);
+    if (ruleMode !== "before") params.set("rule_mode", ruleMode);
+    const encoded = params.toString();
+    return encoded ? `#explore?${encoded}` : "#explore";
+  }
+
+  function restoreExploreHash(encoded) {
+    let params = new URLSearchParams();
+    try {
+      // URLSearchParams alone would silently accept broken percent or UTF-8 escapes.
+      decodeURIComponent(encoded);
+      params = new URLSearchParams(encoded);
+    } catch {
+      // Keep Explore open with its defaults for a malformed link.
+    }
+
+    const previous = readExploreControls();
+    C.byId("explore-query-input").value = params.get("q") || "";
+    for (const [key, fallback] of [
+      ["range", defaultRange],
+      ["step", defaultStep]
+    ]) {
+      const select = C.byId(`explore-${key}`);
+      select.value = params.get(key) || fallback;
+      // A value missing from the select's options leaves it with no selection.
+      if (!select.value) select.value = fallback;
+    }
+    C.state.explore.ruleMode = params.get("rule_mode") === "after" ? "after" : "before";
+    updateExploreModeButtons();
+    const current = readExploreControls();
+    if (Object.keys(current).some((key) => current[key] !== previous[key])) {
+      clearExploreResults();
+    }
+  }
+
+  function clearExploreResults() {
+    exploreRequest.abort();
+    destroyExploreChart();
+    C.state.explore.zoomed = false;
+    C.state.explore.zoomBounds = null;
+    C.state.explore.lastFormatted = null;
+    C.byId("btn-explore-reset-zoom").disabled = true;
+    for (const id of ["warnings", "error", "instant-wrap", "stats-wrap", "histogram-section"]) {
+      C.byId(`explore-${id}`).hidden = true;
+    }
+    C.byId("explore-chart-container").replaceChildren(
+      C.el(
+        "div",
+        "chart-empty-note",
+        "Enter a PromQL expression and press Ctrl+Enter or click Run query."
+      )
+    );
+    C.byId("explore-exemplars-tbody").replaceChildren();
+    C.byId("explore-result-meta").textContent = "Run a PromQL query to inspect samples";
+  }
+
   function stopExploreAutoRefresh() {
     if (C.state.explore.refreshTimer) {
       window.clearInterval(C.state.explore.refreshTimer);
@@ -133,7 +205,8 @@
   }
 
   async function runExploreQuery({ autoRefresh = false } = {}) {
-    const queryStr = (C.byId("explore-query-input").value || "").trim();
+    const { query, range, step: stepChoice, ruleMode } = readExploreControls();
+    const queryStr = query.trim();
     const warnBox = C.byId("explore-warnings");
     const warnText = C.byId("explore-warnings-text");
     const errBox = C.byId("explore-error");
@@ -168,11 +241,9 @@
     if (!autoRefresh) {
       updateExploreHistory(queryStr);
     }
-    const rangeSec = Number(C.byId("explore-range").value || 3600);
-    const stepChoice = C.byId("explore-step").value || "auto";
+    const rangeSec = Number(range);
     const step = stepChoice === "auto" ? C.computeAutoStep(rangeSec) : stepChoice;
     const nowSec = Math.floor(Date.now() / 1000);
-    const ruleMode = C.state.explore.ruleMode;
     const rangeParams = {
       query: queryStr,
       start: nowSec - rangeSec,
@@ -376,6 +447,8 @@
 
   Object.assign(C, {
     clearExploreHistory: () => updateExploreHistory(),
+    buildExploreHash: buildExploreHash,
+    restoreExploreHash: restoreExploreHash,
     populateExploreExamples: populateExploreExamples,
     updateExploreModeButtons: updateExploreModeButtons,
     stopExploreAutoRefresh: stopExploreAutoRefresh,
