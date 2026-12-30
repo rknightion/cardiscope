@@ -18,7 +18,7 @@ func TestUIReplaceTargetBadge(t *testing.T) {
 async function scenario() {
   const C = window.Cardiscope;
   for (const [target, expected] of [
-    ["cost$$center", true], ["tier$$$$1", true], ["env", false], ["__name__", false],
+    ["cost$$centre", true], ["tier$$$$1", true], ["env", false], ["__name__", false],
     ["$1", false], ["cost$$$1", false], ["cost$", false]
   ]) {
     const rule = { id: "rename", enabled: true, kind: "replace", source_labels: ["env"], target_label: target };

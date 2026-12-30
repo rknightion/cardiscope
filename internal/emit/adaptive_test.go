@@ -265,7 +265,7 @@ func TestEmitAdaptiveMetricsReplaceTargetOrder(t *testing.T) {
 	for _, tc := range []struct {
 		target, status, reason string
 	}{
-		{"cost$$center", "exact", "exact"},
+		{"cost$$centre", "exact", "exact"},
 		{"tier$$$$1", "exact", "exact"},
 		{"$1", "warning", "order_dependent"},
 		{"cost$$$1", "warning", "order_dependent"},
