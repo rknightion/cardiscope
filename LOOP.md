@@ -6,14 +6,7 @@ ci-budget: 5m
 grafana-stack: none
 tracker: github
 landing: pr
-guarded-paths:
-  - .github/workflows/
-  - .github/privacy/
-  - internal/workspace/
-  - internal/ingest/
-  - internal/history/
-  - internal/forward/
-  - internal/scrape/
+guarded-paths: .github/workflows/**, .github/privacy/**, internal/workspace/**, internal/ingest/**, internal/history/**, internal/forward/**, internal/scrape/**
 
 Issues and pull requests are public-bound: no personal data, customer names, real hostnames,
 addresses, emails, or account IDs anywhere in code, docs, issues, or pull requests.
