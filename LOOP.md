@@ -1,7 +1,7 @@
 # Loop: cardiscope
 tier: standard
 gate: just check
-ci-required: ci-success, pr-metadata-success, privacy-sweep / Privacy sweep, pr-text
+ci-required: ci-success, pr-metadata-success, pr-text
 ci-budget: 5m
 grafana-stack: none
 tracker: github

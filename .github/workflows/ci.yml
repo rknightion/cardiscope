@@ -262,7 +262,10 @@ jobs:
             BUILDKIT_SANDBOX_HOSTNAME=${{ env.RUN_CACHE_DAY }}
           cache-from: type=registry,ref=ghcr.io/rknightion/cardiscope:buildcache-linux-amd64
 
+  # Pull requests run enforcing Zizmor with annotations inside pr-metadata.yml; keep this
+  # push caller on main so Code Scanning continues receiving Zizmor SARIF uploads.
   zizmor:
+    if: github.event_name == 'push'
     permissions:
       contents: read
       security-events: write

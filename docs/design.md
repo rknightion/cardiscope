@@ -3057,7 +3057,7 @@ Run these checks before merging each applicable milestone PR (stdin from `/dev/n
 6. **Fuzzing check (`M9`):** `just fuzz </dev/null` (local pre-merge check running bounded 15s single-target fuzz invocations across `FuzzDecodePRW2`, `FuzzDecodePRW1`, and `FuzzParseExposition` with `RetainSamples: true`; CI runs checked-in regression seed corpora on every `just check`).
 7. **Real-browser CSP and dual-theme visual gate (`M12-C`):** Agent-run headless Chromium (or Orca browser) against a live local `cardiscope` binary receiving float, native histogram, and exemplar traffic, verifying zero `securitypolicyviolation` events across render, resize, hover, brush zoom, reset zoom, and theme toggle, and comparing light and dark theme screenshots against the approved desktop design.
 8. **Container soak (owner-run before tagging `v1.0.0`):** Run the soak and fault-injection checklist in [Testing Strategy #7](#testing-strategy); since [#117](https://github.com/rknightion/cardiscope/issues/117) that is one `1,000,000`-series workspace under `2 GiB` / `GOMEMLIMIT=1600MiB` / `4 vCPU`, after the #117 build plan lands.
-9. **Privacy and secret hygiene (every PR):** Run `python3 .github/privacy/sweep --staged` **before committing** (`.github/workflows/privacy-sweep.yml` also runs in CI); `just check </dev/null` runs `forbidden-words` before pushing.
+9. **Privacy and secret hygiene (every PR):** Run `python3 .github/privacy/sweep --staged` **before committing** (`.github/workflows/pr-metadata.yml` also runs it in CI); `just check </dev/null` runs `forbidden-words` before pushing.
 
 ### Post-v1 Plan: #21 (OpenTelemetry Collector and Terraform Emitters)
 
