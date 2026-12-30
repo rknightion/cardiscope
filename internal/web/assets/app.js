@@ -751,14 +751,15 @@
     C.byId("btn-explore-clear-history").addEventListener("click", C.clearExploreHistory);
     C.byId("explore-history").addEventListener("change", (ev) => {
       if (ev.target.value) {
-        const input = C.byId("explore-query-input");
-        input.value = ev.target.value;
-        ev.target.value = "";
+        C.byId("explore-query-input").value = ev.target.value;
         updateExploreHash();
-        input.focus();
       }
     });
-    C.byId("explore-query-input").addEventListener("input", () => updateExploreHash(true));
+    C.byId("explore-query-input").addEventListener("input", () => {
+      // Allow the same query to be recalled again after editing.
+      C.byId("explore-history").value = "";
+      updateExploreHash(true);
+    });
     C.byId("explore-query-input").addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();

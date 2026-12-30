@@ -25,8 +25,13 @@
       option.value = q;
       select.append(option);
     }
-    select.disabled = recentQueries.length === 0;
-    C.byId("btn-explore-clear-history").disabled = select.disabled;
+    const clear = C.byId("btn-explore-clear-history");
+    const empty = recentQueries.length === 0;
+    if (empty && (document.activeElement === select || document.activeElement === clear)) {
+      C.byId("explore-query-input").focus();
+    }
+    select.disabled = empty;
+    clear.disabled = empty;
   }
 
   function populateExploreExamples() {
