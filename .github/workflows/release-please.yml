@@ -50,7 +50,7 @@ jobs:
   publish:
     name: publish (image)
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.tag_name != ''
     uses: ./.github/workflows/publish.yml
     permissions:
       contents: write
@@ -63,7 +63,7 @@ jobs:
 
   binaries:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.tag_name != ''
     permissions:
       contents: write
       id-token: write
@@ -72,6 +72,18 @@ jobs:
     uses: rknightion/.github/.github/workflows/binaries.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
     with:
       release-tag: ${{ needs.release-please.outputs.tag_name }}
+      require-draft: true
       install-cosign: true
       goreleaser-args: "release --clean --skip=docker"
       pre-cmd: "bash .github/scripts/install-syft.sh"
+
+  finalise:
+    needs: [release-please, publish, binaries]
+    if: success() && needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.tag_name != ''
+    permissions:
+      contents: write
+    uses: rknightion/.github/.github/workflows/finalise-release.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
+    with:
+      release-tag: ${{ needs.release-please.outputs.tag_name }}
+      publisher-results: ${{ needs.publish.result }},${{ needs.binaries.result }}
+      registry-paths: ghcr.io/${{ github.repository }}

@@ -1,6 +1,6 @@
 # Release candidates. When CI passes on a push to main, cut vX.Y.Z-rc.N against the version
-# release-please is staging in its open release pull request, then publish the image and
-# binaries. A stable release still needs that release pull request to be merged.
+# release-please is staging in its open release pull request. The tag is public, but the
+# prerelease stays a draft until the image and signed binaries have both been published.
 name: auto-rc
 
 # `workflows:` matches the CI workflow's `name:`, not its file name.
@@ -34,6 +34,7 @@ jobs:
     with:
       sha: ${{ github.event.workflow_run.head_sha }}
       image-ref: ghcr.io/rknightion/cardiscope
+      draft: true
 
   publish:
     needs: rc
@@ -59,6 +60,18 @@ jobs:
     uses: rknightion/.github/.github/workflows/binaries.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
     with:
       release-tag: ${{ needs.rc.outputs.tag }}
+      require-draft: true
       install-cosign: true
       goreleaser-args: "release --clean --skip=docker"
       pre-cmd: "bash .github/scripts/install-syft.sh"
+
+  finalise:
+    needs: [rc, publish, binaries]
+    if: success() && needs.rc.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: rknightion/.github/.github/workflows/finalise-release.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
+    with:
+      release-tag: ${{ needs.rc.outputs.tag }}
+      publisher-results: ${{ needs.publish.result }},${{ needs.binaries.result }}
+      registry-paths: ghcr.io/${{ github.repository }}
