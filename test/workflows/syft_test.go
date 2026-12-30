@@ -26,12 +26,16 @@ func TestReleaseSyft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg struct{ SBOMs []struct{ Artifacts string } }
+	var cfg struct {
+		SBOMs []struct {
+			Target string `yaml:"artifacts"`
+		}
+	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatal(err)
 	}
 	for _, sbom := range cfg.SBOMs {
-		if sbom.Artifacts == "archive" {
+		if sbom.Target == "archive" {
 			return
 		}
 	}
