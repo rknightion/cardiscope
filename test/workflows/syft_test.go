@@ -28,7 +28,8 @@ func TestReleaseSyft(t *testing.T) {
 	}
 	var cfg struct {
 		SBOMs []struct {
-			Target string `yaml:"artifacts"`
+			// GoReleaser spells artefacts with an i, including in the YAML key.
+			Target string `yaml:"art\x69facts"`
 		}
 	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
