@@ -37,7 +37,7 @@ jobs:
       # hub's daily 06:00 UTC cron rebuild remains the backstop if this fails.
       - name: Mint a scoped docs-sync token
         id: bao
-        uses: rknightion/.github/.github/actions/broker-token@5219cef42be4ef05913f17b3a601b6abf7e1f003 # v1.69.13
+        uses: rknightion/.github/.github/actions/broker-token@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
         with:
           permission-set: docs-sync
           # One shared permission set, but a role per repo to pin repository_id --
