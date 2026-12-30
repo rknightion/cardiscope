@@ -45,7 +45,8 @@
     if (Array.isArray(r.source_labels)) {
       names = names.concat(r.source_labels);
     }
-    if (r.target_label && r.target_label.indexOf("$") === -1) {
+    // Ignore escaped pairs when looking for captures. A literal $ is itself non-legacy.
+    if (r.target_label && !r.target_label.replaceAll("$$", "").includes("$")) {
       names.push(r.target_label);
     }
     for (let i = 0; i < names.length; i++) {

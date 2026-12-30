@@ -102,7 +102,7 @@ func emitAdaptiveMetricsSerialReference(
 			)
 
 		case rules.KindReplace:
-			if r.TargetLabel == rules.MetricNameLabel || strings.Contains(r.TargetLabel, "$") {
+			if target, static := rules.ParseStaticTemplate(r.TargetLabel); !static || target == rules.MetricNameLabel {
 				priorOrderHazard = true
 			}
 			diags[i].addReason(
