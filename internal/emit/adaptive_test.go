@@ -261,6 +261,30 @@ func TestEmitAdaptiveMetricsMergingAndShadowing(t *testing.T) {
 	}
 }
 
+func TestEmitAdaptiveMetricsReplaceTargetOrder(t *testing.T) {
+	for _, tc := range []struct {
+		target, status, reason string
+	}{
+		{"cost$$center", "exact", "exact"},
+		{"tier$$$$1", "exact", "exact"},
+		{"$1", "warning", "order_dependent"},
+		{"cost$$$1", "warning", "order_dependent"},
+		{"cost$", "warning", "order_dependent"},
+		{"__name__", "warning", "order_dependent"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			rs := rules.RuleSet{SchemaVersion: 1, Rules: []rules.Rule{
+				{ID: "replace", Kind: rules.KindReplace, Enabled: true, SourceLabels: []string{"env"}, TargetLabel: tc.target, Regex: "(.*)"},
+				{ID: "drop", Kind: rules.KindDropMetric, Enabled: true, Metric: "sample_total", MatchType: rules.MatchExact},
+			}}
+			_, report, _ := emit.EmitAdaptiveMetrics(rs, nil, 1, time.Time{})
+			if got := report.Items[1]; got.RuleID != "drop" || got.Status != tc.status || got.Reason != tc.reason {
+				t.Fatalf("want drop status %q reason %q, got %+v", tc.status, tc.reason, got)
+			}
+		})
+	}
+}
+
 func TestEmitAdaptiveMetricsOrderOverlapAndAllTypes(t *testing.T) {
 	now := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
 

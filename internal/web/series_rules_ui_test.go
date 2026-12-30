@@ -13,6 +13,25 @@ import (
 	"github.com/rknightion/cardiscope/internal/rules"
 )
 
+func TestUIReplaceTargetBadge(t *testing.T) {
+	runPreviewUIHarness(t, `
+async function scenario() {
+  const C = window.Cardiscope;
+  for (const [target, expected] of [
+    ["cost$$center", true], ["tier$$$$1", true], ["env", false], ["__name__", false],
+    ["$1", false], ["cost$$$1", false], ["cost$", false]
+  ]) {
+    const rule = { id: "rename", enabled: true, kind: "replace", source_labels: ["env"], target_label: target };
+    C.state.ruleset = { schema_version: 1, rules: [rule] };
+    C.renderRulesList();
+    const rows = getOrCreate("rules-list");
+    assert.ok(rows.textContent.includes(target), "missing rule for " + target);
+    assert.equal(rows.textContent.includes("UTF-8"), expected, "badge for " + target);
+  }
+}
+`)
+}
+
 func TestUISeriesValueRules(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
