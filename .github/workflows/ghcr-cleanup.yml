@@ -21,7 +21,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: rknightion/.github/.github/workflows/ghcr-cleanup.yml@a37844e40995d68bfcbe040c026960ef7bf65179 # v1.70.2
+    uses: rknightion/.github/.github/workflows/ghcr-cleanup.yml@1e8d0545db8143b484dcd2bf2b153211f92e4796 # v1.71.0
     with:
       packages: "cardiscope"
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run || false }}
