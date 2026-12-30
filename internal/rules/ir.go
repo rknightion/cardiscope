@@ -700,14 +700,14 @@ func Compile(rs RuleSet) (*CompiledRuleSet, error) {
 		step.RuleOrder = i + 1
 
 		if step.Action == ActionReplace {
-			if lit, ok := parseStaticTemplate(step.TargetLabel); ok {
+			if lit, ok := ParseStaticTemplate(step.TargetLabel); ok {
 				step.staticTarget = true
 				step.staticTargetVal = lit
 				step.staticTargetValid = len(lit) > 0 && utf8.ValidString(lit)
 			} else {
 				step.targetBytes = []byte(step.TargetLabel)
 			}
-			if lit, ok := parseStaticTemplate(step.Replacement); ok {
+			if lit, ok := ParseStaticTemplate(step.Replacement); ok {
 				step.staticReplacement = true
 				step.staticReplacementVal = lit
 			} else {
@@ -740,11 +740,11 @@ func Compile(rs RuleSet) (*CompiledRuleSet, error) {
 	return &CompiledRuleSet{steps: steps}, nil
 }
 
-// parseStaticTemplate reports whether tmpl contains no regexp capture
+// ParseStaticTemplate reports whether tmpl contains no regexp capture
 // references (only literal bytes and $$ escapes) and returns its expanded
 // literal string. Any $ not followed by $ returns ("", false) so regexp.Expand
 // handles capture and malformed-$ semantics verbatim.
-func parseStaticTemplate(tmpl string) (string, bool) {
+func ParseStaticTemplate(tmpl string) (string, bool) {
 	if !strings.Contains(tmpl, "$") {
 		return tmpl, true
 	}

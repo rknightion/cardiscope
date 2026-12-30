@@ -1410,7 +1410,7 @@ The approved desktop redesign (9 design screens covering the 6 primary views, co
    - Three v1 subtabs driven verbatim by the Go backend emitters: **Alloy `prometheus.relabel`** (options form + Fleet Management pipeline wrapper + preserved **Regenerate**, **Copy**, **Download `relabel.alloy`**), **Adaptive Metrics JSON** (inline `needs_aggregation_choice` banner, expressibility table with inline aggregation picker + **Apply**, preserved **Refresh**, **Copy**, **Download JSON**), and **Markdown summary** (preserved **Refresh**, **Copy**, **Download `.md`**). Post-v1 [#21](#10-opentelemetry-collector-and-terraform-emitters-21-internalemit) adds **OpenTelemetry Collector** and **Terraform HCL**. **Prometheus relabel YAML** displays and downloads the saved rules as `relabel-configs.yaml`.
 7. **Empty-state Alloy snippet:** `#empty-alloy-snippet` adds a `bearer_token` placeholder line in auth mode; the UI never holds the token.
 8. **Shared States and Dialogs:**
-   - Deferred loading skeletons (`after 200ms`), **Reset workspace** confirmation dialog, **Paste metrics** modal (`Esc` closes, focus starts in textarea and stays inside dialog), and **Log in** screen (`login.html.tmpl`).
+   - **Reset workspace** confirmation dialog, **Paste metrics** modal (`Esc` closes, focus starts in textarea and stays inside dialog), and **Log in** screen (`login.html.tmpl`).
    - **Real-data grounding:** Every health/status badge derives strictly from real `SummaryResponse` (`ingest`, `prediction`, `history`) and HTTP response state. No fabricated `first seen` or `last sample` columns appear where the API has no such field, and all Alloy/AM/Markdown code blocks come directly from Go emitters.
 
 #### Vendored Charting Library and Frontend Data/CSP Contract
