@@ -30,7 +30,7 @@ jobs:
       contents: write
       pull-requests: read
       checks: read
-    uses: rknightion/.github/.github/workflows/auto-rc.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
+    uses: rknightion/.github/.github/workflows/auto-rc.yml@a37844e40995d68bfcbe040c026960ef7bf65179 # v1.70.2
     with:
       sha: ${{ github.event.workflow_run.head_sha }}
       image-ref: ghcr.io/rknightion/cardiscope
@@ -57,7 +57,7 @@ jobs:
       id-token: write
       packages: write
       attestations: write
-    uses: rknightion/.github/.github/workflows/binaries.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
+    uses: rknightion/.github/.github/workflows/binaries.yml@a37844e40995d68bfcbe040c026960ef7bf65179 # v1.70.2
     with:
       release-tag: ${{ needs.rc.outputs.tag }}
       require-draft: true
@@ -70,7 +70,7 @@ jobs:
     if: success() && needs.rc.outputs.tag != ''
     permissions:
       contents: write
-    uses: rknightion/.github/.github/workflows/finalise-release.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
+    uses: rknightion/.github/.github/workflows/finalise-release.yml@a37844e40995d68bfcbe040c026960ef7bf65179 # v1.70.2
     with:
       release-tag: ${{ needs.rc.outputs.tag }}
       publisher-results: ${{ needs.publish.result }},${{ needs.binaries.result }}
