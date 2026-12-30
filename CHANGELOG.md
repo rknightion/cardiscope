@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.1](https://github.com/rknightion/cardiscope/compare/v1.3.0...v1.3.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* preserve query history focus and recognise escaped dollar targets ([#496](https://github.com/rknightion/cardiscope/issues/496)) ([a18378f](https://github.com/rknightion/cardiscope/commit/a18378fce788dcd46e25f84e6dcff8d740bf66e9))
+
 ## [1.3.0](https://github.com/rknightion/cardiscope/compare/v1.2.1...v1.3.0) (2026-12-29)
 
 
