@@ -29,6 +29,52 @@ func runFocusUIHarness(t *testing.T, scenario string) {
 	}
 }
 
+func TestAppJSExploreHistoryFocus(t *testing.T) {
+	runPreviewUIHarness(t, `
+FakeElement.prototype.focus = function () { if (!this.disabled) document.activeElement = this; };
+async function scenario() {
+  click("tab-explore");
+  const input = getOrCreate("explore-query-input");
+  const history = getOrCreate("explore-history");
+  const clear = getOrCreate("btn-explore-clear-history");
+  function run(query) {
+    input.value = query;
+    click("btn-explore-run");
+    take(rangePath);
+  }
+  run("sample_first");
+  run("sample_second");
+  history.focus();
+  for (const query of ["sample_second", "sample_first"]) {
+    history.value = query;
+    history.dispatch("change");
+    assert.equal(input.value, query);
+    assert.equal(history.value, query, "recall reset the selection");
+    assert.ok(document.activeElement === history, "recall moved focus");
+  }
+  input.value = "edited";
+  input.dispatch("input");
+  assert.equal(history.value, "", "editing must allow the same query to be selected again");
+  history.value = "sample_first";
+  history.dispatch("change");
+  assert.equal(input.value, "sample_first");
+  assert.equal(requests.length, 0, "recall issued another request");
+  clear.focus();
+  click("btn-explore-clear-history");
+  assert.ok(history.disabled && clear.disabled);
+  assert.ok(document.activeElement === input, "clearing lost focus");
+
+  for (const control of [history, getOrCreate("tab-overview")]) {
+    run("sample_first");
+    control.focus();
+    window.Cardiscope.resetWorkspaceContext();
+    assert.ok(history.disabled && clear.disabled);
+    assert.ok(document.activeElement === (control === history ? input : control), "wrong focus after reset");
+  }
+}
+`)
+}
+
 func TestAppJSFailedLoginReturnsFocus(t *testing.T) {
 	runFocusUIHarness(t, `
 document.body.setAttribute("data-page", "login");
