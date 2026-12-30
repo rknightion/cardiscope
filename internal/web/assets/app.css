@@ -564,10 +564,6 @@ a:hover {
   gap: 10px;
 }
 
-.section-band-tight {
-  padding: 10px var(--gutter);
-}
-
 .section-head {
   display: flex;
   align-items: center;
@@ -717,11 +713,6 @@ a:hover {
   color: var(--color-bg-accent);
   border-color: var(--color-bg-accent);
   background: var(--color-bg-accent-soft);
-}
-
-.mini-badge-ok {
-  color: var(--color-status-ok);
-  border-color: var(--color-status-ok);
 }
 
 /* Inline banners */
@@ -1715,24 +1706,6 @@ tr.series-row-isolated {
   flex-direction: column;
   gap: 12px;
 }
-
-/* Loading skeleton (shown after 200ms) */
-.skeleton-wrap {
-  padding: 16px var(--gutter);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.skeleton-line {
-  height: 14px;
-  background: var(--color-border-default);
-}
-
-.skeleton-w-90 { width: 90%; }
-.skeleton-w-80 { width: 80%; }
-.skeleton-w-70 { width: 70%; }
-.skeleton-w-60 { width: 60%; }
 
 .login-brand .meta {
   color: inherit;
